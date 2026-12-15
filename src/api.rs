@@ -12,6 +12,7 @@
 
 use std::env;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
@@ -404,27 +405,190 @@ struct FimResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Shared atomic budget ledger
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct BudgetLedgerInner {
+    spent_usd_bits: AtomicU64,
+    total_tokens: AtomicI64,
+    limit_usd: Option<f64>,
+}
+
+/// Shared, lock-free atomic budget ledger for enforcing a single spend ceiling
+/// across multiple API clients and scheduler workers within a command.
+#[derive(Debug, Clone)]
+pub struct BudgetLedger {
+    inner: Arc<BudgetLedgerInner>,
+}
+
+impl Default for BudgetLedger {
+    fn default() -> Self {
+        Self::unlimited()
+    }
+}
+
+impl BudgetLedger {
+    /// Create a budget ledger with an optional hard ceiling in USD.
+    pub fn new(limit_usd: Option<f64>) -> Self {
+        Self {
+            inner: Arc::new(BudgetLedgerInner {
+                spent_usd_bits: AtomicU64::new(0.0f64.to_bits()),
+                total_tokens: AtomicI64::new(0),
+                limit_usd,
+            }),
+        }
+    }
+
+    /// Create a budget ledger with a hard ceiling in USD.
+    pub fn with_limit(limit_usd: f64) -> Self {
+        Self::new(Some(limit_usd))
+    }
+
+    /// Create an unlimited budget ledger.
+    pub fn unlimited() -> Self {
+        Self::new(None)
+    }
+
+    /// Configured hard ceiling in USD, if any.
+    pub fn limit_usd(&self) -> Option<f64> {
+        self.inner.limit_usd
+    }
+
+    /// Returns true if both handles point to the exact same underlying ledger.
+    pub fn shares_ledger(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Cumulative USD spent across all callers sharing this ledger.
+    pub fn spent_usd(&self) -> f64 {
+        f64::from_bits(self.inner.spent_usd_bits.load(Ordering::Acquire))
+    }
+
+    /// Cumulative tokens recorded across all callers sharing this ledger.
+    pub fn total_tokens(&self) -> i64 {
+        self.inner.total_tokens.load(Ordering::Acquire)
+    }
+
+    /// Remaining USD budget (clamped at 0.0), or `None` if unlimited.
+    pub fn remaining_usd(&self) -> Option<f64> {
+        self.inner
+            .limit_usd
+            .map(|limit| (limit - self.spent_usd()).max(0.0))
+    }
+
+    /// Returns true if another outbound API call is allowed under the ceiling.
+    pub fn has_budget(&self) -> bool {
+        self.check_budget().is_ok()
+    }
+
+    fn effective_limit(&self, override_limit: Option<f64>) -> Option<f64> {
+        match (self.inner.limit_usd, override_limit) {
+            (Some(ledger_limit), Some(other_limit)) => Some(ledger_limit.min(other_limit)),
+            (Some(ledger_limit), None) => Some(ledger_limit),
+            (None, Some(other_limit)) => Some(other_limit),
+            (None, None) => None,
+        }
+    }
+
+    /// Verify before sending an outbound API request that the budget ceiling
+    /// has not already been reached or exceeded.
+    pub fn check_budget(&self) -> Result<(), ApiError> {
+        self.check_budget_with_override(None)
+    }
+
+    fn check_budget_with_override(&self, override_limit: Option<f64>) -> Result<(), ApiError> {
+        if let Some(limit) = self.effective_limit(override_limit) {
+            let spent = self.spent_usd();
+            if spent >= limit {
+                return Err(ApiError::BudgetExceeded { spent, limit });
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically record token and USD usage, returning [`ApiError::BudgetExceeded`]
+    /// if cumulative spend now exceeds the configured ceiling.
+    pub fn record_usage(&self, usage: &ApiUsage) -> Result<(), ApiError> {
+        self.record_usage_with_override(usage, None)
+    }
+
+    /// Atomically record USD cost without token counts.
+    pub fn record_cost(&self, cost_usd: f64) -> Result<(), ApiError> {
+        self.record_usage(&ApiUsage {
+            tokens_used: 0,
+            cost_usd,
+        })
+    }
+
+    fn record_usage_with_override(
+        &self,
+        usage: &ApiUsage,
+        override_limit: Option<f64>,
+    ) -> Result<(), ApiError> {
+        let tokens = usage.tokens_used.max(0);
+        self.inner.total_tokens.fetch_add(tokens, Ordering::AcqRel);
+
+        let delta = if usage.cost_usd.is_finite() && usage.cost_usd > 0.0 {
+            usage.cost_usd
+        } else {
+            0.0
+        };
+
+        let new_spent = loop {
+            let old_bits = self.inner.spent_usd_bits.load(Ordering::Relaxed);
+            let old = f64::from_bits(old_bits);
+            let new = old + delta;
+            let new_bits = new.to_bits();
+            if self
+                .inner
+                .spent_usd_bits
+                .compare_exchange_weak(old_bits, new_bits, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break new;
+            }
+        };
+
+        if let Some(limit) = self.effective_limit(override_limit) {
+            if new_spent > limit {
+                return Err(ApiError::BudgetExceeded {
+                    spent: new_spent,
+                    limit,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared transport helpers
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct TransportState {
-    cumulative_cost: AtomicU64,
-    cumulative_tokens: AtomicI64,
+    budget_ledger: BudgetLedger,
     next_allowed_request_at: Mutex<Instant>,
 }
 
 impl Default for TransportState {
     fn default() -> Self {
         Self {
-            cumulative_cost: AtomicU64::new(0),
-            cumulative_tokens: AtomicI64::new(0),
+            budget_ledger: BudgetLedger::unlimited(),
             next_allowed_request_at: Mutex::new(Instant::now()),
         }
     }
 }
 
 impl TransportState {
+    fn with_budget_ledger(budget_ledger: BudgetLedger) -> Self {
+        Self {
+            budget_ledger,
+            next_allowed_request_at: Mutex::new(Instant::now()),
+        }
+    }
+
     async fn throttle(&self, min_request_interval_ms: u64) {
         if min_request_interval_ms == 0 {
             return;
@@ -447,36 +611,21 @@ impl TransportState {
         }
     }
 
-    fn record_usage(&self, usage: &ApiUsage, budget_limit: Option<f64>) -> Result<(), ApiError> {
-        self.cumulative_tokens
-            .fetch_add(usage.tokens_used, Ordering::AcqRel);
+    fn check_budget(&self, budget_limit: Option<f64>) -> Result<(), ApiError> {
+        self.budget_ledger.check_budget_with_override(budget_limit)
+    }
 
-        loop {
-            let old_bits = self.cumulative_cost.load(Ordering::Relaxed);
-            let old = f64::from_bits(old_bits);
-            let new = old + usage.cost_usd;
-            let new_bits = new.to_bits();
-            if self
-                .cumulative_cost
-                .compare_exchange_weak(old_bits, new_bits, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                if let Some(limit) = budget_limit {
-                    if new > limit {
-                        return Err(ApiError::BudgetExceeded { spent: new, limit });
-                    }
-                }
-                return Ok(());
-            }
-        }
+    fn record_usage(&self, usage: &ApiUsage, budget_limit: Option<f64>) -> Result<(), ApiError> {
+        self.budget_ledger
+            .record_usage_with_override(usage, budget_limit)
     }
 
     fn cumulative_cost(&self) -> f64 {
-        f64::from_bits(self.cumulative_cost.load(Ordering::Relaxed))
+        self.budget_ledger.spent_usd()
     }
 
     fn cumulative_tokens(&self) -> i64 {
-        self.cumulative_tokens.load(Ordering::Relaxed)
+        self.budget_ledger.total_tokens()
     }
 }
 
@@ -659,6 +808,7 @@ async fn post_json_with_retry_raw(
 
     loop {
         attempts += 1;
+        state.check_budget(config.budget_limit)?;
         state.throttle(config.min_request_interval_ms).await;
 
         let response = match http
@@ -867,6 +1017,11 @@ pub trait Mercury2Api: Send + Sync {
             Ok((content, Vec::new(), usage))
         }
     }
+
+    /// Return the shared budget ledger backing this client, if any.
+    fn budget_ledger(&self) -> Option<&BudgetLedger> {
+        None
+    }
 }
 
 /// Trait abstracting Mercury Edit operations so callers can inject fakes.
@@ -895,6 +1050,11 @@ pub trait MercuryEditApi: Send + Sync {
         current_file_path: &str,
         payload: &NextEditPayload,
     ) -> impl std::future::Future<Output = Result<(String, ApiUsage), ApiError>> + Send;
+
+    /// Return the shared budget ledger backing this client, if any.
+    fn budget_ledger(&self) -> Option<&BudgetLedger> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +1136,18 @@ impl Mercury2Client {
     pub fn with_budget(mut self, limit_usd: f64) -> Self {
         self.budget_limit = Some(limit_usd);
         self
+    }
+
+    /// Attach a shared command budget ledger to this client.
+    pub fn with_budget_ledger(mut self, ledger: BudgetLedger) -> Self {
+        self.budget_limit = ledger.limit_usd();
+        self.transport_state = TransportState::with_budget_ledger(ledger);
+        self
+    }
+
+    /// Return the budget ledger backing this client.
+    pub fn budget_ledger(&self) -> &BudgetLedger {
+        &self.transport_state.budget_ledger
     }
 
     /// Enforce a minimum delay between outbound requests from this client.
@@ -1237,6 +1409,10 @@ impl Mercury2Api for Mercury2Client {
     ) -> Result<(String, Vec<ToolCall>, ApiUsage), ApiError> {
         Mercury2Client::chat_with_tools(self, system, user, max_tokens, tools, tool_choice).await
     }
+
+    fn budget_ledger(&self) -> Option<&BudgetLedger> {
+        Some(Mercury2Client::budget_ledger(self))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,6 +1474,18 @@ impl MercuryEditClient {
     pub fn with_budget(mut self, limit_usd: f64) -> Self {
         self.budget_limit = Some(limit_usd);
         self
+    }
+
+    /// Attach a shared command budget ledger to this client.
+    pub fn with_budget_ledger(mut self, ledger: BudgetLedger) -> Self {
+        self.budget_limit = ledger.limit_usd();
+        self.transport_state = TransportState::with_budget_ledger(ledger);
+        self
+    }
+
+    /// Return the budget ledger backing this client.
+    pub fn budget_ledger(&self) -> &BudgetLedger {
+        &self.transport_state.budget_ledger
     }
 
     /// Enforce a minimum delay between outbound requests from this client.
@@ -1480,6 +1668,10 @@ impl MercuryEditApi for MercuryEditClient {
         payload: &NextEditPayload,
     ) -> Result<(String, ApiUsage), ApiError> {
         MercuryEditClient::next_edit_with_path(self, current_file_path, payload).await
+    }
+
+    fn budget_ledger(&self) -> Option<&BudgetLedger> {
+        Some(MercuryEditClient::budget_ledger(self))
     }
 }
 
@@ -2290,5 +2482,126 @@ mod tests {
         assert_eq!(value["ok"], true);
         assert_eq!(usage.tokens_used, 2);
         assert_eq!(server.request_count(), 2);
+    }
+
+    fn chat_completion_response_with_usage(
+        content: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+    ) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "choices": [{
+                "message": {
+                    "content": content
+                }
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "cached_input_tokens": 0
+            }
+        }))
+        .expect("stub response should serialize")
+    }
+
+    #[tokio::test]
+    async fn shared_budget_ledger_enforces_cap_across_clients_and_blocks_outbound_requests() {
+        // Each call with 40_000 prompt + 20_000 completion tokens costs:
+        // (40 * 0.00025) + (20 * 0.00075) = 0.01 + 0.015 = $0.025
+        let server = ApiStubServer::start(vec![
+            StubResponse {
+                status_line: "200 OK",
+                body: chat_completion_response_with_usage("grounded", 40_000, 20_000),
+            },
+            StubResponse {
+                status_line: "200 OK",
+                body: chat_completion_response_with_usage("patched", 40_000, 20_000),
+            },
+            StubResponse {
+                status_line: "200 OK",
+                body: chat_completion_response_with_usage("should-not-run", 40_000, 20_000),
+            },
+        ]);
+
+        let ledger = BudgetLedger::with_limit(0.04);
+        let chat_client = Mercury2Client::new("test-key".into())
+            .with_base_url(server.url())
+            .with_retries(0, 1)
+            .with_budget_ledger(ledger.clone());
+        let edit_client = MercuryEditClient::new("test-key".into(), server.url())
+            .with_retries(0, 1)
+            .with_budget_ledger(ledger.clone());
+
+        // First call ($0.025 <= $0.04) succeeds
+        let (_, usage1) = chat_client
+            .chat("sys", "ground", 64)
+            .await
+            .expect("first call should succeed within shared cap");
+        assert!((usage1.cost_usd - 0.025).abs() < 1e-9);
+        assert!((ledger.spent_usd() - 0.025).abs() < 1e-9);
+        assert_eq!(server.request_count(), 1);
+
+        // Second call via edit client brings cumulative spend to $0.05 > $0.04
+        let err = edit_client
+            .apply(&EditPayload {
+                original_code: "fn a() {}".into(),
+                update_snippet: "fn a() { 1 }".into(),
+                max_tokens: 64,
+            })
+            .await
+            .expect_err("second call should exceed shared budget");
+        match err {
+            ApiError::BudgetExceeded { spent, limit } => {
+                assert!((spent - 0.05).abs() < 1e-9);
+                assert!((limit - 0.04).abs() < 1e-9);
+            }
+            other => panic!("expected BudgetExceeded, got {other:?}"),
+        }
+        assert_eq!(server.request_count(), 2);
+
+        // Third call must be blocked BEFORE sending any outbound HTTP request
+        let blocked = chat_client
+            .chat("sys", "critique", 64)
+            .await
+            .expect_err("third call must be blocked immediately");
+        assert!(matches!(blocked, ApiError::BudgetExceeded { .. }));
+        assert_eq!(
+            server.request_count(),
+            2,
+            "exhausted ledger must block outbound HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_budget_ledger_enforces_cap_under_concurrent_updates() {
+        let ledger = BudgetLedger::with_limit(0.10);
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let shared = ledger.clone();
+            handles.push(tokio::spawn(async move {
+                shared.record_usage(&ApiUsage {
+                    tokens_used: 100,
+                    cost_usd: 0.01,
+                })
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for handle in handles {
+            match handle.await.expect("task should complete") {
+                Ok(()) => ok_count += 1,
+                Err(ApiError::BudgetExceeded { .. }) => err_count += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        assert_eq!(ledger.total_tokens(), 2_000);
+        assert!((ledger.spent_usd() - 0.20).abs() < 1e-9);
+        assert_eq!(ledger.remaining_usd(), Some(0.0));
+        assert!(!ledger.has_budget());
+        assert_eq!(ok_count, 10);
+        assert_eq!(err_count, 10);
     }
 }

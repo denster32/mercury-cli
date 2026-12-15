@@ -287,12 +287,12 @@ enum Commands {
     Fix {
         /// Issue or description of what to fix.
         description: String,
-        /// Maximum number of agents to spawn.
-        #[arg(long, default_value = "20")]
-        max_agents: usize,
-        /// Maximum cost in USD.
-        #[arg(long, default_value = "0.50")]
-        max_cost: f64,
+        /// Maximum number of agents to spawn (defaults to scheduler.max_concurrency from config).
+        #[arg(long)]
+        max_agents: Option<usize>,
+        /// Maximum cost in USD (defaults to scheduler.max_cost_per_command from config).
+        #[arg(long)]
+        max_cost: Option<f64>,
         /// Emit compact CI-safe runtime events instead of interactive progress output.
         #[arg(long)]
         noninteractive: bool,
@@ -681,6 +681,8 @@ struct RuntimeOverview {
     total_agents_spawned: i64,
     total_tokens_used: i64,
     total_cost_usd: f64,
+    budget_limit_usd: f64,
+    budget_remaining_usd: f64,
     global_temperature: f64,
     iteration_count: i64,
     hottest_file: Option<String>,
@@ -768,6 +770,7 @@ fn build_runtime_overview(
     active_agents: &[db::AgentLogEntry],
     logs: &[db::AgentLogEntry],
     state: Option<&db::SwarmState>,
+    budget_limit_usd: f64,
 ) -> RuntimeOverview {
     let hottest = aggregates.iter().max_by(|left, right| {
         left.composite_score
@@ -776,6 +779,10 @@ fn build_runtime_overview(
     });
     let total_tokens_from_logs: i64 = logs.iter().map(|entry| entry.tokens_used).sum();
     let total_cost_from_logs: f64 = logs.iter().map(|entry| entry.cost_usd).sum();
+    let total_cost_usd = state
+        .map(|value| value.total_cost_usd)
+        .unwrap_or(total_cost_from_logs);
+    let budget_remaining_usd = (budget_limit_usd - total_cost_usd).max(0.0);
 
     RuntimeOverview {
         active_agents: active_agents.len() as i64,
@@ -785,9 +792,9 @@ fn build_runtime_overview(
         total_tokens_used: state
             .map(|value| value.total_tokens_used)
             .unwrap_or(total_tokens_from_logs),
-        total_cost_usd: state
-            .map(|value| value.total_cost_usd)
-            .unwrap_or(total_cost_from_logs),
+        total_cost_usd,
+        budget_limit_usd,
+        budget_remaining_usd,
         global_temperature: state.map(|value| value.global_temperature).unwrap_or(0.0),
         iteration_count: state.map(|value| value.iteration_count).unwrap_or(0),
         hottest_file: hottest.map(|aggregate| aggregate.file_path.clone()),
@@ -809,6 +816,7 @@ fn build_live_status_snapshot(
     active_agents: &[db::AgentLogEntry],
     logs: &[db::AgentLogEntry],
     state: Option<&db::SwarmState>,
+    budget_limit_usd: f64,
 ) -> LiveStatusSnapshot {
     let mut logs_by_id = BTreeMap::new();
     let mut ordered = logs
@@ -835,7 +843,7 @@ fn build_live_status_snapshot(
         ordered_log_ids: ordered.into_iter().map(|(id, _)| id).collect(),
         phase_counts,
         active_phase_counts,
-        runtime: build_runtime_overview(aggregates, active_agents, logs, state),
+        runtime: build_runtime_overview(aggregates, active_agents, logs, state, budget_limit_usd),
     }
 }
 
@@ -968,6 +976,8 @@ fn runtime_state_event(runtime: &RuntimeOverview, backlog: bool) -> LiveStatusEv
             "total_agents_spawned": runtime.total_agents_spawned,
             "total_tokens_used": runtime.total_tokens_used,
             "total_cost_usd": runtime.total_cost_usd,
+            "budget_limit_usd": runtime.budget_limit_usd,
+            "budget_remaining_usd": runtime.budget_remaining_usd,
             "global_temperature": runtime.global_temperature,
             "iteration_count": runtime.iteration_count,
             "hottest_file": runtime.hottest_file,
@@ -1124,11 +1134,13 @@ fn format_live_event_line(event: &LiveStatusEvent) -> String {
                 _ => String::new(),
             };
             format!(
-                "[{now}] runtime | active={} | total={} | tokens={} | cost=${:.4} | temp={:.2} | iter={} | density={} | locks={}{}",
+                "[{now}] runtime | active={} | total={} | tokens={} | cost=${:.4}/${:.4} | remaining=${:.4} | temp={:.2} | iter={} | density={} | locks={}{}",
                 value_i64(details, "active_agents").unwrap_or_default(),
                 value_i64(details, "total_agents_spawned").unwrap_or_default(),
                 value_i64(details, "total_tokens_used").unwrap_or_default(),
                 value_f64(details, "total_cost_usd").unwrap_or_default(),
+                value_f64(details, "budget_limit_usd").unwrap_or_default(),
+                value_f64(details, "budget_remaining_usd").unwrap_or_default(),
                 value_f64(details, "global_temperature").unwrap_or_default(),
                 value_i64(details, "iteration_count").unwrap_or_default(),
                 value_i64(details, "max_agent_density").unwrap_or_default(),
@@ -1235,7 +1247,48 @@ fn cmd_init() -> Result<()> {
     Ok(())
 }
 
+fn format_static_budget_report(state: Option<&db::SwarmState>, budget_limit_usd: f64) -> String {
+    if let Some(state) = state {
+        let remaining = (budget_limit_usd - state.total_cost_usd).max(0.0);
+        format!(
+            "\nBudget:\n  Total cost: ${:.4}\n  Budget limit: ${:.4}\n  Budget remaining: ${:.4}\n  Total tokens: {}\n  Agents spawned: {}\n  Temperature: {:.2}\n  Iteration: {}",
+            state.total_cost_usd,
+            budget_limit_usd,
+            remaining,
+            state.total_tokens_used,
+            state.total_agents_spawned,
+            state.global_temperature,
+            state.iteration_count
+        )
+    } else {
+        format!(
+            "\nBudget:\n  Budget limit: ${:.4}\n  Budget remaining: ${:.4}\n  No swarm session active.",
+            budget_limit_usd,
+            budget_limit_usd.max(0.0)
+        )
+    }
+}
+
+fn format_live_budget_report(runtime: &RuntimeOverview, derived_from_logs: bool) -> String {
+    let mut output = format!(
+        "\nBudget:\n  Total cost: ${:.4}\n  Budget limit: ${:.4}\n  Budget remaining: ${:.4}\n  Total tokens: {}\n  Agents spawned: {}\n  Active agents: {}\n  Temperature: {:.2}\n  Iteration: {}",
+        runtime.total_cost_usd,
+        runtime.budget_limit_usd,
+        runtime.budget_remaining_usd,
+        runtime.total_tokens_used,
+        runtime.total_agents_spawned,
+        runtime.active_agents,
+        runtime.global_temperature,
+        runtime.iteration_count
+    );
+    if derived_from_logs {
+        output.push_str("\n  Source: derived from persisted agent logs");
+    }
+    output
+}
+
 fn cmd_status(
+    config: &MercuryConfig,
     db: &ThermalDb,
     heatmap: bool,
     live: bool,
@@ -1245,6 +1298,7 @@ fn cmd_status(
 ) -> Result<()> {
     if live {
         return cmd_status_live(
+            config,
             db,
             heatmap,
             agents,
@@ -1280,28 +1334,25 @@ fn cmd_status(
     }
 
     if budget {
-        if let Some(state) = db.get_swarm_state()? {
-            println!("\nBudget:");
-            println!("  Total cost: ${:.4}", state.total_cost_usd);
-            println!("  Total tokens: {}", state.total_tokens_used);
-            println!("  Agents spawned: {}", state.total_agents_spawned);
-            println!("  Temperature: {:.2}", state.global_temperature);
-            println!("  Iteration: {}", state.iteration_count);
-        } else {
-            println!("No swarm session active.");
-        }
+        let state = db.get_swarm_state()?;
+        println!(
+            "{}",
+            format_static_budget_report(state.as_ref(), config.scheduler.max_cost_per_command)
+        );
     }
 
     Ok(())
 }
 
 fn cmd_status_live(
+    config: &MercuryConfig,
     db: &ThermalDb,
     heatmap: bool,
     agents: bool,
     budget: bool,
     interval_ms: u64,
 ) -> Result<()> {
+    let budget_limit_usd = config.scheduler.max_cost_per_command;
     let render_mode = if std::io::stdout().is_terminal() {
         LiveRenderMode::Terminal
     } else {
@@ -1322,8 +1373,13 @@ fn cmd_status_live(
             let active = db.get_active_agents()?;
             let agent_logs = db.get_agent_logs()?;
             let state = db.get_swarm_state()?;
-            let snapshot =
-                build_live_status_snapshot(&aggregates, &active, &agent_logs, state.as_ref());
+            let snapshot = build_live_status_snapshot(
+                &aggregates,
+                &active,
+                &agent_logs,
+                state.as_ref(),
+                budget_limit_usd,
+            );
             let events = match previous_snapshot.as_ref() {
                 Some(previous) => diff_live_status_events(previous, &snapshot),
                 None => initial_live_status_events(&snapshot, render_mode, interval_ms),
@@ -1362,19 +1418,10 @@ fn cmd_status_live(
                 }
 
                 if budget {
-                    println!("\nBudget:");
-                    println!("  Total cost: ${:.4}", snapshot.runtime.total_cost_usd);
-                    println!("  Total tokens: {}", snapshot.runtime.total_tokens_used);
                     println!(
-                        "  Agents spawned: {}",
-                        snapshot.runtime.total_agents_spawned
+                        "{}",
+                        format_live_budget_report(&snapshot.runtime, state.is_none())
                     );
-                    println!("  Active agents: {}", snapshot.runtime.active_agents);
-                    println!("  Temperature: {:.2}", snapshot.runtime.global_temperature);
-                    println!("  Iteration: {}", snapshot.runtime.iteration_count);
-                    if state.is_none() {
-                        println!("  Source: derived from persisted agent logs");
-                    }
                 }
 
                 println!("\nLive Events (latest {}):", LIVE_EVENT_BUFFER_LIMIT);
@@ -1428,7 +1475,8 @@ async fn cmd_ask(
         .with_retries(
             config.scheduler.retry_limit,
             config.scheduler.backoff_base_ms,
-        );
+        )
+        .with_budget(config.scheduler.max_cost_per_command);
     if let Some(e) = effort {
         client = client.with_reasoning_effort(e);
     }
@@ -1477,7 +1525,8 @@ async fn cmd_plan(
         .with_retries(
             config.scheduler.retry_limit,
             config.scheduler.backoff_base_ms,
-        );
+        )
+        .with_budget(config.scheduler.max_cost_per_command);
 
     let planner = engine::Planner::new(client, config.constitutional_prompt());
 
@@ -1600,6 +1649,17 @@ struct RepoFileFingerprint {
     len: u64,
 }
 
+fn resolve_fix_limits(
+    config: &MercuryConfig,
+    max_agents: Option<usize>,
+    max_cost: Option<f64>,
+) -> (usize, f64) {
+    (
+        max_agents.unwrap_or(config.scheduler.max_concurrency),
+        max_cost.unwrap_or(config.scheduler.max_cost_per_command),
+    )
+}
+
 async fn cmd_fix(
     config: &MercuryConfig,
     db: &ThermalDb,
@@ -1675,6 +1735,8 @@ async fn cmd_fix_with_verify_config(
             finished_at,
             duration_ms,
             "rejected_allowlist",
+            0.0,
+            max_cost.max(0.0),
             &benchmark_verifier,
             &start_security,
         );
@@ -1730,9 +1792,17 @@ async fn cmd_fix_with_verify_config(
         println!();
     }
 
+    let budget_ledger = api::BudgetLedger::with_limit(max_cost);
+    let mut sched_config = config.to_scheduler_config();
+    sched_config.max_cost_per_command = max_cost;
+    sched_config.max_concurrency = max_agents;
+    let scheduler = Scheduler::with_budget_ledger(sched_config, budget_ledger.clone());
+    let mut swarm_id_opt: Option<i64> = None;
+
     let run: Result<FixCommandOutcome> = async {
         // Step 1: Init swarm session
-        let _swarm_id = db.init_swarm()?;
+        let swarm_id = db.init_swarm()?;
+        swarm_id_opt = Some(swarm_id);
 
         // Step 2: Index
         emit_runtime_event(
@@ -1770,7 +1840,8 @@ async fn cmd_fix_with_verify_config(
             .with_retries(
                 config.scheduler.retry_limit,
                 config.scheduler.backoff_base_ms,
-            );
+            )
+            .with_budget_ledger(budget_ledger.clone());
         let grounded_context = verification::gather_grounded_repair_context(
             &grounding_client,
             project_root,
@@ -1779,6 +1850,15 @@ async fn cmd_fix_with_verify_config(
             parsed_failure,
         )
         .await?;
+        db.update_swarm_state(
+            swarm_id,
+            0,
+            0,
+            budget_ledger.total_tokens(),
+            budget_ledger.spent_usd(),
+            0.0,
+            0,
+        )?;
         write_json_artifact(
             &artifact_root.join("grounded-context.json"),
             &grounded_context,
@@ -1791,12 +1871,22 @@ async fn cmd_fix_with_verify_config(
             .with_retries(
                 config.scheduler.retry_limit,
                 config.scheduler.backoff_base_ms,
-            );
+            )
+            .with_budget_ledger(budget_ledger.clone());
 
         let planner = engine::Planner::new(planner_client, config.constitutional_prompt());
         let (plan, assessments) = planner
             .plan(&planner_description, &repo_map_str, project_root)
             .await?;
+        db.update_swarm_state(
+            swarm_id,
+            0,
+            0,
+            budget_ledger.total_tokens(),
+            budget_ledger.spent_usd(),
+            0.0,
+            0,
+        )?;
         if !noninteractive {
             println!(
                 "  Plan estimate: ${:.4}{}",
@@ -1833,10 +1923,6 @@ async fn cmd_fix_with_verify_config(
         );
 
         // Run initial merge
-        let mut sched_config = config.to_scheduler_config();
-        sched_config.max_cost_per_command = max_cost;
-        sched_config.max_concurrency = max_agents;
-        let scheduler = Scheduler::new(sched_config);
         scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
 
         // Step 4: Scaffold (cool zones)
@@ -1890,7 +1976,8 @@ async fn cmd_fix_with_verify_config(
                 .with_retries(
                     config.scheduler.retry_limit,
                     config.scheduler.backoff_base_ms,
-                );
+                )
+                .with_budget_ledger(budget_ledger.clone());
         let patcher = engine::Patcher::new(edit_client);
 
         let verifier_client = Mercury2Client::new(api_key.clone())
@@ -1898,7 +1985,8 @@ async fn cmd_fix_with_verify_config(
             .with_retries(
                 config.scheduler.retry_limit,
                 config.scheduler.backoff_base_ms,
-            );
+            )
+            .with_budget_ledger(budget_ledger.clone());
         let verifier = Verifier::new(
             verify_config.clone(),
             if config.verification.mercury2_critique_on_failure {
@@ -1971,6 +2059,9 @@ async fn cmd_fix_with_verify_config(
             println!("{}", render_heatmap_to_string(&aggregates, &active));
         }
 
+        let total_cost_usd = scheduler.current_cost();
+        let budget_remaining_usd = scheduler.budget_remaining();
+
         if !noninteractive {
             println!("\nExecution summary:");
             println!("  Accepted steps: {}", execution_summary.accepted);
@@ -1980,8 +2071,8 @@ async fn cmd_fix_with_verify_config(
                 execution_summary.verification_failures
             );
 
-            println!("\nCost: ${:.4}", scheduler.current_cost());
-            println!("Budget remaining: ${:.4}", scheduler.budget_remaining());
+            println!("\nCost: ${:.4}", total_cost_usd);
+            println!("Budget remaining: ${:.4}", budget_remaining_usd);
         }
 
         let finished_at = Utc::now();
@@ -2010,9 +2101,6 @@ async fn cmd_fix_with_verify_config(
             .iter()
             .map(|round| round.tool_calls.len())
             .sum::<usize>();
-        let total_cost_usd =
-            scheduler.current_cost() + grounded_context.total_usage.cost_usd + plan.estimated_cost;
-        let budget_remaining_usd = (max_cost - total_cost_usd).max(0.0);
         let sandbox_run_root = execution_summary
             .run_root
             .as_ref()
@@ -2178,6 +2266,31 @@ async fn cmd_fix_with_verify_config(
             let finished_at = Utc::now();
             let duration_ms = started.elapsed().as_millis() as u64;
             let error = redact_secrets(&err.to_string());
+            let total_cost_usd = scheduler.current_cost();
+            let budget_remaining_usd = scheduler.budget_remaining();
+            if let Some(swarm_id) = swarm_id_opt {
+                if let Ok(existing) = db.get_swarm_state() {
+                    let (spawned, temperature, iterations) = existing
+                        .as_ref()
+                        .map(|s| {
+                            (
+                                s.total_agents_spawned,
+                                s.global_temperature,
+                                s.iteration_count,
+                            )
+                        })
+                        .unwrap_or((0, 0.0, 0));
+                    let _ = db.update_swarm_state(
+                        swarm_id,
+                        spawned,
+                        0,
+                        budget_ledger.total_tokens(),
+                        total_cost_usd,
+                        temperature,
+                        iterations,
+                    );
+                }
+            }
             let _ = write_fix_failure_artifacts(
                 &artifact_root,
                 &description_redacted,
@@ -2187,6 +2300,8 @@ async fn cmd_fix_with_verify_config(
                 finished_at,
                 duration_ms,
                 "fix_failed",
+                total_cost_usd,
+                budget_remaining_usd,
                 &benchmark_verifier,
                 &start_security,
             );
@@ -2196,6 +2311,8 @@ async fn cmd_fix_with_verify_config(
                 serde_json::json!({
                     "description": description_redacted,
                     "error": error,
+                    "total_cost_usd": total_cost_usd,
+                    "budget_remaining_usd": budget_remaining_usd,
                     "artifact_root": artifact_root.display().to_string(),
                     "security": start_security.clone(),
                 }),
@@ -2206,6 +2323,8 @@ async fn cmd_fix_with_verify_config(
                 serde_json::json!({
                     "description": description_redacted,
                     "error": error,
+                    "total_cost_usd": total_cost_usd,
+                    "budget_remaining_usd": budget_remaining_usd,
                     "artifact_root": artifact_root.display().to_string(),
                     "security": start_security.clone(),
                 }),
@@ -3175,6 +3294,8 @@ fn write_fix_failure_artifacts(
     finished_at: DateTime<Utc>,
     duration_ms: u64,
     outcome: &str,
+    total_cost_usd: f64,
+    budget_remaining_usd: f64,
     verifier: &FixBenchmarkVerifier,
     security: &SecurityRuntimeContext,
 ) -> Result<()> {
@@ -3195,8 +3316,8 @@ fn write_fix_failure_artifacts(
         final_bundle_verified: false,
         applied: false,
         sandbox_run_root: None,
-        total_cost_usd: 0.0,
-        budget_remaining_usd: max_cost,
+        total_cost_usd,
+        budget_remaining_usd,
         security: security.clone(),
     };
     write_json_artifact(&artifact_root.join("metadata.json"), &metadata)?;
@@ -3233,8 +3354,8 @@ fn write_fix_failure_artifacts(
         failure_attribution: Some(outcome.to_string()),
         false_green: None,
         sandbox_run_root: None,
-        total_cost_usd: 0.0,
-        budget_remaining_usd: max_cost,
+        total_cost_usd,
+        budget_remaining_usd,
         verifier: FixBenchmarkVerifier {
             parse_before_write: verifier.parse_before_write,
             test_after_write: verifier.test_after_write,
@@ -3640,8 +3761,8 @@ async fn main() -> Result<()> {
             agents,
             budget,
         } => {
-            let (_config, db, _root) = load_project()?;
-            cmd_status(&db, heatmap, live, interval_ms, agents, budget)?;
+            let (config, db, _root) = load_project()?;
+            cmd_status(&config, &db, heatmap, live, interval_ms, agents, budget)?;
         }
 
         Commands::Plan { goal, output } => {
@@ -3661,13 +3782,16 @@ async fn main() -> Result<()> {
         Commands::Edit { action } => {
             let (config, _db, project_root) = load_project()?;
             let api_key = api::resolve_api_key(&config.api.api_key_env)?;
+            let budget_ledger =
+                api::BudgetLedger::with_limit(config.scheduler.max_cost_per_command);
 
             let edit_client =
                 MercuryEditClient::new(api_key.clone(), config.api.mercury_edit_endpoint.clone())
                     .with_retries(
                         config.scheduler.retry_limit,
                         config.scheduler.backoff_base_ms,
-                    );
+                    )
+                    .with_budget_ledger(budget_ledger.clone());
             let patcher = engine::Patcher::new(edit_client);
 
             match action {
@@ -3703,7 +3827,8 @@ async fn main() -> Result<()> {
                             .with_retries(
                                 config.scheduler.retry_limit,
                                 config.scheduler.backoff_base_ms,
-                            );
+                            )
+                            .with_budget_ledger(budget_ledger.clone());
                         let verifier = Verifier::new(
                             build_verify_config(&config),
                             if config.verification.mercury2_critique_on_failure {
@@ -3772,6 +3897,7 @@ async fn main() -> Result<()> {
             noninteractive,
         } => {
             let (config, db, root) = load_project()?;
+            let (max_agents, max_cost) = resolve_fix_limits(&config, max_agents, max_cost);
             let noninteractive = is_noninteractive_mode(noninteractive);
             cmd_fix(
                 &config,
@@ -4541,7 +4667,7 @@ mod tests {
         let logs = vec![plan, verify];
         let swarm = sample_swarm_state();
 
-        let snapshot = build_live_status_snapshot(&aggregates, &active, &logs, Some(&swarm));
+        let snapshot = build_live_status_snapshot(&aggregates, &active, &logs, Some(&swarm), 0.50);
         let events = initial_live_status_events(&snapshot, LiveRenderMode::JsonStream, 750);
 
         assert_eq!(
@@ -4596,6 +4722,7 @@ mod tests {
             std::slice::from_ref(&running),
             std::slice::from_ref(&running),
             Some(&sample_swarm_state()),
+            5.0,
         );
 
         let success = sample_agent_log_entry(
@@ -4633,6 +4760,7 @@ mod tests {
                 iteration_count: 4,
                 ..sample_swarm_state()
             }),
+            5.0,
         );
 
         let events = diff_live_status_events(&previous, &current);
@@ -4882,5 +5010,275 @@ mod tests {
             details["items"][0],
             Value::String("normal=value".to_string())
         );
+    }
+
+    #[test]
+    fn fix_cli_omitted_flags_inherit_config_and_explicit_flags_override() {
+        let mut config = sample_config();
+        config.scheduler.max_concurrency = 9;
+        config.scheduler.max_cost_per_command = 1.75;
+
+        let cli_default =
+            Cli::try_parse_from(["mercury", "fix", "repair broken test"]).expect("parse fix");
+        match cli_default.command {
+            Commands::Fix {
+                max_agents,
+                max_cost,
+                ..
+            } => {
+                assert_eq!(max_agents, None);
+                assert_eq!(max_cost, None);
+                assert_eq!(resolve_fix_limits(&config, max_agents, max_cost), (9, 1.75));
+            }
+            _ => panic!("expected Commands::Fix"),
+        }
+
+        let cli_override = Cli::try_parse_from([
+            "mercury",
+            "fix",
+            "repair broken test",
+            "--max-agents",
+            "4",
+            "--max-cost",
+            "0.42",
+        ])
+        .expect("parse fix with overrides");
+        match cli_override.command {
+            Commands::Fix {
+                max_agents,
+                max_cost,
+                ..
+            } => {
+                assert_eq!(max_agents, Some(4));
+                assert_eq!(max_cost, Some(0.42));
+                assert_eq!(resolve_fix_limits(&config, max_agents, max_cost), (4, 0.42));
+            }
+            _ => panic!("expected Commands::Fix"),
+        }
+    }
+
+    #[test]
+    fn static_and_live_status_budget_display_configured_cap_and_remaining() {
+        let swarm = db::SwarmState {
+            total_cost_usd: 0.35,
+            total_tokens_used: 1200,
+            ..sample_swarm_state()
+        };
+
+        let static_active = format_static_budget_report(Some(&swarm), 1.25);
+        assert!(static_active.contains("Total cost: $0.3500"));
+        assert!(static_active.contains("Budget limit: $1.2500"));
+        assert!(static_active.contains("Budget remaining: $0.9000"));
+
+        let static_idle = format_static_budget_report(None, 1.25);
+        assert!(static_idle.contains("Budget limit: $1.2500"));
+        assert!(static_idle.contains("Budget remaining: $1.2500"));
+        assert!(static_idle.contains("No swarm session active."));
+
+        let snapshot = build_live_status_snapshot(&[], &[], &[], Some(&swarm), 1.25);
+        assert!((snapshot.runtime.budget_limit_usd - 1.25).abs() < 1e-9);
+        assert!((snapshot.runtime.budget_remaining_usd - 0.90).abs() < 1e-9);
+
+        let live_terminal = format_live_budget_report(&snapshot.runtime, false);
+        assert!(live_terminal.contains("Total cost: $0.3500"));
+        assert!(live_terminal.contains("Budget limit: $1.2500"));
+        assert!(live_terminal.contains("Budget remaining: $0.9000"));
+
+        let events = initial_live_status_events(&snapshot, LiveRenderMode::JsonStream, 500);
+        let runtime_event = events
+            .iter()
+            .find(|event| event.event == "runtime_state")
+            .expect("runtime_state event should exist");
+        assert!((runtime_event.details["total_cost_usd"].as_f64().unwrap() - 0.35).abs() < 1e-9);
+        assert!((runtime_event.details["budget_limit_usd"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+        assert!(
+            (runtime_event.details["budget_remaining_usd"]
+                .as_f64()
+                .unwrap()
+                - 0.90)
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[tokio::test]
+    async fn cmd_fix_reports_consistent_totals_and_enforces_shared_budget_cap() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        fn start_stub_server(responses: Vec<String>) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let counter = Arc::new(AtomicUsize::new(0));
+            let counter_clone = Arc::clone(&counter);
+            std::thread::spawn(move || {
+                for body in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf);
+                    counter_clone.fetch_add(1, Ordering::AcqRel);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            (format!("http://{addr}"), counter)
+        }
+
+        fn chat_body(content: &str, prompt_tokens: i64, completion_tokens: i64) -> String {
+            serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": content
+                    }
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                    "cached_input_tokens": 0
+                }
+            })
+            .to_string()
+        }
+
+        let planner_json = serde_json::json!({
+            "schema_version": mercury_cli::api::PLANNER_RESPONSE_SCHEMA_NAME,
+            "steps": [{
+                "file_path": "src/lib.rs",
+                "instruction": "pub fn answer() -> i32 { 42 }\n",
+                "priority": 0.2,
+                "estimated_tokens": 100
+            }],
+            "assessments": [{
+                "complexity_score": 0.1,
+                "dependency_score": 0.1,
+                "risk_score": 0.1,
+                "churn_score": 0.1,
+                "suggested_action": "refactor",
+                "reasoning": "simple fix"
+            }]
+        })
+        .to_string();
+
+        // Each call: 40_000 prompt + 20_000 completion = $0.025, 60_000 tokens
+        // Total across grounding + planner + edit = $0.075, 180_000 tokens
+        let (base_url, count) = start_stub_server(vec![
+            chat_body("grounding summary", 40_000, 20_000),
+            chat_body(&planner_json, 40_000, 20_000),
+            chat_body("pub fn answer() -> i32 { 42 }\n", 40_000, 20_000),
+        ]);
+
+        let temp = tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "pub fn answer() -> i32 { 0 }\n").unwrap();
+        std::fs::create_dir_all(temp.path().join(".mercury")).unwrap();
+
+        let db = ThermalDb::in_memory().unwrap();
+        let mut config = sample_config();
+        config.api.api_key_env = "MERCURY_TEST_SHARED_LEDGER_KEY".to_string();
+        std::env::set_var("MERCURY_TEST_SHARED_LEDGER_KEY", "test-key");
+        config.api.mercury2_endpoint = base_url.clone();
+        config.api.mercury_edit_endpoint = base_url;
+        config.scheduler.retry_limit = 0;
+        config.scheduler.max_cost_per_command = 0.20;
+
+        let outcome = cmd_fix_with_verify_config(
+            &config,
+            &db,
+            temp.path(),
+            FixCommandRequest {
+                description: "fix answer",
+                max_agents: 2,
+                max_cost: 0.20,
+                verify_config: VerifyConfig {
+                    parse_before_write: true,
+                    test_after_write: false,
+                    lint_after_write: false,
+                    mercury2_critique_on_failure: false,
+                    test_command: "cargo test".to_string(),
+                    lint_command: "cargo clippy".to_string(),
+                },
+                parsed_failure: None,
+                noninteractive: true,
+            },
+        )
+        .await
+        .expect("fix should succeed within $0.20 budget");
+
+        assert_eq!(count.load(Ordering::Acquire), 3);
+        assert!((outcome.total_cost_usd - 0.075).abs() < 1e-6);
+        assert!((outcome.budget_remaining_usd - 0.125).abs() < 1e-6);
+
+        let metadata: Value = serde_json::from_str(
+            &std::fs::read_to_string(outcome.artifact_root.join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            (metadata["total_cost_usd"].as_f64().unwrap() - outcome.total_cost_usd).abs() < 1e-6
+        );
+        assert!(
+            (metadata["budget_remaining_usd"].as_f64().unwrap() - outcome.budget_remaining_usd)
+                .abs()
+                < 1e-6
+        );
+
+        let swarm = db.get_swarm_state().unwrap().unwrap();
+        assert!((swarm.total_cost_usd - outcome.total_cost_usd).abs() < 1e-6);
+        assert_eq!(swarm.total_tokens_used, 180_000);
+
+        // Now verify mid-run budget enforcement: cap at $0.04 so grounding ($0.025) + planner ($0.025) = $0.05 > $0.04
+        let (base_url2, count2) = start_stub_server(vec![
+            chat_body("grounding summary", 40_000, 20_000),
+            chat_body(&planner_json, 40_000, 20_000),
+            chat_body("should never be called", 40_000, 20_000),
+        ]);
+        let db2 = ThermalDb::in_memory().unwrap();
+        config.api.mercury2_endpoint = base_url2.clone();
+        config.api.mercury_edit_endpoint = base_url2;
+
+        let err = cmd_fix_with_verify_config(
+            &config,
+            &db2,
+            temp.path(),
+            FixCommandRequest {
+                description: "fix answer over budget",
+                max_agents: 2,
+                max_cost: 0.04,
+                verify_config: VerifyConfig {
+                    parse_before_write: true,
+                    test_after_write: false,
+                    lint_after_write: false,
+                    mercury2_critique_on_failure: false,
+                    test_command: "cargo test".to_string(),
+                    lint_command: "cargo clippy".to_string(),
+                },
+                parsed_failure: None,
+                noninteractive: true,
+            },
+        )
+        .await
+        .expect_err("fix should abort when grounding+planner exceeds $0.04 cap");
+
+        assert!(
+            err.to_string().contains("budget exceeded"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            count2.load(Ordering::Acquire),
+            2,
+            "edit client must not be called after planner exceeds shared budget"
+        );
+        let swarm2 = db2.get_swarm_state().unwrap().unwrap();
+        assert!((swarm2.total_cost_usd - 0.05).abs() < 1e-6);
+        assert_eq!(swarm2.total_tokens_used, 120_000);
     }
 }

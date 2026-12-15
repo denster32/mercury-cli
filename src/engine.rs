@@ -23,7 +23,7 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::api::{
-    planner_response_json_schema_v1, ApiError, ApiUsage, Mercury2Api, MercuryEditApi,
+    planner_response_json_schema_v1, ApiError, ApiUsage, BudgetLedger, Mercury2Api, MercuryEditApi,
     ThermalAssessment, PLANNER_RESPONSE_SCHEMA_NAME, THERMAL_ANALYSIS_PROMPT,
 };
 use crate::db::{DbError, ThermalDb};
@@ -72,6 +72,13 @@ pub enum EngineError {
 
     #[error("lint failure: {0}")]
     LintFailure(String),
+}
+
+fn is_budget_exceeded(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::BudgetExceeded { .. } | EngineError::Api(ApiError::BudgetExceeded { .. })
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +218,13 @@ impl<E: MercuryEditApi> Patcher<E> {
         Self { api }
     }
 
+    /// Returns true if the underlying edit client shares the given budget ledger.
+    pub fn shares_budget_ledger(&self, ledger: &BudgetLedger) -> bool {
+        self.api
+            .budget_ledger()
+            .is_some_and(|client_ledger| client_ledger.shares_ledger(ledger))
+    }
+
     /// Apply an edit to a file's content using Mercury Edit Apply.
     ///
     /// `original_code` is the code before the edit, `update_snippet` is the
@@ -336,6 +350,14 @@ impl<A: Mercury2Api> Verifier<A> {
         }
     }
 
+    /// Returns true if the critique client shares the given budget ledger.
+    pub fn shares_budget_ledger(&self, ledger: &BudgetLedger) -> bool {
+        self.critique_api
+            .as_ref()
+            .and_then(|api| api.budget_ledger())
+            .is_some_and(|client_ledger| client_ledger.shares_ledger(ledger))
+    }
+
     /// Run the full verification pipeline on a patched file.
     pub async fn verify(
         &self,
@@ -359,6 +381,7 @@ impl<A: Mercury2Api> Verifier<A> {
             test_ok: true,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: Vec::new(),
             errors: Vec::new(),
         };
@@ -436,10 +459,17 @@ impl<A: Mercury2Api> Verifier<A> {
         // Step 4: Mercury 2 critique on failure
         if allow_critique && !result.is_ok() && self.config.mercury2_critique_on_failure {
             if let Some(ref api) = self.critique_api {
-                let critique = self
+                match self
                     .get_critique(api, patched_content, &result.errors)
-                    .await;
-                result.critique = critique.ok();
+                    .await
+                {
+                    Ok((critique, usage)) => {
+                        result.critique = Some(critique);
+                        result.critique_usage = Some(usage);
+                    }
+                    Err(err) if is_budget_exceeded(&err) => return Err(err),
+                    Err(_) => {}
+                }
             }
         }
 
@@ -458,6 +488,7 @@ impl<A: Mercury2Api> Verifier<A> {
             test_ok: true,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: Vec::new(),
             errors: Vec::new(),
         };
@@ -538,8 +569,14 @@ impl<A: Mercury2Api> Verifier<A> {
                     .map(|(relative_path, content)| format!("// {}\n{}", relative_path, content))
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                let critique = self.get_critique(api, &changed_code, &result.errors).await;
-                result.critique = critique.ok();
+                match self.get_critique(api, &changed_code, &result.errors).await {
+                    Ok((critique, usage)) => {
+                        result.critique = Some(critique);
+                        result.critique_usage = Some(usage);
+                    }
+                    Err(err) if is_budget_exceeded(&err) => return Err(err),
+                    Err(_) => {}
+                }
             }
         }
 
@@ -612,15 +649,15 @@ impl<A: Mercury2Api> Verifier<A> {
         api: &A,
         code: &str,
         errors: &[String],
-    ) -> Result<String, EngineError> {
+    ) -> Result<(String, ApiUsage), EngineError> {
         let system = "You are a code review agent. Analyze the following code that failed verification and suggest fixes. Respond with a brief critique.";
         let user_msg = format!(
             "Code:\n```\n{}\n```\n\nErrors:\n{}",
             code,
             errors.join("\n")
         );
-        let (response, _) = api.chat(system, &user_msg, 2048).await?;
-        Ok(response)
+        let (response, usage) = api.chat(system, &user_msg, 2048).await?;
+        Ok((response, usage))
     }
 }
 
@@ -655,6 +692,8 @@ pub struct VerifyResult {
     pub test_ok: bool,
     pub lint_ok: bool,
     pub critique: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critique_usage: Option<ApiUsage>,
     pub command_results: Vec<VerifierCommandResult>,
     pub errors: Vec<String>,
 }
@@ -773,26 +812,22 @@ fn merge_min_duration(current: Option<u64>, other: Option<u64>) -> Option<u64> {
 struct ExecutionTelemetry {
     swarm_id: i64,
     agents_spawned: AtomicI64,
-    total_tokens: AtomicI64,
+    pre_existing_tokens: i64,
     iterations: AtomicI64,
 }
 
 impl ExecutionTelemetry {
-    fn new(swarm_id: i64, agents_spawned: i64, total_tokens: i64, iterations: i64) -> Self {
+    fn new(swarm_id: i64, agents_spawned: i64, pre_existing_tokens: i64, iterations: i64) -> Self {
         Self {
             swarm_id,
             agents_spawned: AtomicI64::new(agents_spawned),
-            total_tokens: AtomicI64::new(total_tokens),
+            pre_existing_tokens,
             iterations: AtomicI64::new(iterations),
         }
     }
 
     fn record_spawn(&self) -> i64 {
         self.agents_spawned.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn record_usage(&self, tokens: i64) {
-        self.total_tokens.fetch_add(tokens, Ordering::Relaxed);
     }
 
     fn next_iteration(&self) -> i64 {
@@ -806,11 +841,14 @@ impl ExecutionTelemetry {
         temperature: f64,
         active_agents: i64,
     ) -> Result<(), EngineError> {
+        let total_tokens = self
+            .pre_existing_tokens
+            .saturating_add(scheduler.current_tokens());
         db.update_swarm_state(
             self.swarm_id,
             self.agents_spawned.load(Ordering::Relaxed),
             active_agents,
-            self.total_tokens.load(Ordering::Relaxed),
+            total_tokens,
             scheduler.current_cost(),
             temperature,
             self.iterations.load(Ordering::Relaxed),
@@ -943,20 +981,22 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     let started = Instant::now();
     let parsed_failure = parsed_failure.cloned();
     let swarm_state = db.get_swarm_state()?;
-    let swarm_id = swarm_state
+    let swarm_id = match swarm_state.as_ref() {
+        Some(state) => state.id,
+        None => db.init_swarm()?,
+    };
+    let pre_existing_tokens = swarm_state
         .as_ref()
-        .map(|state| state.id)
-        .unwrap_or(db.init_swarm()?);
+        .map(|state| state.total_tokens_used)
+        .unwrap_or_default()
+        .saturating_sub(scheduler.current_tokens());
     let telemetry = Arc::new(ExecutionTelemetry::new(
         swarm_id,
         swarm_state
             .as_ref()
             .map(|state| state.total_agents_spawned)
             .unwrap_or_default(),
-        swarm_state
-            .as_ref()
-            .map(|state| state.total_tokens_used)
-            .unwrap_or_default(),
+        pre_existing_tokens,
         swarm_state
             .as_ref()
             .map(|state| state.iteration_count)
@@ -1015,6 +1055,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
             if batch.is_empty() {
                 break;
             }
+            scheduler.check_budget()?;
 
             telemetry.sync(
                 db,
@@ -1076,6 +1117,12 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     let final_verify = verifier
         .verify_workspace(&accepted_snapshot, &final_workspace)
         .await?;
+    if let Some(critique_usage) = final_verify.critique_usage {
+        if !verifier.shares_budget_ledger(scheduler.budget_ledger()) {
+            scheduler.record_usage(&critique_usage)?;
+        }
+        telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+    }
     summary.final_bundle_verified = final_verify.is_ok();
     summary.final_verification = Some(final_verify.clone());
 
@@ -1627,6 +1674,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     )?;
 
     let result = async {
+        scheduler.check_budget()?;
         let mut total_tokens = 0i64;
         let mut total_cost = 0.0;
         let sandbox_root = step_root.join(format!("candidate-{:02}", candidate_index + 1));
@@ -1685,6 +1733,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
 
         let (candidate, initial_usage) = match primary {
             Ok(result) => result,
+            Err(err) if is_budget_exceeded(&err) => return Err(err),
             Err(err) => {
                 return Ok(CandidateOutcome {
                     agent_id,
@@ -1710,8 +1759,9 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
 
         total_tokens += initial_usage.tokens_used;
         total_cost += initial_usage.cost_usd;
-        telemetry.record_usage(initial_usage.tokens_used);
-        scheduler.record_cost(initial_usage.cost_usd)?;
+        if !patcher.shares_budget_ledger(scheduler.budget_ledger()) {
+            scheduler.record_usage(&initial_usage)?;
+        }
         telemetry.sync(
             db,
             scheduler,
@@ -1750,6 +1800,20 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         let verify = verifier
             .verify(&attempt_one_file, &candidate, &attempt_one_root)
             .await?;
+
+        if let Some(critique_usage) = verify.critique_usage {
+            total_tokens += critique_usage.tokens_used;
+            total_cost += critique_usage.cost_usd;
+            if !verifier.shares_budget_ledger(scheduler.budget_ledger()) {
+                scheduler.record_usage(&critique_usage)?;
+            }
+            telemetry.sync(
+                db,
+                scheduler,
+                phase_temperature(phase),
+                scheduler.active_count() as i64,
+            )?;
+        }
 
         if verify.is_ok() {
             return Ok(verification_candidate_outcome(
@@ -1806,6 +1870,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         .to_string(),
                     ),
                 )?;
+                scheduler.check_budget()?;
                 match patcher
                     .next_edit_with_context(
                         indexed_step.step.file_path.as_str(),
@@ -1829,8 +1894,9 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                     Ok((retry_candidate, retry_usage)) => {
                         total_tokens += retry_usage.tokens_used;
                         total_cost += retry_usage.cost_usd;
-                        telemetry.record_usage(retry_usage.tokens_used);
-                        scheduler.record_cost(retry_usage.cost_usd)?;
+                        if !patcher.shares_budget_ledger(scheduler.budget_ledger()) {
+                            scheduler.record_usage(&retry_usage)?;
+                        }
                         telemetry.sync(
                             db,
                             scheduler,
@@ -1903,6 +1969,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             .next()
                             .expect("failed verification candidates should be present"));
                     }
+                    Err(err) if is_budget_exceeded(&err) => return Err(err),
                     Err(err) => {
                         initial_failure_outcome.retry_attempts = 1;
                         let mut combined_reason =
@@ -2651,20 +2718,31 @@ impl Default for SchedulerConfig {
 pub struct Scheduler {
     config: SchedulerConfig,
     semaphore: Arc<Semaphore>,
-    total_cost: std::sync::atomic::AtomicU64,
+    budget_ledger: BudgetLedger,
     active_count: std::sync::atomic::AtomicUsize,
 }
 
 impl Scheduler {
     /// Create a new Scheduler with the given configuration.
     pub fn new(config: SchedulerConfig) -> Self {
+        let budget_ledger = BudgetLedger::with_limit(config.max_cost_per_command);
+        Self::with_budget_ledger(config, budget_ledger)
+    }
+
+    /// Create a new Scheduler backed by an existing shared [`BudgetLedger`].
+    pub fn with_budget_ledger(config: SchedulerConfig, budget_ledger: BudgetLedger) -> Self {
         let semaphore = Arc::new(Semaphore::new(config.max_concurrency));
         Self {
             config,
             semaphore,
-            total_cost: std::sync::atomic::AtomicU64::new(0),
+            budget_ledger,
             active_count: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Return the shared budget ledger backing this scheduler.
+    pub fn budget_ledger(&self) -> &BudgetLedger {
+        &self.budget_ledger
     }
 
     /// Acquire a concurrency slot. Returns a permit that must be held during execution.
@@ -2685,25 +2763,48 @@ impl Scheduler {
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Verify that the command budget has not yet been exhausted.
+    pub fn check_budget(&self) -> Result<(), EngineError> {
+        self.budget_ledger.check_budget().map_err(|err| match err {
+            ApiError::BudgetExceeded { spent, limit } => {
+                EngineError::BudgetExceeded { spent, limit }
+            }
+            other => EngineError::Api(other),
+        })
+    }
+
+    /// Record token and USD usage from an API call. Returns error if budget exceeded.
+    pub fn record_usage(&self, usage: &ApiUsage) -> Result<(), EngineError> {
+        self.budget_ledger
+            .record_usage(usage)
+            .map_err(|err| match err {
+                ApiError::BudgetExceeded { spent, limit } => {
+                    EngineError::BudgetExceeded { spent, limit }
+                }
+                other => EngineError::Api(other),
+            })
+    }
+
     /// Record cost from an API call. Returns error if budget exceeded.
     pub fn record_cost(&self, cost: f64) -> Result<(), EngineError> {
-        let cost_bits = (cost * 1_000_000.0) as u64;
-        let prev = self
-            .total_cost
-            .fetch_add(cost_bits, std::sync::atomic::Ordering::Relaxed);
-        let new_total = (prev + cost_bits) as f64 / 1_000_000.0;
-        if new_total > self.config.max_cost_per_command {
-            return Err(EngineError::BudgetExceeded {
-                spent: new_total,
-                limit: self.config.max_cost_per_command,
-            });
-        }
-        Ok(())
+        self.budget_ledger
+            .record_cost(cost)
+            .map_err(|err| match err {
+                ApiError::BudgetExceeded { spent, limit } => {
+                    EngineError::BudgetExceeded { spent, limit }
+                }
+                other => EngineError::Api(other),
+            })
     }
 
     /// Get the current total cost.
     pub fn current_cost(&self) -> f64 {
-        self.total_cost.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_000_000.0
+        self.budget_ledger.spent_usd()
+    }
+
+    /// Get the current total tokens tracked in the budget ledger.
+    pub fn current_tokens(&self) -> i64 {
+        self.budget_ledger.total_tokens()
     }
 
     /// Get the number of currently active agents.
@@ -2711,14 +2812,16 @@ impl Scheduler {
         self.active_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Get the budget remaining.
+    /// Get the budget remaining (clamped at 0.0).
     pub fn budget_remaining(&self) -> f64 {
-        self.config.max_cost_per_command - self.current_cost()
+        self.budget_ledger
+            .remaining_usd()
+            .unwrap_or_else(|| (self.config.max_cost_per_command - self.current_cost()).max(0.0))
     }
 
     /// Check if budget allows another operation.
     pub fn has_budget(&self) -> bool {
-        self.budget_remaining() > 0.0
+        self.budget_ledger.has_budget()
     }
 
     /// Get the scheduler configuration.
@@ -2949,6 +3052,7 @@ mod tests {
             test_ok: true,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: vec![],
             errors: vec![],
         };
@@ -2959,6 +3063,7 @@ mod tests {
             test_ok: false,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: vec![],
             errors: vec!["test failed".to_string()],
         };
@@ -3286,5 +3391,368 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    struct LedgerTrackingMercury2 {
+        ledger: BudgetLedger,
+        usage: ApiUsage,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Mercury2Api for LedgerTrackingMercury2 {
+        async fn chat(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.ledger.check_budget()?;
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.ledger.record_usage(&self.usage)?;
+            Ok(("fix the syntax error".to_string(), self.usage))
+        }
+
+        async fn chat_json(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> Result<(ThermalAssessment, ApiUsage), ApiError> {
+            unreachable!("not used in this test")
+        }
+
+        async fn chat_json_schema_value(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+            _schema_name: &str,
+            _schema: serde_json::Value,
+        ) -> Result<(serde_json::Value, ApiUsage), ApiError> {
+            unreachable!("not used in this test")
+        }
+
+        fn budget_ledger(&self) -> Option<&BudgetLedger> {
+            Some(&self.ledger)
+        }
+    }
+
+    struct LedgerTrackingEditApi {
+        ledger: BudgetLedger,
+        usage: ApiUsage,
+        output: String,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MercuryEditApi for LedgerTrackingEditApi {
+        async fn apply(
+            &self,
+            _payload: &crate::api::EditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.ledger.check_budget()?;
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.ledger.record_usage(&self.usage)?;
+            Ok((self.output.clone(), self.usage))
+        }
+
+        async fn complete(
+            &self,
+            _payload: &crate::api::CompletePayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            unreachable!("not used in this test")
+        }
+
+        async fn next_edit(
+            &self,
+            _payload: &crate::api::NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.ledger.check_budget()?;
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.ledger.record_usage(&self.usage)?;
+            Ok((self.output.clone(), self.usage))
+        }
+
+        async fn next_edit_with_path(
+            &self,
+            _current_file_path: &str,
+            _payload: &crate::api::NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.ledger.check_budget()?;
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            self.ledger.record_usage(&self.usage)?;
+            Ok((self.output.clone(), self.usage))
+        }
+
+        fn budget_ledger(&self) -> Option<&BudgetLedger> {
+            Some(&self.ledger)
+        }
+    }
+
+    #[tokio::test]
+    async fn verifier_critique_records_usage_in_shared_ledger_and_telemetry() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let db = ThermalDb::in_memory().unwrap();
+        let _swarm_id = db.init_swarm().unwrap();
+        let ledger = BudgetLedger::with_limit(0.50);
+        let scheduler = Scheduler::with_budget_ledger(
+            SchedulerConfig {
+                max_concurrency: 2,
+                max_cost_per_command: 0.50,
+                ..Default::default()
+            },
+            ledger.clone(),
+        );
+
+        let edit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let critique_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let patcher = Patcher::new(LedgerTrackingEditApi {
+            ledger: ledger.clone(),
+            usage: ApiUsage {
+                tokens_used: 300,
+                cost_usd: 0.03,
+            },
+            // Invalid Rust syntax triggers parse failure -> critique call
+            output: "pub fn broken( {".to_string(),
+            calls: Arc::clone(&edit_calls),
+        });
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: true,
+                test_after_write: false,
+                lint_after_write: false,
+                mercury2_critique_on_failure: true,
+                test_command: "cargo test".to_string(),
+                lint_command: "cargo clippy".to_string(),
+            },
+            Some(LedgerTrackingMercury2 {
+                ledger: ledger.clone(),
+                usage: ApiUsage {
+                    tokens_used: 400,
+                    cost_usd: 0.02,
+                },
+                calls: Arc::clone(&critique_calls),
+            }),
+        );
+
+        let plan = ExecutionPlan {
+            steps: vec![PlanStep {
+                file_path: RepoRelativePath::new("src/lib.rs").unwrap(),
+                instruction: "update ok".to_string(),
+                priority: 0.2,
+                estimated_tokens: 100,
+            }],
+            constitutional_prompt: String::new(),
+            estimated_cost: 0.0,
+            estimated_tokens: None,
+        };
+
+        let _summary = execute_plan_steps(
+            &plan,
+            &patcher,
+            &verifier,
+            &scheduler,
+            &db,
+            temp.path(),
+            None,
+        )
+        .await
+        .expect("plan execution should complete within budget");
+
+        // Primary edit ($0.03, 300 tok) + critique ($0.02, 400 tok) + retry edit ($0.03, 300 tok)
+        assert_eq!(critique_calls.load(Ordering::Acquire), 1);
+        assert_eq!(edit_calls.load(Ordering::Acquire), 2);
+        assert!((scheduler.current_cost() - 0.08).abs() < 1e-9);
+        assert_eq!(scheduler.current_tokens(), 1_000);
+
+        let swarm = db
+            .get_swarm_state()
+            .unwrap()
+            .expect("swarm state should be persisted");
+        assert!((swarm.total_cost_usd - 0.08).abs() < 1e-9);
+        assert_eq!(swarm.total_tokens_used, 1_000);
+    }
+
+    #[tokio::test]
+    async fn execute_plan_steps_enforces_shared_budget_across_phases_sequential_and_concurrent() {
+        // Sequential case: grounding ($0.02) + planning ($0.02) + edit ($0.02) + critique ($0.02) > $0.07
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let src_dir = temp.path().join("src");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::write(src_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+            let db = ThermalDb::in_memory().unwrap();
+            let _swarm_id = db.init_swarm().unwrap();
+            let ledger = BudgetLedger::with_limit(0.07);
+            // Simulate grounding + planning spend on the shared ledger
+            ledger
+                .record_usage(&ApiUsage {
+                    tokens_used: 200,
+                    cost_usd: 0.02,
+                })
+                .unwrap();
+            ledger
+                .record_usage(&ApiUsage {
+                    tokens_used: 200,
+                    cost_usd: 0.02,
+                })
+                .unwrap();
+
+            let scheduler = Scheduler::with_budget_ledger(
+                SchedulerConfig {
+                    max_concurrency: 1,
+                    max_cost_per_command: 0.07,
+                    ..Default::default()
+                },
+                ledger.clone(),
+            );
+
+            let edit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let critique_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let patcher = Patcher::new(LedgerTrackingEditApi {
+                ledger: ledger.clone(),
+                usage: ApiUsage {
+                    tokens_used: 200,
+                    cost_usd: 0.02,
+                },
+                output: "pub fn broken( {".to_string(),
+                calls: Arc::clone(&edit_calls),
+            });
+            let verifier = Verifier::new(
+                VerifyConfig {
+                    parse_before_write: true,
+                    test_after_write: false,
+                    lint_after_write: false,
+                    mercury2_critique_on_failure: true,
+                    test_command: "cargo test".to_string(),
+                    lint_command: "cargo clippy".to_string(),
+                },
+                Some(LedgerTrackingMercury2 {
+                    ledger: ledger.clone(),
+                    usage: ApiUsage {
+                        tokens_used: 200,
+                        cost_usd: 0.02,
+                    },
+                    calls: Arc::clone(&critique_calls),
+                }),
+            );
+
+            let plan = ExecutionPlan {
+                steps: vec![PlanStep {
+                    file_path: RepoRelativePath::new("src/lib.rs").unwrap(),
+                    instruction: "update ok".to_string(),
+                    priority: 0.2,
+                    estimated_tokens: 100,
+                }],
+                constitutional_prompt: String::new(),
+                estimated_cost: 0.02,
+                estimated_tokens: Some(200),
+            };
+
+            let err = execute_plan_steps(
+                &plan,
+                &patcher,
+                &verifier,
+                &scheduler,
+                &db,
+                temp.path(),
+                None,
+            )
+            .await
+            .expect_err("cumulative grounding+planning+edit+critique should exceed $0.07 cap");
+            assert!(
+                is_budget_exceeded(&err),
+                "expected budget error, got {err:?}"
+            );
+            // Critique tripped the cap ($0.08 > $0.07), so retry edit must NOT run
+            assert_eq!(edit_calls.load(Ordering::Acquire), 1);
+            assert_eq!(critique_calls.load(Ordering::Acquire), 1);
+        }
+
+        // Concurrent case: 4 files dispatched concurrently with budget allowing only 2 edit calls
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let src_dir = temp.path().join("src");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            for i in 0..4 {
+                std::fs::write(
+                    src_dir.join(format!("f{i}.rs")),
+                    format!("pub fn f{i}() -> i32 {{ {i} }}\n"),
+                )
+                .unwrap();
+            }
+
+            let db = ThermalDb::in_memory().unwrap();
+            let _swarm_id = db.init_swarm().unwrap();
+            let ledger = BudgetLedger::with_limit(0.05);
+            let scheduler = Scheduler::with_budget_ledger(
+                SchedulerConfig {
+                    max_concurrency: 4,
+                    max_cost_per_command: 0.05,
+                    ..Default::default()
+                },
+                ledger.clone(),
+            );
+
+            let edit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let patcher = Patcher::new(LedgerTrackingEditApi {
+                ledger: ledger.clone(),
+                usage: ApiUsage {
+                    tokens_used: 300,
+                    cost_usd: 0.03,
+                },
+                output: "pub fn ok() -> i32 { 42 }\n".to_string(),
+                calls: Arc::clone(&edit_calls),
+            });
+            let verifier = Verifier::new(
+                VerifyConfig {
+                    parse_before_write: true,
+                    test_after_write: false,
+                    lint_after_write: false,
+                    mercury2_critique_on_failure: false,
+                    test_command: "cargo test".to_string(),
+                    lint_command: "cargo clippy".to_string(),
+                },
+                None::<LedgerTrackingMercury2>,
+            );
+
+            let plan = ExecutionPlan {
+                steps: (0..4)
+                    .map(|i| PlanStep {
+                        file_path: RepoRelativePath::new(format!("src/f{i}.rs")).unwrap(),
+                        instruction: format!("update f{i}"),
+                        priority: 0.2,
+                        estimated_tokens: 100,
+                    })
+                    .collect(),
+                constitutional_prompt: String::new(),
+                estimated_cost: 0.0,
+                estimated_tokens: None,
+            };
+
+            let err = execute_plan_steps(
+                &plan,
+                &patcher,
+                &verifier,
+                &scheduler,
+                &db,
+                temp.path(),
+                None,
+            )
+            .await
+            .expect_err("concurrent edit workers should trip shared $0.05 cap");
+            assert!(
+                is_budget_exceeded(&err),
+                "expected budget error, got {err:?}"
+            );
+            assert!(
+                edit_calls.load(Ordering::Acquire) < 4,
+                "shared ledger should prevent all 4 concurrent workers from spending freely"
+            );
+        }
     }
 }
