@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use assert_cmd::Command;
 use serde_json::{json, Value};
@@ -56,6 +57,56 @@ impl Stub {
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
                     text.len()
                 );
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn start_concurrent(
+        handler: impl Fn(&Value, usize) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs = requests.clone();
+        let handler: Arc<Handler> = Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let reqs = reqs.clone();
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let n = {
+                        let mut r = reqs.lock().unwrap();
+                        r.push(req.clone());
+                        r.len()
+                    };
+                    let (status, resp) = handler(&req, n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
             }
         });
         Self { url, requests }
@@ -382,7 +433,9 @@ fn spend_cap_stops_new_requests() {
     }
     let stub = Stub::start(|_, _| (200, reply("```\ny\n```")));
     let cfg = stub_config(dir.path(), &stub.url);
-    // Each call costs $0.0002; with -j1 the cap is hit after the first call.
+
+    // When the cap is smaller than even one request's worst-case estimate (~$0.00215),
+    // nothing is dispatched at all.
     mercury(dir.path(), &cfg)
         .args([
             "-j",
@@ -399,7 +452,135 @@ fn spend_cap_stops_new_requests() {
         .assert()
         .code(4)
         .stderr(predicates::str::contains("spend limit"));
+    assert_eq!(stub.count(), 0);
+
+    // With $0.0023, the first request's reservation (~$0.00215) fits and commits $0.0002;
+    // the remaining $0.0021 is below the next request's reservation, stopping further calls.
+    mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "--max-cost",
+            "0.0023",
+            "edit",
+            "f0.txt",
+            "f1.txt",
+            "f2.txt",
+            "-i",
+            "x",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicates::str::contains("spend limit"));
     assert_eq!(stub.count(), 1);
+}
+
+#[test]
+fn parallel_edit_and_batch_enforce_spend_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..6 {
+        std::fs::write(dir.path().join(format!("f{n}.txt")), "x\n").unwrap();
+    }
+
+    // Hold each response briefly so all concurrent tasks overlap in flight.
+    // Each edit reserves ~$0.00215, so a $0.0045 cap allows at most 2 in flight at once.
+    let edit_stub = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(80));
+        (200, reply("```\ny\n```"))
+    });
+    let edit_cfg = stub_config(dir.path(), &edit_stub.url);
+    mercury(dir.path(), &edit_cfg)
+        .args([
+            "-j",
+            "6",
+            "--max-cost",
+            "0.0045",
+            "edit",
+            "f0.txt",
+            "f1.txt",
+            "f2.txt",
+            "f3.txt",
+            "f4.txt",
+            "f5.txt",
+            "-i",
+            "x",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicates::str::contains("spend limit"));
+    assert!(
+        edit_stub.count() >= 1 && edit_stub.count() <= 2,
+        "expected 1..=2 dispatched requests, got {}",
+        edit_stub.count()
+    );
+
+    // Parallel `mercury batch` mixing edit and gen jobs under the same $0.0045 cap.
+    let batch_stub = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(80));
+        (200, reply("```\ny\n```"))
+    });
+    let batch_cfg = stub_config(dir.path(), &batch_stub.url);
+    let jobs = r#"{"id":"e0","op":"edit","file":"f0.txt","instruction":"x"}
+{"id":"e1","op":"edit","file":"f1.txt","instruction":"x"}
+{"id":"e2","op":"edit","file":"f2.txt","instruction":"x"}
+{"id":"e3","op":"edit","file":"f3.txt","instruction":"x"}
+{"id":"g0","op":"gen","prompt":"hi"}
+{"id":"g1","op":"gen","prompt":"hi"}"#;
+    let out = mercury(dir.path(), &batch_cfg)
+        .args(["-j", "6", "--max-cost", "0.0045", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 6);
+    assert!(
+        batch_stub.count() >= 1 && batch_stub.count() <= 2,
+        "expected 1..=2 dispatched batch requests, got {}",
+        batch_stub.count()
+    );
+    let budget_errors = lines
+        .iter()
+        .filter(|l| {
+            l["ok"] == false
+                && l["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("spend limit"))
+        })
+        .count();
+    assert!(
+        budget_errors >= 4,
+        "expected at least 4 budget-rejected jobs, got {budget_errors}"
+    );
+}
+
+#[test]
+fn spend_cap_rejects_unpriced_provider_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("hi")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "unpriced"
+fallback = ["unpriced"]
+[providers.unpriced]
+base_url = "{}"
+model = "m"
+"#,
+            stub.url
+        ),
+    );
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "1.0", "gen", "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("cannot enforce spend limit"));
+    assert_eq!(stub.count(), 0);
 }
 
 #[test]
