@@ -922,11 +922,11 @@ impl CandidateOutcome {
     }
 }
 
-#[derive(Debug, Clone)]
-struct FocusedEditContext {
-    code_to_edit: String,
-    cursor: String,
-    recent_snippets: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusedEditContext {
+    pub code_to_edit: String,
+    pub cursor: String,
+    pub recent_snippets: String,
 }
 
 /// Execute a plan's steps by patching and verifying each candidate edit.
@@ -2257,6 +2257,42 @@ fn normalize_match_path(path: &str) -> String {
         .to_string()
 }
 
+/// Build focused edit context (`code_to_edit`, `cursor`, and `recent_snippets`)
+/// centered on a 1-based target line and column within `file_content`.
+pub fn build_focused_edit_context_at(
+    relative_path: &RepoRelativePath,
+    file_content: &str,
+    target_line: u32,
+    target_column: u32,
+) -> FocusedEditContext {
+    let lines = file_content.lines().collect::<Vec<_>>();
+    if lines.is_empty() {
+        return FocusedEditContext {
+            code_to_edit: String::new(),
+            cursor: "1:1".to_string(),
+            recent_snippets: format!("{}:1-1\n>   1 | ", relative_path.as_str()),
+        };
+    }
+
+    let line = (target_line as usize).max(1).min(lines.len());
+    let focus_start = line.saturating_sub(3).max(1);
+    let focus_end = (line + 3).min(lines.len());
+    let recent_start = line.saturating_sub(8).max(1);
+    let recent_end = (line + 8).min(lines.len());
+
+    FocusedEditContext {
+        code_to_edit: join_line_window(&lines, focus_start, focus_end),
+        cursor: format!("{}:{}", line - focus_start + 1, target_column.max(1)),
+        recent_snippets: render_numbered_context_window(
+            relative_path.as_str(),
+            &lines,
+            recent_start,
+            recent_end,
+            line,
+        ),
+    }
+}
+
 fn build_focused_edit_context(
     relative_path: &RepoRelativePath,
     file_content: &str,
@@ -2267,32 +2303,12 @@ fn build_focused_edit_context(
         .failures
         .iter()
         .find_map(|failure| Some((failure.target.line?, failure.target.column.unwrap_or(1))))?;
-    let lines = file_content.lines().collect::<Vec<_>>();
-    if lines.is_empty() {
-        return Some(FocusedEditContext {
-            code_to_edit: String::new(),
-            cursor: "1:1".to_string(),
-            recent_snippets: format!("{}:1-1\n>   1 | ", relative_path.as_str()),
-        });
-    }
-
-    let line = (line as usize).max(1).min(lines.len());
-    let focus_start = line.saturating_sub(3).max(1);
-    let focus_end = (line + 3).min(lines.len());
-    let recent_start = line.saturating_sub(8).max(1);
-    let recent_end = (line + 8).min(lines.len());
-
-    Some(FocusedEditContext {
-        code_to_edit: join_line_window(&lines, focus_start, focus_end),
-        cursor: format!("{}:{}", line - focus_start + 1, column.max(1)),
-        recent_snippets: render_numbered_context_window(
-            relative_path.as_str(),
-            &lines,
-            recent_start,
-            recent_end,
-            line,
-        ),
-    })
+    Some(build_focused_edit_context_at(
+        relative_path,
+        file_content,
+        line,
+        column,
+    ))
 }
 
 fn render_numbered_context_window(
@@ -3286,5 +3302,101 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    #[test]
+    fn test_build_focused_edit_context_at_empty_file() {
+        let path = RepoRelativePath::new("src/empty.rs").expect("valid repo-relative path");
+        let context = build_focused_edit_context_at(&path, "", 5, 3);
+
+        assert_eq!(
+            context,
+            FocusedEditContext {
+                code_to_edit: String::new(),
+                cursor: "1:1".to_string(),
+                recent_snippets: "src/empty.rs:1-1\n>   1 | ".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_build_focused_edit_context_at_clamps_out_of_range_lines_and_zero_column() {
+        let path = RepoRelativePath::new("src/lib.rs").expect("valid repo-relative path");
+        let content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+
+        let below_min = build_focused_edit_context_at(&path, content, 0, 0);
+        assert_eq!(below_min.code_to_edit, "line 1\nline 2\nline 3\nline 4");
+        assert_eq!(below_min.cursor, "1:1");
+        assert_eq!(
+            below_min.recent_snippets,
+            "src/lib.rs:1-5\n>   1 | line 1\n    2 | line 2\n    3 | line 3\n    4 | line 4\n    5 | line 5"
+        );
+
+        let above_max = build_focused_edit_context_at(&path, content, 999, 0);
+        assert_eq!(above_max.code_to_edit, "line 2\nline 3\nline 4\nline 5");
+        assert_eq!(above_max.cursor, "4:1");
+        assert_eq!(
+            above_max.recent_snippets,
+            "src/lib.rs:1-5\n    1 | line 1\n    2 | line 2\n    3 | line 3\n    4 | line 4\n>   5 | line 5"
+        );
+    }
+
+    #[test]
+    fn test_build_focused_edit_context_at_short_file() {
+        let path = RepoRelativePath::new("src/short.rs").expect("valid repo-relative path");
+        let content = "fn a() {}\nfn b() {}\n";
+
+        let context = build_focused_edit_context_at(&path, content, 2, 4);
+        assert_eq!(
+            context,
+            FocusedEditContext {
+                code_to_edit: "fn a() {}\nfn b() {}".to_string(),
+                cursor: "2:4".to_string(),
+                recent_snippets: "src/short.rs:1-2\n    1 | fn a() {}\n>   2 | fn b() {}"
+                    .to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_build_focused_edit_context_at_window_bounds_and_highlight_alignment() {
+        let path = RepoRelativePath::new("src/long.rs").expect("valid repo-relative path");
+        let content = (1..=20)
+            .map(|n| format!("let v{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let context = build_focused_edit_context_at(&path, &content, 10, 7);
+        assert_eq!(
+            context.code_to_edit,
+            (7..=13)
+                .map(|n| format!("let v{n} = {n};"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(context.cursor, "4:7");
+
+        let expected_recent = [
+            "src/long.rs:2-18".to_string(),
+            "    2 | let v2 = 2;".to_string(),
+            "    3 | let v3 = 3;".to_string(),
+            "    4 | let v4 = 4;".to_string(),
+            "    5 | let v5 = 5;".to_string(),
+            "    6 | let v6 = 6;".to_string(),
+            "    7 | let v7 = 7;".to_string(),
+            "    8 | let v8 = 8;".to_string(),
+            "    9 | let v9 = 9;".to_string(),
+            ">  10 | let v10 = 10;".to_string(),
+            "   11 | let v11 = 11;".to_string(),
+            "   12 | let v12 = 12;".to_string(),
+            "   13 | let v13 = 13;".to_string(),
+            "   14 | let v14 = 14;".to_string(),
+            "   15 | let v15 = 15;".to_string(),
+            "   16 | let v16 = 16;".to_string(),
+            "   17 | let v17 = 17;".to_string(),
+            "   18 | let v18 = 18;".to_string(),
+        ]
+        .join("\n");
+        assert_eq!(context.recent_snippets, expected_recent);
     }
 }

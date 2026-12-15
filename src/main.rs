@@ -371,14 +371,6 @@ enum ConfigValueKind {
     Float,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NextEditCliContext {
-    current_file_path: String,
-    code_to_edit: String,
-    cursor: String,
-    recent_snippets: String,
-}
-
 const MIN_STATUS_LIVE_INTERVAL_MS: u64 = 250;
 
 const SUPPORTED_CONFIG_KEYS: &[(&str, ConfigValueKind)] = &[
@@ -3441,73 +3433,6 @@ fn update_config_key(config_path: &Path, key: &str, raw_value: &str) -> Result<(
     Ok(())
 }
 
-fn render_numbered_context_window(
-    file_label: &str,
-    lines: &[&str],
-    start_line: usize,
-    end_line: usize,
-    highlight_line: usize,
-) -> String {
-    let body = (start_line..=end_line)
-        .map(|line_number| {
-            let marker = if line_number == highlight_line {
-                '>'
-            } else {
-                ' '
-            };
-            let line = lines
-                .get(line_number.saturating_sub(1))
-                .copied()
-                .unwrap_or("");
-            format!("{marker}{line_number:>4} | {line}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{file_label}:{start_line}-{end_line}\n{body}")
-}
-
-fn join_line_window(lines: &[&str], start_line: usize, end_line: usize) -> String {
-    lines[(start_line - 1)..end_line].join("\n")
-}
-
-fn build_next_edit_cli_context(
-    relative_path: &RepoRelativePath,
-    content: &str,
-    requested_line: u32,
-) -> Result<NextEditCliContext> {
-    let relative = relative_path.as_str().to_string();
-    let lines = content.lines().collect::<Vec<_>>();
-
-    if lines.is_empty() {
-        return Ok(NextEditCliContext {
-            current_file_path: relative.clone(),
-            code_to_edit: String::new(),
-            cursor: "1:1".to_string(),
-            recent_snippets: format!("{relative}:1-1\n>   1 | "),
-        });
-    }
-
-    let requested_line = requested_line.max(1) as usize;
-    let clamped_line = requested_line.min(lines.len());
-    let focus_start = clamped_line.saturating_sub(3).max(1);
-    let focus_end = (clamped_line + 3).min(lines.len());
-    let recent_start = clamped_line.saturating_sub(8).max(1);
-    let recent_end = (clamped_line + 8).min(lines.len());
-
-    Ok(NextEditCliContext {
-        current_file_path: relative.clone(),
-        code_to_edit: join_line_window(&lines, focus_start, focus_end),
-        cursor: format!("{}:1", clamped_line - focus_start + 1),
-        recent_snippets: render_numbered_context_window(
-            &relative,
-            &lines,
-            recent_start,
-            recent_end,
-            clamped_line,
-        ),
-    })
-}
-
 fn write_json_artifact<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -3745,10 +3670,11 @@ async fn main() -> Result<()> {
                     let (relative_path, line) = parse_file_line(&file, &project_root)?;
                     let path = relative_path.resolve_under(&project_root)?;
                     let content = std::fs::read_to_string(&path)?;
-                    let context = build_next_edit_cli_context(&relative_path, &content, line)?;
+                    let context =
+                        engine::build_focused_edit_context_at(&relative_path, &content, line, 1);
                     let (result, usage) = patcher
                         .next_edit_with_context(
-                            &context.current_file_path,
+                            relative_path.as_str(),
                             &content,
                             &context.code_to_edit,
                             &context.cursor,
