@@ -656,9 +656,9 @@ def compute_failure_attribution(results: list[dict[str, Any]]) -> dict[str, int]
 
 def bucket_metrics(results: list[dict[str, Any]]) -> dict[str, Any]:
     attempted_cases = len(results)
-    verified_repairs = sum(1 for result in results if result["verified_repair"])
-    accepted_patches = sum(1 for result in results if result["accepted_patch"])
-    false_greens = sum(1 for result in results if result["false_green"])
+    verified_repairs = sum(1 for result in results if result.get("verified_repair"))
+    accepted_patches = sum(1 for result in results if result.get("accepted_patch"))
+    false_greens = sum(1 for result in results if result.get("false_green"))
     return {
         "attempted_cases": attempted_cases,
         "verified_repairs": verified_repairs,
@@ -704,6 +704,39 @@ def compute_candidate_attempt_breakdown(results: list[dict[str, Any]]) -> dict[s
             ),
         }
     return breakdown
+
+
+def compute_report_breakdowns(results: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "repair_outcome_distribution": compute_repair_outcome_distribution(results),
+        "difficulty_breakdown": compute_difficulty_breakdown(results),
+        "tier_breakdown": compute_breakdown_by_label(
+            results,
+            lambda result: normalize_tier_label(result.get("tier")),
+            TIER_ORDER,
+        ),
+        "verifier_class_breakdown": compute_breakdown_by_label(
+            results,
+            lambda result: (
+                result.get("verifier_class")
+                if isinstance(result.get("verifier_class"), str)
+                else "unknown"
+            ),
+            VERIFIER_CLASS_ORDER,
+        ),
+        "candidate_lineage_breakdown": compute_breakdown_by_label(
+            results,
+            lambda result: (
+                result.get("candidate_lineage")
+                if isinstance(result.get("candidate_lineage"), str)
+                else "unknown"
+            ),
+            CANDIDATE_LINEAGE_ORDER,
+        ),
+        "candidate_attempt_breakdown": compute_candidate_attempt_breakdown(results),
+        "failure_attribution": compute_failure_attribution(results),
+        "execution_diagnostics": compute_execution_diagnostics(results),
+    }
 
 
 def compute_agent_curves(results: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1112,34 +1145,7 @@ def build_report(
         for result in normalized_results
         if result["verified_repair"]
     ]
-    repair_outcome_distribution = compute_repair_outcome_distribution(normalized_results)
-    difficulty_breakdown = compute_difficulty_breakdown(normalized_results)
-    tier_breakdown = compute_breakdown_by_label(
-        normalized_results,
-        lambda result: normalize_tier_label(result.get("tier")),
-        TIER_ORDER,
-    )
-    verifier_class_breakdown = compute_breakdown_by_label(
-        normalized_results,
-        lambda result: (
-            result.get("verifier_class")
-            if isinstance(result.get("verifier_class"), str)
-            else "unknown"
-        ),
-        VERIFIER_CLASS_ORDER,
-    )
-    candidate_lineage_breakdown = compute_breakdown_by_label(
-        normalized_results,
-        lambda result: (
-            result.get("candidate_lineage")
-            if isinstance(result.get("candidate_lineage"), str)
-            else "unknown"
-        ),
-        CANDIDATE_LINEAGE_ORDER,
-    )
-    candidate_attempt_breakdown = compute_candidate_attempt_breakdown(normalized_results)
-    failure_attribution = compute_failure_attribution(normalized_results)
-    execution_diagnostics = compute_execution_diagnostics(normalized_results)
+    breakdowns = compute_report_breakdowns(normalized_results)
     speedup_curve, cost_curve = compute_agent_curves(normalized_results)
 
     return {
@@ -1182,14 +1188,7 @@ def build_report(
             "median_cost_per_verified_repair_usd": median_or_none(verified_costs),
             "mean_cost_per_verified_repair_usd": mean_or_none(verified_costs),
         },
-        "repair_outcome_distribution": repair_outcome_distribution,
-        "difficulty_breakdown": difficulty_breakdown,
-        "tier_breakdown": tier_breakdown,
-        "verifier_class_breakdown": verifier_class_breakdown,
-        "candidate_lineage_breakdown": candidate_lineage_breakdown,
-        "candidate_attempt_breakdown": candidate_attempt_breakdown,
-        "failure_attribution": failure_attribution,
-        "execution_diagnostics": execution_diagnostics,
+        **breakdowns,
         "speedup_curve": speedup_curve,
         "cost_curve": cost_curve,
         "results": normalized_results,
