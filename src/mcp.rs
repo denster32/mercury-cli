@@ -7,11 +7,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
@@ -29,7 +32,7 @@ fn tool_list() -> Value {
     well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
     converting styles, adding docs/tests) where you already know what to do and want it done fast \
     and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails.",
+    roll back all files automatically if it fails (implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -47,7 +50,9 @@ fn tool_list() -> Value {
             "name": "mercury_fill",
             "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
     followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context.",
+    should go; the worker writes the code for that line using the surrounding file as context. \
+    Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
+    automatically if it fails (implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -55,7 +60,7 @@ fn tool_list() -> Value {
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."}
                 },
@@ -253,7 +258,8 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(client, base, name, &args).await {
+            let call_client = client.with_fresh_ledger();
+            match call_tool(&call_client, base, name, &args).await {
                 Ok((value, ok)) => response(
                     id,
                     json!({
@@ -275,22 +281,59 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
     })
 }
 
+async fn write_reply(stdout: &Mutex<tokio::io::Stdout>, reply: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(reply)?;
+    bytes.push(b'\n');
+    let mut out = stdout.lock().await;
+    out.write_all(&bytes).await?;
+    out.flush().await?;
+    Ok(())
+}
+
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let client = Arc::new(client);
+    let base = Arc::new(base);
+    let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+
     while let Some(line) = lines.next_line().await? {
+        while let Some(res) = tasks.try_join_next() {
+            res??;
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&client, &base, &msg).await,
-            Err(e) => Some(error(Value::Null, -32700, format!("parse error: {e}"))),
-        };
-        if let Some(r) = reply {
-            stdout.write_all(r.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+        match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => {
+                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && msg.get("id").is_some();
+                let client = Arc::clone(&client);
+                let base = Arc::clone(&base);
+                let stdout = Arc::clone(&stdout);
+                let sem = Arc::clone(&sem);
+                tasks.spawn(async move {
+                    let _permit = if is_tool_call {
+                        Some(sem.acquire_owned().await.expect("semaphore open"))
+                    } else {
+                        None
+                    };
+                    if let Some(reply) = handle(&client, &base, &msg).await {
+                        write_reply(&stdout, &reply).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                });
+            }
+            Err(e) => {
+                let reply = error(Value::Null, -32700, format!("parse error: {e}"));
+                write_reply(&stdout, &reply).await?;
+            }
         }
+    }
+
+    while let Some(res) = tasks.join_next().await {
+        res??;
     }
     Ok(())
 }

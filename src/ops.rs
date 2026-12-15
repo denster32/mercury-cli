@@ -397,8 +397,8 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
+    let mut files: Vec<FileReport> = stream::iter(0..jobs.len())
+        .map(|i| run_one(client, &jobs[i], opts))
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;
