@@ -861,3 +861,125 @@ finally:
     assert_eq!(run_with_pty(&["batch"]), 2);
     assert_eq!(run_with_pty(&["batch", "-"]), 2);
 }
+
+#[test]
+fn init_json_emits_envelope_and_writes_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    let out = mercury(dir.path(), &cfg)
+        .args(["init", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["path"], ".mercury.toml");
+    assert!(dir.path().join(".mercury.toml").exists());
+
+    // Plain text mode remains unchanged when --json is not passed.
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_cfg = write_config(plain_dir.path(), "");
+    mercury(plain_dir.path(), &plain_cfg)
+        .args(["init"])
+        .assert()
+        .success()
+        .stdout("wrote .mercury.toml\n");
+}
+
+#[test]
+fn json_usage_errors_emit_envelope_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "edit"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(!v["error"].as_str().unwrap_or("").is_empty());
+
+    // --json after the subcommand also formats usage errors as JSON.
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(!v["error"].as_str().unwrap_or("").is_empty());
+
+    // --json after "--" must not trigger JSON error mode.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--bogus", "--", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty());
+    assert!(!out.stderr.is_empty());
+}
+
+#[test]
+fn json_help_and_version_exit_zero_with_plain_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let help = mercury(dir.path(), &cfg)
+        .args(["--json", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(help.stderr.is_empty());
+    let help_stdout = String::from_utf8(help.stdout).unwrap();
+    assert!(help_stdout.contains("Usage:"));
+
+    let version = mercury(dir.path(), &cfg)
+        .args(["--json", "--version"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(version.stderr.is_empty());
+    let version_stdout = String::from_utf8(version.stdout).unwrap();
+    assert!(version_stdout.contains("mercury"));
+}
+
+#[test]
+fn gen_quiet_suppresses_truncation_warning_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        let mut r = reply("partial output");
+        r["choices"][0]["finish_reason"] = json!("length");
+        (200, r)
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let quiet_out = mercury(dir.path(), &cfg)
+        .args(["gen", "-q", "say hi"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(quiet_out.stdout).unwrap(),
+        "partial output\n"
+    );
+    assert!(quiet_out.stderr.is_empty());
+
+    let noisy_out = mercury(dir.path(), &cfg)
+        .args(["gen", "say hi"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let noisy_stderr = String::from_utf8(noisy_out.stderr).unwrap();
+    assert!(noisy_stderr.contains("warning: output hit max_tokens and was cut off"));
+}

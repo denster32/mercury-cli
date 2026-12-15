@@ -1,4 +1,5 @@
-use std::io::{IsTerminal, Read};
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -18,7 +19,6 @@ use mercury::tasks::{self, GenRequest};
 mod exit {
     pub const OK: u8 = 0;
     pub const ERROR: u8 = 1;
-    // 2 is clap's usage error (and interactive TTY stdin error).
     pub const USAGE: u8 = 2;
     pub const VERIFY_FAILED: u8 = 3;
     pub const PARTIAL: u8 = 4;
@@ -328,7 +328,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 fmt_cost(r.meta.usage.cost_usd),
             ));
             if r.truncated {
-                eprintln!("mercury: warning: output hit max_tokens and was cut off");
+                ctx.stats("warning: output hit max_tokens and was cut off");
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
@@ -526,7 +526,17 @@ async fn run(cli: Cli) -> Result<u8> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&path, config::STARTER_CONFIG)?;
-            println!("wrote {}", path.display());
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!("wrote {}", path.display());
+            }
             Ok(exit::OK)
         }
     }
@@ -638,12 +648,68 @@ fn println_if(cond: bool, s: &str) {
     }
 }
 
+fn has_json_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    for arg in args.into_iter().skip(1) {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_missing_gen_prompt(
+    command: &Command,
+    stdin_is_terminal: bool,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Option<u8> {
+    if matches!(command, Command::Gen { prompt: None, .. }) && stdin_is_terminal {
+        let msg = "gen needs a PROMPT argument or text on stdin";
+        if json {
+            let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+        } else {
+            let _ = writeln!(stderr, "mercury: {msg}");
+        }
+        return Some(exit::USAGE);
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    if matches!(cli.command, Command::Gen { prompt: None, .. }) && std::io::stdin().is_terminal() {
-        eprintln!("mercury: gen needs a PROMPT argument or text on stdin");
-        return ExitCode::from(2);
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            if has_json_flag(std::env::args_os()) {
+                println!(
+                    "{}",
+                    json!({ "ok": false, "error": err.to_string().trim() })
+                );
+                return ExitCode::from(exit::USAGE);
+            }
+            err.exit();
+        }
+    };
+    if let Some(code) = handle_missing_gen_prompt(
+        &cli.command,
+        std::io::stdin().is_terminal(),
+        cli.global.json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ) {
+        return ExitCode::from(code);
     }
     let json = cli.global.json;
     match run(cli).await {
@@ -656,5 +722,94 @@ async fn main() -> ExitCode {
             }
             ExitCode::from(exit::ERROR)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_json_flag_detects_flag_before_double_dash() {
+        assert!(has_json_flag(["mercury", "--json", "gen"]));
+        assert!(has_json_flag(["mercury", "edit", "--json"]));
+        assert!(has_json_flag(["mercury", "--json", "--", "arg"]));
+        assert!(!has_json_flag(["mercury", "gen", "--", "--json"]));
+        assert!(!has_json_flag(["mercury", "--bogus", "--", "--json"]));
+        assert!(!has_json_flag(["--json", "gen"]));
+        assert!(!has_json_flag(["mercury", "gen", "hi"]));
+    }
+
+    #[test]
+    fn missing_gen_prompt_formats_json_when_tty_and_json_enabled() {
+        let cmd = Command::Gen {
+            prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = handle_missing_gen_prompt(&cmd, true, true, &mut stdout, &mut stderr);
+        assert_eq!(code, Some(exit::USAGE));
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "gen needs a PROMPT argument or text on stdin");
+    }
+
+    #[test]
+    fn missing_gen_prompt_formats_plain_stderr_when_json_disabled() {
+        let cmd = Command::Gen {
+            prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = handle_missing_gen_prompt(&cmd, true, false, &mut stdout, &mut stderr);
+        assert_eq!(code, Some(exit::USAGE));
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: gen needs a PROMPT argument or text on stdin\n"
+        );
+    }
+
+    #[test]
+    fn missing_gen_prompt_allows_non_tty_or_explicit_prompt() {
+        let no_prompt = Command::Gen {
+            prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let with_prompt = Command::Gen {
+            prompt: Some("hi".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            handle_missing_gen_prompt(&no_prompt, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            handle_missing_gen_prompt(&with_prompt, true, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            handle_missing_gen_prompt(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 }
