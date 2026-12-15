@@ -11,6 +11,7 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
@@ -1602,7 +1603,7 @@ struct RepoFileFingerprint {
 
 async fn cmd_fix(
     config: &MercuryConfig,
-    db: &ThermalDb,
+    db: Arc<ThermalDb>,
     project_root: &Path,
     description: &str,
     max_agents: usize,
@@ -1637,7 +1638,7 @@ struct FixCommandRequest<'a> {
 
 async fn cmd_fix_with_verify_config(
     config: &MercuryConfig,
-    db: &ThermalDb,
+    db: Arc<ThermalDb>,
     project_root: &Path,
     request: FixCommandRequest<'_>,
 ) -> Result<FixCommandOutcome> {
@@ -1807,7 +1808,7 @@ async fn cmd_fix_with_verify_config(
             );
         }
 
-        store_assessments(db, &plan.steps, &assessments, "fix")?;
+        store_assessments(&db, &plan.steps, &assessments, "fix")?;
         if !noninteractive {
             print_assessment_summary(&plan.steps, &assessments);
         }
@@ -1836,8 +1837,8 @@ async fn cmd_fix_with_verify_config(
         let mut sched_config = config.to_scheduler_config();
         sched_config.max_cost_per_command = max_cost;
         sched_config.max_concurrency = max_agents;
-        let scheduler = Scheduler::new(sched_config);
-        scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
+        let scheduler = Arc::new(Scheduler::new(sched_config));
+        scheduler.run_merge_cycle(&db, config.annealing.initial_temperature)?;
 
         // Step 4: Scaffold (cool zones)
         emit_runtime_event(
@@ -1891,7 +1892,7 @@ async fn cmd_fix_with_verify_config(
                     config.scheduler.retry_limit,
                     config.scheduler.backoff_base_ms,
                 );
-        let patcher = engine::Patcher::new(edit_client);
+        let patcher = Arc::new(engine::Patcher::new(edit_client));
 
         let verifier_client = Mercury2Client::new(api_key.clone())
             .with_base_url(config.api.mercury2_endpoint.clone())
@@ -1899,20 +1900,20 @@ async fn cmd_fix_with_verify_config(
                 config.scheduler.retry_limit,
                 config.scheduler.backoff_base_ms,
             );
-        let verifier = Verifier::new(
+        let verifier = Arc::new(Verifier::new(
             verify_config.clone(),
             if config.verification.mercury2_critique_on_failure {
                 Some(verifier_client)
             } else {
                 None
             },
-        );
+        ));
         let execution_summary: StepExecutionSummary = engine::execute_plan_steps(
             &plan,
-            &patcher,
-            &verifier,
-            &scheduler,
-            db,
+            Arc::clone(&patcher),
+            Arc::clone(&verifier),
+            Arc::clone(&scheduler),
+            Arc::clone(&db),
             project_root,
             grounded_context.parsed_failure.as_ref(),
         )
@@ -1957,8 +1958,8 @@ async fn cmd_fix_with_verify_config(
         if !noninteractive {
             println!("[6/7] Annealing...");
         }
-        scheduler.run_decay_cycle(db, config.thermal.decay_half_life_seconds)?;
-        scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
+        scheduler.run_decay_cycle(&db, config.thermal.decay_half_life_seconds)?;
+        scheduler.run_merge_cycle(&db, config.annealing.initial_temperature)?;
 
         if !noninteractive {
             println!("[7/7] Complete!");
@@ -2217,7 +2218,7 @@ async fn cmd_fix_with_verify_config(
 
 async fn cmd_watch(
     config: &MercuryConfig,
-    db: &ThermalDb,
+    db: Arc<ThermalDb>,
     project_root: &Path,
     command: &str,
     repair: bool,
@@ -2285,7 +2286,7 @@ async fn cmd_watch(
 
         let outcome = execute_watch_cycle(
             config,
-            db,
+            Arc::clone(&db),
             project_root,
             &watch_parts,
             repair,
@@ -2327,7 +2328,7 @@ async fn cmd_watch(
 
 async fn execute_watch_cycle(
     config: &MercuryConfig,
-    db: &ThermalDb,
+    db: Arc<ThermalDb>,
     project_root: &Path,
     command_parts: &[String],
     repair: bool,
@@ -2407,7 +2408,7 @@ async fn execute_watch_cycle(
             }
             match cmd_fix_with_verify_config(
                 config,
-                db,
+                Arc::clone(&db),
                 project_root,
                 FixCommandRequest {
                     description: &description,
@@ -3772,10 +3773,11 @@ async fn main() -> Result<()> {
             noninteractive,
         } => {
             let (config, db, root) = load_project()?;
+            let db = Arc::new(db);
             let noninteractive = is_noninteractive_mode(noninteractive);
             cmd_fix(
                 &config,
-                &db,
+                db,
                 &root,
                 &description,
                 max_agents,
@@ -3791,8 +3793,9 @@ async fn main() -> Result<()> {
             noninteractive,
         } => {
             let (config, db, root) = load_project()?;
+            let db = Arc::new(db);
             let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_watch(&config, &db, &root, &command, repair, noninteractive).await?;
+            cmd_watch(&config, db, &root, &command, repair, noninteractive).await?;
         }
 
         Commands::Config { action } => match action {

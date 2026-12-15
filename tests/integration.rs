@@ -421,14 +421,14 @@ fn hello() {} // PASS"
         estimated_tokens: None,
     };
 
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
-    let scheduler = Scheduler::new(SchedulerConfig {
+    let db = std::sync::Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
+    let scheduler = std::sync::Arc::new(Scheduler::new(SchedulerConfig {
         max_cost_per_command: 1.0,
         ..Default::default()
-    });
+    }));
 
-    let patcher = Patcher::new(TestEditApi);
-    let verifier = Verifier::new(
+    let patcher = std::sync::Arc::new(Patcher::new(TestEditApi));
+    let verifier = std::sync::Arc::new(Verifier::new(
         VerifyConfig {
             parse_before_write: true,
             test_after_write: false,
@@ -438,14 +438,14 @@ fn hello() {} // PASS"
             lint_command: "true".into(),
         },
         None::<NoopMercury2>,
-    );
+    ));
 
     let summary = execute_plan_steps(
         &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
+        patcher,
+        verifier,
+        scheduler,
+        std::sync::Arc::clone(&db),
         Path::new(project_root),
         None,
     )

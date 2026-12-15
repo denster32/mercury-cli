@@ -8,6 +8,8 @@ use chrono::Utc;
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::Serialize;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 use thiserror::Error;
 
 // ---------------------------------------------------------------------------
@@ -100,16 +102,32 @@ pub struct CoolLock {
 // Database handle
 // ---------------------------------------------------------------------------
 
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Handle wrapping a SQLite connection with thermal-schema operations.
 pub struct ThermalDb {
-    conn: Connection,
+    conn: Mutex<Connection>,
 }
 
 impl ThermalDb {
+    fn configure_connection(conn: &Connection) -> Result<(), DbError> {
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Open (or create) the thermal database at the given path.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
-        let db = Self { conn };
+        Self::configure_connection(&conn)?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
         db.initialize_schema()?;
         Ok(db)
     }
@@ -117,7 +135,10 @@ impl ThermalDb {
     /// Create an in-memory database (useful for tests).
     pub fn in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn };
+        Self::configure_connection(&conn)?;
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
         db.initialize_schema()?;
         Ok(db)
     }
@@ -127,7 +148,8 @@ impl ThermalDb {
     // -----------------------------------------------------------------------
 
     fn initialize_schema(&self) -> Result<(), DbError> {
-        self.conn.execute_batch(
+        let conn = self.lock_conn();
+        conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS thermal_map (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,7 +239,8 @@ impl ThermalDb {
                 line: line_start,
             });
         }
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT OR REPLACE INTO thermal_map
              (file_path, line_start, line_end, score, score_type, source_command, source_agent_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -236,7 +259,8 @@ impl ThermalDb {
 
     /// Get all thermal scores for a file.
     pub fn get_scores_for_file(&self, file_path: &str) -> Result<Vec<ThermalScore>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT id, file_path, line_start, line_end, score, score_type,
                     source_command, source_agent_id, created_at, decay_factor
              FROM thermal_map WHERE file_path = ?1 ORDER BY line_start",
@@ -260,7 +284,8 @@ impl ThermalDb {
 
     /// Get all thermal scores across all files.
     pub fn get_all_scores(&self) -> Result<Vec<ThermalScore>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT id, file_path, line_start, line_end, score, score_type,
                     source_command, source_agent_id, created_at, decay_factor
              FROM thermal_map ORDER BY score DESC",
@@ -284,7 +309,8 @@ impl ThermalDb {
 
     /// Update the decay factor for a thermal score.
     pub fn update_decay_factor(&self, id: i64, new_decay: f64) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE thermal_map SET decay_factor = ?1 WHERE id = ?2",
             params![new_decay, id],
         )?;
@@ -303,7 +329,8 @@ impl ThermalDb {
         max_score: f64,
         agent_density: i32,
     ) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT OR REPLACE INTO thermal_aggregate
              (file_path, composite_score, max_score, agent_density, last_updated)
              VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
@@ -314,7 +341,8 @@ impl ThermalDb {
 
     /// Get all file aggregates ordered by composite score descending.
     pub fn get_all_aggregates(&self) -> Result<Vec<ThermalAggregate>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT file_path, composite_score, max_score, agent_density, last_updated, is_locked
              FROM thermal_aggregate ORDER BY composite_score DESC",
         )?;
@@ -333,7 +361,8 @@ impl ThermalDb {
 
     /// Get aggregate for a single file.
     pub fn get_aggregate(&self, file_path: &str) -> Result<Option<ThermalAggregate>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT file_path, composite_score, max_score, agent_density, last_updated, is_locked
              FROM thermal_aggregate WHERE file_path = ?1",
         )?;
@@ -355,7 +384,8 @@ impl ThermalDb {
 
     /// Lock a file in the aggregate table.
     pub fn lock_aggregate(&self, file_path: &str) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE thermal_aggregate SET is_locked = TRUE WHERE file_path = ?1",
             params![file_path],
         )?;
@@ -364,7 +394,8 @@ impl ThermalDb {
 
     /// Unlock a file in the aggregate table.
     pub fn unlock_aggregate(&self, file_path: &str) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE thermal_aggregate SET is_locked = FALSE WHERE file_path = ?1",
             params![file_path],
         )?;
@@ -373,7 +404,8 @@ impl ThermalDb {
 
     /// Increment the agent density counter for a file.
     pub fn increment_density(&self, file_path: &str) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE thermal_aggregate SET agent_density = agent_density + 1 WHERE file_path = ?1",
             params![file_path],
         )?;
@@ -382,7 +414,8 @@ impl ThermalDb {
 
     /// Decrement the agent density counter for a file.
     pub fn decrement_density(&self, file_path: &str) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE thermal_aggregate SET agent_density = MAX(0, agent_density - 1) WHERE file_path = ?1",
             params![file_path],
         )?;
@@ -400,12 +433,13 @@ impl ThermalDb {
         command: &str,
         file_path: &str,
     ) -> Result<i64, DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT INTO agent_log (agent_id, command, file_path, status)
              VALUES (?1, ?2, ?3, 'spawned')",
             params![agent_id, command, file_path],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     /// Update an agent's status.
@@ -422,7 +456,8 @@ impl ThermalDb {
         } else {
             None
         };
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE agent_log SET status = ?1, tokens_used = ?2, cost_usd = ?3,
              micro_heatmap = ?4, completed_at = ?5 WHERE id = ?6",
             params![
@@ -439,7 +474,8 @@ impl ThermalDb {
 
     /// Get all agent log entries.
     pub fn get_agent_logs(&self) -> Result<Vec<AgentLogEntry>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT id, agent_id, command, file_path, status, micro_heatmap,
                     started_at, completed_at, tokens_used, cost_usd
              FROM agent_log ORDER BY started_at DESC",
@@ -463,7 +499,8 @@ impl ThermalDb {
 
     /// Get active agents (spawned, running, or retrying).
     pub fn get_active_agents(&self) -> Result<Vec<AgentLogEntry>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT id, agent_id, command, file_path, status, micro_heatmap,
                     started_at, completed_at, tokens_used, cost_usd
              FROM agent_log WHERE status IN ('spawned', 'running', 'retrying') ORDER BY started_at",
@@ -487,7 +524,8 @@ impl ThermalDb {
 
     /// Count agents currently targeting a specific file.
     pub fn agent_density_at(&self, file_path: &str) -> Result<i32, DbError> {
-        let count: i32 = self.conn.query_row(
+        let conn = self.lock_conn();
+        let count: i32 = conn.query_row(
             "SELECT COUNT(*) FROM agent_log
              WHERE file_path = ?1 AND status IN ('spawned', 'running', 'retrying')",
             params![file_path],
@@ -502,17 +540,19 @@ impl ThermalDb {
 
     /// Initialize a new swarm session.
     pub fn init_swarm(&self) -> Result<i64, DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT INTO swarm_state (total_agents_spawned, active_agents, total_tokens_used, total_cost_usd)
              VALUES (0, 0, 0, 0.0)",
             [],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     /// Get the current (latest) swarm state.
     pub fn get_swarm_state(&self) -> Result<Option<SwarmState>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT id, total_agents_spawned, active_agents, total_tokens_used,
                     total_cost_usd, global_temperature, iteration_count, started_at
              FROM swarm_state ORDER BY id DESC LIMIT 1",
@@ -547,7 +587,8 @@ impl ThermalDb {
         temperature: f64,
         iteration: i64,
     ) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE swarm_state SET total_agents_spawned = ?1, active_agents = ?2,
              total_tokens_used = ?3, total_cost_usd = ?4, global_temperature = ?5,
              iteration_count = ?6 WHERE id = ?7",
@@ -566,7 +607,8 @@ impl ThermalDb {
 
     /// Add cost and tokens to the current swarm session.
     pub fn add_cost(&self, swarm_id: i64, tokens: i64, cost: f64) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "UPDATE swarm_state SET total_tokens_used = total_tokens_used + ?1,
              total_cost_usd = total_cost_usd + ?2 WHERE id = ?3",
             params![tokens, cost, swarm_id],
@@ -587,7 +629,8 @@ impl ThermalDb {
         locked_hash: &str,
         locked_by_agent: &str,
     ) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "INSERT OR REPLACE INTO cool_locks
              (file_path, line_start, line_end, locked_hash, locked_by_agent)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -609,7 +652,8 @@ impl ThermalDb {
         line_start: u32,
         line_end: u32,
     ) -> Result<bool, DbError> {
-        let count: i32 = self.conn.query_row(
+        let conn = self.lock_conn();
+        let count: i32 = conn.query_row(
             "SELECT COUNT(*) FROM cool_locks
              WHERE file_path = ?1
                AND line_start <= ?3
@@ -622,7 +666,8 @@ impl ThermalDb {
 
     /// Check if an entire file is locked.
     pub fn is_file_locked(&self, file_path: &str) -> Result<bool, DbError> {
-        let count: i32 = self.conn.query_row(
+        let conn = self.lock_conn();
+        let count: i32 = conn.query_row(
             "SELECT COUNT(*) FROM cool_locks WHERE file_path = ?1",
             params![file_path],
             |row| row.get(0),
@@ -632,7 +677,8 @@ impl ThermalDb {
 
     /// Get all cool locks.
     pub fn get_all_locks(&self) -> Result<Vec<CoolLock>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT file_path, line_start, line_end, locked_hash, locked_at, locked_by_agent
              FROM cool_locks ORDER BY file_path, line_start",
         )?;
@@ -656,7 +702,8 @@ impl ThermalDb {
         line_start: u32,
         line_end: u32,
     ) -> Result<(), DbError> {
-        self.conn.execute(
+        let conn = self.lock_conn();
+        conn.execute(
             "DELETE FROM cool_locks WHERE file_path = ?1 AND line_start = ?2 AND line_end = ?3",
             params![file_path, line_start, line_end],
         )?;
@@ -669,7 +716,8 @@ impl ThermalDb {
 
     /// Get files with composite score above a threshold.
     pub fn zones_above(&self, threshold: f64) -> Result<Vec<ThermalAggregate>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT file_path, composite_score, max_score, agent_density, last_updated, is_locked
              FROM thermal_aggregate WHERE composite_score >= ?1 ORDER BY composite_score DESC",
         )?;
@@ -688,7 +736,8 @@ impl ThermalDb {
 
     /// Get files with composite score below a threshold.
     pub fn zones_below(&self, threshold: f64) -> Result<Vec<ThermalAggregate>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
             "SELECT file_path, composite_score, max_score, agent_density, last_updated, is_locked
              FROM thermal_aggregate WHERE composite_score < ?1 ORDER BY composite_score ASC",
         )?;
@@ -707,7 +756,8 @@ impl ThermalDb {
 
     /// Get total cost across all swarm sessions.
     pub fn total_cost(&self) -> Result<f64, DbError> {
-        let cost: f64 = self.conn.query_row(
+        let conn = self.lock_conn();
+        let cost: f64 = conn.query_row(
             "SELECT COALESCE(SUM(total_cost_usd), 0.0) FROM swarm_state",
             [],
             |row| row.get(0),
@@ -842,5 +892,58 @@ mod tests {
         let cold = db.zones_below(0.3).unwrap();
         assert_eq!(cold.len(), 1);
         assert_eq!(cold[0].file_path, "cold.rs");
+    }
+
+    #[test]
+    fn test_thermal_db_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ThermalDb>();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_thermal_db_concurrent_writes_from_spawned_tasks() {
+        use std::sync::Arc;
+        use tokio::task::JoinSet;
+
+        let db = Arc::new(ThermalDb::in_memory().unwrap());
+        let swarm_id = db.init_swarm().unwrap();
+        db.upsert_aggregate("src/shared.rs", 0.7, 0.9, 0).unwrap();
+
+        let task_count = 16usize;
+        let mut join_set = JoinSet::new();
+        for idx in 0..task_count {
+            let db = Arc::clone(&db);
+            join_set.spawn(async move {
+                let agent_id = format!("agent-{idx:02}");
+                let file_path = format!("src/file_{idx:02}.rs");
+                db.upsert_thermal_score(&file_path, 1, 10, 0.5, "complexity", "fix", &agent_id)
+                    .unwrap();
+                db.increment_density("src/shared.rs").unwrap();
+                let log_id = db.log_agent_spawn(&agent_id, "fix", &file_path).unwrap();
+                db.update_agent_status(log_id, "running", 10, 0.01, None)
+                    .unwrap();
+                db.add_cost(swarm_id, 10, 0.01).unwrap();
+                db.update_agent_status(log_id, "success", 25, 0.02, None)
+                    .unwrap();
+                db.decrement_density("src/shared.rs").unwrap();
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            res.unwrap();
+        }
+
+        let logs = db.get_agent_logs().unwrap();
+        assert_eq!(logs.len(), task_count);
+        assert!(logs.iter().all(|entry| entry.status == "success"));
+
+        let scores = db.get_all_scores().unwrap();
+        assert_eq!(scores.len(), task_count);
+
+        let agg = db.get_aggregate("src/shared.rs").unwrap().unwrap();
+        assert_eq!(agg.agent_density, 0);
+
+        let state = db.get_swarm_state().unwrap().unwrap();
+        assert_eq!(state.total_tokens_used, (task_count as i64) * 10);
     }
 }

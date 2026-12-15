@@ -276,16 +276,16 @@ async fn rejected_candidate_restores_original_file_when_no_candidate_is_accepted
         estimated_tokens: None,
     };
 
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
-    let patcher = Patcher::new(ScriptedEditApi);
-    let verifier = make_verifier();
-    let scheduler = make_scheduler();
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
+    let patcher = Arc::new(Patcher::new(ScriptedEditApi));
+    let verifier = Arc::new(make_verifier());
+    let scheduler = Arc::new(make_scheduler());
     let summary = execute_plan_steps(
         &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
+        patcher,
+        verifier,
+        scheduler,
+        Arc::clone(&db),
         project_root,
         None,
     )
@@ -328,21 +328,13 @@ async fn rejected_candidate_content_does_not_leak_into_final_file_after_later_ac
         estimated_tokens: None,
     };
 
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
-    let patcher = Patcher::new(ScriptedEditApi);
-    let verifier = make_verifier();
-    let scheduler = make_scheduler();
-    let summary = execute_plan_steps(
-        &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
-        project_root,
-        None,
-    )
-    .await
-    .unwrap();
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
+    let patcher = Arc::new(Patcher::new(ScriptedEditApi));
+    let verifier = Arc::new(make_verifier());
+    let scheduler = Arc::new(make_scheduler());
+    let summary = execute_plan_steps(&plan, patcher, verifier, scheduler, db, project_root, None)
+        .await
+        .unwrap();
 
     let final_content = fs::read_to_string(target_file).unwrap();
     assert_eq!(summary.accepted, 1);
@@ -378,21 +370,13 @@ async fn same_file_steps_patch_from_latest_accepted_state() {
         estimated_tokens: None,
     };
 
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
-    let patcher = Patcher::new(ScriptedEditApi);
-    let verifier = make_verifier();
-    let scheduler = make_scheduler();
-    let summary = execute_plan_steps(
-        &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
-        project_root,
-        None,
-    )
-    .await
-    .unwrap();
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
+    let patcher = Arc::new(Patcher::new(ScriptedEditApi));
+    let verifier = Arc::new(make_verifier());
+    let scheduler = Arc::new(make_scheduler());
+    let summary = execute_plan_steps(&plan, patcher, verifier, scheduler, db, project_root, None)
+        .await
+        .unwrap();
 
     assert_eq!(summary.accepted, 2);
     let final_content = fs::read_to_string(target_file).unwrap();
@@ -432,21 +416,13 @@ async fn rejected_same_file_retry_does_not_erase_earlier_accepted_state() {
         estimated_tokens: None,
     };
 
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
-    let patcher = Patcher::new(ScriptedEditApi);
-    let verifier = make_verifier();
-    let scheduler = make_scheduler();
-    let summary = execute_plan_steps(
-        &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
-        project_root,
-        None,
-    )
-    .await
-    .unwrap();
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
+    let patcher = Arc::new(Patcher::new(ScriptedEditApi));
+    let verifier = Arc::new(make_verifier());
+    let scheduler = Arc::new(make_scheduler());
+    let summary = execute_plan_steps(&plan, patcher, verifier, scheduler, db, project_root, None)
+        .await
+        .unwrap();
 
     assert_eq!(summary.accepted, 2);
     assert!(summary.rejected >= 1);
@@ -476,21 +452,13 @@ async fn rejected_runs_never_dirty_the_user_worktree() {
         estimated_tokens: None,
     };
 
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
-    let patcher = Patcher::new(ScriptedEditApi);
-    let verifier = make_verifier();
-    let scheduler = make_scheduler();
-    let summary = execute_plan_steps(
-        &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
-        project_root,
-        None,
-    )
-    .await
-    .unwrap();
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
+    let patcher = Arc::new(Patcher::new(ScriptedEditApi));
+    let verifier = Arc::new(make_verifier());
+    let scheduler = Arc::new(make_scheduler());
+    let summary = execute_plan_steps(&plan, patcher, verifier, scheduler, db, project_root, None)
+        .await
+        .unwrap();
 
     assert_eq!(summary.accepted, 0);
     assert!(summary.rejected >= 1);
@@ -527,29 +495,21 @@ async fn critique_retry_accepts_second_candidate() {
     let critique_calls = Arc::new(AtomicUsize::new(0));
     let retry_histories = Arc::new(Mutex::new(Vec::new()));
 
-    let patcher = Patcher::new(RetryingEditApi {
+    let patcher = Arc::new(Patcher::new(RetryingEditApi {
         retry_candidate: "fn repaired() {}\n".to_string(),
         retry_calls: retry_calls.clone(),
         retry_histories: retry_histories.clone(),
-    });
-    let verifier = make_retry_verifier(CritiqueMercury2 {
+    }));
+    let verifier = Arc::new(make_retry_verifier(CritiqueMercury2 {
         critique: "Fix the parse error around the function signature.".to_string(),
         calls: critique_calls.clone(),
-    });
-    let scheduler = make_scheduler();
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
+    }));
+    let scheduler = Arc::new(make_scheduler());
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
 
-    let summary = execute_plan_steps(
-        &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
-        project_root,
-        None,
-    )
-    .await
-    .unwrap();
+    let summary = execute_plan_steps(&plan, patcher, verifier, scheduler, db, project_root, None)
+        .await
+        .unwrap();
 
     assert_eq!(summary.accepted, 1);
     assert_eq!(summary.rejected, 0);
@@ -592,29 +552,21 @@ async fn critique_retry_is_bounded_to_one_second_pass() {
     let retry_calls = Arc::new(AtomicUsize::new(0));
     let critique_calls = Arc::new(AtomicUsize::new(0));
 
-    let patcher = Patcher::new(RetryingEditApi {
+    let patcher = Arc::new(Patcher::new(RetryingEditApi {
         retry_candidate: "fn still_broken( {\n".to_string(),
         retry_calls: retry_calls.clone(),
         retry_histories: Arc::new(Mutex::new(Vec::new())),
-    });
-    let verifier = make_retry_verifier(CritiqueMercury2 {
+    }));
+    let verifier = Arc::new(make_retry_verifier(CritiqueMercury2 {
         critique: "Only retry once and focus on the syntax error.".to_string(),
         calls: critique_calls.clone(),
-    });
-    let scheduler = make_scheduler();
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
+    }));
+    let scheduler = Arc::new(make_scheduler());
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
 
-    let summary = execute_plan_steps(
-        &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
-        project_root,
-        None,
-    )
-    .await
-    .unwrap();
+    let summary = execute_plan_steps(&plan, patcher, verifier, scheduler, db, project_root, None)
+        .await
+        .unwrap();
 
     assert_eq!(summary.accepted, 0);
     assert!(summary.rejected >= 1);
@@ -651,15 +603,15 @@ async fn first_candidate_uses_grounded_next_edit_context_for_non_patch_instructi
 
     let apply_calls = Arc::new(AtomicUsize::new(0));
     let next_edit_calls = Arc::new(Mutex::new(Vec::new()));
-    let patcher = Patcher::new(FocusedNextEditApi {
+    let patcher = Arc::new(Patcher::new(FocusedNextEditApi {
         candidate: "fn one() -> i32 {\n    1\n}\n\nfn broken() -> i32 {\n    7\n}\n\nfn two() -> i32 {\n    2\n}\n"
             .to_string(),
         apply_calls: apply_calls.clone(),
         next_edit_calls: next_edit_calls.clone(),
-    });
-    let verifier = make_verifier();
-    let scheduler = make_scheduler();
-    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
+    }));
+    let verifier = Arc::new(make_verifier());
+    let scheduler = Arc::new(make_scheduler());
+    let db = Arc::new(mercury_cli::db::ThermalDb::in_memory().unwrap());
     let parsed_failure = ParsedFailureReport {
         command: CargoCommandKind::Check,
         stage: FailureStage::Compile,
@@ -677,10 +629,10 @@ async fn first_candidate_uses_grounded_next_edit_context_for_non_patch_instructi
 
     let summary = execute_plan_steps(
         &plan,
-        &patcher,
-        &verifier,
-        &scheduler,
-        &db,
+        patcher,
+        verifier,
+        scheduler,
+        db,
         project_root,
         Some(&parsed_failure),
     )

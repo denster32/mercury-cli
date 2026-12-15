@@ -17,10 +17,10 @@ use std::time::Instant;
 use std::{collections::HashMap, path::PathBuf};
 
 use chrono::Utc;
-use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::api::{
     planner_response_json_schema_v1, ApiError, ApiUsage, Mercury2Api, MercuryEditApi,
@@ -381,15 +381,18 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         // Write the file before running tests/lint
-        std::fs::write(file_path, patched_content)?;
+        tokio::fs::write(file_path, patched_content).await?;
 
         // Step 2: run tests
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, project_root) {
+            match self
+                .run_command(&self.config.test_command, project_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -412,7 +415,10 @@ impl<A: Mercury2Api> Verifier<A> {
 
         // Step 3: run linter
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, project_root) {
+            match self
+                .run_command(&self.config.lint_command, project_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -484,7 +490,10 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, workspace_root) {
+            match self
+                .run_command(&self.config.test_command, workspace_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -508,7 +517,10 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, workspace_root) {
+            match self
+                .run_command(&self.config.lint_command, workspace_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -561,7 +573,11 @@ impl<A: Mercury2Api> Verifier<A> {
         }
     }
 
-    fn run_command(&self, cmd: &str, working_dir: &Path) -> Result<CommandOutput, EngineError> {
+    async fn run_command(
+        &self,
+        cmd: &str,
+        working_dir: &Path,
+    ) -> Result<CommandOutput, EngineError> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return Err(EngineError::VerificationFailed {
@@ -575,9 +591,11 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         let command_parts = parse_command_parts(trimmed);
-        let mut command = build_allowlisted_verifier_command(&command_parts, working_dir)
+        let std_command = build_allowlisted_verifier_command(&command_parts, working_dir)
             .map_err(|reason| EngineError::VerificationFailed { reason })?;
-        let output = command.output()?;
+        let mut command = tokio::process::Command::from(std_command);
+        command.kill_on_drop(true);
+        let output = command.output().await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -930,18 +948,18 @@ struct FocusedEditContext {
 }
 
 /// Execute a plan's steps by patching and verifying each candidate edit.
-pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
+pub async fn execute_plan_steps<E: MercuryEditApi + 'static, A: Mercury2Api + 'static>(
     plan: &ExecutionPlan,
-    patcher: &Patcher<E>,
-    verifier: &Verifier<A>,
-    scheduler: &Scheduler,
-    db: &ThermalDb,
+    patcher: Arc<Patcher<E>>,
+    verifier: Arc<Verifier<A>>,
+    scheduler: Arc<Scheduler>,
+    db: Arc<ThermalDb>,
     project_root: &Path,
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<StepExecutionSummary, EngineError> {
     let run_root = create_run_root(project_root)?;
     let started = Instant::now();
-    let parsed_failure = parsed_failure.cloned();
+    let parsed_failure = parsed_failure.cloned().map(Arc::new);
     let swarm_state = db.get_swarm_state()?;
     let swarm_id = swarm_state
         .as_ref()
@@ -962,7 +980,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
             .map(|state| state.iteration_count)
             .unwrap_or_default(),
     ));
-    telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+    telemetry.sync(&db, &scheduler, 0.0, scheduler.active_count() as i64)?;
     let mut grouped_steps: BTreeMap<String, Vec<IndexedPlanStep>> = BTreeMap::new();
 
     for (index, step) in plan.steps.iter().cloned().enumerate() {
@@ -979,7 +997,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         }
 
         ensure_file_aggregate(
-            db,
+            &db,
             &file_key,
             steps
                 .first()
@@ -1011,46 +1029,78 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     ] {
         loop {
             let batch =
-                build_dispatch_batch(&file_states, &accepted_snapshot, scheduler, db, phase)?;
+                build_dispatch_batch(&file_states, &accepted_snapshot, &scheduler, &db, phase)?;
             if batch.is_empty() {
                 break;
             }
 
             telemetry.sync(
-                db,
-                scheduler,
+                &db,
+                &scheduler,
                 phase_temperature(phase),
                 scheduler.active_count() as i64,
             )?;
             let max_concurrency = scheduler.config().max_concurrency.max(1);
-            let partials = stream::iter(batch.into_iter().map(|work_item| {
+            let mut join_set = JoinSet::new();
+            let mut pending = batch.into_iter();
+            let mut partials = Vec::new();
+
+            while join_set.len() < max_concurrency {
+                let Some(work_item) = pending.next() else {
+                    break;
+                };
                 let run_root = run_root.clone();
-                let telemetry = Arc::clone(&telemetry);
-                let parsed_failure = parsed_failure.clone();
-                async move {
-                    execute_dispatch_work_item(
-                        work_item,
-                        &run_root,
-                        DispatchContext {
-                            patcher,
-                            verifier,
-                            scheduler,
-                            db,
-                            project_root,
-                            telemetry: &telemetry,
-                            started_at: started,
-                            parsed_failure,
-                        },
-                    )
-                    .await
+                let context = DispatchContext {
+                    patcher: Arc::clone(&patcher),
+                    verifier: Arc::clone(&verifier),
+                    scheduler: Arc::clone(&scheduler),
+                    db: Arc::clone(&db),
+                    project_root: project_root.to_path_buf(),
+                    telemetry: Arc::clone(&telemetry),
+                    started_at: started,
+                    parsed_failure: parsed_failure.clone(),
+                };
+                join_set.spawn(async move {
+                    execute_dispatch_work_item(work_item, run_root, context).await
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok(partial)) => partials.push(partial),
+                    Ok(Err(err)) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(err);
+                    }
+                    Err(join_err) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        return Err(EngineError::Io(std::io::Error::other(format!(
+                            "dispatch work item task failed: {join_err}"
+                        ))));
+                    }
                 }
-            }))
-            .buffer_unordered(max_concurrency)
-            .collect::<Vec<_>>()
-            .await;
+
+                if let Some(work_item) = pending.next() {
+                    let run_root = run_root.clone();
+                    let context = DispatchContext {
+                        patcher: Arc::clone(&patcher),
+                        verifier: Arc::clone(&verifier),
+                        scheduler: Arc::clone(&scheduler),
+                        db: Arc::clone(&db),
+                        project_root: project_root.to_path_buf(),
+                        telemetry: Arc::clone(&telemetry),
+                        started_at: started,
+                        parsed_failure: parsed_failure.clone(),
+                    };
+                    join_set.spawn(async move {
+                        execute_dispatch_work_item(work_item, run_root, context).await
+                    });
+                }
+            }
 
             for partial in partials {
-                let partial = partial?;
                 summary.merge(partial.summary);
                 let file_state = file_states
                     .get_mut(&partial.file_key)
@@ -1067,12 +1117,12 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     if accepted_snapshot.is_empty() {
-        telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+        telemetry.sync(&db, &scheduler, 0.0, scheduler.active_count() as i64)?;
         return Ok(summary);
     }
 
     let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+    prepare_workspace(project_root, &final_workspace, &accepted_snapshot).await?;
     let final_verify = verifier
         .verify_workspace(&accepted_snapshot, &final_workspace)
         .await?;
@@ -1080,7 +1130,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     summary.final_verification = Some(final_verify.clone());
 
     let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
+    prepare_workspace(project_root, &original_workspace, &HashMap::new()).await?;
     write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
 
     if final_verify.is_ok() {
@@ -1088,7 +1138,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         apply_changes_atomically(project_root, &accepted_snapshot)?;
         for accepted in accepted_candidates.values() {
             write_cool_lock(
-                db,
+                &db,
                 &accepted.file_key,
                 &accepted.content,
                 &accepted.agent_id,
@@ -1101,7 +1151,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         summary.final_bundle_failures += 1;
     }
 
-    telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+    telemetry.sync(&db, &scheduler, 0.0, scheduler.active_count() as i64)?;
 
     Ok(summary)
 }
@@ -1187,15 +1237,15 @@ struct StepDispatchResult {
     winner: Option<AcceptedCandidate>,
 }
 
-struct DispatchContext<'a, E: MercuryEditApi, A: Mercury2Api> {
-    patcher: &'a Patcher<E>,
-    verifier: &'a Verifier<A>,
-    scheduler: &'a Scheduler,
-    db: &'a ThermalDb,
-    project_root: &'a Path,
-    telemetry: &'a ExecutionTelemetry,
+struct DispatchContext<E: MercuryEditApi + 'static, A: Mercury2Api + 'static> {
+    patcher: Arc<Patcher<E>>,
+    verifier: Arc<Verifier<A>>,
+    scheduler: Arc<Scheduler>,
+    db: Arc<ThermalDb>,
+    project_root: PathBuf,
+    telemetry: Arc<ExecutionTelemetry>,
     started_at: Instant,
-    parsed_failure: Option<ParsedFailureReport>,
+    parsed_failure: Option<Arc<ParsedFailureReport>>,
 }
 
 fn build_dispatch_batch(
@@ -1293,42 +1343,120 @@ fn build_dispatch_batch(
     Ok(batch)
 }
 
-async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
+async fn execute_dispatch_work_item<E: MercuryEditApi + 'static, A: Mercury2Api + 'static>(
     work_item: DispatchWorkItem,
-    run_root: &Path,
-    context: DispatchContext<'_, E, A>,
+    run_root: PathBuf,
+    context: DispatchContext<E, A>,
 ) -> Result<StepDispatchResult, EngineError> {
     let mut summary = StepExecutionSummary::default();
-    let step_root = run_root.join("candidates").join(format!(
+    let step_root = Arc::new(run_root.join("candidates").join(format!(
         "step-{:04}-{}",
         work_item.indexed_step.index + 1,
         sanitize_path_component(work_item.indexed_step.step.file_path.as_str())
-    ));
+    )));
     let phase_temperature = phase_temperature(work_item.phase);
-    let outcomes = stream::iter((0..work_item.fanout).map(|candidate_index| {
-        execute_candidate_variant(
-            candidate_index,
-            &work_item.indexed_step,
-            work_item.phase,
-            &work_item.latest_state,
-            &work_item.accepted_snapshot,
-            context.patcher,
-            context.verifier,
-            context.scheduler,
-            context.db,
-            context.project_root,
-            &step_root,
-            context.telemetry,
-            context.parsed_failure.as_ref(),
-        )
-    }))
-    .buffer_unordered(work_item.fanout)
-    .collect::<Vec<_>>()
-    .await;
+    let indexed_step = Arc::new(work_item.indexed_step);
+    let latest_state = Arc::new(work_item.latest_state);
+    let accepted_snapshot = Arc::new(work_item.accepted_snapshot);
+    let project_root = Arc::new(context.project_root);
+
+    let max_candidate_tasks = work_item
+        .fanout
+        .min(context.scheduler.config().max_concurrency.max(1))
+        .max(1);
+    let mut candidate_indices = 0..work_item.fanout;
+    let mut join_set = JoinSet::new();
+    let mut outcomes = Vec::with_capacity(work_item.fanout);
+
+    while join_set.len() < max_candidate_tasks {
+        let Some(candidate_index) = candidate_indices.next() else {
+            break;
+        };
+        let indexed_step = Arc::clone(&indexed_step);
+        let latest_state = Arc::clone(&latest_state);
+        let accepted_snapshot = Arc::clone(&accepted_snapshot);
+        let patcher = Arc::clone(&context.patcher);
+        let verifier = Arc::clone(&context.verifier);
+        let scheduler = Arc::clone(&context.scheduler);
+        let db = Arc::clone(&context.db);
+        let project_root = Arc::clone(&project_root);
+        let step_root = Arc::clone(&step_root);
+        let telemetry = Arc::clone(&context.telemetry);
+        let parsed_failure = context.parsed_failure.clone();
+        let phase = work_item.phase;
+        join_set.spawn(async move {
+            execute_candidate_variant(
+                candidate_index,
+                indexed_step,
+                phase,
+                latest_state,
+                accepted_snapshot,
+                patcher,
+                verifier,
+                scheduler,
+                db,
+                project_root,
+                step_root,
+                telemetry,
+                parsed_failure,
+            )
+            .await
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(err)) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(err);
+            }
+            Err(join_err) => {
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+                return Err(EngineError::Io(std::io::Error::other(format!(
+                    "candidate variant task failed: {join_err}"
+                ))));
+            }
+        }
+
+        if let Some(candidate_index) = candidate_indices.next() {
+            let indexed_step = Arc::clone(&indexed_step);
+            let latest_state = Arc::clone(&latest_state);
+            let accepted_snapshot = Arc::clone(&accepted_snapshot);
+            let patcher = Arc::clone(&context.patcher);
+            let verifier = Arc::clone(&context.verifier);
+            let scheduler = Arc::clone(&context.scheduler);
+            let db = Arc::clone(&context.db);
+            let project_root = Arc::clone(&project_root);
+            let step_root = Arc::clone(&step_root);
+            let telemetry = Arc::clone(&context.telemetry);
+            let parsed_failure = context.parsed_failure.clone();
+            let phase = work_item.phase;
+            join_set.spawn(async move {
+                execute_candidate_variant(
+                    candidate_index,
+                    indexed_step,
+                    phase,
+                    latest_state,
+                    accepted_snapshot,
+                    patcher,
+                    verifier,
+                    scheduler,
+                    db,
+                    project_root,
+                    step_root,
+                    telemetry,
+                    parsed_failure,
+                )
+                .await
+            });
+        }
+    }
 
     let mut ranked_candidates = Vec::new();
     for outcome in outcomes {
-        let outcome = outcome?;
         summary.retry_attempts += outcome.retry_attempts;
         summary.record_candidate_attempt(outcome.source);
         if outcome.candidate.is_some() {
@@ -1561,8 +1689,8 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
             }
         }
         context.telemetry.sync(
-            context.db,
-            context.scheduler,
+            &context.db,
+            &context.scheduler,
             phase_temperature,
             context.scheduler.active_count() as i64,
         )?;
@@ -1588,20 +1716,20 @@ fn read_workspace_file(
     }
 }
 #[allow(clippy::too_many_arguments)]
-async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
+async fn execute_candidate_variant<E: MercuryEditApi + 'static, A: Mercury2Api + 'static>(
     candidate_index: usize,
-    indexed_step: &IndexedPlanStep,
+    indexed_step: Arc<IndexedPlanStep>,
     phase: thermal::ExecutionPhase,
-    latest_state: &str,
-    accepted_snapshot: &HashMap<RepoRelativePath, String>,
-    patcher: &Patcher<E>,
-    verifier: &Verifier<A>,
-    scheduler: &Scheduler,
-    db: &ThermalDb,
-    project_root: &Path,
-    step_root: &Path,
-    telemetry: &ExecutionTelemetry,
-    initial_parsed_failure: Option<&ParsedFailureReport>,
+    latest_state: Arc<String>,
+    accepted_snapshot: Arc<HashMap<RepoRelativePath, String>>,
+    patcher: Arc<Patcher<E>>,
+    verifier: Arc<Verifier<A>>,
+    scheduler: Arc<Scheduler>,
+    db: Arc<ThermalDb>,
+    project_root: Arc<PathBuf>,
+    step_root: Arc<PathBuf>,
+    telemetry: Arc<ExecutionTelemetry>,
+    initial_parsed_failure: Option<Arc<ParsedFailureReport>>,
 ) -> Result<CandidateOutcome, EngineError> {
     let agent_id = format!(
         "fix-step-{:04}-candidate-{:02}",
@@ -1617,11 +1745,11 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     telemetry.record_spawn();
     telemetry.next_iteration();
 
-    let permit = SchedulerPermit::new(scheduler.acquire().await?, scheduler);
+    let permit = SchedulerPermit::new(scheduler.acquire().await?, &scheduler);
     db.increment_density(indexed_step.step.file_path.as_str())?;
     telemetry.sync(
-        db,
-        scheduler,
+        &db,
+        &scheduler,
         phase_temperature(phase),
         scheduler.active_count() as i64,
     )?;
@@ -1630,15 +1758,21 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         let mut total_tokens = 0i64;
         let mut total_cost = 0.0;
         let sandbox_root = step_root.join(format!("candidate-{:02}", candidate_index + 1));
-        let step_failures =
-            select_parsed_failures_for_step(&indexed_step.step.file_path, initial_parsed_failure);
+        let step_failures = select_parsed_failures_for_step(
+            &indexed_step.step.file_path,
+            initial_parsed_failure.as_deref(),
+        );
         let focused_context = build_focused_edit_context(
             &indexed_step.step.file_path,
-            latest_state,
+            &latest_state,
             step_failures.as_ref(),
         );
-        let seed_history =
-            build_seed_history(indexed_step, phase, candidate_index, step_failures.as_ref());
+        let seed_history = build_seed_history(
+            &indexed_step,
+            phase,
+            candidate_index,
+            step_failures.as_ref(),
+        );
         let use_grounded_first_attempt = candidate_index == 0
             && focused_context.is_some()
             && !instruction_uses_explicit_apply_surface(&indexed_step.step.instruction);
@@ -1651,7 +1785,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             patcher
                 .next_edit_with_context(
                     indexed_step.step.file_path.as_str(),
-                    latest_state,
+                    &latest_state,
                     &context.code_to_edit,
                     &context.cursor,
                     &context.recent_snippets,
@@ -1660,13 +1794,13 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                 .await
         } else if candidate_index == 0 {
             patcher
-                .patch(latest_state, &indexed_step.step.instruction)
+                .patch(&latest_state, &indexed_step.step.instruction)
                 .await
         } else if let Some(context) = focused_context.as_ref() {
             patcher
                 .next_edit_with_context(
                     indexed_step.step.file_path.as_str(),
-                    latest_state,
+                    &latest_state,
                     &context.code_to_edit,
                     &context.cursor,
                     &context.recent_snippets,
@@ -1677,7 +1811,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             patcher
                 .next_edit_with_path(
                     indexed_step.step.file_path.as_str(),
-                    latest_state,
+                    &latest_state,
                     &seed_history,
                 )
                 .await
@@ -1713,13 +1847,13 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         telemetry.record_usage(initial_usage.tokens_used);
         scheduler.record_cost(initial_usage.cost_usd)?;
         telemetry.sync(
-            db,
-            scheduler,
+            &db,
+            &scheduler,
             phase_temperature(phase),
             scheduler.active_count() as i64,
         )?;
 
-        if let Some(reason) = unsafe_candidate_reason(latest_state, &candidate) {
+        if let Some(reason) = unsafe_candidate_reason(&latest_state, &candidate) {
             return Ok(CandidateOutcome {
                 agent_id,
                 log_id,
@@ -1732,7 +1866,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                 verification_signal: None,
                 verification_errors: Vec::new(),
                 state_hash: None,
-                change_footprint: change_footprint(latest_state, &candidate),
+                change_footprint: change_footprint(&latest_state, &candidate),
                 failure_stage: Some(CandidateFailureStage::Safety),
                 reason: Some(format!(
                     "{} candidate rejected: {reason}",
@@ -1742,7 +1876,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         }
 
         let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
+        prepare_workspace(&project_root, &attempt_one_root, &accepted_snapshot).await?;
         let attempt_one_file = indexed_step
             .step
             .file_path
@@ -1762,7 +1896,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                 total_tokens,
                 total_cost,
                 &verify,
-                latest_state,
+                &latest_state,
             ));
         }
 
@@ -1778,7 +1912,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                     total_tokens,
                     total_cost,
                     &verify,
-                    latest_state,
+                    &latest_state,
                 );
                 let retry_failures =
                     select_verification_failures_for_step(&indexed_step.step.file_path, &verify)
@@ -1832,8 +1966,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         telemetry.record_usage(retry_usage.tokens_used);
                         scheduler.record_cost(retry_usage.cost_usd)?;
                         telemetry.sync(
-                            db,
-                            scheduler,
+                            &db,
+                            &scheduler,
                             phase_temperature(phase),
                             scheduler.active_count() as i64,
                         )?;
@@ -1853,7 +1987,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         }
 
                         let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
+                        prepare_workspace(&project_root, &attempt_two_root, &accepted_snapshot)
+                            .await?;
                         let attempt_two_file = indexed_step
                             .step
                             .file_path
@@ -1878,7 +2013,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                                 total_tokens,
                                 total_cost,
                                 &retry_verify,
-                                latest_state,
+                                &latest_state,
                             ));
                         }
 
@@ -1894,7 +2029,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                                 total_tokens,
                                 total_cost,
                                 &retry_verify,
-                                latest_state,
+                                &latest_state,
                             ),
                         ];
                         rank_candidate_outcomes(&mut failed_candidates);
@@ -1927,7 +2062,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             total_tokens,
             total_cost,
             &verify,
-            latest_state,
+            &latest_state,
         ))
     }
     .await;
@@ -1935,8 +2070,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     db.decrement_density(indexed_step.step.file_path.as_str())?;
     drop(permit);
     telemetry.sync(
-        db,
-        scheduler,
+        &db,
+        &scheduler,
         phase_temperature(phase),
         scheduler.active_count() as i64,
     )?;
@@ -1950,12 +2085,23 @@ fn create_run_root(project_root: &Path) -> Result<PathBuf, EngineError> {
     Ok(run_root)
 }
 
-fn prepare_workspace(
+async fn prepare_workspace(
     project_root: &Path,
     workspace_root: &Path,
     accepted_states: &HashMap<RepoRelativePath, String>,
 ) -> Result<(), EngineError> {
-    prepare_repair_workspace(project_root, workspace_root, accepted_states)?;
+    let project_root = project_root.to_path_buf();
+    let workspace_root = workspace_root.to_path_buf();
+    let accepted_states = accepted_states.clone();
+    tokio::task::spawn_blocking(move || {
+        prepare_repair_workspace(&project_root, &workspace_root, &accepted_states)
+    })
+    .await
+    .map_err(|err| {
+        EngineError::Io(std::io::Error::other(format!(
+            "prepare_workspace task failed: {err}"
+        )))
+    })??;
     Ok(())
 }
 
@@ -2965,8 +3111,8 @@ mod tests {
         assert!(!fail.is_ok());
     }
 
-    #[test]
-    fn test_run_command_rejects_shell_composition() {
+    #[tokio::test]
+    async fn test_run_command_rejects_shell_composition() {
         let verifier = Verifier::new(
             VerifyConfig {
                 parse_before_write: false,
@@ -2980,7 +3126,10 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
 
-        let err = match verifier.run_command("printf '%s' 'hello shell' | cat", temp.path()) {
+        let err = match verifier
+            .run_command("printf '%s' 'hello shell' | cat", temp.path())
+            .await
+        {
             Ok(output) => panic!(
                 "expected shell-composition rejection, got success={} command={}",
                 output.success, output.command
@@ -3286,5 +3435,269 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    struct ConcurrentBarrierEditApi {
+        barrier: Arc<tokio::sync::Barrier>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        thread_ids: Arc<std::sync::Mutex<HashSet<std::thread::ThreadId>>>,
+    }
+
+    impl MercuryEditApi for ConcurrentBarrierEditApi {
+        async fn apply(
+            &self,
+            payload: &crate::api::EditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.thread_ids
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id());
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_in_flight.fetch_max(current, Ordering::SeqCst);
+
+            let wait_result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.barrier.wait()).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            wait_result.map_err(|_| ApiError::ApiStatus {
+                status: 504,
+                body: "barrier timed out".to_string(),
+            })?;
+
+            let patched = payload
+                .update_snippet
+                .strip_prefix("REPLACE:")
+                .unwrap_or(&payload.original_code)
+                .to_string();
+            Ok((
+                patched,
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.001,
+                },
+            ))
+        }
+
+        async fn complete(
+            &self,
+            _payload: &crate::api::CompletePayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            unreachable!("concurrency test uses apply and next_edit")
+        }
+
+        async fn next_edit(
+            &self,
+            payload: &crate::api::NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                format!("// exploratory\n{}", payload.file_content),
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.001,
+                },
+            ))
+        }
+
+        async fn next_edit_with_path(
+            &self,
+            current_file_path: &str,
+            payload: &crate::api::NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                format!(
+                    "// exploratory {current_file_path}\n{}",
+                    payload.file_content
+                ),
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.001,
+                },
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_execute_plan_steps_runs_candidates_concurrently_across_worker_threads() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path();
+
+        let files = ["a.rs", "b.rs", "c.rs", "d.rs"];
+        let mut steps = Vec::new();
+        for file in files {
+            fs::write(project_root.join(file), "pub fn before() {}\n").unwrap();
+            steps.push(PlanStep {
+                file_path: RepoRelativePath::new(file).unwrap(),
+                instruction: format!("REPLACE:pub fn after_{}() {{}}\n", &file[..1]),
+                priority: 0.9,
+                estimated_tokens: 32,
+            });
+        }
+
+        let plan = ExecutionPlan {
+            steps,
+            constitutional_prompt: String::new(),
+            estimated_cost: 0.0,
+            estimated_tokens: None,
+        };
+
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let thread_ids = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let patcher = Arc::new(Patcher::new(ConcurrentBarrierEditApi {
+            barrier: Arc::new(tokio::sync::Barrier::new(files.len())),
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak_in_flight),
+            thread_ids: Arc::clone(&thread_ids),
+        }));
+        let verifier = Arc::new(Verifier::new(
+            VerifyConfig {
+                parse_before_write: true,
+                test_after_write: false,
+                lint_after_write: false,
+                mercury2_critique_on_failure: false,
+                test_command: "cargo test".to_string(),
+                lint_command: "cargo clippy".to_string(),
+            },
+            None::<MockPlannerApi>,
+        ));
+        let scheduler = Arc::new(Scheduler::new(SchedulerConfig {
+            max_concurrency: 4,
+            max_cost_per_command: 1.0,
+            ..Default::default()
+        }));
+        let db = Arc::new(ThermalDb::in_memory().unwrap());
+
+        let summary = execute_plan_steps(
+            &plan,
+            patcher,
+            verifier,
+            scheduler,
+            Arc::clone(&db),
+            project_root,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) >= files.len(),
+            "expected all {} candidates to overlap in flight, peak was {}",
+            files.len(),
+            peak_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(summary.accepted, files.len());
+        assert!(summary.applied);
+        assert!(summary.final_bundle_verified);
+
+        for file in files {
+            let content = fs::read_to_string(project_root.join(file)).unwrap();
+            assert_eq!(content, format!("pub fn after_{}() {{}}\n", &file[..1]));
+            assert!(db.is_file_locked(file).unwrap());
+        }
+
+        let logs = db.get_agent_logs().unwrap();
+        assert_eq!(logs.len(), summary.accepted + summary.rejected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_prepare_workspace_and_verifier_run_command_overlap_without_serializing() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::write(project_root.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let ws1 = temp.path().join("ws-1");
+        let ws2 = temp.path().join("ws-2");
+        let accepted = HashMap::new();
+
+        let (r1, r2) = tokio::join!(
+            prepare_workspace(&project_root, &ws1, &accepted),
+            prepare_workspace(&project_root, &ws2, &accepted),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert!(ws1.join("lib.rs").exists());
+        assert!(ws2.join("lib.rs").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let bin_dir = temp.path().join("bin");
+            let coord_dir = temp.path().join("coord");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&coord_dir).unwrap();
+
+            // Fake allowlisted `cargo` binary that rendezvous with a peer invocation
+            // via marker files. If `Verifier::run_command` serialized candidates, this
+            // would time out and fail.
+            let cargo_script = bin_dir.join("cargo");
+            fs::write(
+                &cargo_script,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "COORD=\"{coord}\"\n",
+                        "ME=\"$MERCURY_TEST_PEER\"\n",
+                        "OTHER=\"$MERCURY_TEST_WAIT_FOR\"\n",
+                        "touch \"$COORD/$ME\"\n",
+                        "i=0\n",
+                        "while [ ! -f \"$COORD/$OTHER\" ]; do\n",
+                        "  i=$((i + 1))\n",
+                        "  if [ \"$i\" -gt 150 ]; then\n",
+                        "    echo \"timed out waiting for peer $OTHER\" >&2\n",
+                        "    exit 1\n",
+                        "  fi\n",
+                        "  sleep 0.02\n",
+                        "done\n",
+                        "exit 0\n"
+                    ),
+                    coord = coord_dir.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&cargo_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&cargo_script, perms).unwrap();
+
+            let verifier = Arc::new(Verifier::new(
+                VerifyConfig {
+                    parse_before_write: false,
+                    test_after_write: false,
+                    lint_after_write: false,
+                    mercury2_critique_on_failure: false,
+                    test_command: "cargo check".to_string(),
+                    lint_command: "cargo clippy".to_string(),
+                },
+                None::<MockPlannerApi>,
+            ));
+            let base_path = std::env::var("PATH").unwrap_or_default();
+            let path_env = format!("{}:{base_path}", bin_dir.display());
+
+            let cmd1 = format!(
+                "env PATH={path_env} MERCURY_TEST_PEER=one MERCURY_TEST_WAIT_FOR=two cargo check"
+            );
+            let cmd2 = format!(
+                "env PATH={path_env} MERCURY_TEST_PEER=two MERCURY_TEST_WAIT_FOR=one cargo check"
+            );
+
+            let mut join_set = JoinSet::new();
+            let v1 = Arc::clone(&verifier);
+            let w1 = ws1.clone();
+            join_set.spawn(async move { v1.run_command(&cmd1, &w1).await });
+            let v2 = Arc::clone(&verifier);
+            let w2 = ws2.clone();
+            join_set.spawn(async move { v2.run_command(&cmd2, &w2).await });
+
+            let mut outputs = Vec::new();
+            while let Some(res) = join_set.join_next().await {
+                outputs.push(res.unwrap().unwrap());
+            }
+            assert_eq!(outputs.len(), 2);
+            assert!(
+                outputs.iter().all(|out| out.success),
+                "expected both verifier commands to overlap and succeed"
+            );
+        }
     }
 }
