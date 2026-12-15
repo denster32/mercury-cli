@@ -231,8 +231,157 @@ fn watch_rejects_shell_composition_before_creating_run_artifacts() {
         "stderr should explain the watch allowlist rejection: {stderr}"
     );
     assert!(
+        stderr.contains("cargo test") && stderr.contains("npx tsc"),
+        "stderr should include supported verifier command examples: {stderr}"
+    );
+    assert!(
         !temp.path().join(".mercury").join("runs").exists(),
         "watch should reject before creating any run artifact bundle"
+    );
+}
+
+#[test]
+fn fix_local_allowlist_error_shows_examples_and_override_hint() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    write_minimal_rust_project(temp.path());
+    rewrite_verifier_config(temp.path(), "pytest -q");
+
+    let output = Command::new(cargo_bin())
+        .current_dir(temp.path())
+        .arg("fix")
+        .arg("repair the failing tests")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS")
+        .env_remove("INCEPTION_API_KEY")
+        .env_remove("MERCURY_API_KEY")
+        .output()
+        .expect("fix command should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("verifier allowlist violation"),
+        "stderr should report allowlist violation: {stderr}"
+    );
+    for example in [
+        "cargo test",
+        "cargo clippy",
+        "cargo check",
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "npx tsc",
+    ] {
+        assert!(
+            stderr.contains(example),
+            "stderr should include `{example}` example: {stderr}"
+        );
+    }
+    assert!(
+        stderr.contains("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS=1"),
+        "local allowlist rejection should include local override hint: {stderr}"
+    );
+}
+
+#[test]
+fn fix_ci_allowlist_error_shows_examples_and_omits_override_hint() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    write_minimal_rust_project(temp.path());
+    rewrite_verifier_config(temp.path(), "pytest -q");
+
+    let output = Command::new(cargo_bin())
+        .current_dir(temp.path())
+        .arg("fix")
+        .arg("repair the failing tests")
+        .env("CI", "true")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS")
+        .env_remove("INCEPTION_API_KEY")
+        .env_remove("MERCURY_API_KEY")
+        .output()
+        .expect("fix command should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("verifier allowlist violation"),
+        "stderr should report allowlist violation: {stderr}"
+    );
+    assert!(
+        stderr.contains("cargo test") && stderr.contains("npx tsc"),
+        "CI allowlist rejection should include supported command examples: {stderr}"
+    );
+    assert!(
+        !stderr.contains("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS=1"),
+        "CI allowlist rejection must omit override hint: {stderr}"
+    );
+}
+
+#[test]
+fn fix_ci_rejects_allowlist_override_before_api_lookup() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    write_minimal_rust_project(temp.path());
+    rewrite_verifier_config(temp.path(), "pytest -q");
+
+    let output = Command::new(cargo_bin())
+        .current_dir(temp.path())
+        .arg("fix")
+        .arg("repair the failing tests")
+        .env("CI", "true")
+        .env("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS", "1")
+        .env_remove("INCEPTION_API_KEY")
+        .env_remove("MERCURY_API_KEY")
+        .output()
+        .expect("fix command should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("disabled in CI"),
+        "CI should reject allowlist override: {stderr}"
+    );
+    assert!(
+        stderr.contains("cargo test") && stderr.contains("npx tsc"),
+        "CI override rejection should show supported command examples: {stderr}"
+    );
+    assert!(
+        !stderr.contains("missing API key"),
+        "CI override rejection should happen before API lookup: {stderr}"
+    );
+}
+
+#[test]
+fn fix_local_override_still_blocks_shell_composition() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    write_minimal_rust_project(temp.path());
+    rewrite_verifier_config(temp.path(), "pytest -q && echo done");
+
+    let output = Command::new(cargo_bin())
+        .current_dir(temp.path())
+        .arg("fix")
+        .arg("repair the failing tests")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS", "1")
+        .env_remove("INCEPTION_API_KEY")
+        .env_remove("MERCURY_API_KEY")
+        .output()
+        .expect("fix command should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("shell composition is not allowed"),
+        "local override must still reject shell composition: {stderr}"
+    );
+    assert!(
+        !stderr.contains("missing API key"),
+        "shell composition should be rejected before API lookup: {stderr}"
     );
 }
 

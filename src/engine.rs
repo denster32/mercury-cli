@@ -34,7 +34,7 @@ use crate::failure_parser::{
 use crate::repo::{prepare_repair_workspace, RepoError, RepoRelativePath};
 use crate::swarm::DensityController;
 use crate::thermal::{self, ThermalError};
-use crate::verification::build_allowlisted_verifier_command;
+use crate::verification::build_verifier_command;
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -575,7 +575,7 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         let command_parts = parse_command_parts(trimmed);
-        let mut command = build_allowlisted_verifier_command(&command_parts, working_dir)
+        let mut command = build_verifier_command(trimmed, working_dir)
             .map_err(|reason| EngineError::VerificationFailed { reason })?;
         let output = command.output()?;
 
@@ -2989,9 +2989,153 @@ mod tests {
         };
 
         assert!(
-            err.to_string().contains("command not allowlisted"),
+            err.to_string().contains("shell composition is not allowed"),
             "unexpected error: {err}"
         );
+    }
+
+    struct ScopedEngineEnvVar {
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl ScopedEngineEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var(key).ok();
+            // SAFETY: callers hold VERIFIER_ENV_LOCK for the full lifetime of ScopedEngineEnvVar.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prior }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prior = std::env::var(key).ok();
+            // SAFETY: callers hold VERIFIER_ENV_LOCK for the full lifetime of ScopedEngineEnvVar.
+            unsafe { std::env::remove_var(key) };
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for ScopedEngineEnvVar {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(value) => {
+                    // SAFETY: callers hold VERIFIER_ENV_LOCK for the full lifetime of ScopedEngineEnvVar.
+                    unsafe { std::env::set_var(self.key, value) };
+                }
+                None => {
+                    // SAFETY: callers hold VERIFIER_ENV_LOCK for the full lifetime of ScopedEngineEnvVar.
+                    unsafe { std::env::remove_var(self.key) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_run_command_honors_local_override_and_preserves_parsed_failure_fallback() {
+        let _guard = crate::verification::VERIFIER_ENV_LOCK.lock().unwrap();
+        let _ci = ScopedEngineEnvVar::remove("CI");
+        let _gha = ScopedEngineEnvVar::remove("GITHUB_ACTIONS");
+        let _override =
+            ScopedEngineEnvVar::set(crate::verification::VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let ok_script = bin_dir.join("custom-verifier-ok");
+        fs::write(
+            &ok_script,
+            "#!/bin/sh\nprintf 'flag=%s\\n' \"$CUSTOM_FLAG\"\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&ok_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ok_script, perms).unwrap();
+
+        let fail_script = bin_dir.join("custom-verifier-fail");
+        fs::write(&fail_script, "#!/bin/sh\necho 'custom fail' >&2\nexit 2\n").unwrap();
+        let mut fail_perms = fs::metadata(&fail_script).unwrap().permissions();
+        fail_perms.set_mode(0o755);
+        fs::set_permissions(&fail_script, fail_perms).unwrap();
+
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: false,
+                test_after_write: false,
+                lint_after_write: false,
+                mercury2_critique_on_failure: false,
+                test_command: "true".to_string(),
+                lint_command: "true".to_string(),
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let ok_cmd = format!("env CUSTOM_FLAG=enabled {}", ok_script.display());
+        let ok_output = verifier
+            .run_command(&ok_cmd, temp.path())
+            .expect("local override should execute custom verifier");
+        assert!(ok_output.success);
+        assert_eq!(ok_output.stdout.trim(), "flag=enabled");
+        assert!(ok_output.parsed_failure.is_none());
+
+        let fail_cmd = fail_script.display().to_string();
+        let fail_output = verifier
+            .run_command(&fail_cmd, temp.path())
+            .expect("failing custom verifier should still return CommandOutput");
+        assert!(!fail_output.success);
+        assert_eq!(fail_output.exit_code, Some(2));
+        assert!(
+            fail_output.parsed_failure.is_none(),
+            "non-allowlisted command failures should keep parsed_failure: None"
+        );
+
+        let composed = format!("{} && echo nope", ok_script.display());
+        let composed_err = match verifier.run_command(&composed, temp.path()) {
+            Ok(output) => panic!(
+                "expected shell-composition rejection, got success={} command={}",
+                output.success, output.command
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            composed_err
+                .to_string()
+                .contains("shell composition is not allowed"),
+            "unexpected error: {composed_err}"
+        );
+    }
+
+    #[test]
+    fn test_run_command_rejects_override_in_ci() {
+        let _guard = crate::verification::VERIFIER_ENV_LOCK.lock().unwrap();
+        let _ci = ScopedEngineEnvVar::set("CI", "true");
+        let _gha = ScopedEngineEnvVar::remove("GITHUB_ACTIONS");
+        let _override =
+            ScopedEngineEnvVar::set(crate::verification::VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+        let temp = tempfile::tempdir().unwrap();
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: false,
+                test_after_write: false,
+                lint_after_write: false,
+                mercury2_critique_on_failure: false,
+                test_command: "true".to_string(),
+                lint_command: "true".to_string(),
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let err = match verifier.run_command("pytest -q", temp.path()) {
+            Ok(output) => panic!(
+                "expected CI override rejection, got success={} command={}",
+                output.success, output.command
+            ),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("command not allowlisted"), "unexpected: {msg}");
+        assert!(msg.contains("disabled in CI"), "unexpected: {msg}");
     }
 
     #[tokio::test]

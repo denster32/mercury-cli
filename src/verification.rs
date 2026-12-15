@@ -27,6 +27,9 @@ pub const RUN_TESTS_TOOL: &str = "run_tests";
 pub const APPLY_PATCH_TEMP_TOOL: &str = "apply_patch_temp";
 pub const GIT_DIFF_TOOL: &str = "git_diff";
 pub const ROLLBACK_CANDIDATE_TOOL: &str = "rollback_candidate";
+pub const VERIFIER_ALLOWLIST_OVERRIDE_ENV: &str = "MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS";
+pub const SUPPORTED_VERIFIER_COMMAND_EXAMPLES: &str =
+    "cargo test, cargo clippy, cargo check, npm test, pnpm test, yarn test, npx tsc";
 
 const MAX_GROUNDING_ROUNDS: usize = 2;
 const MAX_GROUNDING_TOOL_CALLS: usize = 6;
@@ -207,6 +210,30 @@ fn env_flag_enabled(name: &str) -> bool {
     )
 }
 
+pub fn verifier_running_in_ci() -> bool {
+    env_flag_enabled("CI") || env_flag_enabled("GITHUB_ACTIONS")
+}
+
+pub fn verifier_allowlist_override_requested() -> bool {
+    env_flag_enabled(VERIFIER_ALLOWLIST_OVERRIDE_ENV)
+}
+
+pub fn verifier_allowlist_override_enabled() -> bool {
+    verifier_allowlist_override_requested() && !verifier_running_in_ci()
+}
+
+fn command_not_allowlisted_error(command: &str) -> String {
+    format!(
+        "command not allowlisted: {command}. Supported examples: {SUPPORTED_VERIFIER_COMMAND_EXAMPLES}"
+    )
+}
+
+fn shell_composition_error(command: &str) -> String {
+    format!(
+        "shell composition is not allowed: {command}. Use a single direct allowlisted command instead, e.g.: {SUPPORTED_VERIFIER_COMMAND_EXAMPLES}"
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct VerifierRuntimeMode {
     ci: bool,
@@ -214,7 +241,7 @@ struct VerifierRuntimeMode {
 }
 
 fn verifier_runtime_mode() -> VerifierRuntimeMode {
-    let ci = env_flag_enabled("CI") || env_flag_enabled("GITHUB_ACTIONS");
+    let ci = verifier_running_in_ci();
     let noninteractive = ci || env_flag_enabled("MERCURY_NONINTERACTIVE");
     VerifierRuntimeMode { ci, noninteractive }
 }
@@ -230,13 +257,20 @@ struct VerifierInvocation {
 }
 
 fn parse_allowlisted_verifier_invocation(parts: &[String]) -> Result<VerifierInvocation, String> {
+    parse_verifier_invocation(parts, true)
+}
+
+fn parse_verifier_invocation(
+    parts: &[String],
+    require_allowlisted: bool,
+) -> Result<VerifierInvocation, String> {
     if parts.is_empty() {
         return Err("command is empty".to_string());
     }
 
     let command_kind = classify_verifier_command(parts);
-    if matches!(command_kind, VerifierCommandKind::Unknown) {
-        return Err(format!("command not allowlisted: {}", parts.join(" ")));
+    if require_allowlisted && matches!(command_kind, VerifierCommandKind::Unknown) {
+        return Err(command_not_allowlisted_error(&parts.join(" ")));
     }
 
     let mut idx = 0usize;
@@ -257,7 +291,7 @@ fn parse_allowlisted_verifier_invocation(parts: &[String]) -> Result<VerifierInv
                 idx += 1;
                 break;
             }
-            if part == "-i" {
+            if part == "-i" || part == "--ignore-environment" {
                 env_clear = true;
                 idx += 1;
                 continue;
@@ -300,11 +334,24 @@ fn parse_allowlisted_verifier_invocation(parts: &[String]) -> Result<VerifierInv
 
     let command_idx = command_start_index(parts);
     if command_idx < idx {
-        return Err(format!("command not allowlisted: {}", parts.join(" ")));
+        return Err(if require_allowlisted {
+            command_not_allowlisted_error(&parts.join(" "))
+        } else {
+            format!(
+                "command is missing an executable program: {}",
+                parts.join(" ")
+            )
+        });
     }
     let program = parts
         .get(command_idx)
-        .ok_or_else(|| format!("command not allowlisted: {}", parts.join(" ")))?
+        .ok_or_else(|| {
+            if require_allowlisted {
+                command_not_allowlisted_error(&parts.join(" "))
+            } else {
+                "command is empty".to_string()
+            }
+        })?
         .clone();
 
     Ok(VerifierInvocation {
@@ -1228,8 +1275,11 @@ pub fn parse_allowlisted_verifier_parts(command: &str) -> Result<Vec<String>, St
     if trimmed.is_empty() {
         return Err("command is empty".to_string());
     }
+    if trimmed.contains('\0') {
+        return Err("command contains NUL byte".to_string());
+    }
     if contains_shell_composition(trimmed) {
-        return Err(format!("shell composition is not allowed: {trimmed}"));
+        return Err(shell_composition_error(trimmed));
     }
 
     let parts = parse_command_parts(trimmed);
@@ -1240,8 +1290,28 @@ pub fn parse_allowlisted_verifier_parts(command: &str) -> Result<Vec<String>, St
         classify_verifier_command(&parts),
         VerifierCommandKind::Unknown
     ) {
-        return Err(format!("command not allowlisted: {trimmed}"));
+        return Err(command_not_allowlisted_error(trimmed));
     }
+    Ok(parts)
+}
+
+pub fn parse_direct_verifier_parts(command: &str) -> Result<Vec<String>, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("command is empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("command contains NUL byte".to_string());
+    }
+    if contains_shell_composition(trimmed) {
+        return Err(shell_composition_error(trimmed));
+    }
+
+    let parts = parse_command_parts(trimmed);
+    if parts.is_empty() {
+        return Err("command is empty".to_string());
+    }
+    parse_verifier_invocation(&parts, false)?;
     Ok(parts)
 }
 
@@ -1249,11 +1319,10 @@ pub fn verifier_command_allowlisted(command: &str) -> bool {
     parse_allowlisted_verifier_parts(command).is_ok()
 }
 
-pub fn build_allowlisted_verifier_command(
-    parts: &[String],
+fn build_command_from_invocation(
+    invocation: &VerifierInvocation,
     workspace_root: &Path,
-) -> Result<Command, String> {
-    let invocation = parse_allowlisted_verifier_invocation(parts)?;
+) -> Command {
     let mut command = Command::new(&invocation.program);
     command.current_dir(workspace_root);
     if invocation.env_clear {
@@ -1265,11 +1334,51 @@ pub fn build_allowlisted_verifier_command(
     for (key, value) in &invocation.env_set {
         command.env(key, value);
     }
-    for (key, value) in injected_verifier_env(&invocation) {
+    for (key, value) in injected_verifier_env(invocation) {
         command.env(key, value);
     }
     command.args(&invocation.args);
-    Ok(command)
+    command
+}
+
+pub fn build_allowlisted_verifier_command(
+    parts: &[String],
+    workspace_root: &Path,
+) -> Result<Command, String> {
+    let invocation = parse_allowlisted_verifier_invocation(parts)?;
+    Ok(build_command_from_invocation(&invocation, workspace_root))
+}
+
+pub fn build_verifier_command(command: &str, workspace_root: &Path) -> Result<Command, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("command is empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("command contains NUL byte".to_string());
+    }
+    if contains_shell_composition(trimmed) {
+        return Err(shell_composition_error(trimmed));
+    }
+
+    let parts = parse_command_parts(trimmed);
+    if parts.is_empty() {
+        return Err("command is empty".to_string());
+    }
+
+    let require_allowlisted = !verifier_allowlist_override_enabled();
+    let invocation = parse_verifier_invocation(&parts, require_allowlisted).map_err(|err| {
+        if require_allowlisted
+            && err.starts_with("command not allowlisted:")
+            && verifier_allowlist_override_requested()
+            && verifier_running_in_ci()
+        {
+            format!("{err}. Override via {VERIFIER_ALLOWLIST_OVERRIDE_ENV} is disabled in CI.")
+        } else {
+            err
+        }
+    })?;
+    Ok(build_command_from_invocation(&invocation, workspace_root))
 }
 
 fn parse_env_assignment(part: &str) -> Result<(String, String), String> {
@@ -1327,9 +1436,13 @@ fn summarize_value(value: &Value, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
+pub(crate) static VERIFIER_ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, LazyLock, Mutex};
+    use std::sync::{Arc, Mutex};
 
     use tempfile::tempdir;
 
@@ -1342,7 +1455,7 @@ mod tests {
         responses: ToolResponses,
     }
 
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    use super::VERIFIER_ENV_LOCK as ENV_LOCK;
 
     impl FakeMercuryApi {
         fn new(responses: Vec<(String, Vec<ToolCall>)>) -> Self {
@@ -1728,7 +1841,172 @@ fn leaks_secret() {
         assert!(build_allowlisted_verifier_command(&unsupported_env, workspace).is_err());
 
         let unsupported_script = parse_command_parts("npm run build");
-        assert!(build_allowlisted_verifier_command(&unsupported_script, workspace).is_err());
+        let err = build_allowlisted_verifier_command(&unsupported_script, workspace).unwrap_err();
+        assert!(err.contains("command not allowlisted"));
+        assert!(err.contains("cargo test"));
+        assert!(err.contains("npx tsc"));
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = env::var(key).ok();
+            // SAFETY: callers hold ENV_LOCK for the full lifetime of ScopedEnvVar.
+            unsafe { env::set_var(key, value) };
+            Self { key, prior }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prior = env::var(key).ok();
+            // SAFETY: callers hold ENV_LOCK for the full lifetime of ScopedEnvVar.
+            unsafe { env::remove_var(key) };
+            Self { key, prior }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(value) => {
+                    // SAFETY: callers hold ENV_LOCK for the full lifetime of ScopedEnvVar.
+                    unsafe { env::set_var(self.key, value) };
+                }
+                None => {
+                    // SAFETY: callers hold ENV_LOCK for the full lifetime of ScopedEnvVar.
+                    unsafe { env::remove_var(self.key) };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_allowlisted_verifier_parts_errors_include_concrete_examples() {
+        let disallowed = parse_allowlisted_verifier_parts("pytest -q").unwrap_err();
+        assert!(disallowed.contains("command not allowlisted"));
+        for example in [
+            "cargo test",
+            "cargo clippy",
+            "cargo check",
+            "npm test",
+            "pnpm test",
+            "yarn test",
+            "npx tsc",
+        ] {
+            assert!(
+                disallowed.contains(example),
+                "expected `{example}` in error: {disallowed}"
+            );
+        }
+
+        let composed = parse_allowlisted_verifier_parts("cargo test && cargo clippy").unwrap_err();
+        assert!(composed.contains("shell composition is not allowed"));
+        assert!(composed.contains("cargo test"));
+        assert!(composed.contains("npx tsc"));
+    }
+
+    #[test]
+    fn build_verifier_command_honors_local_override_and_preserves_env_prefix() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _ci = ScopedEnvVar::remove("CI");
+        let _gha = ScopedEnvVar::remove("GITHUB_ACTIONS");
+        let _override = ScopedEnvVar::set(VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+        let temp = tempdir().unwrap();
+        let command = build_verifier_command("env CUSTOM_FLAG=yes pytest -q", temp.path()).unwrap();
+        assert_eq!(command.get_program(), "pytest");
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args, vec!["-q".to_string()]);
+        let envs = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(envs.get("CUSTOM_FLAG"), Some(&Some("yes".to_string())));
+    }
+
+    #[test]
+    fn build_verifier_command_rejects_override_in_ci() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempdir().unwrap();
+
+        {
+            let _ci = ScopedEnvVar::set("CI", "true");
+            let _gha = ScopedEnvVar::remove("GITHUB_ACTIONS");
+            let _override = ScopedEnvVar::set(VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+            assert!(!verifier_allowlist_override_enabled());
+            let err = build_verifier_command("pytest -q", temp.path()).unwrap_err();
+            assert!(err.contains("command not allowlisted"));
+            assert!(err.contains("disabled in CI"));
+            assert!(err.contains("cargo test"));
+        }
+
+        {
+            let _ci = ScopedEnvVar::remove("CI");
+            let _gha = ScopedEnvVar::set("GITHUB_ACTIONS", "true");
+            let _override = ScopedEnvVar::set(VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+            assert!(!verifier_allowlist_override_enabled());
+            let err = build_verifier_command("pytest -q", temp.path()).unwrap_err();
+            assert!(err.contains("command not allowlisted"));
+            assert!(err.contains("disabled in CI"));
+        }
+    }
+
+    #[test]
+    fn build_verifier_command_blocks_shell_composition_nul_and_empty_under_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _ci = ScopedEnvVar::remove("CI");
+        let _gha = ScopedEnvVar::remove("GITHUB_ACTIONS");
+        let _override = ScopedEnvVar::set(VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+        let temp = tempdir().unwrap();
+        for composed in [
+            "pytest -q && echo done",
+            "pytest -q | cat",
+            "pytest -q ; echo done",
+            "pytest -q < input.txt",
+            "pytest -q > out.txt",
+        ] {
+            let err = build_verifier_command(composed, temp.path()).unwrap_err();
+            assert!(
+                err.contains("shell composition is not allowed"),
+                "expected shell composition error for `{composed}`, got: {err}"
+            );
+        }
+
+        let nul_err = build_verifier_command("pytest\0-q", temp.path()).unwrap_err();
+        assert!(nul_err.contains("NUL"));
+
+        let empty_err = build_verifier_command("   ", temp.path()).unwrap_err();
+        assert!(empty_err.contains("empty"));
+    }
+
+    #[test]
+    fn repo_tool_executor_keeps_strict_allowlist_even_with_local_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _ci = ScopedEnvVar::remove("CI");
+        let _gha = ScopedEnvVar::remove("GITHUB_ACTIONS");
+        let _override = ScopedEnvVar::set(VERIFIER_ALLOWLIST_OVERRIDE_ENV, "1");
+
+        let temp = tempdir().unwrap();
+        let executor = RepoToolExecutor::new(temp.path(), temp.path().join("workspace"));
+        let result = executor.execute_named(None, RUN_TESTS_TOOL, json!({"command": "pytest -q"}));
+        assert!(!result.success);
+        let error = result.output["error"].as_str().unwrap_or_default();
+        assert!(error.contains("command not allowlisted"));
+        assert!(error.contains("cargo test"));
     }
 
     #[tokio::test]

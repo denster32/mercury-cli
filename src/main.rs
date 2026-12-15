@@ -456,7 +456,6 @@ fn load_project() -> Result<(MercuryConfig, ThermalDb, PathBuf)> {
     Ok((config, db, project_root))
 }
 
-const VERIFIER_ALLOWLIST_OVERRIDE_ENV: &str = "MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS";
 const SENSITIVE_ENV_VARS: &[&str] = &[
     "INCEPTION_API_KEY",
     "MERCURY_API_KEY",
@@ -480,12 +479,7 @@ const SANDBOX_POLICY: &str = "repo_isolated_worktree_copy";
 const EXECUTION_SANDBOX_ENFORCED: bool = false;
 
 fn running_in_ci() -> bool {
-    env::var("CI")
-        .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
-        .unwrap_or(false)
-        || env::var("GITHUB_ACTIONS")
-            .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
-            .unwrap_or(false)
+    verification::verifier_running_in_ci()
 }
 
 fn is_noninteractive_mode(explicit: bool) -> bool {
@@ -493,9 +487,7 @@ fn is_noninteractive_mode(explicit: bool) -> bool {
 }
 
 fn allowlist_override_active() -> bool {
-    env::var(VERIFIER_ALLOWLIST_OVERRIDE_ENV)
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    verification::verifier_allowlist_override_requested()
 }
 
 fn verifier_command_allowlisted(command: &str) -> bool {
@@ -503,17 +495,37 @@ fn verifier_command_allowlisted(command: &str) -> bool {
 }
 
 fn enforce_verifier_allowlist(verify_config: &VerifyConfig) -> Result<()> {
-    let override_enabled = allowlist_override_active();
-    if override_enabled {
-        if running_in_ci() {
+    let in_ci = running_in_ci();
+    let override_requested = allowlist_override_active();
+    if override_requested {
+        if in_ci {
             anyhow::bail!(
-                "verifier allowlist override via {} is disabled in CI",
-                VERIFIER_ALLOWLIST_OVERRIDE_ENV
+                "verifier allowlist override via {} is disabled in CI. Configure an allowlisted verifier command instead (examples: {}).",
+                verification::VERIFIER_ALLOWLIST_OVERRIDE_ENV,
+                verification::SUPPORTED_VERIFIER_COMMAND_EXAMPLES,
             );
         }
+
+        let mut invalid = Vec::new();
+        if verify_config.test_after_write {
+            if let Err(err) = verification::parse_direct_verifier_parts(&verify_config.test_command)
+            {
+                invalid.push(format!("test_command: {err}"));
+            }
+        }
+        if verify_config.lint_after_write {
+            if let Err(err) = verification::parse_direct_verifier_parts(&verify_config.lint_command)
+            {
+                invalid.push(format!("lint_command: {err}"));
+            }
+        }
+        if !invalid.is_empty() {
+            anyhow::bail!("verifier command rejected: {}", invalid.join("; "));
+        }
+
         eprintln!(
             "WARNING: verifier command allowlist bypass enabled via {}",
-            VERIFIER_ALLOWLIST_OVERRIDE_ENV
+            verification::VERIFIER_ALLOWLIST_OVERRIDE_ENV
         );
         return Ok(());
     }
@@ -538,10 +550,19 @@ fn enforce_verifier_allowlist(verify_config: &VerifyConfig) -> Result<()> {
         return Ok(());
     }
 
+    if in_ci {
+        anyhow::bail!(
+            "verifier allowlist violation: {}. Supported verifier commands are direct allowlisted Rust/TypeScript verifier invocations (including env-prefix variants) without shell composition (examples: {}). Configure an allowlisted verifier command instead.",
+            violations.join(", "),
+            verification::SUPPORTED_VERIFIER_COMMAND_EXAMPLES,
+        )
+    }
+
     anyhow::bail!(
-        "verifier allowlist violation: {}. Supported verifier commands are direct allowlisted Rust/TypeScript verifier invocations (including env-prefix variants) without shell composition. Set {}=1 to bypass.",
+        "verifier allowlist violation: {}. Supported verifier commands are direct allowlisted Rust/TypeScript verifier invocations (including env-prefix variants) without shell composition (examples: {}). Set {}=1 to bypass locally.",
         violations.join(", "),
-        VERIFIER_ALLOWLIST_OVERRIDE_ENV
+        verification::SUPPORTED_VERIFIER_COMMAND_EXAMPLES,
+        verification::VERIFIER_ALLOWLIST_OVERRIDE_ENV,
     )
 }
 
