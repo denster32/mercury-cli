@@ -1253,6 +1253,8 @@ fn cmd_status(
         );
     }
 
+    let mut active_agents: Option<Vec<db::AgentLogEntry>> = None;
+
     if heatmap || (!agents && !budget) {
         let aggregates = db.get_all_aggregates()?;
         if aggregates.is_empty() {
@@ -1261,11 +1263,15 @@ fn cmd_status(
             let active = db.get_active_agents()?;
             let output = render_heatmap_to_string(&aggregates, &active);
             println!("{output}");
+            active_agents = Some(active);
         }
     }
 
     if agents {
-        let active = db.get_active_agents()?;
+        let active = match active_agents {
+            Some(active) => active,
+            None => db.get_active_agents()?,
+        };
         if active.is_empty() {
             println!("No active agents.");
         } else {

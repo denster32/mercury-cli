@@ -2754,10 +2754,12 @@ impl Scheduler {
                 .push(s.score * s.decay_factor);
         }
 
+        let densities = db.active_agent_densities()?;
+
         for (file_path, scores_vec) in &file_scores {
             let composite = thermal::thermal_merge(scores_vec, temperature)?;
             let max = scores_vec.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let density = db.agent_density_at(file_path)?;
+            let density = densities.get(file_path).copied().unwrap_or(0);
             db.upsert_aggregate(
                 file_path,
                 composite.clamp(0.0, 1.0),
@@ -3088,6 +3090,44 @@ mod tests {
 
         let aggs = db.get_all_aggregates().unwrap();
         assert_eq!(aggs.len(), 2);
+    }
+
+    #[test]
+    fn test_merge_cycle_records_active_agent_densities() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_thermal_score("a.rs", 1, 50, 0.8, "complexity", "plan", "a1")
+            .unwrap();
+        db.upsert_thermal_score("b.rs", 1, 20, 0.5, "complexity", "plan", "a1")
+            .unwrap();
+        db.upsert_thermal_score("c.rs", 1, 10, 0.2, "complexity", "plan", "a1")
+            .unwrap();
+
+        let _a_spawned = db.log_agent_spawn("agent-1", "fix", "a.rs").unwrap();
+        let a_retrying = db.log_agent_spawn("agent-2", "fix", "a.rs").unwrap();
+        let a_done = db.log_agent_spawn("agent-3", "fix", "a.rs").unwrap();
+        let b_running = db.log_agent_spawn("agent-4", "fix", "b.rs").unwrap();
+        let c_failed = db.log_agent_spawn("agent-5", "fix", "c.rs").unwrap();
+
+        db.update_agent_status(a_retrying, "retrying", 0, 0.0, None)
+            .unwrap();
+        db.update_agent_status(a_done, "success", 100, 0.01, None)
+            .unwrap();
+        db.update_agent_status(b_running, "running", 0, 0.0, None)
+            .unwrap();
+        db.update_agent_status(c_failed, "failed", 50, 0.005, None)
+            .unwrap();
+
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        scheduler.run_merge_cycle(&db, 1.0).unwrap();
+
+        let aggs = db.get_all_aggregates().unwrap();
+        let density_by_file: std::collections::HashMap<_, _> = aggs
+            .into_iter()
+            .map(|agg| (agg.file_path, agg.agent_density))
+            .collect();
+        assert_eq!(density_by_file.get("a.rs").copied(), Some(2));
+        assert_eq!(density_by_file.get("b.rs").copied(), Some(1));
+        assert_eq!(density_by_file.get("c.rs").copied(), Some(0));
     }
 
     #[test]

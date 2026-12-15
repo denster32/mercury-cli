@@ -7,6 +7,7 @@
 use chrono::Utc;
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
 use thiserror::Error;
 
@@ -189,6 +190,12 @@ impl ThermalDb {
             CREATE INDEX IF NOT EXISTS idx_thermal_score ON thermal_map(score DESC);
             CREATE INDEX IF NOT EXISTS idx_thermal_file ON thermal_map(file_path);
             CREATE INDEX IF NOT EXISTS idx_aggregate_score ON thermal_aggregate(composite_score DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_log_active_file
+                ON agent_log(file_path)
+                WHERE status IN ('spawned', 'running', 'retrying');
+            CREATE INDEX IF NOT EXISTS idx_agent_log_active_started
+                ON agent_log(started_at)
+                WHERE status IN ('spawned', 'running', 'retrying');
             ",
         )?;
         Ok(())
@@ -494,6 +501,22 @@ impl ThermalDb {
             |row| row.get(0),
         )?;
         Ok(count)
+    }
+
+    /// Count active agents grouped by target file path.
+    pub fn active_agent_densities(&self) -> Result<HashMap<String, i32>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT file_path, COUNT(*) FROM agent_log
+             WHERE status IN ('spawned', 'running', 'retrying')
+             GROUP BY file_path",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let file_path: String = row.get(0)?;
+            let count: i32 = row.get(1)?;
+            Ok((file_path, count))
+        })?;
+        rows.collect::<SqlResult<HashMap<_, _>>>()
+            .map_err(DbError::from)
     }
 
     // -----------------------------------------------------------------------
@@ -826,6 +849,119 @@ mod tests {
 
         let density = db.agent_density_at("src/main.rs").unwrap();
         assert_eq!(density, 2);
+    }
+
+    #[test]
+    fn test_active_agent_densities() {
+        let db = ThermalDb::in_memory().unwrap();
+        let _spawned = db
+            .log_agent_spawn("agent-spawned", "fix", "src/main.rs")
+            .unwrap();
+        let running = db
+            .log_agent_spawn("agent-running", "fix", "src/main.rs")
+            .unwrap();
+        let retrying = db
+            .log_agent_spawn("agent-retrying", "fix", "src/db.rs")
+            .unwrap();
+        let success = db
+            .log_agent_spawn("agent-success", "fix", "src/db.rs")
+            .unwrap();
+        let failed = db
+            .log_agent_spawn("agent-failed", "fix", "src/engine.rs")
+            .unwrap();
+
+        db.update_agent_status(running, "running", 0, 0.0, None)
+            .unwrap();
+        db.update_agent_status(retrying, "retrying", 0, 0.0, None)
+            .unwrap();
+        db.update_agent_status(success, "success", 100, 0.01, None)
+            .unwrap();
+        db.update_agent_status(failed, "failed", 50, 0.005, None)
+            .unwrap();
+
+        let densities = db.active_agent_densities().unwrap();
+        assert_eq!(densities.get("src/main.rs").copied(), Some(2));
+        assert_eq!(densities.get("src/db.rs").copied(), Some(1));
+        assert_eq!(densities.get("src/engine.rs"), None);
+        assert_eq!(densities.len(), 2);
+    }
+
+    #[test]
+    fn test_active_agent_query_plans_use_partial_indexes() {
+        let db = ThermalDb::in_memory().unwrap();
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<SqlResult<Vec<_>>>()
+                .unwrap()
+        };
+
+        let assert_no_full_table_scan = |plan: &[String], label: &str| {
+            assert!(
+                !plan.iter().any(|line| {
+                    line == "SCAN agent_log"
+                        || (line.starts_with("SCAN agent_log ")
+                            && !line.contains("USING INDEX")
+                            && !line.contains("USING COVERING INDEX"))
+                }),
+                "{label} unexpectedly performed full table scan: {plan:?}"
+            );
+        };
+
+        let active_plan = explain(
+            "SELECT id, agent_id, command, file_path, status, micro_heatmap,
+                    started_at, completed_at, tokens_used, cost_usd
+             FROM agent_log WHERE status IN ('spawned', 'running', 'retrying') ORDER BY started_at",
+        );
+        assert_no_full_table_scan(&active_plan, "get_active_agents");
+        assert!(
+            active_plan
+                .iter()
+                .any(|line| line.contains("idx_agent_log_active_started")),
+            "get_active_agents plan should use idx_agent_log_active_started: {active_plan:?}"
+        );
+        assert!(
+            !active_plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR ORDER BY")),
+            "get_active_agents plan should not use temp B-tree for ORDER BY: {active_plan:?}"
+        );
+
+        let density_at_plan = explain(
+            "SELECT COUNT(*) FROM agent_log
+             WHERE file_path = 'src/main.rs' AND status IN ('spawned', 'running', 'retrying')",
+        );
+        assert_no_full_table_scan(&density_at_plan, "agent_density_at");
+        assert!(
+            density_at_plan
+                .iter()
+                .any(|line| line.contains("idx_agent_log_active_file")),
+            "agent_density_at plan should use idx_agent_log_active_file: {density_at_plan:?}"
+        );
+
+        let grouped_density_plan = explain(
+            "SELECT file_path, COUNT(*) FROM agent_log
+             WHERE status IN ('spawned', 'running', 'retrying')
+             GROUP BY file_path",
+        );
+        assert_no_full_table_scan(&grouped_density_plan, "active_agent_densities");
+        assert!(
+            grouped_density_plan
+                .iter()
+                .any(|line| line.contains("idx_agent_log_active_file")),
+            "active_agent_densities plan should use idx_agent_log_active_file: {grouped_density_plan:?}"
+        );
+        assert!(
+            !grouped_density_plan
+                .iter()
+                .any(|line| line.contains("USE TEMP B-TREE FOR GROUP BY")),
+            "active_agent_densities plan should not use temp B-tree for GROUP BY: {grouped_density_plan:?}"
+        );
     }
 
     #[test]
