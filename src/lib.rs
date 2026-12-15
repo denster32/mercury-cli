@@ -10,5 +10,6 @@ pub mod batch;
 pub mod config;
 pub mod mcp;
 pub mod ops;
+mod pool;
 pub mod provider;
 pub mod tasks;

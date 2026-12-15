@@ -11,11 +11,11 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ops::{self, FileJob, FileTask, RunOptions};
+use crate::ops::{self, FileJob, FileTask, RunOptions, SharedRunOptions};
+use crate::pool::{format_join_error, OrderedBuffer, WorkerPool};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
@@ -45,6 +45,14 @@ struct RawJob {
 pub enum Job {
     File { id: Value, job: FileJob },
     Gen { id: Value, req: GenRequest },
+}
+
+impl Job {
+    fn id(&self) -> &Value {
+        match self {
+            Job::File { id, .. } | Job::Gen { id, .. } => id,
+        }
+    }
 }
 
 pub fn parse(input: &str) -> Result<Vec<Job>> {
@@ -109,28 +117,46 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
-/// Run all jobs; returns one JSON value per job in input order.
+fn value_from_join_result(
+    id: &Value,
+    result: std::result::Result<Value, tokio::task::JoinError>,
+) -> Value {
+    match result {
+        Ok(value) => value,
+        Err(err) => json!({
+            "id": id,
+            "ok": false,
+            "error": format_join_error(&err),
+        }),
+    }
+}
+
+/// Run all jobs on the bounded worker pool, invoking `on_result` in strict
+/// input order as soon as each contiguous prefix of jobs completes.
 /// File jobs never write here unless `opts.write` is set; verification is not
 /// run per job (use `mercury edit --verify` for verified multi-file changes).
-pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Value> {
-    let per_job = RunOptions {
-        verify: None,
-        concurrency: 1,
-        ..opts.clone()
-    };
-    stream::iter(jobs)
-        .map(|job| {
-            let per_job = per_job.clone();
+pub async fn run_stream<F>(client: &Client, jobs: Vec<Job>, opts: &RunOptions, mut on_result: F)
+where
+    F: FnMut(Value),
+{
+    let ids: Vec<Value> = jobs.iter().map(|j| j.id().clone()).collect();
+    let shared_opts = SharedRunOptions::from(opts);
+    let write = opts.write;
+    let mut pool = WorkerPool::new(jobs, opts.concurrency, {
+        let client = client.clone();
+        let shared_opts = shared_opts.clone();
+        move |_idx, job| {
+            let client = client.clone();
+            let shared_opts = shared_opts.clone();
             async move {
                 match job {
                     Job::File { id, job } => {
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
+                        let file = ops::run_file_job(&client, &job, &shared_opts, write).await;
                         let mut v = serde_json::to_value(&file).unwrap_or_default();
                         v["id"] = id;
                         v
                     }
-                    Job::Gen { id, req } => match tasks::generate(client, &req).await {
+                    Job::Gen { id, req } => match tasks::generate(&client, &req).await {
                         Ok(r) => json!({
                             "id": id, "ok": !r.truncated, "output": r.output,
                             "truncated": r.truncated, "meta": r.meta
@@ -139,10 +165,23 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
                     },
                 }
             }
-        })
-        .buffered(opts.concurrency.max(1))
-        .collect()
-        .await
+        }
+    });
+
+    let mut ordered = OrderedBuffer::new();
+    while let Some((idx, result)) = pool.next().await {
+        let value = value_from_join_result(&ids[idx], result);
+        ordered.push_and_drain(idx, value, &mut on_result);
+    }
+}
+
+/// Run all jobs; returns one JSON value per job in input order.
+/// File jobs never write here unless `opts.write` is set; verification is not
+/// run per job (use `mercury edit --verify` for verified multi-file changes).
+pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Value> {
+    let mut results = Vec::with_capacity(jobs.len());
+    run_stream(client, jobs, opts, |v| results.push(v)).await;
+    results
 }
 
 #[cfg(test)]
@@ -164,5 +203,131 @@ mod tests {
     fn rejects_missing_fields() {
         assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
         assert!(parse("{\"op\":\"nope\"}").is_err());
+    }
+
+    #[tokio::test]
+    async fn value_from_join_result_converts_panic() {
+        let handle: tokio::task::JoinHandle<Value> = tokio::spawn(async {
+            panic!("batch worker panic");
+        });
+        let err = handle.await.unwrap_err();
+        let v = value_from_join_result(&json!("job-7"), Err(err));
+        assert_eq!(v["id"], "job-7");
+        assert_eq!(v["ok"], false);
+        assert!(v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("batch worker panic"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_stream_emits_prefixes_before_slow_tail_and_preserves_order() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let release_tail = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_notify = release_tail.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let notify = server_notify.clone();
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body).await;
+                    let text = String::from_utf8_lossy(&body);
+                    let content = if text.contains("job-0") {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        "res-0"
+                    } else if text.contains("job-1") {
+                        // Finishes before job-0 to exercise out-of-order buffering.
+                        "res-1"
+                    } else {
+                        // Blocks until callback proves job-0 and job-1 already streamed.
+                        notify.notified().await;
+                        "res-2"
+                    };
+                    let reply = serde_json::json!({
+                        "model": "stub",
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = write_half.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = crate::config::Provider {
+            base_url: format!("http://{addr}/v1"),
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: Default::default(),
+            timeout_secs: Some(10),
+            request_usage_cost: false,
+        };
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(None),
+        );
+        let jobs = parse(
+            r#"{"id":"0","op":"gen","prompt":"job-0"}
+{"id":"1","op":"gen","prompt":"job-1"}
+{"id":"2","op":"gen","prompt":"job-2"}"#,
+        )
+        .unwrap();
+        let opts = RunOptions {
+            concurrency: 3,
+            ..Default::default()
+        };
+
+        let mut seen = Vec::new();
+        run_stream(&client, jobs, &opts, |v| {
+            seen.push(v);
+            // Only release job-2 once both job-0 and job-1 have been emitted in order.
+            if seen.len() == 2 {
+                release_tail.notify_one();
+            }
+        })
+        .await;
+        server.abort();
+
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["id"], "0");
+        assert_eq!(seen[0]["output"], "res-0");
+        assert_eq!(seen[1]["id"], "1");
+        assert_eq!(seen[1]["output"], "res-1");
+        assert_eq!(seen[2]["id"], "2");
+        assert_eq!(seen[2]["output"], "res-2");
     }
 }

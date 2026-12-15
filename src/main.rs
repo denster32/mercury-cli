@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -378,14 +378,16 @@ async fn run(cli: Cli) -> Result<u8> {
                 ..Default::default()
             };
             let started = std::time::Instant::now();
-            let results = batch::run(&client, jobs, &opts).await;
             let mut failed = 0;
-            for r in &results {
+            batch::run_stream(&client, jobs, &opts, |r| {
                 if !r["ok"].as_bool().unwrap_or(false) {
                     failed += 1;
                 }
-                println!("{r}");
-            }
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "{r}");
+                let _ = stdout.flush();
+            })
+            .await;
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),

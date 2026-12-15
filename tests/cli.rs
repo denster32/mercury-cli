@@ -531,3 +531,169 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+struct ConcurrentStub {
+    url: String,
+}
+
+impl ConcurrentStub {
+    fn start(handler: impl Fn(&Value) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let (status, resp) = handler(&req);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        Self { url }
+    }
+}
+
+#[test]
+fn batch_streams_contiguous_results_before_slow_tail_finishes() {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<()>();
+    let rx = Arc::new(Mutex::new(rx));
+    let stub = ConcurrentStub::start(move |req| {
+        let p = user_prompt(req);
+        if p.contains("slow-tail") {
+            // Block until the test has already read the first two JSONL lines from stdout.
+            let _ = rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10));
+            (200, reply("tail-done"))
+        } else if p.contains("first") {
+            thread::sleep(std::time::Duration::from_millis(30));
+            (200, reply("first-done"))
+        } else {
+            (200, reply("second-done"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let bin = assert_cmd::cargo::cargo_bin!("mercury");
+    let mut child = std::process::Command::new(bin)
+        .current_dir(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "-j", "3", "batch"])
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let jobs = r#"{"id":"0","op":"gen","prompt":"first"}
+{"id":"1","op":"gen","prompt":"second"}
+{"id":"2","op":"gen","prompt":"slow-tail"}
+"#;
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(jobs.as_bytes()).unwrap();
+    }
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line0 = String::new();
+    stdout.read_line(&mut line0).unwrap();
+    let v0: Value = serde_json::from_str(&line0).unwrap();
+    assert_eq!(v0["id"], "0");
+    assert_eq!(v0["output"], "first-done");
+
+    let mut line1 = String::new();
+    stdout.read_line(&mut line1).unwrap();
+    let v1: Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(v1["id"], "1");
+    assert_eq!(v1["output"], "second-done");
+
+    // Both prefix lines were flushed while job 2 was still blocked. Now unblock job 2.
+    tx.send(()).unwrap();
+
+    let mut line2 = String::new();
+    stdout.read_line(&mut line2).unwrap();
+    let v2: Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(v2["id"], "2");
+    assert_eq!(v2["output"], "tail-done");
+
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn edit_straggler_does_not_stall_worker_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = vec![
+        "--json".to_string(),
+        "-j".to_string(),
+        "4".to_string(),
+        "edit".to_string(),
+    ];
+    for i in 0..20 {
+        let name = format!("f{i:02}.txt");
+        std::fs::write(dir.path().join(&name), format!("old-{i}\n")).unwrap();
+        args.push(name);
+    }
+    args.push("-i".to_string());
+    args.push("update".to_string());
+
+    let stub = ConcurrentStub::start(|req| {
+        let p = user_prompt(req);
+        let delay = if p.contains("f00.txt") { 500 } else { 20 };
+        thread::sleep(std::time::Duration::from_millis(delay));
+        (200, reply("```\nnew\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(&args)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 20);
+    for (i, f) in files.iter().enumerate() {
+        assert_eq!(f["path"], format!("f{i:02}.txt"));
+        assert_eq!(f["changed"], true);
+    }
+    let wall_ms = report["wall_ms"].as_u64().unwrap();
+    assert!(
+        wall_ms < 620,
+        "expected wall_ms near 500ms straggler floor, got {wall_ms}ms"
+    );
+}
