@@ -138,7 +138,7 @@ async fn call_tool(
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 ..base.clone()
             };
-            let report = ops::run_jobs(client, &jobs, &opts).await;
+            let report = ops::run_jobs(client, &jobs, &opts).await?;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
@@ -155,7 +155,7 @@ async fn call_tool(
                 write,
                 ..base.clone()
             };
-            let report = ops::run_jobs(client, &[job], &opts).await;
+            let report = ops::run_jobs(client, &[job], &opts).await?;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_generate" => {
@@ -191,7 +191,7 @@ async fn call_tool(
                 write,
                 ..base.clone()
             };
-            let results = batch::run(client, parsed, &opts).await;
+            let results = batch::run(client, parsed, &opts).await?;
             let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
             Ok((json!({ "results": results }), ok))
         }
@@ -237,13 +237,34 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
                         "isError": !ok
                     }),
                 ),
-                Err(e) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("{e:#}") }],
-                        "isError": true
-                    }),
-                ),
+                Err(e) => {
+                    let structured =
+                        if let Some(dup) = e.downcast_ref::<ops::DuplicateTargetError>() {
+                            json!({
+                                "ok": false,
+                                "code": "duplicate_target",
+                                "error": dup.to_string(),
+                                "path": dup.canonical.display().to_string(),
+                                "inputs": [
+                                    dup.first.display().to_string(),
+                                    dup.second.display().to_string(),
+                                ],
+                            })
+                        } else {
+                            json!({
+                                "ok": false,
+                                "error": format!("{e:#}"),
+                            })
+                        };
+                    response(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": format!("{e:#}") }],
+                            "structuredContent": structured,
+                            "isError": true
+                        }),
+                    )
+                }
             }
         }
         other => error(id, -32601, format!("method not found: {other}")),

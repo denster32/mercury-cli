@@ -210,6 +210,10 @@ fn fmt_cost(c: Option<f64>) -> String {
 }
 
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+    let verify_failed = report.verify.as_ref().is_some_and(|v| !v.passed);
+    let rollback_failed = report.has_rollback_errors()
+        || (verify_failed && report.files.iter().any(|f| f.written && !f.reverted));
+
     if ctx.g.json {
         println!(
             "{}",
@@ -217,7 +221,9 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         );
     } else {
         for f in &report.files {
-            if let Some(e) = &f.error {
+            if let Some(e) = &f.rollback_error {
+                eprintln!("mercury: rollback FAILED for {}: {e}", f.path);
+            } else if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
             } else if !write {
                 print!("{}", f.diff);
@@ -232,6 +238,19 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         if let Some(v) = &report.verify {
             if v.passed {
                 eprintln!("mercury: verify passed: {}", v.command);
+            } else if rollback_failed {
+                let unreverted: Vec<&str> = report
+                    .files
+                    .iter()
+                    .filter(|f| f.written && !f.reverted)
+                    .map(|f| f.path.as_str())
+                    .collect();
+                eprintln!(
+                    "mercury: verify FAILED ({}), WARNING: rollback incomplete; un-reverted file(s): {}:\n{}",
+                    v.command,
+                    unreverted.join(", "),
+                    v.output_tail
+                );
             } else {
                 eprintln!(
                     "mercury: verify FAILED ({}), all changes rolled back:\n{}",
@@ -254,7 +273,9 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             fmt_cost(report.usage.cost_usd),
         ));
     }
-    if report.verify.as_ref().is_some_and(|v| !v.passed) {
+    if rollback_failed {
+        exit::ERROR
+    } else if verify_failed {
         exit::VERIFY_FAILED
     } else if !report.ok {
         exit::PARTIAL
@@ -378,7 +399,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 ..Default::default()
             };
             let started = std::time::Instant::now();
-            let results = batch::run(&client, jobs, &opts).await;
+            let results = batch::run(&client, jobs, &opts).await?;
             let mut failed = 0;
             for r in &results {
                 if !r["ok"].as_bool().unwrap_or(false) {
@@ -493,7 +514,7 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
     };
-    let report = ops::run_jobs(&client, &jobs, &opts).await;
+    let report = ops::run_jobs(&client, &jobs, &opts).await?;
     Ok(print_report(ctx, &report, write))
 }
 

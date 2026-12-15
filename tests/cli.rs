@@ -531,3 +531,278 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+#[test]
+fn edit_rejects_duplicate_paths_without_calling_model() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Dry-run mode rejects duplicates upfront
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.txt", "./a.txt", "-i", "x"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("duplicate target path"))
+        .stderr(predicates::str::contains("a.txt"));
+
+    // Write mode rejects duplicates upfront without modifying disk
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.txt", "./a.txt", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("duplicate target path"));
+
+    assert_eq!(stub.count(), 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_and_batch_reject_symlink_aliases_without_calling_model() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("a.txt");
+    let alias = dir.path().join("alias.txt");
+    std::fs::write(&real, "orig\n").unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.txt", "alias.txt", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("duplicate target path"));
+
+    let jobs = r#"{"id":"1","op":"edit","file":"a.txt","instruction":"x"}
+{"id":"2","op":"edit","file":"alias.txt","instruction":"y"}"#;
+    mercury(dir.path(), &cfg)
+        .args(["batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("duplicate target path"));
+
+    assert_eq!(stub.count(), 0);
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "orig\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_through_symlink_preserves_symlink_on_write_and_rollback() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("targets");
+    std::fs::create_dir(&target_dir).unwrap();
+    let real = target_dir.join("real.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&real, "orig\n").unwrap();
+    symlink(&real, &link).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nupdated\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Failed verify rolls back while preserving symlink
+    mercury(dir.path(), &cfg)
+        .args(["edit", "link.txt", "-i", "x", "--verify", "exit 7"])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("all changes rolled back"));
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "orig\n");
+
+    // Passing verify updates target while preserving symlink
+    mercury(dir.path(), &cfg)
+        .args(["edit", "link.txt", "-i", "x", "--verify", "exit 0"])
+        .assert()
+        .success();
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "updated\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_rollback_exits_with_code_1_and_never_claims_all_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig_a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig_b\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nbroken\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Human-readable output: exit code 1, never prints "all changes rolled back"
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.txt",
+            "b.txt",
+            "-i",
+            "x",
+            "--verify",
+            "rm a.txt && mkdir a.txt && exit 7",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !stderr.contains("all changes rolled back"),
+        "stderr falsely claimed full rollback:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("rollback incomplete") && stderr.contains("a.txt"),
+        "stderr missing incomplete rollback warning for a.txt:\n{stderr}"
+    );
+    // b.txt should still have reverted cleanly
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "orig_b\n"
+    );
+
+    // Restore a.txt as a file and verify JSON mode also reports rollback failure and exits 1
+    std::fs::remove_dir(dir.path().join("a.txt")).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig_a\n").unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "a.txt",
+            "-i",
+            "x",
+            "--verify",
+            "rm a.txt && mkdir a.txt && exit 7",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], false);
+    assert_eq!(report["files"][0]["written"], true);
+    assert!(report["files"][0].get("reverted").is_none());
+    assert!(report["files"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("rollback failed"));
+    assert!(report["files"][0]["rollback_error"].is_string());
+    assert_eq!(report["rollback_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(report["rollback_errors"][0]["path"], "a.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_reports_duplicate_targets_and_rollback_failures_with_structured_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["a.txt", "./a.txt"],
+                    "instruction": "x",
+                    "write": true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_batch",
+                "arguments": {
+                    "jobs": [
+                        {"id": "1", "op": "edit", "file": "a.txt", "instruction": "x"},
+                        {"id": "2", "op": "edit", "file": "./a.txt", "instruction": "y"}
+                    ],
+                    "write": true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["a.txt"],
+                    "instruction": "x",
+                    "write": true,
+                    "verify": "rm a.txt && mkdir a.txt && exit 1"
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+
+    // 1. mercury_edit duplicate target error
+    assert_eq!(replies[0]["result"]["isError"], true);
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["code"],
+        "duplicate_target"
+    );
+    assert!(replies[0]["result"]["structuredContent"]["path"]
+        .as_str()
+        .unwrap_or("")
+        .contains("a.txt"));
+
+    // 2. mercury_batch duplicate target error
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["code"],
+        "duplicate_target"
+    );
+
+    // 3. mercury_edit rollback failure
+    assert_eq!(replies[2]["result"]["isError"], true);
+    let sc = &replies[2]["result"]["structuredContent"];
+    assert_eq!(sc["ok"], false);
+    assert_eq!(sc["files"][0]["ok"], false);
+    assert_eq!(sc["files"][0]["written"], true);
+    assert!(sc["files"][0]["rollback_error"].is_string());
+    assert_eq!(sc["rollback_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(sc["rollback_errors"][0]["path"], "a.txt");
+
+    // Only the third call should have hit the model stub
+    assert_eq!(stub.count(), 1);
+}

@@ -112,24 +112,31 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
 /// Run all jobs; returns one JSON value per job in input order.
 /// File jobs never write here unless `opts.write` is set; verification is not
 /// run per job (use `mercury edit --verify` for verified multi-file changes).
-pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Value> {
+pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Result<Vec<Value>> {
+    ops::validate_unique_targets(jobs.iter().filter_map(|job| match job {
+        Job::File { job, .. } => Some(job.path.as_path()),
+        Job::Gen { .. } => None,
+    }))?;
+
     let per_job = RunOptions {
         verify: None,
         concurrency: 1,
         ..opts.clone()
     };
-    stream::iter(jobs)
+    let results = stream::iter(jobs)
         .map(|job| {
             let per_job = per_job.clone();
             async move {
                 match job {
-                    Job::File { id, job } => {
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        let mut v = serde_json::to_value(&file).unwrap_or_default();
-                        v["id"] = id;
-                        v
-                    }
+                    Job::File { id, job } => match ops::run_jobs(client, &[job], &per_job).await {
+                        Ok(mut report) => {
+                            let file = report.files.remove(0);
+                            let mut v = serde_json::to_value(&file).unwrap_or_default();
+                            v["id"] = id;
+                            v
+                        }
+                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                    },
                     Job::Gen { id, req } => match tasks::generate(client, &req).await {
                         Ok(r) => json!({
                             "id": id, "ok": !r.truncated, "output": r.output,
@@ -142,7 +149,8 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
         })
         .buffered(opts.concurrency.max(1))
         .collect()
-        .await
+        .await;
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -164,5 +172,61 @@ mod tests {
     fn rejects_missing_fields() {
         assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
         assert!(parse("{\"op\":\"nope\"}").is_err());
+    }
+
+    #[tokio::test]
+    async fn run_rejects_duplicate_file_targets_upfront() {
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, "hello\n").unwrap();
+
+        let jobs = vec![
+            Job::File {
+                id: json!("1"),
+                job: FileJob {
+                    path: a.clone(),
+                    task: FileTask::Edit {
+                        instruction: "first".into(),
+                        lines: None,
+                    },
+                },
+            },
+            Job::File {
+                id: json!("2"),
+                job: FileJob {
+                    path: dir.path().join(".").join("a.txt"),
+                    task: FileTask::Fill {
+                        marker: None,
+                        hint: None,
+                    },
+                },
+            },
+        ];
+
+        let client = Client::new(
+            vec![(
+                "dummy".into(),
+                Provider {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "dummy".into(),
+                    api_key_env: None,
+                    diffusion: false,
+                    timeout_secs: Some(2),
+                    price_in_per_mtok: None,
+                    price_out_per_mtok: None,
+                    request_usage_cost: false,
+                    extra: Default::default(),
+                },
+            )],
+            Ledger::new(None),
+        );
+
+        let err = run(&client, jobs, &RunOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<ops::DuplicateTargetError>().is_some());
     }
 }
