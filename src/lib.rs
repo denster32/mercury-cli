@@ -8,6 +8,7 @@
 
 pub mod batch;
 pub mod config;
+pub mod contract;
 pub mod mcp;
 pub mod ops;
 pub mod provider;

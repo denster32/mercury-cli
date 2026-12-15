@@ -4,11 +4,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
 use mercury::batch;
 use mercury::config::{self, Config};
+use mercury::contract;
 use mercury::mcp;
 use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
@@ -18,7 +19,7 @@ use mercury::tasks::{self, GenRequest};
 mod exit {
     pub const OK: u8 = 0;
     pub const ERROR: u8 = 1;
-    // 2 is clap's usage error.
+    pub const USAGE: u8 = 2;
     pub const VERIFY_FAILED: u8 = 3;
     pub const PARTIAL: u8 = 4;
 }
@@ -100,6 +101,8 @@ enum Command {
         /// Read-only reference file to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -111,6 +114,9 @@ enum Command {
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER)]
         marker: String,
+        /// Read-only reference file to include (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -119,9 +125,14 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL.
     Batch {
         file: Option<PathBuf>,
-        /// Write file changes (default: report diffs only).
-        #[arg(long)]
-        write: bool,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Print generated JSON Schemas for batch jobs and MCP tools.
+    Schema {
+        /// Which schema to print (default: all).
+        #[arg(value_enum, default_value = "all")]
+        target: SchemaTarget,
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
     Mcp,
@@ -136,6 +147,17 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum SchemaTarget {
+    All,
+    BatchJob,
+    Mcp,
+    Edit,
+    Fill,
+    Gen,
+    Batch,
 }
 
 #[derive(Args, Clone)]
@@ -183,14 +205,11 @@ impl Ctx {
                 p.model = m.clone();
                 p.diffusion = config::looks_like_diffusion(m);
             }
-            for (k, v) in &extra {
-                if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
-                    p.extra.insert(k.clone(), tv);
-                }
-            }
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        Ok(Client::new(candidates, ledger))
+        let mut client = Client::new(candidates, ledger);
+        client.default_extra = extra;
+        Ok(client)
     }
 
     fn concurrency(&self) -> usize {
@@ -220,7 +239,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
             } else if !write {
-                print!("{}", f.diff);
+                if f.changed {
+                    print!("{}", f.diff);
+                } else {
+                    eprintln!("mercury: no change to {}", f.path);
+                }
             } else if f.reverted {
                 eprintln!("mercury: reverted {}", f.path);
             } else if f.written {
@@ -257,13 +280,33 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     if report.verify.as_ref().is_some_and(|v| !v.passed) {
         exit::VERIFY_FAILED
     } else if !report.ok {
-        exit::PARTIAL
+        let any_succeeded = report.files.iter().any(|f| f.ok);
+        let any_truncated = report.files.iter().any(|f| f.truncated);
+        if any_succeeded || any_truncated {
+            exit::PARTIAL
+        } else {
+            exit::ERROR
+        }
     } else {
         exit::OK
     }
 }
 
 async fn run(cli: Cli) -> Result<u8> {
+    if let Command::Schema { target } = cli.command {
+        let schema = match target {
+            SchemaTarget::All => contract::all_schemas(),
+            SchemaTarget::BatchJob => contract::schema_for_type::<contract::BatchJobParams>(),
+            SchemaTarget::Mcp => contract::all_schemas()["mcp_tools"].clone(),
+            SchemaTarget::Edit => contract::mcp_input_schema::<contract::EditParams>(),
+            SchemaTarget::Fill => contract::mcp_input_schema::<contract::FillParams>(),
+            SchemaTarget::Gen => contract::mcp_input_schema::<contract::GenParams>(),
+            SchemaTarget::Batch => contract::mcp_input_schema::<contract::BatchParams>(),
+        };
+        println!("{}", serde_json::to_string_pretty(&schema)?);
+        return Ok(exit::OK);
+    }
+
     let cfg = Config::load(cli.global.config.as_deref())?;
     let ctx = Ctx { cfg, g: cli.global };
 
@@ -324,6 +367,7 @@ async fn run(cli: Cli) -> Result<u8> {
             instruction,
             lines,
             context,
+            max_tokens,
             apply,
         } => {
             let instruction = if instruction == "-" {
@@ -344,12 +388,13 @@ async fn run(cli: Cli) -> Result<u8> {
                     },
                 })
                 .collect();
-            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, None).await
+            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, max_tokens).await
         }
         Command::Fill {
             file,
             hint,
             marker,
+            context,
             max_tokens,
             apply,
         } => {
@@ -360,9 +405,9 @@ async fn run(cli: Cli) -> Result<u8> {
                     hint,
                 },
             }];
-            run_file_jobs(&ctx, jobs, apply, Vec::new(), max_tokens).await
+            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, max_tokens).await
         }
-        Command::Batch { file, write } => {
+        Command::Batch { file, apply } => {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -371,28 +416,59 @@ async fn run(cli: Cli) -> Result<u8> {
             let jobs = batch::parse(&input)?;
             let n = jobs.len();
             let client = ctx.client()?;
+            let write = apply.write || apply.verify.is_some();
             let opts = RunOptions {
                 write,
+                verify: apply.verify,
+                verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
                 ..Default::default()
             };
             let started = std::time::Instant::now();
-            let results = batch::run(&client, jobs, &opts).await;
-            let mut failed = 0;
-            for r in &results {
-                if !r["ok"].as_bool().unwrap_or(false) {
+            let report = batch::run(&client, jobs, &opts).await;
+            let mut failed = 0usize;
+            let mut succeeded = 0usize;
+            let mut any_truncated = false;
+            for r in &report.results {
+                if r["ok"].as_bool().unwrap_or(false) {
+                    succeeded += 1;
+                } else {
                     failed += 1;
                 }
+                if r["truncated"].as_bool().unwrap_or(false) {
+                    any_truncated = true;
+                }
                 println!("{r}");
+            }
+            if let Some(v) = &report.verify {
+                if v.passed {
+                    eprintln!("mercury: verify passed: {}", v.command);
+                } else {
+                    eprintln!(
+                        "mercury: verify FAILED ({}), all changes rolled back:\n{}",
+                        v.command, v.output_tail
+                    );
+                }
             }
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),
                 client.ledger.spent()
             ));
-            Ok(if failed > 0 { exit::PARTIAL } else { exit::OK })
+            Ok(if report.verify.as_ref().is_some_and(|v| !v.passed) {
+                exit::VERIFY_FAILED
+            } else if failed > 0 {
+                if succeeded > 0 || any_truncated {
+                    exit::PARTIAL
+                } else {
+                    exit::ERROR
+                }
+            } else {
+                exit::OK
+            })
         }
+        Command::Schema { .. } => unreachable!("handled before config load"),
         Command::Mcp => {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
@@ -581,14 +657,35 @@ fn println_if(cond: bool, s: &str) {
     }
 }
 
+fn tty_stdin_error(cmd: &Command) -> Option<&'static str> {
+    match cmd {
+        Command::Gen { prompt, .. } if matches!(prompt.as_deref(), None | Some("-")) => {
+            Some("gen needs a PROMPT argument or text on stdin")
+        }
+        Command::Edit { instruction, .. } if instruction == "-" => {
+            Some("edit -i - needs instruction text on stdin")
+        }
+        Command::Batch { file, .. } if file.as_deref().is_none_or(|p| p.as_os_str() == "-") => {
+            Some("batch needs a JSONL file argument or jobs on stdin")
+        }
+        _ => None,
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    if matches!(cli.command, Command::Gen { prompt: None, .. }) && std::io::stdin().is_terminal() {
-        eprintln!("mercury: gen needs a PROMPT argument or text on stdin");
-        return ExitCode::from(2);
-    }
     let json = cli.global.json;
+    if std::io::stdin().is_terminal() {
+        if let Some(msg) = tty_stdin_error(&cli.command) {
+            if json {
+                println!("{}", json!({ "ok": false, "error": msg }));
+            } else {
+                eprintln!("mercury: {msg}");
+            }
+            return ExitCode::from(exit::USAGE);
+        }
+    }
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -598,6 +695,97 @@ async fn main() -> ExitCode {
                 eprintln!("mercury: error: {e:#}");
             }
             ExitCode::from(exit::ERROR)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn tty_stdin_guard_covers_all_stdin_paths() {
+        let gen_none = Cli::try_parse_from(["mercury", "gen"]).unwrap();
+        assert!(tty_stdin_error(&gen_none.command).is_some());
+
+        let gen_dash = Cli::try_parse_from(["mercury", "gen", "-"]).unwrap();
+        assert!(tty_stdin_error(&gen_dash.command).is_some());
+
+        let gen_prompt = Cli::try_parse_from(["mercury", "gen", "hello"]).unwrap();
+        assert!(tty_stdin_error(&gen_prompt.command).is_none());
+
+        let edit_dash = Cli::try_parse_from(["mercury", "edit", "a.rs", "-i", "-"]).unwrap();
+        assert!(tty_stdin_error(&edit_dash.command).is_some());
+
+        let edit_inline = Cli::try_parse_from(["mercury", "edit", "a.rs", "-i", "fix"]).unwrap();
+        assert!(tty_stdin_error(&edit_inline.command).is_none());
+
+        let batch_none = Cli::try_parse_from(["mercury", "batch"]).unwrap();
+        assert!(tty_stdin_error(&batch_none.command).is_some());
+
+        let batch_dash = Cli::try_parse_from(["mercury", "batch", "-"]).unwrap();
+        assert!(tty_stdin_error(&batch_dash.command).is_some());
+
+        let batch_file = Cli::try_parse_from(["mercury", "batch", "jobs.jsonl"]).unwrap();
+        assert!(tty_stdin_error(&batch_file.command).is_none());
+    }
+
+    #[test]
+    fn clap_subcommand_flags_match_contract_schemas() {
+        let cmd = Cli::command();
+        let all = contract::all_schemas();
+        let mcp = all["mcp_tools"].as_object().unwrap();
+
+        let mappings: &[(&str, &str)] = &[
+            ("edit", "mercury_edit"),
+            ("fill", "mercury_fill"),
+            ("gen", "mercury_generate"),
+            ("batch", "mercury_batch"),
+        ];
+
+        let global_only: BTreeSet<&str> = [
+            "provider",
+            "model",
+            "config",
+            "json",
+            "quiet",
+            "max-cost",
+            "concurrency",
+            "extra",
+            "help",
+            "version",
+        ]
+        .into_iter()
+        .collect();
+
+        for (sub_name, tool_name) in mappings {
+            let sub = cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"));
+            let props = mcp[*tool_name]["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("missing properties for {tool_name}"));
+
+            for arg in sub.get_arguments() {
+                if arg.is_positional() {
+                    continue;
+                }
+                let Some(long) = arg.get_long() else { continue };
+                if global_only.contains(long) {
+                    continue;
+                }
+                let contract_key = match (*sub_name, long) {
+                    (_, "context") => "context_files".to_string(),
+                    ("gen", "code") => "code_only".to_string(),
+                    _ => long.replace('-', "_"),
+                };
+                assert!(
+                    props.contains_key(&contract_key),
+                    "CLI flag `--{long}` on `mercury {sub_name}` is missing `{contract_key}` in `{tool_name}` schema"
+                );
+            }
         }
     }
 }

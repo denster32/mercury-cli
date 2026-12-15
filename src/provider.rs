@@ -167,6 +167,9 @@ pub struct Client {
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
+    /// Client-wide extra JSON request-body fields (e.g. CLI `--extra KEY=VALUE`),
+    /// merged after provider extras and before per-call `ChatOptions.extra`.
+    pub default_extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +245,7 @@ impl Client {
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
+            default_extra: serde_json::Map::new(),
         }
     }
 
@@ -275,6 +279,15 @@ impl Client {
     }
 
     pub fn build_body(provider: &Provider, messages: &[Message], opts: &ChatOptions) -> Value {
+        Self::build_body_with_extra(provider, messages, &serde_json::Map::new(), opts)
+    }
+
+    pub fn build_body_with_extra(
+        provider: &Provider,
+        messages: &[Message],
+        default_extra: &serde_json::Map<String, Value>,
+        opts: &ChatOptions,
+    ) -> Value {
         let mut body = json!({
             "model": provider.model,
             "messages": messages,
@@ -296,6 +309,9 @@ impl Client {
         for (k, v) in &provider.extra {
             obj.insert(k.clone(), toml_to_json(v));
         }
+        for (k, v) in default_extra {
+            obj.insert(k.clone(), v.clone());
+        }
         for (k, v) in &opts.extra {
             obj.insert(k.clone(), v.clone());
         }
@@ -313,7 +329,7 @@ impl Client {
             "{}/chat/completions",
             provider.base_url.trim_end_matches('/')
         );
-        let body = Self::build_body(provider, messages, opts);
+        let body = Self::build_body_with_extra(provider, messages, &self.default_extra, opts);
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {

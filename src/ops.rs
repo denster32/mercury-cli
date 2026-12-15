@@ -55,6 +55,8 @@ pub struct FileReport {
     pub written: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,7 +66,7 @@ pub struct FileReport {
     #[serde(skip)]
     pub new_content: Option<String>,
     #[serde(skip)]
-    original: Option<String>,
+    pub(crate) original: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,13 +95,14 @@ impl RunReport {
     }
 }
 
-fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
+fn failed(path: &Path, err: impl std::fmt::Display, truncated: bool) -> FileReport {
     FileReport {
         path: path.display().to_string(),
         ok: false,
         changed: false,
         written: false,
         reverted: false,
+        truncated,
         diff: String::new(),
         error: Some(err.to_string()),
         meta: None,
@@ -111,13 +114,13 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
 async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
-        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display()), false),
     };
     let result = match &job.task {
         FileTask::Edit { instruction, lines } => {
             let range = match lines.as_deref().map(str::parse::<LineRange>).transpose() {
                 Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("bad line range: {e}")),
+                Err(e) => return failed(&job.path, format!("bad line range: {e}"), false),
             };
             tasks::edit(
                 client,
@@ -128,6 +131,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     range,
                     context: &opts.context,
                     temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
                 },
             )
             .await
@@ -140,6 +144,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 original: &original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
+                context: &opts.context,
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             },
@@ -148,7 +153,10 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         .map(|o| (o.new_content, o.meta)),
     };
     match result {
-        Err(e) => failed(&job.path, format!("{e:#}")),
+        Err(e) => {
+            let truncated = e.is::<tasks::TruncatedError>();
+            failed(&job.path, format!("{e:#}"), truncated)
+        }
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
@@ -163,6 +171,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 changed,
                 written: false,
                 reverted: false,
+                truncated: false,
                 error: None,
                 meta: Some(meta),
                 new_content: Some(new_content),
@@ -173,7 +182,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
 }
 
 /// Write atomically: temp file in the same directory, then rename.
-async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let name = path
         .file_name()

@@ -9,8 +9,14 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use similar::TextDiff;
+use thiserror::Error;
 
 use crate::provider::{ChatOptions, Client, Completion, Message, Usage};
+
+/// Returned when a model response was truncated (`finish_reason=length`).
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct TruncatedError(pub String);
 
 pub const DEFAULT_FILL_MARKER: &str = "MERCURY:FILL";
 
@@ -186,6 +192,7 @@ pub struct EditRequest<'a> {
     pub range: Option<LineRange>,
     pub context: &'a [(String, String)],
     pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,7 +260,10 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     };
 
     let opts = ChatOptions {
-        max_tokens: Some(completion_budget(req.original, 1024)),
+        max_tokens: Some(
+            req.max_tokens
+                .unwrap_or_else(|| completion_budget(req.original, 1024)),
+        ),
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
@@ -261,7 +271,10 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
         .chat(&[Message::system(EDIT_SYSTEM), Message::user(user)], &opts)
         .await?;
     if c.truncated() {
-        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try a --lines range.");
+        return Err(TruncatedError(format!(
+            "{display}: model output was cut off (finish_reason=length); file left untouched. Try a --lines range."
+        ))
+        .into());
     }
     let body = extract_code(&c.text);
     if body.trim().is_empty() && !req.original.trim().is_empty() && splice.is_none() {
@@ -291,6 +304,7 @@ pub struct FillRequest<'a> {
     pub original: &'a str,
     pub marker: &'a str,
     pub hint: Option<&'a str>,
+    pub context: &'a [(String, String)],
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
 }
@@ -333,10 +347,11 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
+    let ctx = context_block(req.context);
     let prefix = lines[..idx].join("\n");
     let suffix = lines[idx + 1..].join("\n");
     let mut user = format!(
-        "File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
+        "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
          Code AFTER the hole:\n```{lang}\n{suffix}\n```\n\n\
          The hole is at indentation {:?}.",
         indent
@@ -353,7 +368,10 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
         .chat(&[Message::system(FILL_SYSTEM), Message::user(user)], &opts)
         .await?;
     if c.truncated() {
-        bail!("{display}: fill output was cut off (finish_reason=length); raise --max-tokens");
+        return Err(TruncatedError(format!(
+            "{display}: fill output was cut off (finish_reason=length); raise --max-tokens"
+        ))
+        .into());
     }
     let filled = extract_code(&c.text);
     if filled.trim().is_empty() {

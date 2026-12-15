@@ -23,10 +23,13 @@ mercury edit path/a.rs path/b.rs -i "<precise instruction>"
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q"
 
 # 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
-mercury fill path/file.py --write
+mercury fill path/file.py -c path/types.py --verify "pytest -q"
 
-# 4. Many independent jobs at once
-mercury batch jobs.jsonl --write --json
+# 4. Many independent jobs at once (with atomic rollback on verify failure)
+mercury batch jobs.jsonl --verify "cargo check -q"
+
+# 5. Inspect generated JSON Schemas for batch jobs and MCP tools
+mercury schema
 
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs
