@@ -12,6 +12,24 @@ use thiserror::Error;
 
 use crate::config::Provider;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BudgetScope {
+    #[default]
+    Call,
+    Session,
+}
+
+fn format_budget_error(scope: BudgetScope, spent: f64, limit: f64) -> String {
+    match scope {
+        BudgetScope::Call => format!(
+            "per-call spend limit reached: ${spent:.4} of ${limit:.4} used; reduce the scope of this call or raise max_cost_usd / --max-cost"
+        ),
+        BudgetScope::Session => format!(
+            "session spend limit reached: ${spent:.4} of ${limit:.4} used; start a new MCP session or raise max_session_cost_usd / --max-session-cost"
+        ),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("could not reach {provider} at {url}: {source}")]
@@ -29,8 +47,12 @@ pub enum ProviderError {
     },
     #[error("{provider} returned an unreadable response: {detail}")]
     Malformed { provider: String, detail: String },
-    #[error("spend limit reached: ${spent:.4} of ${limit:.4} used")]
-    Budget { spent: f64, limit: f64 },
+    #[error("{}", format_budget_error(*scope, *spent, *limit))]
+    Budget {
+        scope: BudgetScope,
+        spent: f64,
+        limit: f64,
+    },
 }
 
 impl ProviderError {
@@ -126,11 +148,14 @@ impl Completion {
     }
 }
 
-/// Lock-free USD spend counter shared by every request in one invocation.
+/// Lock-free USD spend counter shared by every request in one invocation or
+/// linked to an optional parent session ledger.
 #[derive(Debug, Default)]
 pub struct Ledger {
     micro_usd: AtomicU64,
     pub limit_usd: Option<f64>,
+    pub scope: BudgetScope,
+    parent: Option<Arc<Ledger>>,
 }
 
 impl Ledger {
@@ -138,20 +163,54 @@ impl Ledger {
         Arc::new(Self {
             micro_usd: AtomicU64::new(0),
             limit_usd,
+            scope: BudgetScope::Call,
+            parent: None,
         })
     }
+
+    pub fn new_session(limit_usd: Option<f64>) -> Arc<Self> {
+        Arc::new(Self {
+            micro_usd: AtomicU64::new(0),
+            limit_usd,
+            scope: BudgetScope::Session,
+            parent: None,
+        })
+    }
+
+    pub fn with_parent(limit_usd: Option<f64>, parent: Arc<Ledger>) -> Arc<Self> {
+        Arc::new(Self {
+            micro_usd: AtomicU64::new(0),
+            limit_usd,
+            scope: BudgetScope::Call,
+            parent: Some(parent),
+        })
+    }
+
     pub fn spent(&self) -> f64 {
         self.micro_usd.load(Ordering::Relaxed) as f64 / 1e6
     }
+
+    pub fn remaining(&self) -> Option<f64> {
+        self.limit_usd.map(|limit| (limit - self.spent()).max(0.0))
+    }
+
     pub fn record(&self, usd: f64) {
         if usd > 0.0 {
             self.micro_usd
                 .fetch_add((usd * 1e6).round() as u64, Ordering::Relaxed);
+            if let Some(parent) = &self.parent {
+                parent.record(usd);
+            }
         }
     }
+
     pub fn check(&self) -> Result<(), ProviderError> {
+        if let Some(parent) = &self.parent {
+            parent.check()?;
+        }
         match self.limit_usd {
             Some(limit) if self.spent() >= limit => Err(ProviderError::Budget {
+                scope: self.scope,
                 spent: self.spent(),
                 limit,
             }),
@@ -247,6 +306,17 @@ impl Client {
 
     pub fn candidates(&self) -> &[(String, Provider)] {
         &self.candidates
+    }
+
+    /// Clone this client with a fresh spend ledger (reusing the HTTP pool and provider list).
+    pub fn with_ledger(&self, ledger: Arc<Ledger>) -> Self {
+        Self {
+            http: self.http.clone(),
+            candidates: self.candidates.clone(),
+            ledger,
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+        }
     }
 
     /// Send one chat request, walking the provider list on transport failures.
@@ -465,7 +535,45 @@ mod tests {
         let l = Ledger::new(Some(0.01));
         assert!(l.check().is_ok());
         l.record(0.02);
-        assert!(matches!(l.check(), Err(ProviderError::Budget { .. })));
+        let err = l.check().unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::Budget {
+                scope: BudgetScope::Call,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("per-call spend limit"));
+    }
+
+    #[test]
+    fn ledger_parent_session_tracks_cumulative_spend() {
+        let session = Ledger::new_session(Some(0.05));
+        let call1 = Ledger::with_parent(Some(0.03), Arc::clone(&session));
+        call1.record(0.03);
+        assert!(matches!(
+            call1.check(),
+            Err(ProviderError::Budget {
+                scope: BudgetScope::Call,
+                ..
+            })
+        ));
+        assert!(session.check().is_ok());
+        assert!((session.remaining().unwrap() - 0.02).abs() < 1e-6);
+
+        let call2 = Ledger::with_parent(Some(0.03), Arc::clone(&session));
+        assert!(call2.check().is_ok());
+        call2.record(0.02);
+        let err = call2.check().unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::Budget {
+                scope: BudgetScope::Session,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("session spend limit"));
+        assert_eq!(session.remaining(), Some(0.0));
     }
 
     #[test]

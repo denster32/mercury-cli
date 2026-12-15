@@ -116,7 +116,8 @@ claude mcp add mercury -- mercury mcp
 default = "auto"                          # or a provider name
 fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
-max_cost_usd = 0.50
+max_cost_usd = 0.50                       # per-invocation / per-MCP-tool-call cap
+max_session_cost_usd = 5.00               # optional cumulative cap for `mercury mcp` sessions
 
 [providers.local]
 base_url = "http://127.0.0.1:30000/v1"

@@ -82,9 +82,12 @@ pub struct ConfigFile {
     /// Max concurrent requests for multi-file and batch work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<usize>,
-    /// Hard ceiling on spend for a single invocation (USD).
+    /// Hard ceiling on spend for a single invocation or MCP tool call (USD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    /// Optional cumulative spend ceiling across an entire `mercury mcp` session (USD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_cost_usd: Option<f64>,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
 }
@@ -96,6 +99,7 @@ pub struct Config {
     pub fallback: Vec<String>,
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
+    pub max_session_cost_usd: Option<f64>,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -197,6 +201,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     if over.max_cost_usd.is_some() {
         base.max_cost_usd = over.max_cost_usd;
     }
+    if over.max_session_cost_usd.is_some() {
+        base.max_session_cost_usd = over.max_session_cost_usd;
+    }
     base.providers.extend(over.providers);
 }
 
@@ -287,6 +294,7 @@ impl Config {
             fallback,
             concurrency: file.concurrency.unwrap_or(8).max(1),
             max_cost_usd: file.max_cost_usd,
+            max_session_cost_usd: file.max_session_cost_usd,
             providers,
             sources,
             local_configured,
@@ -345,8 +353,11 @@ fallback = ["local", "zenmux", "openrouter"]
 # Parallel requests for multi-file edits and `mercury batch`.
 concurrency = 8
 
-# Refuse to start new requests once a single invocation has spent this much.
+# Refuse to start new requests once a single invocation (or MCP tool call) has spent this much.
 # max_cost_usd = 0.50
+# Optional cumulative spend ceiling across an entire `mercury mcp` session (USD).
+# Leave unset to keep MCP sessions unlimited across calls while enforcing max_cost_usd per call.
+# max_session_cost_usd = 5.00
 
 # Local diffusion LLM served by SGLang:
 #   python -m sglang.launch_server --model-path inclusionAI/LLaDA2.1-mini \
@@ -424,5 +435,20 @@ mod tests {
         let cfg = Config::from_file(file, vec![]).unwrap();
         let err = cfg.candidates(Some("x")).unwrap_err().to_string();
         assert!(err.contains("MERCURY_TEST_SURELY_UNSET_KEY"));
+    }
+
+    #[test]
+    fn max_session_cost_usd_is_optional_and_merges() {
+        let legacy: ConfigFile = toml::from_str("max_cost_usd = 0.50\n").unwrap();
+        let cfg = Config::from_file(legacy.clone(), vec![]).unwrap();
+        assert_eq!(cfg.max_cost_usd, Some(0.50));
+        assert_eq!(cfg.max_session_cost_usd, None);
+
+        let mut base = legacy;
+        let over: ConfigFile = toml::from_str("max_session_cost_usd = 2.50\n").unwrap();
+        merge(&mut base, over);
+        let merged = Config::from_file(base, vec![]).unwrap();
+        assert_eq!(merged.max_cost_usd, Some(0.50));
+        assert_eq!(merged.max_session_cost_usd, Some(2.50));
     }
 }

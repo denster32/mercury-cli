@@ -36,6 +36,69 @@ pub struct FileJob {
     pub task: FileTask,
 }
 
+/// Normalized write/verify settings shared by CLI (`mercury edit`/`fill`) and
+/// MCP (`mercury_edit`/`mercury_fill`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedApply {
+    pub write: bool,
+    pub verify: Option<String>,
+}
+
+/// Validate and normalize `write` + `verify` flags.
+///
+/// - Setting `verify` with `write` omitted (`None`) implies `write = true`.
+/// - Explicitly setting `write = Some(false)` together with `verify` is rejected.
+/// - Empty or whitespace-only `verify` commands are rejected.
+pub fn normalize_apply(write: Option<bool>, verify: Option<String>) -> Result<NormalizedApply> {
+    let verify = match verify {
+        Some(v) if v.trim().is_empty() => anyhow::bail!("`verify` command must not be empty"),
+        other => other,
+    };
+    let effective_write = match (write, &verify) {
+        (Some(false), Some(_)) => anyhow::bail!(
+            "conflicting options: `write=false` cannot be combined with `verify` (verification requires writing files)"
+        ),
+        (Some(w), _) => w,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    Ok(NormalizedApply {
+        write: effective_write,
+        verify,
+    })
+}
+
+/// Validate and build edit jobs (shared by CLI `mercury edit` and MCP `mercury_edit`).
+pub fn prepare_edit_jobs(
+    files: Vec<PathBuf>,
+    instruction: String,
+    lines: Option<String>,
+) -> Result<Vec<FileJob>> {
+    if files.is_empty() {
+        anyhow::bail!("`files` must list at least one path");
+    }
+    if lines.is_some() && files.len() > 1 {
+        anyhow::bail!(
+            "`lines` applies to a single file (got {} files)",
+            files.len()
+        );
+    }
+    if let Some(ref raw) = lines {
+        raw.parse::<LineRange>()
+            .map_err(|e| anyhow::anyhow!("bad `lines` range `{raw}`: {e}"))?;
+    }
+    Ok(files
+        .into_iter()
+        .map(|path| FileJob {
+            path,
+            task: FileTask::Edit {
+                instruction: instruction.clone(),
+                lines: lines.clone(),
+            },
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
@@ -255,8 +318,8 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
+    let futs: Vec<_> = jobs.iter().map(|job| run_one(client, job, opts)).collect();
+    let mut files: Vec<FileReport> = stream::iter(futs)
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;
@@ -341,5 +404,55 @@ mod tests {
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn normalize_apply_implies_write_and_rejects_conflicts() {
+        assert_eq!(
+            normalize_apply(None, None).unwrap(),
+            NormalizedApply {
+                write: false,
+                verify: None
+            }
+        );
+        assert_eq!(
+            normalize_apply(None, Some("cargo check".into())).unwrap(),
+            NormalizedApply {
+                write: true,
+                verify: Some("cargo check".into())
+            }
+        );
+        assert_eq!(
+            normalize_apply(Some(true), Some("cargo check".into())).unwrap(),
+            NormalizedApply {
+                write: true,
+                verify: Some("cargo check".into())
+            }
+        );
+        let err = normalize_apply(Some(false), Some("cargo check".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("conflicting"));
+        assert!(normalize_apply(None, Some("   ".into())).is_err());
+    }
+
+    #[test]
+    fn prepare_edit_jobs_enforces_single_file_lines() {
+        assert!(prepare_edit_jobs(vec![], "x".into(), None).is_err());
+        let err = prepare_edit_jobs(
+            vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+            "x".into(),
+            Some("1:2".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("single file"));
+        assert!(
+            prepare_edit_jobs(vec![PathBuf::from("a.rs")], "x".into(), Some("bad".into()),)
+                .is_err()
+        );
+        let jobs =
+            prepare_edit_jobs(vec![PathBuf::from("a.rs")], "x".into(), Some("1:2".into())).unwrap();
+        assert_eq!(jobs.len(), 1);
     }
 }

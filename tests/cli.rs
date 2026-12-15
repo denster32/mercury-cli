@@ -3,8 +3,11 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use serde_json::{json, Value};
@@ -56,6 +59,56 @@ impl Stub {
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
                     text.len()
                 );
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn start_concurrent(
+        handler: impl Fn(&Value, usize) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs = requests.clone();
+        let handler: Arc<Handler> = Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let reqs = Arc::clone(&reqs);
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let n = {
+                        let mut r = reqs.lock().unwrap();
+                        r.push(req.clone());
+                        r.len()
+                    };
+                    let (status, resp) = handler(&req, n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
             }
         });
         Self { url, requests }
@@ -471,8 +524,14 @@ fn mcp_server_lists_and_calls_tools() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 4, "notification must not get a reply");
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mercury");
-    let tools: Vec<&str> = replies[1]["result"]["tools"]
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "mercury");
+    let tools: Vec<&str> = by_id(2)["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -487,16 +546,522 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_batch"
         ]
     );
-    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(by_id(3)["result"]["isError"], false);
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["files"][0]["written"],
+        by_id(3)["result"]["structuredContent"]["files"][0]["written"],
         true
     );
-    assert_eq!(replies[3]["error"]["code"], -32601);
+    assert_eq!(by_id(4)["error"]["code"], -32601);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "b\n"
     );
+}
+
+fn spawn_mcp(dir: &Path, config: &Path, extra_args: &[&str]) -> std::process::Child {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_mercury"));
+    cmd.current_dir(dir)
+        .arg("--config")
+        .arg(config)
+        .args(extra_args)
+        .arg("mcp")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd.spawn().expect("spawn mercury mcp")
+}
+
+#[test]
+fn mcp_and_cli_share_verify_and_lines_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig_a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig_b\n").unwrap();
+    std::fs::write(dir.path().join("f.py"), "x = 1\n# MERCURY:FILL add y\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nupdated\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // CLI rejects --lines with multiple files via the shared validator.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.txt", "b.txt", "-i", "x", "--lines", "1:1"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("single file"));
+
+    // MCP rejects multi-file `lines`, rejects conflicting write=false + verify,
+    // and implies write=true when verify is set with write omitted (rolling back on failure).
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt","b.txt"],"instruction":"x","lines":"1:1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","write":false,"verify":"exit 0"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","verify":"exit 7"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"f.py","verify":"exit 9"}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == json!(id))
+            .unwrap_or_else(|| panic!("missing reply {id}: {replies:?}"))
+    };
+
+    assert_eq!(by_id(1)["result"]["isError"], true);
+    assert!(by_id(1)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("single file"));
+
+    assert_eq!(by_id(2)["result"]["isError"], true);
+    assert!(by_id(2)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("conflicting"));
+
+    assert_eq!(by_id(3)["result"]["isError"], true);
+    assert_eq!(
+        by_id(3)["result"]["structuredContent"]["files"][0]["reverted"],
+        true
+    );
+    assert_eq!(
+        by_id(3)["result"]["structuredContent"]["verify"]["exit_code"],
+        7
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig_a\n"
+    );
+
+    assert_eq!(by_id(4)["result"]["isError"], true);
+    assert_eq!(
+        by_id(4)["result"]["structuredContent"]["files"][0]["reverted"],
+        true
+    );
+    assert_eq!(
+        by_id(4)["result"]["structuredContent"]["verify"]["exit_code"],
+        9
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f.py")).unwrap(),
+        "x = 1\n# MERCURY:FILL add y\n"
+    );
+
+    // Passing verify with omitted write keeps changes on disk.
+    #[cfg(unix)]
+    {
+        let pass_input = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","verify":"grep -q updated a.txt"}}}).to_string();
+        let out = mercury(dir.path(), &cfg)
+            .arg("mcp")
+            .write_stdin(pass_input)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(
+            r["result"]["structuredContent"]["files"][0]["written"],
+            true
+        );
+        assert_eq!(r["result"]["structuredContent"]["verify"]["passed"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "updated\n"
+        );
+    }
+}
+
+#[test]
+fn mcp_dual_budgets_per_call_refresh_and_session_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+
+    // Part 1: max_cost_usd set ($0.0002 = 1 request), max_session_cost_usd unset.
+    // Sequential calls each receive a fresh per-call budget without locking out the session.
+    let cfg_per_call = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+max_cost_usd = 0.0002
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+    let mut child = spawn_mcp(dir.path(), &cfg_per_call, &["-j", "1"]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send_and_read = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    for id in 1..=3 {
+        let r = send_and_read(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}}),
+        );
+        assert_eq!(r["result"]["isError"], false, "call {id} should succeed");
+        assert!(
+            r["result"]["structuredContent"]
+                .get("session_budget")
+                .is_none(),
+            "session_budget should not be set when max_session_cost_usd is unset"
+        );
+    }
+    // A 2-file call with -j 1 hits the per-call budget on file 2.
+    let over_call = send_and_read(
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt","b.txt"],"instruction":"x"}}}),
+    );
+    assert_eq!(over_call["result"]["isError"], true);
+    let err_text = over_call["result"]["structuredContent"]["files"][1]["error"]
+        .as_str()
+        .unwrap();
+    assert!(
+        err_text.contains("per-call spend limit"),
+        "expected per-call spend limit error, got: {err_text}"
+    );
+    // Next call still succeeds with a fresh per-call ledger!
+    let after = send_and_read(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}}),
+    );
+    assert_eq!(after["result"]["isError"], false);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Part 2: max_session_cost_usd set ($0.0004 = 2 requests).
+    let cfg_session = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+max_cost_usd = 0.0005
+max_session_cost_usd = 0.0004
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+    let mut child = spawn_mcp(dir.path(), &cfg_session, &["-j", "1"]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send_and_read = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let r1 = send_and_read(
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}}),
+    );
+    assert_eq!(r1["result"]["isError"], false);
+    let sb1 = &r1["result"]["structuredContent"]["session_budget"];
+    assert!((sb1["spent_usd"].as_f64().unwrap() - 0.0002).abs() < 1e-6);
+    assert!((sb1["remaining_usd"].as_f64().unwrap() - 0.0002).abs() < 1e-6);
+
+    let r2 = send_and_read(
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}}),
+    );
+    assert_eq!(r2["result"]["isError"], false);
+    let sb2 = &r2["result"]["structuredContent"]["session_budget"];
+    assert!((sb2["spent_usd"].as_f64().unwrap() - 0.0004).abs() < 1e-6);
+    assert!((sb2["remaining_usd"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+
+    let r3 = send_and_read(
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}}),
+    );
+    assert_eq!(r3["result"]["isError"], true);
+    let msg3 = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        msg3.contains("session spend limit") && msg3.contains("max_session_cost_usd"),
+        "expected session budget error, got: {msg3}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_ping_responds_immediately_during_slow_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let stub = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(500));
+        (200, reply("```\nb\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = spawn_mcp(dir.path(), &cfg, &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    thread::sleep(Duration::from_millis(50));
+    let ping_started = Instant::now();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    stdin.flush().unwrap();
+
+    let mut line1 = String::new();
+    stdout.read_line(&mut line1).unwrap();
+    let ping_elapsed = ping_started.elapsed();
+    let reply1: Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(reply1["id"], 2, "ping must return before slow tools/call");
+    assert!(
+        ping_elapsed < Duration::from_millis(100),
+        "ping took {:?}, expected < 100ms",
+        ping_elapsed
+    );
+
+    let mut line2 = String::new();
+    stdout.read_line(&mut line2).unwrap();
+    let reply2: Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(reply2["id"], 1);
+    assert_eq!(reply2["result"]["isError"], false);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_workspace_locks_disjoint_parallel_and_overlapping_or_verify_serialized() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let a_clone = Arc::clone(&active);
+    let m_clone = Arc::clone(&max_active);
+    let stub = Stub::start_concurrent(move |_, _| {
+        let cur = a_clone.fetch_add(1, Ordering::SeqCst) + 1;
+        m_clone.fetch_max(cur, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        a_clone.fetch_sub(1, Ordering::SeqCst);
+        (200, reply("```\nupdated\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = spawn_mcp(dir.path(), &cfg, &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut read_n = |n: usize| -> Vec<Value> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            out.push(serde_json::from_str(&line).unwrap());
+        }
+        out
+    };
+
+    // 1. Disjoint file writes run concurrently.
+    max_active.store(0, Ordering::SeqCst);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","write":true}}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["b.txt"],"instruction":"x","write":true}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let res = read_n(2);
+    assert!(res.iter().all(|r| r["result"]["isError"] == false));
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "disjoint file writes should overlap concurrently"
+    );
+
+    // 2. Overlapping file writes serialize cleanly.
+    max_active.store(0, Ordering::SeqCst);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","write":true}}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"y","write":true}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let res = read_n(2);
+    assert!(res.iter().all(|r| r["result"]["isError"] == false));
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "overlapping file writes must serialize"
+    );
+
+    // 3. Verified write holds exclusive workspace lock against disjoint plain write.
+    max_active.store(0, Ordering::SeqCst);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","verify":"exit 0"}}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["b.txt"],"instruction":"y","write":true}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let res = read_n(2);
+    assert!(res.iter().all(|r| r["result"]["isError"] == false));
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "verify run must hold exclusive workspace lock"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_cancellation_aborts_task_kills_verify_and_suppresses_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "before\n").unwrap();
+    let pid_file = dir.path().join("verify.pid");
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```\nafter\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = spawn_mcp(dir.path(), &cfg, &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let verify_cmd = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","verify":verify_cmd}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // Wait for the verify subprocess to start and record its PID.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid: String = loop {
+        if let Ok(s) = std::fs::read_to_string(&pid_file) {
+            let trimmed = s.trim().to_string();
+            if !trimmed.is_empty() {
+                break trimmed;
+            }
+        }
+        assert!(Instant::now() < deadline, "verify subprocess did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // Confirm verify process is alive before cancellation.
+    assert!(std::process::Command::new("kill")
+        .args(["-0", &pid])
+        .status()
+        .unwrap()
+        .success());
+
+    // Cancel request 10, then send ping (id 11) and close stdin.
+    let cancel_started = Instant::now();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10,"reason":"user cancelled"}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":11,"method":"ping"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let replies: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    assert!(child.wait().unwrap().success());
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(3),
+        "server should exit promptly after cancelling sleep 30"
+    );
+
+    assert_eq!(
+        replies.len(),
+        1,
+        "cancelled request must not emit a reply: {replies:?}"
+    );
+    assert_eq!(replies[0]["id"], 11);
+
+    // Confirm the verify subprocess was killed via kill_on_drop(true).
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < kill_deadline,
+            "verify subprocess {pid} survived cancellation"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]

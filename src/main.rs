@@ -55,9 +55,12 @@ struct Global {
     /// Suppress the stats line on stderr.
     #[arg(short, long, global = true)]
     quiet: bool,
-    /// Stop issuing requests once this invocation has spent this many USD.
+    /// Stop issuing requests once this invocation (or MCP tool call) has spent this many USD.
     #[arg(long, global = true)]
     max_cost: Option<f64>,
+    /// Optional cumulative USD spend ceiling across an entire `mercury mcp` session.
+    #[arg(long, global = true)]
+    max_session_cost: Option<f64>,
     /// Max concurrent requests.
     #[arg(short = 'j', long, global = true)]
     concurrency: Option<usize>,
@@ -189,8 +192,16 @@ impl Ctx {
                 }
             }
         }
-        let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
+        let ledger = Ledger::new(self.max_call_cost_usd());
         Ok(Client::new(candidates, ledger))
+    }
+
+    fn max_call_cost_usd(&self) -> Option<f64> {
+        self.g.max_cost.or(self.cfg.max_cost_usd)
+    }
+
+    fn max_session_cost_usd(&self) -> Option<f64> {
+        self.g.max_session_cost.or(self.cfg.max_session_cost_usd)
     }
 
     fn concurrency(&self) -> usize {
@@ -331,19 +342,7 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 instruction
             };
-            if lines.is_some() && files.len() > 1 {
-                bail!("--lines applies to a single file");
-            }
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: instruction.clone(),
-                        lines: lines.clone(),
-                    },
-                })
-                .collect();
+            let jobs = ops::prepare_edit_jobs(files, instruction, lines)?;
             run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, None).await
         }
         Command::Fill {
@@ -397,7 +396,11 @@ async fn run(cli: Cli) -> Result<u8> {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
             base.temperature = ctx.g.temperature;
-            mcp::serve(client, base).await?;
+            let budgets = mcp::SessionBudgets {
+                max_call_cost_usd: ctx.max_call_cost_usd(),
+                max_session_cost_usd: ctx.max_session_cost_usd(),
+            };
+            mcp::serve_with_budgets(client, base, budgets).await?;
             Ok(exit::OK)
         }
         Command::Providers => {
@@ -482,11 +485,11 @@ async fn run_file_jobs(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
-    let write = apply.write || apply.verify.is_some();
+    let normalized = ops::normalize_apply(apply.write.then_some(true), apply.verify)?;
     let client = ctx.client()?;
     let opts = RunOptions {
-        write,
-        verify: apply.verify,
+        write: normalized.write,
+        verify: normalized.verify,
         verify_timeout: Duration::from_secs(apply.verify_timeout),
         concurrency: ctx.concurrency(),
         context,
@@ -494,7 +497,7 @@ async fn run_file_jobs(
         max_tokens,
     };
     let report = ops::run_jobs(&client, &jobs, &opts).await;
-    Ok(print_report(ctx, &report, write))
+    Ok(print_report(ctx, &report, normalized.write))
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
