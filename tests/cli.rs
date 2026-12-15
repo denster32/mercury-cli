@@ -447,7 +447,7 @@ fn mcp_server_lists_and_calls_tools() {
     std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
     let stub = Stub::start(|_, _| (200, reply("```\nb\n```")));
     let cfg = stub_config(dir.path(), &stub.url);
-    let input = [
+    let mut input = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -458,6 +458,7 @@ fn mcp_server_lists_and_calls_tools() {
     .map(|v| v.to_string())
     .collect::<Vec<_>>()
     .join("\n");
+    input.push('\n');
     let out = mercury(dir.path(), &cfg)
         .arg("mcp")
         .write_stdin(input)
@@ -471,8 +472,14 @@ fn mcp_server_lists_and_calls_tools() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 4, "notification must not get a reply");
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mercury");
-    let tools: Vec<&str> = replies[1]["result"]["tools"]
+    let by_id = |id: i64| {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "mercury");
+    let tools: Vec<&str> = by_id(2)["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -487,16 +494,325 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_batch"
         ]
     );
-    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(by_id(3)["result"]["isError"], false);
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["files"][0]["written"],
+        by_id(3)["result"]["structuredContent"]["files"][0]["written"],
         true
     );
-    assert_eq!(replies[3]["error"]["code"], -32601);
+    assert_eq!(by_id(4)["error"]["code"], -32601);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "b\n"
     );
+}
+
+struct McpSession {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl McpSession {
+    fn spawn(dir: &Path, config: &Path, extra_args: &[&str]) -> Self {
+        let bin = assert_cmd::cargo::cargo_bin!("mercury");
+        let mut cmd = std::process::Command::new(bin);
+        cmd.current_dir(dir)
+            .arg("--config")
+            .arg(config)
+            .args(extra_args)
+            .arg("mcp")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut sess = Self {
+            child,
+            stdin,
+            stdout,
+        };
+        sess.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" }
+            }
+        }));
+        let init = sess.recv();
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["serverInfo"]["name"], "mercury");
+        sess.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        sess
+    }
+
+    fn send(&mut self, msg: &Value) {
+        writeln!(self.stdin, "{msg}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF from mercury mcp");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn close(mut self) {
+        drop(self.stdin);
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "mercury mcp exited with {status}");
+    }
+}
+
+#[test]
+fn mcp_edit_verify_implies_write_and_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nb\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut sess = McpSession::spawn(dir.path(), &cfg, &[]);
+
+    // Omitting `write` when `verify` is provided must write, run verify, and roll back on failure.
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": { "files": ["a.txt"], "instruction": "x", "verify": "exit 7" }
+        }
+    }));
+    let fail = sess.recv();
+    assert_eq!(fail["id"], 2);
+    assert_eq!(fail["result"]["isError"], true);
+    assert_eq!(
+        fail["result"]["structuredContent"]["verify"]["passed"],
+        false
+    );
+    assert_eq!(
+        fail["result"]["structuredContent"]["files"][0]["reverted"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "a\n"
+    );
+
+    // Passing `verify` without `write` keeps the written changes.
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": { "files": ["a.txt"], "instruction": "x", "verify": "exit 0" }
+        }
+    }));
+    let pass = sess.recv();
+    assert_eq!(pass["id"], 3);
+    assert_eq!(pass["result"]["isError"], false);
+    assert_eq!(
+        pass["result"]["structuredContent"]["verify"]["passed"],
+        true
+    );
+    assert_eq!(
+        pass["result"]["structuredContent"]["files"][0]["written"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "b\n"
+    );
+    sess.close();
+}
+
+#[test]
+fn mcp_fill_supports_verify_context_and_max_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "def add(a, b):\n    # MERCURY:FILL return the sum\n";
+    std::fs::write(dir.path().join("m.py"), orig).unwrap();
+    std::fs::write(dir.path().join("ctx.txt"), "CONTEXT_SENTINEL").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```python\nreturn a + b\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut sess = McpSession::spawn(dir.path(), &cfg, &[]);
+
+    // Failed verify implies write and rolls back; context_files and max_tokens are forwarded.
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_fill",
+            "arguments": {
+                "file": "m.py",
+                "context_files": ["ctx.txt"],
+                "max_tokens": 123,
+                "verify": "exit 5"
+            }
+        }
+    }));
+    let fail = sess.recv();
+    assert_eq!(fail["id"], 2);
+    assert_eq!(fail["result"]["isError"], true);
+    assert_eq!(
+        fail["result"]["structuredContent"]["verify"]["passed"],
+        false
+    );
+    assert_eq!(
+        fail["result"]["structuredContent"]["files"][0]["reverted"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("m.py")).unwrap(),
+        orig
+    );
+    let req = stub.last();
+    assert_eq!(req["max_tokens"], 123);
+    assert!(user_prompt(&req).contains("CONTEXT_SENTINEL"));
+
+    // Passing verify keeps the filled file.
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_fill",
+            "arguments": {
+                "file": "m.py",
+                "context_files": ["ctx.txt"],
+                "max_tokens": 123,
+                "verify": "exit 0"
+            }
+        }
+    }));
+    let pass = sess.recv();
+    assert_eq!(pass["id"], 3);
+    assert_eq!(pass["result"]["isError"], false);
+    assert_eq!(
+        pass["result"]["structuredContent"]["files"][0]["written"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("m.py")).unwrap(),
+        "def add(a, b):\n    return a + b\n"
+    );
+    sess.close();
+}
+
+#[test]
+fn mcp_per_call_budget_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f0.txt"), "x\n").unwrap();
+    std::fs::write(dir.path().join("f1.txt"), "x\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\ny\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    // Each provider call costs $0.0002; with --max-cost 0.0001 and -j 1:
+    // - Call 1 (2 files) succeeds on f0.txt and hits the spend limit on f1.txt.
+    // - Call 2 gets a fresh Ledger and succeeds instead of being locked out.
+    let mut sess = McpSession::spawn(dir.path(), &cfg, &["-j", "1", "--max-cost", "0.0001"]);
+
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": { "files": ["f0.txt", "f1.txt"], "instruction": "x" }
+        }
+    }));
+    let first = sess.recv();
+    assert_eq!(first["id"], 2);
+    assert_eq!(first["result"]["isError"], true);
+    assert_eq!(first["result"]["structuredContent"]["files"][0]["ok"], true);
+    assert_eq!(
+        first["result"]["structuredContent"]["files"][1]["ok"],
+        false
+    );
+    assert!(first["result"]["structuredContent"]["files"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("spend limit"));
+
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": { "prompt": "hi" }
+        }
+    }));
+    let second = sess.recv();
+    assert_eq!(second["id"], 3);
+    assert_eq!(second["result"]["isError"], false);
+    assert_eq!(
+        second["result"]["structuredContent"]["output"],
+        "```\ny\n```"
+    );
+    sess.close();
+}
+
+#[test]
+fn mcp_concurrent_ping_during_slow_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Mutex::new(Some(started_tx));
+    let release_rx = Mutex::new(release_rx);
+    let stub = Stub::start(move |_, _| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5));
+        (200, reply("slow done"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let mut sess = McpSession::spawn(dir.path(), &cfg, &[]);
+
+    // Start a slow tool call and wait until the stub has received the HTTP request.
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": { "prompt": "slow" }
+        }
+    }));
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("stub should receive slow tool call");
+
+    // While the slow tool call is blocked, send `ping` and verify it answers immediately.
+    sess.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "ping"
+    }));
+    let ping_reply = sess.recv();
+    assert_eq!(ping_reply["id"], 3);
+    assert!(ping_reply.get("result").is_some());
+
+    // Release the slow tool call and verify its response arrives next.
+    release_tx.send(()).unwrap();
+    let slow_reply = sess.recv();
+    assert_eq!(slow_reply["id"], 2);
+    assert_eq!(slow_reply["result"]["isError"], false);
+    assert_eq!(
+        slow_reply["result"]["structuredContent"]["output"],
+        "slow done"
+    );
+    sess.close();
 }
 
 #[test]

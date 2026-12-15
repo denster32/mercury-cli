@@ -1,6 +1,5 @@
-//! Minimal Model Context Protocol server over stdio (newline-delimited
-//! JSON-RPC 2.0), so agents such as Claude Code, Codex or Cursor can call
-//! Mercury as native tools:
+//! Model Context Protocol server over stdio powered by `rmcp`, so agents such
+//! as Claude Code, Codex or Cursor can call Mercury as native tools:
 //!
 //! ```text
 //! claude mcp add mercury -- mercury mcp
@@ -10,263 +9,330 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, Content, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{tool, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
+const SERVER_INSTRUCTIONS: &str =
+    "Mercury is a fast, cheap worker model (diffusion LLM when available). \
+Delegate well-specified mechanical edits, infills, boilerplate and bulk fan-out to it; keep \
+planning and hard reasoning yourself. Review returned diffs before relying on them.";
 
-fn tool_list() -> Value {
-    json!([
-        {
-            "name": "mercury_edit",
-            "description": "Delegate a mechanical code edit to a fast, cheap diffusion LLM worker. \
-    Applies one instruction to each listed file in parallel. Returns unified diffs. Best for \
-    well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
-    converting styles, adding docs/tests) where you already know what to do and want it done fast \
-    and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
-                    "instruction": {"type": "string", "description": "Precise description of the change."},
-                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file."}
-                },
-                "required": ["files", "instruction"]
-            }
-        },
-        {
-            "name": "mercury_fill",
-            "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
-    followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "file": {"type": "string"},
-                    "hint": {"type": "string"},
-                    "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "write": {"type": "boolean", "default": false}
-                },
-                "required": ["file"]
-            }
-        },
-        {
-            "name": "mercury_generate",
-            "description": "Generate text or code with a fast, cheap diffusion LLM worker \
-    (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string"},
-                    "system": {"type": "string"},
-                    "context_files": {"type": "array", "items": {"type": "string"}},
-                    "code_only": {"type": "boolean", "default": false}
-                },
-                "required": ["prompt"]
-            }
-        },
-        {
-            "name": "mercury_batch",
-            "description": "Run many independent edit/fill/gen jobs concurrently. Each job is an \
-    object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
-    {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "jobs": {"type": "array", "items": {"type": "object"}},
-                    "write": {"type": "boolean", "default": false}
-                },
-                "required": ["jobs"]
-            }
-        }
-    ])
+const TOOL_ORDER: &[&str] = &[
+    "mercury_edit",
+    "mercury_fill",
+    "mercury_generate",
+    "mercury_batch",
+];
+
+/// Shared write/verify options for file-mutating tools (`mercury_edit`, `mercury_fill`).
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ApplyParams {
+    /// Write changes to disk (default: false; implied when `verify` is set).
+    #[serde(default)]
+    pub write: bool,
+    /// Shell command run after writing; non-zero exit reverts every file.
+    #[serde(default)]
+    pub verify: Option<String>,
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str)
-}
-
-fn paths_arg(args: &Value, key: &str) -> Vec<PathBuf> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-async fn call_tool(
-    client: &Client,
-    base: &RunOptions,
-    name: &str,
-    args: &Value,
-) -> Result<(Value, bool)> {
-    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false);
-    match name {
-        "mercury_edit" => {
-            let instruction = str_arg(args, "instruction")
-                .ok_or_else(|| anyhow::anyhow!("`instruction` is required"))?;
-            let files = paths_arg(args, "files");
-            if files.is_empty() {
-                anyhow::bail!("`files` must list at least one path");
-            }
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: instruction.to_string(),
-                        lines: str_arg(args, "lines").map(String::from),
-                    },
-                })
-                .collect();
-            let opts = RunOptions {
-                write,
-                verify: str_arg(args, "verify").map(String::from),
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
-                ..base.clone()
-            };
-            let report = ops::run_jobs(client, &jobs, &opts).await;
-            Ok((serde_json::to_value(&report)?, report.ok))
-        }
-        "mercury_fill" => {
-            let file =
-                str_arg(args, "file").ok_or_else(|| anyhow::anyhow!("`file` is required"))?;
-            let job = FileJob {
-                path: PathBuf::from(file),
-                task: FileTask::Fill {
-                    marker: str_arg(args, "marker").map(String::from),
-                    hint: str_arg(args, "hint").map(String::from),
-                },
-            };
-            let opts = RunOptions {
-                write,
-                ..base.clone()
-            };
-            let report = ops::run_jobs(client, &[job], &opts).await;
-            Ok((serde_json::to_value(&report)?, report.ok))
-        }
-        "mercury_generate" => {
-            let prompt =
-                str_arg(args, "prompt").ok_or_else(|| anyhow::anyhow!("`prompt` is required"))?;
-            let req = GenRequest {
-                prompt: prompt.to_string(),
-                system: str_arg(args, "system").map(String::from),
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
-                code_only: args
-                    .get("code_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                max_tokens: base.max_tokens,
-                temperature: base.temperature,
-            };
-            let r = tasks::generate(client, &req).await?;
-            let ok = !r.truncated;
-            Ok((serde_json::to_value(&r)?, ok))
-        }
-        "mercury_batch" => {
-            let jobs = args
-                .get("jobs")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow::anyhow!("`jobs` must be an array"))?;
-            let jsonl = jobs
-                .iter()
-                .map(|j| j.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let parsed = batch::parse(&jsonl)?;
-            let opts = RunOptions {
-                write,
-                ..base.clone()
-            };
-            let results = batch::run(client, parsed, &opts).await;
-            let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
-            Ok((json!({ "results": results }), ok))
-        }
-        other => anyhow::bail!("unknown tool `{other}`"),
+impl ApplyParams {
+    /// Returns `true` when changes should be written to disk (`write` or `verify` set).
+    pub fn should_write(&self) -> bool {
+        self.write || self.verify.is_some()
     }
 }
 
-fn response(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditParams {
+    /// Paths to edit (relative to the server's working directory).
+    pub files: Vec<PathBuf>,
+    /// Precise description of the change.
+    pub instruction: String,
+    /// Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files).
+    #[serde(default)]
+    pub lines: Option<String>,
+    /// Read-only reference files to include.
+    #[serde(default)]
+    pub context_files: Vec<PathBuf>,
+    #[serde(flatten)]
+    pub apply: ApplyParams,
 }
 
-fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FillParams {
+    /// Path to the file containing the fill marker.
+    pub file: PathBuf,
+    /// Optional description of what belongs in the hole (else: text after the marker on its line).
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// Marker string locating the hole (default: MERCURY:FILL).
+    #[serde(default)]
+    pub marker: Option<String>,
+    /// Read-only reference files to include.
+    #[serde(default)]
+    pub context_files: Vec<PathBuf>,
+    /// Maximum tokens to generate for the fill.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(flatten)]
+    pub apply: ApplyParams,
 }
 
-pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-    // Notifications (no id) get no response.
-    let id = msg.get("id").cloned()?;
-    Some(match method {
-        "initialize" => response(
-            id,
-            json!({
-                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "mercury", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Mercury is a fast, cheap worker model (diffusion LLM when available). \
-            Delegate well-specified mechanical edits, infills, boilerplate and bulk fan-out to it; keep \
-            planning and hard reasoning yourself. Review returned diffs before relying on them."
-            }),
-        ),
-        "ping" => response(id, json!({})),
-        "tools/list" => response(id, json!({ "tools": tool_list() })),
-        "tools/call" => {
-            let name = msg["params"]["name"].as_str().unwrap_or("");
-            let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(client, base, name, &args).await {
-                Ok((value, ok)) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
-                        "structuredContent": value,
-                        "isError": !ok
-                    }),
-                ),
-                Err(e) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("{e:#}") }],
-                        "isError": true
-                    }),
-                ),
-            }
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GenerateParams {
+    /// Prompt describing the text or code to generate.
+    pub prompt: String,
+    /// Optional system prompt.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Read-only reference files to include.
+    #[serde(default)]
+    pub context_files: Vec<PathBuf>,
+    /// Return only the code from the first fenced code block.
+    #[serde(default)]
+    pub code_only: bool,
+    /// Maximum tokens to generate.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BatchParams {
+    /// List of edit/fill/gen job objects to run concurrently.
+    pub jobs: Vec<Map<String, Value>>,
+    /// Write file changes to disk (default: false).
+    #[serde(default)]
+    pub write: bool,
+}
+
+fn structured_result(value: Value, ok: bool) -> CallToolResult {
+    let pretty = serde_json::to_string_pretty(&value).unwrap_or_default();
+    let mut res = if ok {
+        CallToolResult::structured(value)
+    } else {
+        CallToolResult::structured_error(value)
+    };
+    res.content = vec![Content::text(pretty)];
+    res
+}
+
+fn tool_error(err: impl std::fmt::Display) -> CallToolResult {
+    CallToolResult::error(vec![Content::text(format!("{err}"))])
+}
+
+#[derive(Clone)]
+pub struct MercuryServer {
+    client: Client,
+    base: RunOptions,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl MercuryServer {
+    pub fn new(client: Client, base: RunOptions) -> Self {
+        Self {
+            client,
+            base,
+            tool_router: Self::tool_router(),
         }
-        other => error(id, -32601, format!("method not found: {other}")),
-    })
+    }
+
+    #[tool(
+        name = "mercury_edit",
+        description = "Delegate a mechanical code edit to a fast, cheap diffusion LLM worker. \
+Applies one instruction to each listed file in parallel. Returns unified diffs. Best for \
+well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
+converting styles, adding docs/tests) where you already know what to do and want it done fast \
+and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
+roll back all files automatically if it fails."
+    )]
+    async fn mercury_edit(&self, Parameters(params): Parameters<EditParams>) -> CallToolResult {
+        if params.files.is_empty() {
+            return tool_error("`files` must list at least one path");
+        }
+        let context = match ops::read_context(&params.context_files) {
+            Ok(c) => c,
+            Err(e) => return tool_error(format!("{e:#}")),
+        };
+        let jobs: Vec<FileJob> = params
+            .files
+            .into_iter()
+            .map(|path| FileJob {
+                path,
+                task: FileTask::Edit {
+                    instruction: params.instruction.clone(),
+                    lines: params.lines.clone(),
+                },
+            })
+            .collect();
+        let opts = RunOptions {
+            write: params.apply.should_write(),
+            verify: params.apply.verify,
+            context,
+            ..self.base.clone()
+        };
+        let client = self.client.with_fresh_ledger();
+        let report = ops::run_jobs(&client, &jobs, &opts).await;
+        match serde_json::to_value(&report) {
+            Ok(v) => structured_result(v, report.ok),
+            Err(e) => tool_error(e),
+        }
+    }
+
+    #[tool(
+        name = "mercury_fill",
+        description = "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
+followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
+should go; the worker writes the code for that line using the surrounding file as context."
+    )]
+    async fn mercury_fill(&self, Parameters(params): Parameters<FillParams>) -> CallToolResult {
+        let context = match ops::read_context(&params.context_files) {
+            Ok(c) => c,
+            Err(e) => return tool_error(format!("{e:#}")),
+        };
+        let job = FileJob {
+            path: params.file,
+            task: FileTask::Fill {
+                marker: params.marker,
+                hint: params.hint,
+            },
+        };
+        let opts = RunOptions {
+            write: params.apply.should_write(),
+            verify: params.apply.verify,
+            context,
+            max_tokens: params.max_tokens.or(self.base.max_tokens),
+            ..self.base.clone()
+        };
+        let client = self.client.with_fresh_ledger();
+        let report = ops::run_jobs(&client, &[job], &opts).await;
+        match serde_json::to_value(&report) {
+            Ok(v) => structured_result(v, report.ok),
+            Err(e) => tool_error(e),
+        }
+    }
+
+    #[tool(
+        name = "mercury_generate",
+        description = "Generate text or code with a fast, cheap diffusion LLM worker \
+(boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning."
+    )]
+    async fn mercury_generate(
+        &self,
+        Parameters(params): Parameters<GenerateParams>,
+    ) -> CallToolResult {
+        let context = match ops::read_context(&params.context_files) {
+            Ok(c) => c,
+            Err(e) => return tool_error(format!("{e:#}")),
+        };
+        let req = GenRequest {
+            prompt: params.prompt,
+            system: params.system,
+            context,
+            code_only: params.code_only,
+            max_tokens: params.max_tokens.or(self.base.max_tokens),
+            temperature: self.base.temperature,
+        };
+        let client = self.client.with_fresh_ledger();
+        match tasks::generate(&client, &req).await {
+            Ok(r) => {
+                let ok = !r.truncated;
+                match serde_json::to_value(&r) {
+                    Ok(v) => structured_result(v, ok),
+                    Err(e) => tool_error(e),
+                }
+            }
+            Err(e) => tool_error(format!("{e:#}")),
+        }
+    }
+
+    #[tool(
+        name = "mercury_batch",
+        description = "Run many independent edit/fill/gen jobs concurrently. Each job is an \
+object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
+{\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}."
+    )]
+    async fn mercury_batch(&self, Parameters(params): Parameters<BatchParams>) -> CallToolResult {
+        let jsonl = params
+            .jobs
+            .into_iter()
+            .map(|j| Value::Object(j).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = match batch::parse(&jsonl) {
+            Ok(p) => p,
+            Err(e) => return tool_error(format!("{e:#}")),
+        };
+        let opts = RunOptions {
+            write: params.write,
+            ..self.base.clone()
+        };
+        let client = self.client.with_fresh_ledger();
+        let results = batch::run(&client, parsed, &opts).await;
+        let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
+        structured_result(json!({ "results": results }), ok)
+    }
+}
+
+impl ServerHandler for MercuryServer {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("mercury", env!("CARGO_PKG_VERSION")))
+            .with_instructions(SERVER_INSTRUCTIONS)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let tcc = ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let mut tools = self.tool_router.list_all();
+        tools.sort_by_key(|t| {
+            TOOL_ORDER
+                .iter()
+                .position(|&name| name == t.name.as_ref())
+                .unwrap_or(usize::MAX)
+        });
+        Ok(ListToolsResult {
+            tools,
+            ..Default::default()
+        })
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router.get(name).cloned()
+    }
 }
 
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&client, &base, &msg).await,
-            Err(e) => Some(error(Value::Null, -32700, format!("parse error: {e}"))),
-        };
-        if let Some(r) = reply {
-            stdout.write_all(r.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
-        }
-    }
+    let service = MercuryServer::new(client, base)
+        .serve(rmcp::transport::stdio())
+        .await?;
+    service.waiting().await?;
     Ok(())
 }
 
@@ -276,5 +342,81 @@ pub fn default_options(concurrency: usize) -> RunOptions {
         concurrency,
         verify_timeout: Duration::from_secs(600),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_params_verify_implies_write() {
+        assert!(!ApplyParams::default().should_write());
+        assert!(ApplyParams {
+            write: true,
+            verify: None,
+        }
+        .should_write());
+        assert!(ApplyParams {
+            write: false,
+            verify: Some("cargo check".into()),
+        }
+        .should_write());
+    }
+
+    #[test]
+    fn generated_schemas_include_expected_properties() {
+        let router = MercuryServer::tool_router();
+        let edit = router.get("mercury_edit").expect("mercury_edit registered");
+        let edit_props = edit.input_schema["properties"].as_object().unwrap();
+        for key in [
+            "files",
+            "instruction",
+            "lines",
+            "context_files",
+            "write",
+            "verify",
+        ] {
+            assert!(edit_props.contains_key(key), "mercury_edit missing {key}");
+        }
+
+        let fill = router.get("mercury_fill").expect("mercury_fill registered");
+        let fill_props = fill.input_schema["properties"].as_object().unwrap();
+        for key in [
+            "file",
+            "hint",
+            "marker",
+            "context_files",
+            "max_tokens",
+            "write",
+            "verify",
+        ] {
+            assert!(fill_props.contains_key(key), "mercury_fill missing {key}");
+        }
+
+        let gen = router
+            .get("mercury_generate")
+            .expect("mercury_generate registered");
+        let gen_props = gen.input_schema["properties"].as_object().unwrap();
+        for key in [
+            "prompt",
+            "system",
+            "context_files",
+            "code_only",
+            "max_tokens",
+        ] {
+            assert!(
+                gen_props.contains_key(key),
+                "mercury_generate missing {key}"
+            );
+        }
+
+        let batch = router
+            .get("mercury_batch")
+            .expect("mercury_batch registered");
+        let batch_props = batch.input_schema["properties"].as_object().unwrap();
+        for key in ["jobs", "write"] {
+            assert!(batch_props.contains_key(key), "mercury_batch missing {key}");
+        }
     }
 }
