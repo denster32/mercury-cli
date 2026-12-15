@@ -1,14 +1,15 @@
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use futures::future::join_all;
 use serde_json::{json, Value};
 
 use mercury::batch;
-use mercury::config::{self, Config};
+use mercury::config::{self, Config, InitBackend, Provider, ProviderStatus};
 use mercury::mcp;
 use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
@@ -135,7 +136,32 @@ enum Command {
         global: bool,
         #[arg(long)]
         force: bool,
+        /// Backend preset to configure (local, zenmux, openrouter, or minimal).
+        #[arg(long, value_enum)]
+        backend: Option<BackendArg>,
+        /// Never prompt on stdin; defaults to minimal config when --backend is omitted.
+        #[arg(long)]
+        non_interactive: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Local,
+    Zenmux,
+    Openrouter,
+    Minimal,
+}
+
+impl From<BackendArg> for InitBackend {
+    fn from(b: BackendArg) -> Self {
+        match b {
+            BackendArg::Local => InitBackend::Local,
+            BackendArg::Zenmux => InitBackend::Zenmux,
+            BackendArg::Openrouter => InitBackend::Openrouter,
+            BackendArg::Minimal => InitBackend::Minimal,
+        }
+    }
 }
 
 #[derive(Args, Clone)]
@@ -175,19 +201,47 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn apply_overrides(&self, provider: &mut Provider, extra: &serde_json::Map<String, Value>) {
+        if let Some(m) = &self.g.model {
+            provider.model = m.clone();
+            provider.diffusion = config::looks_like_diffusion(m);
+        }
+        for (k, v) in extra {
+            if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
+                provider.extra.insert(k.clone(), tv);
+            }
+        }
+    }
+
+    /// Resolve providers for inspection commands (`providers`, `doctor`) with
+    /// global `--provider`, `--model`, and `--extra` overrides applied.
+    fn select_providers(&self) -> Result<Vec<(String, Provider)>> {
+        let extra = parse_extra(&self.g.extra)?;
+        let mut selected: Vec<(String, Provider)> = match self.g.provider.as_deref() {
+            Some(name) if name != "auto" => {
+                let p = self.cfg.providers.get(name).with_context(|| {
+                    format!("unknown provider `{name}` (see `mercury providers`)")
+                })?;
+                vec![(name.to_string(), p.clone())]
+            }
+            _ => self
+                .cfg
+                .providers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        for (_, p) in &mut selected {
+            self.apply_overrides(p, &extra);
+        }
+        Ok(selected)
+    }
+
     fn client(&self) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
-            if let Some(m) = &self.g.model {
-                p.model = m.clone();
-                p.diffusion = config::looks_like_diffusion(m);
-            }
-            for (k, v) in &extra {
-                if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
-                    p.extra.insert(k.clone(), tv);
-                }
-            }
+            self.apply_overrides(p, &extra);
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         Ok(Client::new(candidates, ledger))
@@ -264,6 +318,16 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
 }
 
 async fn run(cli: Cli) -> Result<u8> {
+    if let Command::Init {
+        global,
+        force,
+        backend,
+        non_interactive,
+    } = cli.command
+    {
+        return run_init(global, force, backend, non_interactive, cli.global.json);
+    }
+
     let cfg = Config::load(cli.global.config.as_deref())?;
     let ctx = Ctx { cfg, g: cli.global };
 
@@ -401,18 +465,27 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Providers => {
-            let rows: Vec<Value> = ctx
+            let selected = ctx.select_providers()?;
+            let config_files: Vec<String> = ctx
                 .cfg
-                .providers
+                .sources
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            let effective_provider = ctx.g.provider.as_deref().unwrap_or(&ctx.cfg.default);
+            let rows: Vec<Value> = selected
                 .iter()
                 .map(|(name, p)| {
+                    let status = p.status();
                     json!({
                         "name": name,
                         "base_url": p.base_url,
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
-                        "ready": p.is_ready(),
+                        "enabled": p.enabled,
+                        "status": status.as_str(),
+                        "ready": status == ProviderStatus::Ready,
                     })
                 })
                 .collect();
@@ -420,7 +493,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
+                        "config_files": config_files,
                         "default": ctx.cfg.default,
+                        "effective_provider": effective_provider,
                         "fallback": ctx.cfg.fallback,
                         "providers": rows
                     }))?
@@ -428,18 +503,14 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 println!(
                     "default: {}   fallback: {}",
-                    ctx.cfg.default,
+                    effective_provider,
                     ctx.cfg.fallback.join(" → ")
                 );
                 for r in rows {
                     println!(
-                        "{:<12} {:<6} {:<10} {}  ({})",
+                        "{:<12} {:<12} {:<10} {}  ({})",
                         r["name"].as_str().unwrap_or(""),
-                        if r["ready"].as_bool() == Some(true) {
-                            "ready"
-                        } else {
-                            "no key"
-                        },
+                        r["status"].as_str().unwrap_or(""),
                         if r["diffusion"].as_bool() == Some(true) {
                             "diffusion"
                         } else {
@@ -453,26 +524,119 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
-        Command::Init { global, force } => {
-            let path = if global {
-                config::global_config_path().context("cannot locate a home directory")?
-            } else {
-                PathBuf::from(config::PROJECT_CONFIG_NAME)
-            };
-            if path.exists() && !force {
-                bail!(
-                    "{} already exists (use --force to overwrite)",
-                    path.display()
+        Command::Init { .. } => unreachable!("handled before config load"),
+    }
+}
+
+fn env_is_set(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn prompt_init_backend() -> Result<InitBackend> {
+    let has_local = env_is_set("MERCURY_LOCAL_URL");
+    let has_zenmux = env_is_set("ZENMUX_API_KEY");
+    let has_openrouter = env_is_set("OPENROUTER_API_KEY");
+
+    let recommended = if has_local {
+        InitBackend::Local
+    } else if has_zenmux {
+        InitBackend::Zenmux
+    } else if has_openrouter {
+        InitBackend::Openrouter
+    } else {
+        InitBackend::Minimal
+    };
+
+    println!("Mercury setup — detected environment:");
+    println!(
+        "  1. local       (MERCURY_LOCAL_URL {})",
+        if has_local { "set" } else { "not set" }
+    );
+    println!(
+        "  2. zenmux      (ZENMUX_API_KEY {})",
+        if has_zenmux { "set" } else { "not set" }
+    );
+    println!(
+        "  3. openrouter  (OPENROUTER_API_KEY {})",
+        if has_openrouter { "set" } else { "not set" }
+    );
+    println!("  4. minimal     (auto fallback, local disabled)");
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    loop {
+        print!(
+            "Choose backend [local/zenmux/openrouter/minimal] (default: {}): ",
+            recommended.as_str()
+        );
+        stdout.flush()?;
+        let mut line = String::new();
+        let n = stdin.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(recommended);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" => return Ok(recommended),
+            "1" | "local" => return Ok(InitBackend::Local),
+            "2" | "zenmux" => return Ok(InitBackend::Zenmux),
+            "3" | "openrouter" => return Ok(InitBackend::Openrouter),
+            "4" | "minimal" => return Ok(InitBackend::Minimal),
+            other => {
+                println!(
+                    "Unrecognized choice `{other}`. Enter local, zenmux, openrouter, or minimal."
                 );
             }
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, config::STARTER_CONFIG)?;
-            println!("wrote {}", path.display());
-            Ok(exit::OK)
         }
     }
+}
+
+fn run_init(
+    global: bool,
+    force: bool,
+    backend: Option<BackendArg>,
+    non_interactive: bool,
+    json_out: bool,
+) -> Result<u8> {
+    let path = if global {
+        config::global_config_path().context("cannot locate a home directory")?
+    } else {
+        PathBuf::from(config::PROJECT_CONFIG_NAME)
+    };
+    if path.exists() && !force {
+        bail!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        );
+    }
+
+    let selected = if let Some(b) = backend {
+        b.into()
+    } else if non_interactive || !std::io::stdin().is_terminal() {
+        InitBackend::Minimal
+    } else {
+        prompt_init_backend()?
+    };
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, config::render_init_config(selected))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "backend": selected.as_str(),
+            }))?
+        );
+    } else {
+        println!("wrote {} (backend: {})", path.display(), selected.as_str());
+    }
+    Ok(exit::OK)
 }
 
 async fn run_file_jobs(
@@ -498,63 +662,98 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let mut rows = Vec::new();
+    let selected = ctx.select_providers()?;
+    let extra = parse_extra(&ctx.g.extra)?;
+    let config_files: Vec<String> = ctx
+        .cfg
+        .sources
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let effective_provider = ctx.g.provider.as_deref().unwrap_or(&ctx.cfg.default);
+
     println_if(
         !ctx.g.json,
         &format!(
             "config files: {}",
-            if ctx.cfg.sources.is_empty() {
+            if config_files.is_empty() {
                 "(none, using built-in presets)".to_string()
             } else {
-                ctx.cfg
-                    .sources
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                config_files.join(", ")
             }
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    let mut any_ok = false;
-    for (name, p) in &ctx.cfg.providers {
-        let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
-        if !p.is_ready() {
-            row["status"] = json!("missing_key");
-            row["detail"] = json!(format!("set ${}", p.api_key_env.as_deref().unwrap_or("")));
-        } else {
-            let mut provider = p.clone();
-            provider.timeout_secs = Some(20);
-            let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-            client.max_retries = 0;
-            let opts = ChatOptions {
-                max_tokens: Some(8),
-                temperature: Some(0.0),
-                ..Default::default()
-            };
-            match client
-                .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                .await
-            {
-                Ok(c) => {
-                    any_ok = true;
-                    row["status"] = json!("ok");
-                    row["latency_ms"] = json!(c.latency_ms);
-                    row["reply"] = json!(c.text.trim());
-                }
-                Err(e) => {
-                    row["status"] = json!("error");
-                    row["detail"] = json!(e.to_string());
-                }
-            }
-        }
-        row["in_auto"] = json!(auto
+
+    let probe_futures = selected.into_iter().map(|(name, mut provider)| {
+        let in_auto = auto
             .as_ref()
-            .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+            .is_some_and(|a| a.iter().any(|(n, _)| n == &name));
+        async move {
+            let config_status = provider.status();
+            let mut row = json!({
+                "name": name,
+                "model": provider.model,
+                "base_url": provider.base_url,
+                "diffusion": provider.diffusion,
+                "enabled": provider.enabled,
+                "ready": config_status == ProviderStatus::Ready,
+                "in_auto": in_auto,
+            });
+            let ok = match config_status {
+                ProviderStatus::Disabled => {
+                    row["status"] = json!("disabled");
+                    row["detail"] = json!("disabled in config");
+                    false
+                }
+                ProviderStatus::MissingKey => {
+                    row["status"] = json!("missing_key");
+                    row["detail"] = json!(format!(
+                        "set ${}",
+                        provider.api_key_env.as_deref().unwrap_or("")
+                    ));
+                    false
+                }
+                ProviderStatus::Ready => {
+                    provider.timeout_secs = Some(20);
+                    let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
+                    client.max_retries = 0;
+                    let opts = ChatOptions {
+                        max_tokens: Some(8),
+                        temperature: Some(0.0),
+                        ..Default::default()
+                    };
+                    match client
+                        .chat(&[Message::user("Reply with the single word: ok")], &opts)
+                        .await
+                    {
+                        Ok(c) => {
+                            row["status"] = json!("ok");
+                            row["latency_ms"] = json!(c.latency_ms);
+                            row["reply"] = json!(c.text.trim());
+                            true
+                        }
+                        Err(e) => {
+                            row["status"] = json!("error");
+                            row["detail"] = json!(e.to_string());
+                            false
+                        }
+                    }
+                }
+            };
+            (row, ok)
+        }
+    });
+
+    let results = join_all(probe_futures).await;
+    let mut rows = Vec::with_capacity(results.len());
+    let mut any_ok = false;
+    for (row, ok) in results {
+        any_ok |= ok;
         if !ctx.g.json {
             println!(
                 "{:<12} {:<12} {}{}",
-                name,
+                row["name"].as_str().unwrap_or(""),
                 row["status"].as_str().unwrap_or(""),
                 row.get("latency_ms")
                     .map(|l| format!("{l}ms  "))
@@ -564,11 +763,22 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         }
         rows.push(row);
     }
+
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({ "providers": rows }))?
-        );
+        let mut payload = json!({
+            "config_files": config_files,
+            "default": ctx.cfg.default,
+            "effective_provider": effective_provider,
+            "fallback": ctx.cfg.fallback,
+            "providers": rows,
+        });
+        if let Some(m) = &ctx.g.model {
+            payload["model_override"] = json!(m);
+        }
+        if !extra.is_empty() {
+            payload["extra_overrides"] = Value::Object(extra);
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
     } else if !any_ok {
         println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
     }

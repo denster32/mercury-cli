@@ -531,3 +531,348 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+fn clean_mercury(dir: &Path) -> Command {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+    cmd.current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY");
+    cmd
+}
+
+#[test]
+fn init_non_interactive_keeps_local_disabled_and_doctor_has_no_connection_error() {
+    let dir = tempfile::tempdir().unwrap();
+    clean_mercury(dir.path()).arg("init").assert().success();
+
+    let cfg_path = dir.path().join(".mercury.toml");
+    assert!(cfg_path.is_file());
+
+    let out = clean_mercury(dir.path())
+        .args(["--json", "doctor"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let config_files = v["config_files"].as_array().unwrap();
+    assert!(
+        config_files
+            .iter()
+            .any(|p| p.as_str().unwrap_or("").ends_with(".mercury.toml")),
+        "expected .mercury.toml in config_files: {v}"
+    );
+    let providers = v["providers"].as_array().unwrap();
+    let local = providers.iter().find(|p| p["name"] == "local").unwrap();
+    assert_eq!(local["status"], "disabled");
+    assert_eq!(local["enabled"], false);
+    assert!(
+        providers.iter().all(|p| p["status"] != "error"),
+        "expected no connection errors after init: {v}"
+    );
+}
+
+#[test]
+fn init_backend_flag_enables_only_selected_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    clean_mercury(dir.path())
+        .args(["init", "--backend", "zenmux", "--non-interactive"])
+        .assert()
+        .success();
+
+    let out = clean_mercury(dir.path())
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["default"], "zenmux");
+    let providers = v["providers"].as_array().unwrap();
+    let local = providers.iter().find(|p| p["name"] == "local").unwrap();
+    let zenmux = providers.iter().find(|p| p["name"] == "zenmux").unwrap();
+    let openrouter = providers
+        .iter()
+        .find(|p| p["name"] == "openrouter")
+        .unwrap();
+    assert_eq!(local["status"], "disabled");
+    assert_eq!(zenmux["enabled"], true);
+    assert_eq!(zenmux["status"], "missing_key");
+    assert_eq!(openrouter["status"], "disabled");
+}
+
+#[test]
+fn extends_inherits_zenmux_pricing_and_enforces_max_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f0.txt"), "x\n").unwrap();
+    std::fs::write(dir.path().join("f1.txt"), "x\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\ny\n```")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"[providers.zenmux]
+base_url = "{}"
+
+[providers.zenmux-fast]
+extends = "zenmux"
+extra = {{ steps = 16 }}
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", "test-key")
+        .args(["--provider", "zenmux-fast", "--json", "gen", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["meta"]["provider"], "zenmux-fast");
+    assert_eq!(v["meta"]["diffusion"], true);
+    assert_eq!(stub.last()["model"], "inclusionai/llada2.1-flash");
+    // Built-in zenmux pricing: 100 * 0.28 / 1e6 + 50 * 2.85 / 1e6 = 0.0001705
+    let cost = v["meta"]["usage"]["cost_usd"].as_f64().unwrap();
+    assert!((cost - 0.0001705).abs() < 1e-9, "unexpected cost: {cost}");
+    assert_eq!(stub.last()["steps"], 16);
+
+    // Spend cap enforced via inherited pricing.
+    let before = stub.count();
+    mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", "test-key")
+        .args([
+            "--provider",
+            "zenmux-fast",
+            "-j",
+            "1",
+            "--max-cost",
+            "0.00001",
+            "edit",
+            "f0.txt",
+            "f1.txt",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicates::str::contains("spend limit"));
+    assert_eq!(stub.count() - before, 1);
+}
+
+#[test]
+fn circular_extends_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"[providers.a]
+extends = "b"
+
+[providers.b]
+extends = "a"
+"#,
+    );
+    mercury(dir.path(), &cfg)
+        .arg("providers")
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("circular"));
+}
+
+#[test]
+fn providers_and_doctor_show_local_disabled_then_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_cfg = write_config(dir.path(), "");
+
+    // Clean environment: local is disabled in both providers and doctor.
+    let p_out = clean_mercury(dir.path())
+        .args([
+            "--config",
+            empty_cfg.to_str().unwrap(),
+            "--json",
+            "providers",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pv: Value = serde_json::from_slice(&p_out.stdout).unwrap();
+    let local = pv["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "disabled");
+
+    let d_out = clean_mercury(dir.path())
+        .args(["--config", empty_cfg.to_str().unwrap(), "--json", "doctor"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let dv: Value = serde_json::from_slice(&d_out.stdout).unwrap();
+    let d_local = dv["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(d_local["status"], "disabled");
+
+    // With MERCURY_LOCAL_URL set: local becomes ready in providers and ok in doctor.
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let p_out2 = clean_mercury(dir.path())
+        .env("MERCURY_LOCAL_URL", &stub.url)
+        .args([
+            "--config",
+            empty_cfg.to_str().unwrap(),
+            "--json",
+            "providers",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pv2: Value = serde_json::from_slice(&p_out2.stdout).unwrap();
+    let local2 = pv2["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(local2["status"], "ready");
+
+    let d_out2 = clean_mercury(dir.path())
+        .env("MERCURY_LOCAL_URL", &stub.url)
+        .args(["--config", empty_cfg.to_str().unwrap(), "--json", "doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dv2: Value = serde_json::from_slice(&d_out2.stdout).unwrap();
+    let d_local2 = dv2["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(d_local2["status"], "ok");
+    assert_eq!(d_local2["ready"], true);
+    assert_eq!(stub.count(), 1);
+}
+
+#[test]
+fn doctor_respects_provider_model_extra_flags_and_emits_config_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let s1 = Stub::start(|_, _| (200, reply("ok")));
+    let s2 = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["zenmux", "other"]
+
+[providers.zenmux]
+base_url = "{}"
+
+[providers.other]
+base_url = "{}"
+model = "other-model"
+"#,
+            s1.url, s2.url
+        ),
+    );
+
+    let out = clean_mercury(dir.path())
+        .env("ZENMUX_API_KEY", "test-key")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--provider",
+            "zenmux",
+            "--model",
+            "custom-model",
+            "--extra",
+            "steps=16",
+            "--json",
+            "doctor",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["default"], "auto");
+    assert_eq!(v["effective_provider"], "zenmux");
+    assert_eq!(v["model_override"], "custom-model");
+    assert_eq!(v["fallback"], json!(["zenmux", "other"]));
+    assert_eq!(v["config_files"], json!([cfg.display().to_string()]));
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "zenmux");
+    assert_eq!(providers[0]["model"], "custom-model");
+    assert_eq!(providers[0]["status"], "ok");
+    assert_eq!(s1.count(), 1);
+    assert_eq!(s2.count(), 0);
+    assert_eq!(s1.last()["model"], "custom-model");
+    assert_eq!(s1.last()["steps"], 16);
+}
+
+#[test]
+fn doctor_probes_multiple_providers_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let s1 = Stub::start(|_, _| {
+        thread::sleep(std::time::Duration::from_millis(300));
+        (200, reply("ok"))
+    });
+    let s2 = Stub::start(|_, _| {
+        thread::sleep(std::time::Duration::from_millis(300));
+        (200, reply("ok"))
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["p1", "p2"]
+
+[providers.p1]
+base_url = "{}"
+model = "m1"
+
+[providers.p2]
+base_url = "{}"
+model = "m2"
+"#,
+            s1.url, s2.url
+        ),
+    );
+
+    let start = std::time::Instant::now();
+    let out = clean_mercury(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "--json", "doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let elapsed = start.elapsed();
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    let p1 = providers.iter().find(|p| p["name"] == "p1").unwrap();
+    let p2 = providers.iter().find(|p| p["name"] == "p2").unwrap();
+    assert_eq!(p1["status"], "ok");
+    assert_eq!(p2["status"], "ok");
+    assert!(
+        elapsed < std::time::Duration::from_millis(550),
+        "expected concurrent probes (<550ms), took {elapsed:?}"
+    );
+}

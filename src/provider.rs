@@ -435,6 +435,7 @@ mod tests {
         let mut extra = BTreeMap::new();
         extra.insert("steps".into(), toml::Value::Integer(32));
         Provider {
+            enabled: true,
             base_url: "http://x/v1".into(),
             model: "m".into(),
             api_key_env: None,
