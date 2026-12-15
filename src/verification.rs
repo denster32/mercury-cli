@@ -351,6 +351,33 @@ fn injected_verifier_env(invocation: &VerifierInvocation) -> Vec<(String, String
     injected
 }
 
+fn is_cargo_verifier_command(kind: &VerifierCommandKind) -> bool {
+    matches!(
+        kind,
+        VerifierCommandKind::CargoTest
+            | VerifierCommandKind::CargoClippy
+            | VerifierCommandKind::CargoCheck
+    )
+}
+
+fn should_inject_cargo_target_dir(
+    invocation: &VerifierInvocation,
+    cargo_target_dir: Option<&Path>,
+) -> bool {
+    if cargo_target_dir.is_none() || !is_cargo_verifier_command(&invocation.command_kind) {
+        return false;
+    }
+    let explicitly_set = invocation
+        .env_set
+        .iter()
+        .any(|(key, _)| key == "CARGO_TARGET_DIR");
+    let explicitly_removed = invocation
+        .env_remove
+        .iter()
+        .any(|key| key == "CARGO_TARGET_DIR");
+    !explicitly_set && !explicitly_removed
+}
+
 fn verifier_isolation_mode(project_root: &Path, workspace_root: &Path) -> &'static str {
     let project = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let workspace =
@@ -657,7 +684,9 @@ pub async fn gather_grounded_repair_context<A: Mercury2Api>(
     let _cleanup = CleanupPath(workspace_root.clone());
     repo::copy_filtered_repo_tree(project_root, &workspace_root)?;
 
-    let executor = RepoToolExecutor::new(project_root, &workspace_root);
+    let cargo_target_dir = repo::cargo_target_slot_dir(project_root, 0);
+    let executor = RepoToolExecutor::new(project_root, &workspace_root)
+        .with_cargo_target_dir(cargo_target_dir);
     let system_prompt = grounding_system_prompt();
     let tools = mercury_repair_tools();
     let parsed_failure_owned = parsed_failure.cloned().map(redact_parsed_failure_report);
@@ -748,6 +777,7 @@ pub async fn gather_grounded_repair_context<A: Mercury2Api>(
 pub struct RepoToolExecutor {
     project_root: PathBuf,
     workspace_root: PathBuf,
+    cargo_target_dir: Option<PathBuf>,
 }
 
 impl RepoToolExecutor {
@@ -755,7 +785,13 @@ impl RepoToolExecutor {
         Self {
             project_root: project_root.into(),
             workspace_root: workspace_root.into(),
+            cargo_target_dir: None,
         }
+    }
+
+    pub fn with_cargo_target_dir(mut self, cargo_target_dir: impl Into<PathBuf>) -> Self {
+        self.cargo_target_dir = Some(cargo_target_dir.into());
+        self
     }
 
     pub fn execute_tool_call(&self, call: &ToolCall) -> RepoToolResult {
@@ -872,12 +908,19 @@ impl RepoToolExecutor {
         let parts = parse_allowlisted_verifier_parts(command)?;
         let invocation = parse_allowlisted_verifier_invocation(&parts)?;
         let command_kind = invocation.command_kind.clone();
-        let injected_env = injected_verifier_env(&invocation)
+        let mut injected_env = injected_verifier_env(&invocation)
             .into_iter()
             .map(|(key, _)| key)
             .collect::<Vec<_>>();
+        if should_inject_cargo_target_dir(&invocation, self.cargo_target_dir.as_deref()) {
+            injected_env.push("CARGO_TARGET_DIR".to_string());
+        }
 
-        let mut process = build_allowlisted_verifier_command(&parts, &self.workspace_root)?;
+        let mut process = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &parts,
+            &self.workspace_root,
+            self.cargo_target_dir.as_deref(),
+        )?;
         let output = process.output().map_err(|err| err.to_string())?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1253,6 +1296,14 @@ pub fn build_allowlisted_verifier_command(
     parts: &[String],
     workspace_root: &Path,
 ) -> Result<Command, String> {
+    build_allowlisted_verifier_command_with_cargo_target_dir(parts, workspace_root, None)
+}
+
+pub fn build_allowlisted_verifier_command_with_cargo_target_dir(
+    parts: &[String],
+    workspace_root: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> Result<Command, String> {
     let invocation = parse_allowlisted_verifier_invocation(parts)?;
     let mut command = Command::new(&invocation.program);
     command.current_dir(workspace_root);
@@ -1267,6 +1318,11 @@ pub fn build_allowlisted_verifier_command(
     }
     for (key, value) in injected_verifier_env(&invocation) {
         command.env(key, value);
+    }
+    if should_inject_cargo_target_dir(&invocation, cargo_target_dir) {
+        if let Some(target_dir) = cargo_target_dir {
+            command.env("CARGO_TARGET_DIR", target_dir);
+        }
     }
     command.args(&invocation.args);
     Ok(command)
@@ -1729,6 +1785,111 @@ fn leaks_secret() {
 
         let unsupported_script = parse_command_parts("npm run build");
         assert!(build_allowlisted_verifier_command(&unsupported_script, workspace).is_err());
+    }
+
+    #[test]
+    fn build_allowlisted_verifier_command_injects_and_respects_explicit_cargo_target_dir() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path();
+        let slot_target = temp.path().join("cargo-target-slots").join("slot-0");
+
+        let default_cargo = parse_command_parts("cargo test --quiet");
+        let cmd = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &default_cargo,
+            workspace,
+            Some(&slot_target),
+        )
+        .expect("cargo test should build");
+        let envs = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|inner| inner.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            envs.get("CARGO_TARGET_DIR"),
+            Some(&Some(slot_target.to_string_lossy().into_owned()))
+        );
+
+        let explicit_set =
+            parse_command_parts("env CARGO_TARGET_DIR=/tmp/custom-target cargo clippy");
+        let cmd = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &explicit_set,
+            workspace,
+            Some(&slot_target),
+        )
+        .expect("explicit CARGO_TARGET_DIR should build");
+        let envs = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|inner| inner.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            envs.get("CARGO_TARGET_DIR"),
+            Some(&Some("/tmp/custom-target".to_string()))
+        );
+
+        let explicit_unset = parse_command_parts("env -u CARGO_TARGET_DIR cargo check");
+        let cmd = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &explicit_unset,
+            workspace,
+            Some(&slot_target),
+        )
+        .expect("explicit unset CARGO_TARGET_DIR should build");
+        let envs = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|inner| inner.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(envs.get("CARGO_TARGET_DIR"), Some(&None));
+
+        let explicit_unset_eq =
+            parse_command_parts("env --unset=CARGO_TARGET_DIR cargo test --quiet");
+        let cmd = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &explicit_unset_eq,
+            workspace,
+            Some(&slot_target),
+        )
+        .expect("explicit --unset=CARGO_TARGET_DIR should build");
+        let envs = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|inner| inner.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(envs.get("CARGO_TARGET_DIR"), Some(&None));
+
+        let ts_cmd = parse_command_parts("npm test");
+        let cmd = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &ts_cmd,
+            workspace,
+            Some(&slot_target),
+        )
+        .expect("npm test should build");
+        let envs = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|inner| inner.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(!envs.contains_key("CARGO_TARGET_DIR"));
     }
 
     #[tokio::test]

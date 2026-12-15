@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
     Arc,
 };
 use std::time::Instant;
@@ -31,10 +31,14 @@ use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
 };
-use crate::repo::{prepare_repair_workspace, RepoError, RepoRelativePath};
+use crate::repo::{
+    cargo_target_slot_dir, cleanup_repair_workspace, cleanup_worktree_pool,
+    prepare_pooled_workspace_slot, prepare_repair_workspace, worktree_slot_dir, RepoError,
+    RepoRelativePath,
+};
 use crate::swarm::DensityController;
 use crate::thermal::{self, ThermalError};
-use crate::verification::build_allowlisted_verifier_command;
+use crate::verification::build_allowlisted_verifier_command_with_cargo_target_dir;
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -343,8 +347,27 @@ impl<A: Mercury2Api> Verifier<A> {
         patched_content: &str,
         project_root: &Path,
     ) -> Result<VerifyResult, EngineError> {
-        self.verify_internal(file_path, patched_content, project_root, true)
+        self.verify_internal(file_path, patched_content, project_root, true, None)
             .await
+    }
+
+    /// Run the full verification pipeline on a patched file with an optional
+    /// per-slot `CARGO_TARGET_DIR`.
+    pub async fn verify_with_target_dir(
+        &self,
+        file_path: &Path,
+        patched_content: &str,
+        project_root: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<VerifyResult, EngineError> {
+        self.verify_internal(
+            file_path,
+            patched_content,
+            project_root,
+            true,
+            cargo_target_dir,
+        )
+        .await
     }
 
     async fn verify_internal(
@@ -353,6 +376,7 @@ impl<A: Mercury2Api> Verifier<A> {
         patched_content: &str,
         project_root: &Path,
         allow_critique: bool,
+        cargo_target_dir: Option<&Path>,
     ) -> Result<VerifyResult, EngineError> {
         let mut result = VerifyResult {
             parse_ok: true,
@@ -389,7 +413,10 @@ impl<A: Mercury2Api> Verifier<A> {
 
         // Step 2: run tests
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, project_root) {
+            match self
+                .run_command(&self.config.test_command, project_root, cargo_target_dir)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -412,7 +439,10 @@ impl<A: Mercury2Api> Verifier<A> {
 
         // Step 3: run linter
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, project_root) {
+            match self
+                .run_command(&self.config.lint_command, project_root, cargo_target_dir)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -453,6 +483,18 @@ impl<A: Mercury2Api> Verifier<A> {
         accepted_states: &HashMap<RepoRelativePath, String>,
         workspace_root: &Path,
     ) -> Result<VerifyResult, EngineError> {
+        self.verify_workspace_with_target_dir(accepted_states, workspace_root, None)
+            .await
+    }
+
+    /// Run verification against an isolated workspace with an optional per-slot
+    /// `CARGO_TARGET_DIR`.
+    pub async fn verify_workspace_with_target_dir(
+        &self,
+        accepted_states: &HashMap<RepoRelativePath, String>,
+        workspace_root: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<VerifyResult, EngineError> {
         let mut result = VerifyResult {
             parse_ok: true,
             test_ok: true,
@@ -484,7 +526,10 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, workspace_root) {
+            match self
+                .run_command(&self.config.test_command, workspace_root, cargo_target_dir)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -508,7 +553,10 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, workspace_root) {
+            match self
+                .run_command(&self.config.lint_command, workspace_root, cargo_target_dir)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -561,7 +609,12 @@ impl<A: Mercury2Api> Verifier<A> {
         }
     }
 
-    fn run_command(&self, cmd: &str, working_dir: &Path) -> Result<CommandOutput, EngineError> {
+    async fn run_command(
+        &self,
+        cmd: &str,
+        working_dir: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<CommandOutput, EngineError> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return Err(EngineError::VerificationFailed {
@@ -575,9 +628,13 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         let command_parts = parse_command_parts(trimmed);
-        let mut command = build_allowlisted_verifier_command(&command_parts, working_dir)
-            .map_err(|reason| EngineError::VerificationFailed { reason })?;
-        let output = command.output()?;
+        let command = build_allowlisted_verifier_command_with_cargo_target_dir(
+            &command_parts,
+            working_dir,
+            cargo_target_dir,
+        )
+        .map_err(|reason| EngineError::VerificationFailed { reason })?;
+        let output = tokio::process::Command::from(command).output().await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -929,6 +986,184 @@ struct FocusedEditContext {
     recent_snippets: String,
 }
 
+/// Bounded pool of reusable repair worktrees and per-slot Cargo target directories.
+///
+/// Each slot `k` maps to `<project_root>/.mercury/worktree-pool/slot-<k>` and
+/// `<project_root>/.mercury/cargo-target-slots/slot-<k>`.
+pub struct WorkspaceSlotPool {
+    project_root: PathBuf,
+    capacity: usize,
+    semaphore: Arc<Semaphore>,
+    free_slots: Arc<std::sync::Mutex<VecDeque<usize>>>,
+    initialized_slots: Arc<std::sync::Mutex<HashSet<usize>>>,
+    git_worktree_lock: Arc<std::sync::Mutex<()>>,
+    cleaned_up: AtomicBool,
+}
+
+impl WorkspaceSlotPool {
+    /// Create a bounded slot pool with capacity `capacity.max(1)`.
+    pub fn new(project_root: impl Into<PathBuf>, capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let free_slots = (0..capacity).collect::<VecDeque<_>>();
+        Self {
+            project_root: project_root.into(),
+            capacity,
+            semaphore: Arc::new(Semaphore::new(capacity)),
+            free_slots: Arc::new(std::sync::Mutex::new(free_slots)),
+            initialized_slots: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            git_worktree_lock: Arc::new(std::sync::Mutex::new(())),
+            cleaned_up: AtomicBool::new(false),
+        }
+    }
+
+    /// Return the configured slot pool capacity.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Acquire an exclusive async RAII lease for a free workspace slot.
+    pub async fn acquire(&self) -> Result<WorkspaceSlotLease, EngineError> {
+        let permit = self.semaphore.clone().acquire_owned().await.map_err(|_| {
+            EngineError::VerificationFailed {
+                reason: "workspace slot pool closed".to_string(),
+            }
+        })?;
+        Ok(self.build_lease(permit))
+    }
+
+    /// Try to acquire a free workspace slot without waiting.
+    pub fn try_acquire(&self) -> Option<WorkspaceSlotLease> {
+        let permit = self.semaphore.clone().try_acquire_owned().ok()?;
+        Some(self.build_lease(permit))
+    }
+
+    fn build_lease(&self, permit: OwnedSemaphorePermit) -> WorkspaceSlotLease {
+        let slot_index = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+            .expect("semaphore permit guarantees an available slot");
+        WorkspaceSlotLease {
+            project_root: self.project_root.clone(),
+            slot_index,
+            worktree_path: worktree_slot_dir(&self.project_root, slot_index),
+            cargo_target_dir: cargo_target_slot_dir(&self.project_root, slot_index),
+            free_slots: Arc::clone(&self.free_slots),
+            initialized_slots: Arc::clone(&self.initialized_slots),
+            git_worktree_lock: Arc::clone(&self.git_worktree_lock),
+            _permit: permit,
+        }
+    }
+
+    /// Unregister and remove all slot worktrees while pruning excess target slots.
+    pub fn cleanup(&self) -> Result<(), EngineError> {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let _guard = self
+            .git_worktree_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cleanup_worktree_pool(&self.project_root, self.capacity)?;
+        Ok(())
+    }
+}
+
+impl Drop for WorkspaceSlotPool {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+/// Exclusive async RAII lease for a single pooled workspace slot.
+pub struct WorkspaceSlotLease {
+    project_root: PathBuf,
+    slot_index: usize,
+    worktree_path: PathBuf,
+    cargo_target_dir: PathBuf,
+    free_slots: Arc<std::sync::Mutex<VecDeque<usize>>>,
+    initialized_slots: Arc<std::sync::Mutex<HashSet<usize>>>,
+    git_worktree_lock: Arc<std::sync::Mutex<()>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl WorkspaceSlotLease {
+    /// Return the zero-based slot index.
+    pub fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
+    /// Return the worktree directory path for this slot.
+    pub fn worktree_path(&self) -> &Path {
+        &self.worktree_path
+    }
+
+    /// Return the dedicated `CARGO_TARGET_DIR` path for this slot.
+    pub fn cargo_target_dir(&self) -> &Path {
+        &self.cargo_target_dir
+    }
+
+    /// Reset or initialize this slot's workspace cleanly and apply `accepted_states`.
+    pub async fn prepare(
+        &self,
+        accepted_states: &HashMap<RepoRelativePath, String>,
+    ) -> Result<(), EngineError> {
+        let project_root = self.project_root.clone();
+        let worktree_path = self.worktree_path.clone();
+        let cargo_target_dir = self.cargo_target_dir.clone();
+        let accepted_states = accepted_states.clone();
+        let slot_index = self.slot_index;
+        let initialized_slots = Arc::clone(&self.initialized_slots);
+        let git_worktree_lock = Arc::clone(&self.git_worktree_lock);
+
+        tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
+            std::fs::create_dir_all(&cargo_target_dir)?;
+            let already_initialized = initialized_slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&slot_index);
+            if already_initialized {
+                prepare_pooled_workspace_slot(
+                    &project_root,
+                    &worktree_path,
+                    &accepted_states,
+                    true,
+                )?;
+            } else {
+                let _guard = git_worktree_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                prepare_pooled_workspace_slot(
+                    &project_root,
+                    &worktree_path,
+                    &accepted_states,
+                    false,
+                )?;
+                initialized_slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(slot_index);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| EngineError::VerificationFailed {
+            reason: format!("slot preparation task failed: {err}"),
+        })?
+    }
+}
+
+impl Drop for WorkspaceSlotLease {
+    fn drop(&mut self) {
+        let mut free = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        free.push_front(self.slot_index);
+    }
+}
+
 /// Execute a plan's steps by patching and verifying each candidate edit.
 pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     plan: &ExecutionPlan,
@@ -940,6 +1175,8 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<StepExecutionSummary, EngineError> {
     let run_root = create_run_root(project_root)?;
+    let max_concurrency = scheduler.config().max_concurrency.max(1);
+    let slot_pool = WorkspaceSlotPool::new(project_root, max_concurrency);
     let started = Instant::now();
     let parsed_failure = parsed_failure.cloned();
     let swarm_state = db.get_swarm_state()?;
@@ -1022,11 +1259,11 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                 phase_temperature(phase),
                 scheduler.active_count() as i64,
             )?;
-            let max_concurrency = scheduler.config().max_concurrency.max(1);
             let partials = stream::iter(batch.into_iter().map(|work_item| {
                 let run_root = run_root.clone();
                 let telemetry = Arc::clone(&telemetry);
                 let parsed_failure = parsed_failure.clone();
+                let slot_pool = &slot_pool;
                 async move {
                     execute_dispatch_work_item(
                         work_item,
@@ -1036,7 +1273,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                             verifier,
                             scheduler,
                             db,
-                            project_root,
+                            slot_pool,
                             telemetry: &telemetry,
                             started_at: started,
                             parsed_failure,
@@ -1068,20 +1305,38 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
 
     if accepted_snapshot.is_empty() {
         telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+        let _ = slot_pool.cleanup();
         return Ok(summary);
     }
 
-    let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+    let final_lease = slot_pool.acquire().await?;
+    final_lease.prepare(&accepted_snapshot).await?;
     let final_verify = verifier
-        .verify_workspace(&accepted_snapshot, &final_workspace)
+        .verify_workspace_with_target_dir(
+            &accepted_snapshot,
+            final_lease.worktree_path(),
+            Some(final_lease.cargo_target_dir()),
+        )
         .await?;
     summary.final_bundle_verified = final_verify.is_ok();
     summary.final_verification = Some(final_verify.clone());
 
-    let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
-    write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
+    if let Some(original_lease) = slot_pool.try_acquire() {
+        original_lease.prepare(&HashMap::new()).await?;
+        write_bundle_diff(
+            &run_root,
+            original_lease.worktree_path(),
+            final_lease.worktree_path(),
+        )?;
+    } else {
+        let original_workspace = run_root.join("original-bundle");
+        prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
+        let diff_result =
+            write_bundle_diff(&run_root, &original_workspace, final_lease.worktree_path());
+        let _ = cleanup_repair_workspace(project_root, &original_workspace);
+        diff_result?;
+    }
+    drop(final_lease);
 
     if final_verify.is_ok() {
         summary.time_to_verified_repair_ms = Some(started.elapsed().as_millis() as u64);
@@ -1102,6 +1357,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+    let _ = slot_pool.cleanup();
 
     Ok(summary)
 }
@@ -1192,7 +1448,7 @@ struct DispatchContext<'a, E: MercuryEditApi, A: Mercury2Api> {
     verifier: &'a Verifier<A>,
     scheduler: &'a Scheduler,
     db: &'a ThermalDb,
-    project_root: &'a Path,
+    slot_pool: &'a WorkspaceSlotPool,
     telemetry: &'a ExecutionTelemetry,
     started_at: Instant,
     parsed_failure: Option<ParsedFailureReport>,
@@ -1316,7 +1572,7 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
             context.verifier,
             context.scheduler,
             context.db,
-            context.project_root,
+            context.slot_pool,
             &step_root,
             context.telemetry,
             context.parsed_failure.as_ref(),
@@ -1598,7 +1854,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     verifier: &Verifier<A>,
     scheduler: &Scheduler,
     db: &ThermalDb,
-    project_root: &Path,
+    slot_pool: &WorkspaceSlotPool,
     step_root: &Path,
     telemetry: &ExecutionTelemetry,
     initial_parsed_failure: Option<&ParsedFailureReport>,
@@ -1741,15 +1997,24 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             });
         }
 
-        let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
-        let attempt_one_file = indexed_step
-            .step
-            .file_path
-            .resolve_under(&attempt_one_root)?;
-        let verify = verifier
-            .verify(&attempt_one_file, &candidate, &attempt_one_root)
-            .await?;
+        let (attempt_one_root, verify) = {
+            let slot = slot_pool.acquire().await?;
+            slot.prepare(accepted_snapshot).await?;
+            let attempt_one_root = slot.worktree_path().to_path_buf();
+            let attempt_one_file = indexed_step
+                .step
+                .file_path
+                .resolve_under(&attempt_one_root)?;
+            let verify = verifier
+                .verify_with_target_dir(
+                    &attempt_one_file,
+                    &candidate,
+                    &attempt_one_root,
+                    Some(slot.cargo_target_dir()),
+                )
+                .await?;
+            (attempt_one_root, verify)
+        };
 
         if verify.is_ok() {
             return Ok(verification_candidate_outcome(
@@ -1852,20 +2117,25 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             return Ok(initial_failure_outcome);
                         }
 
-                        let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
-                        let attempt_two_file = indexed_step
-                            .step
-                            .file_path
-                            .resolve_under(&attempt_two_root)?;
-                        let retry_verify = verifier
-                            .verify_internal(
-                                &attempt_two_file,
-                                &retry_candidate,
-                                &attempt_two_root,
-                                false,
-                            )
-                            .await?;
+                        let (attempt_two_root, retry_verify) = {
+                            let slot = slot_pool.acquire().await?;
+                            slot.prepare(accepted_snapshot).await?;
+                            let attempt_two_root = slot.worktree_path().to_path_buf();
+                            let attempt_two_file = indexed_step
+                                .step
+                                .file_path
+                                .resolve_under(&attempt_two_root)?;
+                            let retry_verify = verifier
+                                .verify_internal(
+                                    &attempt_two_file,
+                                    &retry_candidate,
+                                    &attempt_two_root,
+                                    false,
+                                    Some(slot.cargo_target_dir()),
+                                )
+                                .await?;
+                            (attempt_two_root, retry_verify)
+                        };
 
                         if retry_verify.is_ok() {
                             return Ok(verification_candidate_outcome(
@@ -2965,8 +3235,8 @@ mod tests {
         assert!(!fail.is_ok());
     }
 
-    #[test]
-    fn test_run_command_rejects_shell_composition() {
+    #[tokio::test]
+    async fn test_run_command_rejects_shell_composition() {
         let verifier = Verifier::new(
             VerifyConfig {
                 parse_before_write: false,
@@ -2980,7 +3250,10 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
 
-        let err = match verifier.run_command("printf '%s' 'hello shell' | cat", temp.path()) {
+        let err = match verifier
+            .run_command("printf '%s' 'hello shell' | cat", temp.path(), None)
+            .await
+        {
             Ok(output) => panic!(
                 "expected shell-composition rejection, got success={} command={}",
                 output.success, output.command

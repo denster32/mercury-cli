@@ -4177,8 +4177,14 @@ async fn verify_and_accept_patch(
     }
     std::fs::write(&sandbox_file, patched_content)?;
 
+    let cargo_target_dir = repo::cargo_target_slot_dir(project_root, 0);
     let verification = verifier
-        .verify(&sandbox_file, patched_content, &sandbox_root)
+        .verify_with_target_dir(
+            &sandbox_file,
+            patched_content,
+            &sandbox_root,
+            Some(&cargo_target_dir),
+        )
         .await?;
     if verification.is_ok() {
         let project_file = relative_path.resolve_under(project_root)?;

@@ -472,6 +472,146 @@ pub fn cleanup_repair_workspace(project_root: &Path, workspace_root: &Path) -> R
     Ok(())
 }
 
+/// Root directory for pooled reusable repair worktrees.
+pub fn worktree_pool_root(project_root: &Path) -> PathBuf {
+    project_root.join(".mercury").join("worktree-pool")
+}
+
+/// Worktree path assigned to slot `slot_index`.
+pub fn worktree_slot_dir(project_root: &Path, slot_index: usize) -> PathBuf {
+    worktree_pool_root(project_root).join(format!("slot-{slot_index}"))
+}
+
+/// Root directory for per-slot Cargo target caches.
+pub fn cargo_target_slots_root(project_root: &Path) -> PathBuf {
+    project_root.join(".mercury").join("cargo-target-slots")
+}
+
+/// Cargo target directory assigned to slot `slot_index`.
+pub fn cargo_target_slot_dir(project_root: &Path, slot_index: usize) -> PathBuf {
+    cargo_target_slots_root(project_root).join(format!("slot-{slot_index}"))
+}
+
+/// Prepare or cleanly reset a pooled repair workspace slot and apply `accepted_states`.
+///
+/// For git repositories, an existing worktree is reset in place via
+/// `git checkout --detach --force HEAD` and `git clean -fdx`; if the slot has
+/// not been created yet (or resetting fails), a fresh detached worktree is
+/// created. For non-git directories, the slot's source tree is wiped and
+/// re-copied via `copy_filtered_repo_tree` while leaving any separate
+/// `CARGO_TARGET_DIR` cache untouched.
+pub fn prepare_pooled_workspace_slot(
+    project_root: &Path,
+    slot_worktree: &Path,
+    accepted_states: &HashMap<RepoRelativePath, String>,
+    allow_reuse: bool,
+) -> Result<()> {
+    if Repository::discover(project_root).is_ok() {
+        let reused = allow_reuse
+            && slot_worktree.join(".git").exists()
+            && reset_detached_worktree(slot_worktree).is_ok();
+        if !reused {
+            if slot_worktree.exists() {
+                let _ = cleanup_repair_workspace(project_root, slot_worktree);
+            }
+            if let Some(parent) = slot_worktree.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            create_detached_worktree(project_root, slot_worktree)?;
+        }
+    } else {
+        if slot_worktree.exists() {
+            fs::remove_dir_all(slot_worktree)?;
+        }
+        fs::create_dir_all(slot_worktree)?;
+        copy_filtered_repo_tree(project_root, slot_worktree)?;
+    }
+
+    for (relative_path, content) in accepted_states {
+        let destination = relative_path.resolve_under(slot_worktree)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(destination, content)?;
+    }
+
+    Ok(())
+}
+
+/// Unregister and remove all pooled worktrees under `.mercury/worktree-pool`
+/// and prune any `.mercury/cargo-target-slots/slot-<k>` directories whose slot
+/// index exceeds `max_target_slots`.
+pub fn cleanup_worktree_pool(project_root: &Path, max_target_slots: usize) -> Result<()> {
+    let pool_root = worktree_pool_root(project_root);
+    if pool_root.exists() {
+        let entries = fs::read_dir(&pool_root)?
+            .filter_map(|entry| entry.ok().map(|item| item.path()))
+            .collect::<Vec<_>>();
+        for path in entries {
+            let _ = cleanup_repair_workspace(project_root, &path);
+        }
+        let is_empty = fs::read_dir(&pool_root)
+            .map(|mut iter| iter.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = fs::remove_dir(&pool_root);
+        }
+    }
+
+    let target_root = cargo_target_slots_root(project_root);
+    if target_root.exists() {
+        if let Ok(entries) = fs::read_dir(&target_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(index) = name
+                    .to_string_lossy()
+                    .strip_prefix("slot-")
+                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                {
+                    if index >= max_target_slots {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn reset_detached_worktree(workspace_root: &Path) -> Result<()> {
+    let checkout = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["checkout", "--detach", "--force", "HEAD"])
+        .output()?;
+    if !checkout.status.success() {
+        let stderr = String::from_utf8_lossy(&checkout.stderr).trim().to_string();
+        return Err(RepoError::GitCommandFailed {
+            command: format!(
+                "git -C {} checkout --detach --force HEAD",
+                workspace_root.display()
+            ),
+            stderr,
+        });
+    }
+
+    let clean = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["clean", "-fdx"])
+        .output()?;
+    if !clean.status.success() {
+        let stderr = String::from_utf8_lossy(&clean.stderr).trim().to_string();
+        return Err(RepoError::GitCommandFailed {
+            command: format!("git -C {} clean -fdx", workspace_root.display()),
+            stderr,
+        });
+    }
+
+    Ok(())
+}
+
 fn create_detached_worktree(project_root: &Path, workspace_root: &Path) -> Result<()> {
     let output = Command::new("git")
         .arg("-C")
@@ -607,6 +747,10 @@ fn should_skip_workspace_copy(relative: &RepoRelativePath) -> bool {
         || relative.starts_with("target/")
         || relative == ".mercury/worktrees"
         || relative.starts_with(".mercury/worktrees/")
+        || relative == ".mercury/worktree-pool"
+        || relative.starts_with(".mercury/worktree-pool/")
+        || relative == ".mercury/cargo-target-slots"
+        || relative.starts_with(".mercury/cargo-target-slots/")
         || relative == ".mercury/runs"
         || relative.starts_with(".mercury/runs/")
 }
@@ -2300,6 +2444,120 @@ const ViewModel = class InternalViewModel {};
             !workspace_root.join(".git").exists(),
             "fallback copy mode should not synthesize git metadata"
         );
+    }
+
+    #[test]
+    fn test_should_skip_workspace_copy_excludes_pool_and_target_slots() {
+        for skipped in [
+            ".mercury/worktree-pool",
+            ".mercury/worktree-pool/slot-0",
+            ".mercury/worktree-pool/slot-0/src/lib.rs",
+            ".mercury/cargo-target-slots",
+            ".mercury/cargo-target-slots/slot-0",
+            ".mercury/cargo-target-slots/slot-0/debug/deps",
+        ] {
+            let relative = RepoRelativePath::new(skipped).expect("valid relative path");
+            assert!(
+                should_skip_workspace_copy(&relative),
+                "expected {skipped} to be excluded from workspace copy"
+            );
+        }
+
+        let kept = RepoRelativePath::new(".mercury/config.toml").expect("valid relative path");
+        assert!(!should_skip_workspace_copy(&kept));
+    }
+
+    #[test]
+    fn test_prepare_pooled_workspace_slot_git_reset_cleans_modified_staged_untracked_and_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join(".gitignore"), "*.ignored\n").expect("write gitignore");
+        fs::write(dir.path().join("src").join("lib.rs"), "fn original() {}\n").expect("write lib");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        let slot = worktree_slot_dir(dir.path(), 0);
+        prepare_pooled_workspace_slot(dir.path(), &slot, &HashMap::new(), true)
+            .expect("initial slot prepare");
+
+        // Dirty the slot with modified tracked file, staged new file, untracked file, and ignored file.
+        fs::write(slot.join("src/lib.rs"), "fn dirty_candidate() {}\n").expect("modify tracked");
+        fs::write(slot.join("staged_new.rs"), "fn staged() {}\n").expect("write staged");
+        run_git(&slot, &["add", "staged_new.rs"]);
+        fs::write(slot.join("untracked.tmp"), "leftover\n").expect("write untracked");
+        fs::write(slot.join("build.ignored"), "ignored leftover\n").expect("write ignored");
+
+        // Reuse the same slot for the next candidate.
+        prepare_pooled_workspace_slot(dir.path(), &slot, &HashMap::new(), true)
+            .expect("slot reuse reset");
+
+        assert_eq!(
+            fs::read_to_string(slot.join("src/lib.rs")).expect("read lib.rs"),
+            "fn original() {}\n"
+        );
+        assert!(!slot.join("staged_new.rs").exists());
+        assert!(!slot.join("untracked.tmp").exists());
+        assert!(!slot.join("build.ignored").exists());
+
+        cleanup_worktree_pool(dir.path(), 1).expect("cleanup pool");
+        assert!(!slot.exists());
+    }
+
+    #[test]
+    fn test_prepare_pooled_workspace_slot_non_git_reset_preserves_target_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "fn base() {}\n").expect("write lib");
+
+        let slot = worktree_slot_dir(dir.path(), 0);
+        let target_dir = cargo_target_slot_dir(dir.path(), 0);
+        fs::create_dir_all(&target_dir).expect("mkdir target slot");
+        fs::write(target_dir.join("cached.artifact"), "warm-cache").expect("write cache");
+
+        prepare_pooled_workspace_slot(dir.path(), &slot, &HashMap::new(), true)
+            .expect("initial non-git slot prepare");
+        fs::write(slot.join("src/lib.rs"), "fn candidate_one() {}\n").expect("modify file");
+        fs::write(slot.join("extra.txt"), "candidate one artifact\n").expect("write extra");
+
+        prepare_pooled_workspace_slot(dir.path(), &slot, &HashMap::new(), true)
+            .expect("second non-git slot prepare");
+
+        assert_eq!(
+            fs::read_to_string(slot.join("src/lib.rs")).expect("read reset lib"),
+            "fn base() {}\n"
+        );
+        assert!(!slot.join("extra.txt").exists());
+        assert!(
+            !slot.join(".mercury/worktree-pool").exists(),
+            "pool directory must not be copied recursively into slot"
+        );
+        assert!(
+            !slot.join(".mercury/cargo-target-slots").exists(),
+            "target slots must not be copied into slot"
+        );
+        assert_eq!(
+            fs::read_to_string(target_dir.join("cached.artifact")).expect("read cached artifact"),
+            "warm-cache"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_worktree_pool_prunes_excess_target_slots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for idx in 0..4 {
+            let target = cargo_target_slot_dir(dir.path(), idx);
+            fs::create_dir_all(&target).expect("mkdir target slot");
+            fs::write(target.join("marker"), format!("slot-{idx}")).expect("write marker");
+        }
+
+        cleanup_worktree_pool(dir.path(), 2).expect("cleanup worktree pool");
+
+        assert!(cargo_target_slot_dir(dir.path(), 0).exists());
+        assert!(cargo_target_slot_dir(dir.path(), 1).exists());
+        assert!(!cargo_target_slot_dir(dir.path(), 2).exists());
+        assert!(!cargo_target_slot_dir(dir.path(), 3).exists());
     }
 
     #[test]
