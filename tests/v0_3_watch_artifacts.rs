@@ -957,6 +957,316 @@ fn fix_failure_writes_benchmark_and_metadata_artifacts() {
     );
 }
 
+#[test]
+fn cli_help_focuses_on_rust_beta_commands_and_hides_experimental_subcommands() {
+    let bin = mercury_bin();
+    let output = Command::new(&bin)
+        .arg("--help")
+        .output()
+        .expect("mercury --help should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let commands_section = stdout
+        .split("Commands:")
+        .nth(1)
+        .and_then(|rest| rest.split("Options:").next())
+        .expect("help output should include a Commands section");
+    let listed_commands = commands_section
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect::<Vec<_>>();
+
+    for core in ["init", "status", "fix", "watch", "config"] {
+        assert!(
+            listed_commands.contains(&core),
+            "primary Commands section should list `{core}` (found {listed_commands:?}):\n{commands_section}"
+        );
+    }
+    for hidden in ["plan", "ask", "edit"] {
+        assert!(
+            !listed_commands.contains(&hidden),
+            "primary Commands section should hide experimental command `{hidden}` (found {listed_commands:?}):\n{commands_section}"
+        );
+    }
+    assert!(
+        stdout.contains("Experimental commands"),
+        "secondary help text should document experimental commands:\n{stdout}"
+    );
+
+    for hidden in ["plan", "ask", "edit"] {
+        let sub_output = Command::new(&bin)
+            .args([hidden, "--help"])
+            .output()
+            .expect("experimental subcommand help should run");
+        assert!(
+            sub_output.status.success(),
+            "hidden command `{hidden}` should remain callable"
+        );
+        let sub_stdout = String::from_utf8_lossy(&sub_output.stdout);
+        assert!(
+            sub_stdout.contains("Experimental"),
+            "`mercury {hidden} --help` should document it as experimental:\n{sub_stdout}"
+        );
+    }
+}
+
+#[test]
+fn config_set_and_validate_warn_on_experimental_non_rust_language_keys() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+
+    let bin = mercury_bin();
+    let set_output = Command::new(&bin)
+        .current_dir(temp.path())
+        .args(["config", "set", "repo.languages.typescript", "true"])
+        .output()
+        .expect("config set should run");
+    assert!(set_output.status.success());
+    let set_stderr = String::from_utf8_lossy(&set_output.stderr);
+    assert!(
+        set_stderr.contains("repo.languages.typescript")
+            && set_stderr.contains("experimental")
+            && set_stderr.contains("Rust-first beta"),
+        "config set should warn about experimental non-Rust language key: {set_stderr}"
+    );
+
+    let validate_output = Command::new(&bin)
+        .current_dir(temp.path())
+        .args(["config", "validate"])
+        .output()
+        .expect("config validate should run");
+    assert!(validate_output.status.success());
+    let validate_stdout = String::from_utf8_lossy(&validate_output.stdout);
+    let validate_stderr = String::from_utf8_lossy(&validate_output.stderr);
+    assert!(
+        validate_stdout.contains("Configuration is valid."),
+        "config validate should preserve compatibility: {validate_stdout}"
+    );
+    assert!(
+        validate_stderr.contains("repo.languages.typescript")
+            && validate_stderr.contains("experimental"),
+        "config validate should warn when experimental non-Rust language is enabled: {validate_stderr}"
+    );
+}
+
+#[test]
+fn watch_repair_rejects_non_rust_command_before_running_verifier() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+
+    let bin = mercury_bin();
+    let output = Command::new(&bin)
+        .current_dir(temp.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .args(["watch", "npx tsc --noEmit", "--repair"])
+        .output()
+        .expect("watch --repair should run");
+
+    assert!(
+        !output.status.success(),
+        "watch --repair should exit non-zero for non-Rust verifier commands"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cargo test")
+            && stderr.contains("cargo check")
+            && stderr.contains("cargo clippy"),
+        "error should list supported Rust verifier commands: {stderr}"
+    );
+    assert!(
+        !temp.path().join(".mercury").join("runs").exists(),
+        "unsupported --repair command should fail before running verifier or creating run artifacts"
+    );
+}
+
+#[test]
+fn watch_piped_stdout_stays_continuous_while_once_and_ci_exit_after_one_cycle() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    write_passing_rust_library(temp.path());
+
+    let bin = mercury_bin();
+
+    // --once exits after one cycle locally
+    Command::new(&bin)
+        .current_dir(temp.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .args(["watch", "cargo check --quiet", "--once"])
+        .assert()
+        .success();
+
+    // CI=true exits after one cycle
+    Command::new(&bin)
+        .current_dir(temp.path())
+        .env("CI", "true")
+        .env_remove("GITHUB_ACTIONS")
+        .args(["watch", "cargo check --quiet"])
+        .assert()
+        .success();
+
+    // Piped stdout locally (without --once, --noninteractive, or CI) stays in continuous mode
+    let initial_count = count_watch_records(&temp.path().join(".mercury").join("runs"));
+    let mut child = ChildGuard::spawn(
+        Command::new(&bin)
+            .current_dir(temp.path())
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .args(["watch", "cargo check --quiet"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+
+    wait_for_watch_record_count(temp.path(), initial_count + 1);
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        child
+            .child
+            .try_wait()
+            .expect("try_wait should succeed")
+            .is_none(),
+        "piped local watch should remain running in continuous mode until interrupted"
+    );
+    drop(child);
+}
+
+#[test]
+fn watch_ignores_node_modules_and_triggers_followup_cycle_on_concurrent_edit() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        r#"[package]
+name = "watch-concurrency-fixture"
+version = "1.0.0-beta.1"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+"#,
+    )
+    .expect("Cargo.toml should be written");
+    fs::create_dir_all(temp.path().join("src")).expect("src directory should be created");
+    let lib_source = r#"pub fn add(left: i32, right: i32) -> i32 {
+    left + right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add;
+    use std::time::Duration;
+
+    #[test]
+    fn slow_adds_numbers() {
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(add(2, 2), 4);
+    }
+}
+"#;
+    fs::write(temp.path().join("src/lib.rs"), lib_source).expect("src/lib.rs should be written");
+
+    // Pre-build test binary and Cargo.lock so cycle timing is deterministic and Cargo.lock
+    // creation does not trigger an unrelated watch cycle.
+    let prebuild = Command::new("cargo")
+        .current_dir(temp.path())
+        .args(["test", "--no-run", "--quiet"])
+        .output()
+        .expect("cargo test --no-run should run");
+    assert!(
+        prebuild.status.success(),
+        "prebuild should succeed: {}",
+        String::from_utf8_lossy(&prebuild.stderr)
+    );
+
+    let bin = mercury_bin();
+    let child = ChildGuard::spawn(
+        Command::new(&bin)
+            .current_dir(temp.path())
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .args(["watch", "cargo test --quiet"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+
+    // Wait until cycle 1 has started (run directory created while slow_adds_numbers is running).
+    let runs_root = temp.path().join(".mercury").join("runs");
+    let start_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let dir_count = read_run_dirs_descending(&runs_root)
+            .map(|dirs| dirs.len())
+            .unwrap_or(0);
+        if dir_count >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < start_deadline,
+            "timed out waiting for cycle 1 to start"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Save a source file edit WHILE cycle 1 is actively running.
+    let edited_source = format!("{lib_source}\n// concurrent edit during cycle 1\n");
+    fs::write(temp.path().join("src/lib.rs"), edited_source)
+        .expect("concurrent source edit should write");
+
+    // Both cycle 1 and the follow-up cycle 2 triggered by the concurrent edit should complete.
+    wait_for_watch_record_count(temp.path(), 2);
+
+    // Modifying files inside node_modules/ at root or nested depth must NOT trigger cycle 3.
+    fs::create_dir_all(temp.path().join("node_modules/pkg")).expect("node_modules should create");
+    fs::write(
+        temp.path().join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .expect("node_modules file should write");
+    fs::create_dir_all(temp.path().join("packages/web/node_modules/dep"))
+        .expect("nested node_modules should create");
+    fs::write(
+        temp.path().join("packages/web/node_modules/dep/index.js"),
+        "module.exports = 2;\n",
+    )
+    .expect("nested node_modules file should write");
+
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        count_watch_records(&runs_root),
+        2,
+        "modifying files inside node_modules/ should not trigger another watch cycle"
+    );
+
+    drop(child);
+}
+
+fn count_watch_records(runs_root: &Path) -> usize {
+    read_run_dirs_descending(runs_root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| dir.join("watch.json").exists())
+        .count()
+}
+
+fn wait_for_watch_record_count(project_root: &Path, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let runs_root = project_root.join(".mercury").join("runs");
+
+    loop {
+        if count_watch_records(&runs_root) >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {expected} watch records under {} (saw {})",
+            runs_root.display(),
+            count_watch_records(&runs_root)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn mercury_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin!("mercury-cli").to_path_buf()
 }

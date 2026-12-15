@@ -229,7 +229,12 @@ impl MercuryConfig {
 
 /// Mercury CLI — diffusion-native autonomous code synthesis.
 #[derive(Parser)]
-#[command(name = "mercury", version, about)]
+#[command(
+    name = "mercury",
+    version,
+    about,
+    after_long_help = "Experimental commands (hidden from default help in this Rust-first beta): plan, ask, edit.\nRun `mercury <command> --help` for usage."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -240,7 +245,8 @@ enum Commands {
     /// Initialize Mercury in the current repository.
     Init,
 
-    /// Generate a thermal heat map and execution plan.
+    /// [Experimental] Generate a thermal heat map and execution plan.
+    #[command(hide = true)]
     Plan {
         /// The goal or description of what to accomplish.
         goal: String,
@@ -268,7 +274,8 @@ enum Commands {
         budget: bool,
     },
 
-    /// Ask Mercury 2 a question about the codebase.
+    /// [Experimental] Ask Mercury 2 a question about the codebase.
+    #[command(hide = true)]
     Ask {
         /// The query to ask.
         query: String,
@@ -277,7 +284,8 @@ enum Commands {
         reasoning_effort: Option<String>,
     },
 
-    /// Edit commands (apply, complete, next).
+    /// [Experimental] Edit commands (apply, complete, next).
+    #[command(hide = true)]
     Edit {
         #[command(subcommand)]
         action: EditAction,
@@ -305,6 +313,9 @@ enum Commands {
         /// Auto-repair failures.
         #[arg(long)]
         repair: bool,
+        /// Run a single watch cycle and exit.
+        #[arg(long)]
+        once: bool,
         /// Run a single CI-safe watch cycle with compact runtime events.
         #[arg(long)]
         noninteractive: bool,
@@ -422,6 +433,34 @@ const SUPPORTED_CONFIG_KEYS: &[(&str, ConfigValueKind)] = &[
     ("constitutional.naming_conventions", ConfigValueKind::String),
 ];
 
+const EXPERIMENTAL_NON_RUST_LANGUAGE_KEYS: &[&str] = &[
+    "repo.languages.python",
+    "repo.languages.typescript",
+    "repo.languages.go",
+    "repo.languages.java",
+];
+
+fn is_experimental_non_rust_language_key(key: &str) -> bool {
+    EXPERIMENTAL_NON_RUST_LANGUAGE_KEYS.contains(&key)
+}
+
+fn enabled_experimental_non_rust_languages(languages: &RepoLanguagesConfig) -> Vec<&'static str> {
+    let mut enabled = Vec::new();
+    if languages.python {
+        enabled.push("repo.languages.python");
+    }
+    if languages.typescript {
+        enabled.push("repo.languages.typescript");
+    }
+    if languages.go {
+        enabled.push("repo.languages.go");
+    }
+    if languages.java {
+        enabled.push("repo.languages.java");
+    }
+    enabled
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -490,6 +529,10 @@ fn running_in_ci() -> bool {
 
 fn is_noninteractive_mode(explicit: bool) -> bool {
     explicit || running_in_ci() || !std::io::stdout().is_terminal()
+}
+
+fn watch_continuous_mode(once: bool, explicit_noninteractive: bool, in_ci: bool) -> bool {
+    !(once || explicit_noninteractive || in_ci)
 }
 
 fn allowlist_override_active() -> bool {
@@ -1577,6 +1620,7 @@ struct WatchRunRecord {
 struct WatchCycleOutcome {
     artifact_root: PathBuf,
     record: WatchRunRecord,
+    repaired_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2221,13 +2265,19 @@ async fn cmd_watch(
     project_root: &Path,
     command: &str,
     repair: bool,
+    continuous_mode: bool,
     noninteractive: bool,
 ) -> Result<()> {
     let watch_parts = verification::parse_allowlisted_verifier_parts(command)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
     let normalized_watch_command = watch_parts.join(" ");
     let watch_command = redact_secrets(&normalized_watch_command);
-    let continuous_mode = !noninteractive;
+    let repair_supported = classify_rust_repair_command(&normalized_watch_command).is_some();
+    if repair && !repair_supported {
+        anyhow::bail!(
+            "watch --repair does not support `{watch_command}`: auto-repair currently supports direct Rust verifier commands (`cargo test`, `cargo check`, `cargo clippy`). Remove `--repair` to watch without auto-repair."
+        );
+    }
     emit_runtime_event(
         noninteractive,
         "watch_started",
@@ -2235,7 +2285,7 @@ async fn cmd_watch(
             "command": watch_command,
             "continuous": continuous_mode,
             "repair_requested": repair,
-            "repair_supported": classify_rust_repair_command(&normalized_watch_command).is_some(),
+            "repair_supported": repair_supported,
             "security": security_runtime_context(noninteractive, None),
         }),
     );
@@ -2247,7 +2297,11 @@ async fn cmd_watch(
         } else {
             println!("Auto-repair disabled. Failures will be reported only.");
         }
-        println!("Press Ctrl-C to stop.\n");
+        if continuous_mode {
+            println!("Press Ctrl-C to stop.\n");
+        } else {
+            println!("Running a single watch cycle.\n");
+        }
     }
 
     let mut snapshot = capture_repo_watch_snapshot(project_root)?;
@@ -2267,7 +2321,7 @@ async fn cmd_watch(
             if !noninteractive {
                 println!("Waiting for repository changes...");
             }
-            if !wait_for_repo_change(project_root, &mut snapshot).await? {
+            if !wait_for_repo_change(project_root, &mut snapshot, noninteractive).await? {
                 return Ok(());
             }
             emit_runtime_event(
@@ -2318,7 +2372,14 @@ async fn cmd_watch(
             );
         }
 
-        snapshot = capture_repo_watch_snapshot(project_root)?;
+        if !outcome.repaired_paths.is_empty() {
+            let post_cycle_snapshot = capture_repo_watch_snapshot(project_root)?;
+            reconcile_watch_snapshot_after_cycle(
+                &mut snapshot,
+                &post_cycle_snapshot,
+                &outcome.repaired_paths,
+            );
+        }
         if !noninteractive {
             println!();
         }
@@ -2383,6 +2444,7 @@ async fn execute_watch_cycle(
     let mut decision = "passed_without_repair".to_string();
     let mut repair_record = None;
     let mut confirmation_run = None;
+    let mut repaired_paths = Vec::new();
 
     if !initial_run.success {
         if !repair {
@@ -2421,6 +2483,9 @@ async fn execute_watch_cycle(
             .await
             {
                 Ok(outcome) => {
+                    if outcome.execution_summary.applied {
+                        repaired_paths = outcome.execution_summary.applied_paths.clone();
+                    }
                     repair_record = Some(WatchRepairRecord {
                         supported: true,
                         verifier_command: Some(redact_secrets(&target.verifier_command)),
@@ -2627,6 +2692,7 @@ async fn execute_watch_cycle(
     Ok(WatchCycleOutcome {
         artifact_root,
         record,
+        repaired_paths,
     })
 }
 
@@ -3788,11 +3854,22 @@ async fn main() -> Result<()> {
         Commands::Watch {
             command,
             repair,
+            once,
             noninteractive,
         } => {
             let (config, db, root) = load_project()?;
+            let continuous_mode = watch_continuous_mode(once, noninteractive, running_in_ci());
             let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_watch(&config, &db, &root, &command, repair, noninteractive).await?;
+            cmd_watch(
+                &config,
+                &db,
+                &root,
+                &command,
+                repair,
+                continuous_mode,
+                noninteractive,
+            )
+            .await?;
         }
 
         Commands::Config { action } => match action {
@@ -3819,12 +3896,27 @@ async fn main() -> Result<()> {
                 let mercury_dir = find_mercury_dir()?;
                 let config_path = mercury_dir.join("config.toml");
                 update_config_key(&config_path, &key, &value)?;
+                if is_experimental_non_rust_language_key(&key) {
+                    eprintln!(
+                        "Warning: `{key}` is experimental; non-Rust languages are experimental in this Rust-first beta."
+                    );
+                }
                 println!("Updated {}: {key} = {value}", config_path.display());
             }
             ConfigAction::Validate => {
                 let mercury_dir = find_mercury_dir()?;
                 match MercuryConfig::load(&mercury_dir.join("config.toml")) {
-                    Ok(_) => println!("Configuration is valid."),
+                    Ok(config) => {
+                        let experimental_languages =
+                            enabled_experimental_non_rust_languages(&config.repo.languages);
+                        if !experimental_languages.is_empty() {
+                            eprintln!(
+                                "Warning: experimental non-Rust language setting(s) enabled ({}); non-Rust languages are experimental in this Rust-first beta.",
+                                experimental_languages.join(", ")
+                            );
+                        }
+                        println!("Configuration is valid.");
+                    }
                     Err(e) => println!("Configuration error: {e}"),
                 }
             }
@@ -4130,31 +4222,139 @@ fn capture_repo_watch_snapshot(project_root: &Path) -> Result<RepoWatchSnapshot>
     Ok(RepoWatchSnapshot(files))
 }
 
+const WATCH_SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    ".mercury",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".next",
+    ".turbo",
+    ".cache",
+];
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
+const WATCH_DEBOUNCE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 fn should_skip_watch_path(relative: &Path) -> bool {
-    let relative = relative.to_string_lossy();
-    relative == ".git"
-        || relative.starts_with(".git/")
-        || relative == "target"
-        || relative.starts_with("target/")
-        || relative == ".mercury"
-        || relative.starts_with(".mercury/")
+    relative.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name)
+                if name.to_str().is_some_and(|segment| WATCH_SKIPPED_DIRS.contains(&segment))
+        )
+    })
+}
+
+fn reconcile_watch_snapshot_after_cycle(
+    baseline: &mut RepoWatchSnapshot,
+    post_cycle: &RepoWatchSnapshot,
+    repaired_paths: &[PathBuf],
+) {
+    for path in repaired_paths {
+        match post_cycle.0.get(path) {
+            Some(fingerprint) => {
+                baseline.0.insert(path.clone(), fingerprint.clone());
+            }
+            None => {
+                baseline.0.remove(path);
+            }
+        }
+    }
 }
 
 async fn wait_for_repo_change(
     project_root: &Path,
     baseline: &mut RepoWatchSnapshot,
+    noninteractive: bool,
 ) -> Result<bool> {
+    wait_for_repo_change_with_intervals(
+        project_root,
+        baseline,
+        WATCH_POLL_INTERVAL,
+        WATCH_DEBOUNCE_WINDOW,
+        WATCH_DEBOUNCE_POLL_INTERVAL,
+        noninteractive,
+    )
+    .await
+}
+
+async fn wait_for_repo_change_with_intervals(
+    project_root: &Path,
+    baseline: &mut RepoWatchSnapshot,
+    poll_interval: Duration,
+    debounce_window: Duration,
+    debounce_poll_interval: Duration,
+    noninteractive: bool,
+) -> Result<bool> {
+    let mut check_immediately = true;
+
     loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("Stopping watch.");
-                return Ok(false);
+        let mut pending = if check_immediately {
+            check_immediately = false;
+            let current = capture_repo_watch_snapshot(project_root)?;
+            if &current != baseline {
+                Some(current)
+            } else {
+                None
             }
-            _ = tokio::time::sleep(Duration::from_millis(750)) => {
-                let current = capture_repo_watch_snapshot(project_root)?;
-                if &current != baseline {
-                    *baseline = current;
+        } else {
+            None
+        };
+
+        while pending.is_none() {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    if noninteractive {
+                        emit_runtime_event(true, "watch_stopped", serde_json::json!({}));
+                    } else {
+                        println!("Stopping watch.");
+                    }
+                    return Ok(false);
+                }
+                _ = tokio::time::sleep(poll_interval) => {
+                    let current = capture_repo_watch_snapshot(project_root)?;
+                    if &current != baseline {
+                        pending = Some(current);
+                    }
+                }
+            }
+        }
+
+        let mut latest_snapshot = pending.expect("pending snapshot must be present");
+        let mut last_change_at = Instant::now();
+
+        loop {
+            let elapsed = last_change_at.elapsed();
+            if elapsed >= debounce_window {
+                if &latest_snapshot != baseline {
+                    *baseline = latest_snapshot;
                     return Ok(true);
+                }
+                // Changes reverted back to baseline before settling; resume polling.
+                break;
+            }
+
+            let wait_for = debounce_poll_interval.min(debounce_window - elapsed);
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    if noninteractive {
+                        emit_runtime_event(true, "watch_stopped", serde_json::json!({}));
+                    } else {
+                        println!("Stopping watch.");
+                    }
+                    return Ok(false);
+                }
+                _ = tokio::time::sleep(wait_for) => {
+                    let current = capture_repo_watch_snapshot(project_root)?;
+                    if current != latest_snapshot {
+                        latest_snapshot = current;
+                        last_change_at = Instant::now();
+                    }
                 }
             }
         }
@@ -4818,6 +5018,179 @@ mod tests {
         let after = capture_repo_watch_snapshot(temp.path()).unwrap();
 
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn should_skip_watch_path_excludes_generated_dirs_at_any_depth() {
+        for skipped in [
+            ".git/HEAD",
+            "sub/.git/HEAD",
+            ".mercury/runs/watch.json",
+            "target/debug/app",
+            "crates/core/target/debug/lib.rlib",
+            "node_modules/pkg/index.js",
+            "packages/web/node_modules/pkg/index.js",
+            ".venv/bin/python",
+            "services/api/.venv/lib/site.py",
+            "dist/bundle.js",
+            "frontend/dist/app.js",
+            "build/output.o",
+            "packages/native/build/output.o",
+        ] {
+            assert!(
+                should_skip_watch_path(Path::new(skipped)),
+                "expected `{skipped}` to be skipped"
+            );
+        }
+
+        for watched in [
+            "src/main.rs",
+            "build.rs",
+            "crates/core/build.rs",
+            "src/dist_helper.rs",
+            "packages/web/src/index.ts",
+        ] {
+            assert!(
+                !should_skip_watch_path(Path::new(watched)),
+                "expected `{watched}` to be watched"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_continuous_mode_respects_once_noninteractive_and_ci() {
+        assert!(watch_continuous_mode(false, false, false));
+        assert!(!watch_continuous_mode(true, false, false));
+        assert!(!watch_continuous_mode(false, true, false));
+        assert!(!watch_continuous_mode(false, false, true));
+        assert!(!watch_continuous_mode(true, true, true));
+    }
+
+    #[test]
+    fn enabled_experimental_non_rust_languages_reports_only_enabled_keys() {
+        let defaults = RepoLanguagesConfig::default();
+        assert!(enabled_experimental_non_rust_languages(&defaults).is_empty());
+
+        let mixed = RepoLanguagesConfig {
+            rust: true,
+            python: true,
+            typescript: true,
+            go: false,
+            java: true,
+        };
+        assert_eq!(
+            enabled_experimental_non_rust_languages(&mixed),
+            vec![
+                "repo.languages.python",
+                "repo.languages.typescript",
+                "repo.languages.java",
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_watch_snapshot_updates_only_repaired_paths() {
+        let lib_path = PathBuf::from("src/lib.rs");
+        let user_path = PathBuf::from("src/user.rs");
+        let added_path = PathBuf::from("src/new.rs");
+
+        let mut baseline = RepoWatchSnapshot(BTreeMap::from([
+            (
+                lib_path.clone(),
+                RepoFileFingerprint {
+                    modified_unix_nanos: 100,
+                    len: 10,
+                },
+            ),
+            (
+                user_path.clone(),
+                RepoFileFingerprint {
+                    modified_unix_nanos: 100,
+                    len: 20,
+                },
+            ),
+        ]));
+
+        let post_cycle = RepoWatchSnapshot(BTreeMap::from([
+            (
+                lib_path.clone(),
+                RepoFileFingerprint {
+                    modified_unix_nanos: 200,
+                    len: 15,
+                },
+            ),
+            (
+                user_path.clone(),
+                RepoFileFingerprint {
+                    modified_unix_nanos: 250,
+                    len: 30,
+                },
+            ),
+            (
+                added_path.clone(),
+                RepoFileFingerprint {
+                    modified_unix_nanos: 260,
+                    len: 5,
+                },
+            ),
+        ]));
+
+        reconcile_watch_snapshot_after_cycle(
+            &mut baseline,
+            &post_cycle,
+            std::slice::from_ref(&lib_path),
+        );
+
+        // Mercury's own repaired path is updated to post-cycle state.
+        assert_eq!(baseline.0.get(&lib_path), post_cycle.0.get(&lib_path));
+        // Concurrent user edits remain stale in baseline so the next cycle triggers immediately.
+        assert_ne!(baseline.0.get(&user_path), post_cycle.0.get(&user_path));
+        assert!(!baseline.0.contains_key(&added_path));
+        assert_ne!(baseline, post_cycle);
+    }
+
+    #[tokio::test]
+    async fn wait_for_repo_change_debounces_rapid_multi_file_saves() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(src.join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+
+        let mut baseline = capture_repo_watch_snapshot(temp.path()).unwrap();
+        let root_for_writer = temp.path().to_path_buf();
+
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::fs::write(
+                root_for_writer.join("src/a.rs"),
+                "pub fn a() -> i32 { 10 }\n",
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            std::fs::write(
+                root_for_writer.join("src/b.rs"),
+                "pub fn b() -> i32 { 20 }\n",
+            )
+            .unwrap();
+        });
+
+        let changed = wait_for_repo_change_with_intervals(
+            temp.path(),
+            &mut baseline,
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+            true,
+        )
+        .await
+        .unwrap();
+
+        writer.await.unwrap();
+        assert!(changed);
+        // Both rapid saves should be coalesced into the single post-debounce baseline snapshot.
+        let latest = capture_repo_watch_snapshot(temp.path()).unwrap();
+        assert_eq!(baseline, latest);
     }
 
     #[test]

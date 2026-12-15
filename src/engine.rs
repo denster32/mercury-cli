@@ -682,6 +682,8 @@ pub struct StepExecutionSummary {
     pub time_to_verified_repair_ms: Option<u64>,
     pub final_bundle_verified: bool,
     pub applied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_paths: Vec<PathBuf>,
     pub run_root: Option<PathBuf>,
     pub final_verification: Option<VerifyResult>,
 }
@@ -752,6 +754,12 @@ impl StepExecutionSummary {
         );
         self.final_bundle_verified |= other.final_bundle_verified;
         self.applied |= other.applied;
+        for path in other.applied_paths {
+            if !self.applied_paths.contains(&path) {
+                self.applied_paths.push(path);
+            }
+        }
+        self.applied_paths.sort();
         if self.run_root.is_none() {
             self.run_root = other.run_root;
         }
@@ -1096,6 +1104,12 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
             db.lock_aggregate(&accepted.file_key)?;
         }
         summary.applied = true;
+        let mut applied_paths = accepted_snapshot
+            .keys()
+            .map(|relative| relative.as_path().to_path_buf())
+            .collect::<Vec<_>>();
+        applied_paths.sort();
+        summary.applied_paths = applied_paths;
     } else {
         summary.verification_failures += 1;
         summary.final_bundle_failures += 1;
