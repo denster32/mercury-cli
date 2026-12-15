@@ -1226,7 +1226,8 @@ fn cmd_init() -> Result<()> {
     std::fs::write(mercury_dir.join("config.toml"), DEFAULT_CONFIG)?;
 
     // Create the SQLite database
-    let _db = ThermalDb::open(&mercury_dir.join("thermal.db"))?;
+    let db = ThermalDb::open(&mercury_dir.join("thermal.db"))?;
+    db.shutdown_sync()?;
 
     println!("Initialized Mercury in .mercury/");
     println!("  config: .mercury/config.toml");
@@ -1484,11 +1485,13 @@ async fn cmd_plan(
     println!("Planning with Mercury 2...");
     let (plan, assessments) = planner.plan(goal, &repo_map_str, Path::new(".")).await?;
 
-    store_assessments(db, &plan.steps, &assessments, "plan")?;
+    store_assessments_async(db, &plan.steps, &assessments, "plan").await?;
 
     // Run merge cycle
     let scheduler = Scheduler::new(config.to_scheduler_config());
-    scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
+    scheduler
+        .run_merge_cycle_async(db, config.annealing.initial_temperature)
+        .await?;
 
     // Display plan
     println!("\nExecution Plan ({} steps):", plan.steps.len());
@@ -1511,9 +1514,9 @@ async fn cmd_plan(
     print_assessment_summary(&plan.steps, &assessments);
 
     // Display heatmap
-    let aggregates = db.get_all_aggregates()?;
+    let aggregates = db.get_all_aggregates_async().await?;
     if !aggregates.is_empty() {
-        let active = db.get_active_agents()?;
+        let active = db.get_active_agents_async().await?;
         println!("\n{}", render_heatmap_to_string(&aggregates, &active));
     }
 
@@ -1732,7 +1735,7 @@ async fn cmd_fix_with_verify_config(
 
     let run: Result<FixCommandOutcome> = async {
         // Step 1: Init swarm session
-        let _swarm_id = db.init_swarm()?;
+        let _swarm_id = db.init_swarm_async().await?;
 
         // Step 2: Index
         emit_runtime_event(
@@ -1807,7 +1810,7 @@ async fn cmd_fix_with_verify_config(
             );
         }
 
-        store_assessments(db, &plan.steps, &assessments, "fix")?;
+        store_assessments_async(db, &plan.steps, &assessments, "fix").await?;
         if !noninteractive {
             print_assessment_summary(&plan.steps, &assessments);
         }
@@ -1837,7 +1840,9 @@ async fn cmd_fix_with_verify_config(
         sched_config.max_cost_per_command = max_cost;
         sched_config.max_concurrency = max_agents;
         let scheduler = Scheduler::new(sched_config);
-        scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
+        scheduler
+            .run_merge_cycle_async(db, config.annealing.initial_temperature)
+            .await?;
 
         // Step 4: Scaffold (cool zones)
         emit_runtime_event(
@@ -1851,7 +1856,7 @@ async fn cmd_fix_with_verify_config(
         if !noninteractive {
             println!("[3/7] Scaffolding cool zones...");
         }
-        let cool_zones = db.zones_below(config.thermal.cool_threshold)?;
+        let cool_zones = db.zones_below_async(config.thermal.cool_threshold).await?;
         if !noninteractive {
             println!("  {} cool zone files identified", cool_zones.len());
         }
@@ -1868,7 +1873,7 @@ async fn cmd_fix_with_verify_config(
         if !noninteractive {
             println!("[4/7] Resolving hot zones...");
         }
-        let hot_zones = db.zones_above(config.thermal.hot_threshold)?;
+        let hot_zones = db.zones_above_async(config.thermal.hot_threshold).await?;
         if !noninteractive {
             println!("  {} hot zone files identified", hot_zones.len());
         }
@@ -1957,16 +1962,20 @@ async fn cmd_fix_with_verify_config(
         if !noninteractive {
             println!("[6/7] Annealing...");
         }
-        scheduler.run_decay_cycle(db, config.thermal.decay_half_life_seconds)?;
-        scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
+        scheduler
+            .run_decay_cycle_async(db, config.thermal.decay_half_life_seconds)
+            .await?;
+        scheduler
+            .run_merge_cycle_async(db, config.annealing.initial_temperature)
+            .await?;
 
         if !noninteractive {
             println!("[7/7] Complete!");
         }
 
-        let aggregates = db.get_all_aggregates()?;
+        let aggregates = db.get_all_aggregates_async().await?;
         if !noninteractive && !aggregates.is_empty() {
-            let active = db.get_active_agents()?;
+            let active = db.get_active_agents_async().await?;
             println!("\nFinal Thermal Map:");
             println!("{}", render_heatmap_to_string(&aggregates, &active));
         }
@@ -1998,10 +2007,10 @@ async fn cmd_fix_with_verify_config(
                 final_verification,
             )?;
         }
-        let agent_logs = db.get_agent_logs()?;
+        let agent_logs = db.get_agent_logs_async().await?;
         write_json_artifact(&artifact_root.join("agent-logs.json"), &agent_logs)?;
         write_json_artifact(&artifact_root.join("thermal-aggregates.json"), &aggregates)?;
-        let swarm_state = db.get_swarm_state()?;
+        let swarm_state = db.get_swarm_state_async().await?;
         if let Some(state) = swarm_state.as_ref() {
             write_json_artifact(&artifact_root.join("swarm-state.json"), &state)?;
         }
@@ -2630,54 +2639,36 @@ async fn execute_watch_cycle(
     })
 }
 
-fn store_assessments(
+async fn store_assessments_async(
     db: &ThermalDb,
     steps: &[engine::PlanStep],
     assessments: &[api::ThermalAssessment],
     command: &str,
 ) -> Result<()> {
+    let mut entries = Vec::with_capacity(assessments.len() * 4);
     for (i, assessment) in assessments.iter().enumerate() {
         let file_path = steps
             .get(i)
             .map(|s| s.file_path.as_str())
             .unwrap_or("unknown");
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.complexity_score,
-            "complexity",
-            command,
-            "planner",
-        )?;
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.dependency_score,
-            "dependency",
-            command,
-            "planner",
-        )?;
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.risk_score,
-            "risk",
-            command,
-            "planner",
-        )?;
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.churn_score,
-            "churn",
-            command,
-            "planner",
-        )?;
+        for (score, score_type) in [
+            (assessment.complexity_score, "complexity"),
+            (assessment.dependency_score, "dependency"),
+            (assessment.risk_score, "risk"),
+            (assessment.churn_score, "churn"),
+        ] {
+            entries.push(db::ThermalScoreUpsert {
+                file_path: file_path.to_string(),
+                line_start: 1,
+                line_end: 1000,
+                score,
+                score_type: score_type.to_string(),
+                source_command: command.to_string(),
+                source_agent_id: "planner".to_string(),
+            });
+        }
     }
+    db.upsert_thermal_scores_batch_async(entries).await?;
     Ok(())
 }
 
@@ -3624,6 +3615,14 @@ naming_conventions = ""
 // Main
 // ---------------------------------------------------------------------------
 
+async fn finalize_db(db: ThermalDb, result: Result<()>) -> Result<()> {
+    match (result, db.shutdown().await) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(db_err)) => Err(db_err.into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -3641,12 +3640,14 @@ async fn main() -> Result<()> {
             budget,
         } => {
             let (_config, db, _root) = load_project()?;
-            cmd_status(&db, heatmap, live, interval_ms, agents, budget)?;
+            let result = cmd_status(&db, heatmap, live, interval_ms, agents, budget);
+            finalize_db(db, result).await?;
         }
 
         Commands::Plan { goal, output } => {
             let (config, db, _root) = load_project()?;
-            cmd_plan(&config, &db, &goal, output.as_deref()).await?;
+            let result = cmd_plan(&config, &db, &goal, output.as_deref()).await;
+            finalize_db(db, result).await?;
         }
 
         Commands::Ask {
@@ -3655,114 +3656,127 @@ async fn main() -> Result<()> {
         } => {
             let (config, db, _root) = load_project()?;
             let effort = reasoning_effort.as_deref().and_then(parse_reasoning_effort);
-            cmd_ask(&config, &db, &query, effort).await?;
+            let result = cmd_ask(&config, &db, &query, effort).await;
+            finalize_db(db, result).await?;
         }
 
         Commands::Edit { action } => {
-            let (config, _db, project_root) = load_project()?;
-            let api_key = api::resolve_api_key(&config.api.api_key_env)?;
+            let (config, db, project_root) = load_project()?;
+            let result: Result<()> = async {
+                let api_key = api::resolve_api_key(&config.api.api_key_env)?;
 
-            let edit_client =
-                MercuryEditClient::new(api_key.clone(), config.api.mercury_edit_endpoint.clone())
-                    .with_retries(
-                        config.scheduler.retry_limit,
-                        config.scheduler.backoff_base_ms,
-                    );
-            let patcher = engine::Patcher::new(edit_client);
+                let edit_client = MercuryEditClient::new(
+                    api_key.clone(),
+                    config.api.mercury_edit_endpoint.clone(),
+                )
+                .with_retries(
+                    config.scheduler.retry_limit,
+                    config.scheduler.backoff_base_ms,
+                );
+                let patcher = engine::Patcher::new(edit_client);
 
-            match action {
-                EditAction::Apply {
-                    file,
-                    update_snippet,
-                    dry_run,
-                    force,
-                } => {
-                    let relative_path = parse_cli_repo_relative_path(&file, &project_root)?;
-                    let file_path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&file_path)?;
-                    let (patched, usage) = patcher.patch(&content, &update_snippet).await?;
-                    if dry_run {
-                        let diff =
-                            render_edit_apply_dry_run_diff(&relative_path, &content, &patched)?;
-                        println!("--- Dry run (not written) ---");
-                        if diff.trim().is_empty() {
-                            println!("No changes.");
-                        } else {
-                            print!("{diff}");
-                            if !diff.ends_with('\n') {
-                                println!();
-                            }
-                        }
-                    } else if force {
-                        println!("WARNING: verification bypassed due to --force");
-                        atomic_write_string(&file_path, &patched)?;
-                        println!("Patched {relative_path}");
-                    } else {
-                        let verify_client = Mercury2Client::new(api_key.clone())
-                            .with_base_url(config.api.mercury2_endpoint.clone())
-                            .with_retries(
-                                config.scheduler.retry_limit,
-                                config.scheduler.backoff_base_ms,
-                            );
-                        let verifier = Verifier::new(
-                            build_verify_config(&config),
-                            if config.verification.mercury2_critique_on_failure {
-                                Some(verify_client)
+                match action {
+                    EditAction::Apply {
+                        file,
+                        update_snippet,
+                        dry_run,
+                        force,
+                    } => {
+                        let relative_path = parse_cli_repo_relative_path(&file, &project_root)?;
+                        let file_path = relative_path.resolve_under(&project_root)?;
+                        let content = std::fs::read_to_string(&file_path)?;
+                        let (patched, usage) = patcher.patch(&content, &update_snippet).await?;
+                        if dry_run {
+                            let diff =
+                                render_edit_apply_dry_run_diff(&relative_path, &content, &patched)?;
+                            println!("--- Dry run (not written) ---");
+                            if diff.trim().is_empty() {
+                                println!("No changes.");
                             } else {
-                                None
-                            },
-                        );
-                        verify_and_accept_patch(&verifier, &relative_path, &patched, &project_root)
+                                print!("{diff}");
+                                if !diff.ends_with('\n') {
+                                    println!();
+                                }
+                            }
+                        } else if force {
+                            println!("WARNING: verification bypassed due to --force");
+                            atomic_write_string(&file_path, &patched)?;
+                            println!("Patched {relative_path}");
+                        } else {
+                            let verify_client = Mercury2Client::new(api_key.clone())
+                                .with_base_url(config.api.mercury2_endpoint.clone())
+                                .with_retries(
+                                    config.scheduler.retry_limit,
+                                    config.scheduler.backoff_base_ms,
+                                );
+                            let verifier = Verifier::new(
+                                build_verify_config(&config),
+                                if config.verification.mercury2_critique_on_failure {
+                                    Some(verify_client)
+                                } else {
+                                    None
+                                },
+                            );
+                            verify_and_accept_patch(
+                                &verifier,
+                                &relative_path,
+                                &patched,
+                                &project_root,
+                            )
                             .await?;
-                        println!("Patched {relative_path}");
+                            println!("Patched {relative_path}");
+                        }
+                        println!(
+                            "Tokens: {} | Cost: ${:.4}",
+                            usage.tokens_used, usage.cost_usd
+                        );
                     }
-                    println!(
-                        "Tokens: {} | Cost: ${:.4}",
-                        usage.tokens_used, usage.cost_usd
-                    );
+                    EditAction::Complete { file } => {
+                        let (relative_path, line) = parse_file_line(&file, &project_root)?;
+                        let path = relative_path.resolve_under(&project_root)?;
+                        let content = std::fs::read_to_string(&path)?;
+                        // Split at the cursor line for FIM prompt/suffix
+                        let lines: Vec<&str> = content.lines().collect();
+                        let split_at = (line as usize).min(lines.len());
+                        let prompt = lines[..split_at].join("\n");
+                        let suffix = if split_at < lines.len() {
+                            lines[split_at..].join("\n")
+                        } else {
+                            String::new()
+                        };
+                        let (result, usage) = patcher.complete(&prompt, &suffix).await?;
+                        println!("{result}");
+                        println!(
+                            "Tokens: {} | Cost: ${:.4}",
+                            usage.tokens_used, usage.cost_usd
+                        );
+                    }
+                    EditAction::Next { file } => {
+                        let (relative_path, line) = parse_file_line(&file, &project_root)?;
+                        let path = relative_path.resolve_under(&project_root)?;
+                        let content = std::fs::read_to_string(&path)?;
+                        let context = build_next_edit_cli_context(&relative_path, &content, line)?;
+                        let (result, usage) = patcher
+                            .next_edit_with_context(
+                                &context.current_file_path,
+                                &content,
+                                &context.code_to_edit,
+                                &context.cursor,
+                                &context.recent_snippets,
+                                "",
+                            )
+                            .await?;
+                        println!("{result}");
+                        println!(
+                            "Tokens: {} | Cost: ${:.4}",
+                            usage.tokens_used, usage.cost_usd
+                        );
+                    }
                 }
-                EditAction::Complete { file } => {
-                    let (relative_path, line) = parse_file_line(&file, &project_root)?;
-                    let path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&path)?;
-                    // Split at the cursor line for FIM prompt/suffix
-                    let lines: Vec<&str> = content.lines().collect();
-                    let split_at = (line as usize).min(lines.len());
-                    let prompt = lines[..split_at].join("\n");
-                    let suffix = if split_at < lines.len() {
-                        lines[split_at..].join("\n")
-                    } else {
-                        String::new()
-                    };
-                    let (result, usage) = patcher.complete(&prompt, &suffix).await?;
-                    println!("{result}");
-                    println!(
-                        "Tokens: {} | Cost: ${:.4}",
-                        usage.tokens_used, usage.cost_usd
-                    );
-                }
-                EditAction::Next { file } => {
-                    let (relative_path, line) = parse_file_line(&file, &project_root)?;
-                    let path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&path)?;
-                    let context = build_next_edit_cli_context(&relative_path, &content, line)?;
-                    let (result, usage) = patcher
-                        .next_edit_with_context(
-                            &context.current_file_path,
-                            &content,
-                            &context.code_to_edit,
-                            &context.cursor,
-                            &context.recent_snippets,
-                            "",
-                        )
-                        .await?;
-                    println!("{result}");
-                    println!(
-                        "Tokens: {} | Cost: ${:.4}",
-                        usage.tokens_used, usage.cost_usd
-                    );
-                }
+                Ok(())
             }
+            .await;
+            finalize_db(db, result).await?;
         }
 
         Commands::Fix {
@@ -3773,7 +3787,7 @@ async fn main() -> Result<()> {
         } => {
             let (config, db, root) = load_project()?;
             let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_fix(
+            let result = cmd_fix(
                 &config,
                 &db,
                 &root,
@@ -3782,7 +3796,8 @@ async fn main() -> Result<()> {
                 max_cost,
                 noninteractive,
             )
-            .await?;
+            .await;
+            finalize_db(db, result).await?;
         }
 
         Commands::Watch {
@@ -3792,7 +3807,8 @@ async fn main() -> Result<()> {
         } => {
             let (config, db, root) = load_project()?;
             let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_watch(&config, &db, &root, &command, repair, noninteractive).await?;
+            let result = cmd_watch(&config, &db, &root, &command, repair, noninteractive).await;
+            finalize_db(db, result).await?;
         }
 
         Commands::Config { action } => match action {

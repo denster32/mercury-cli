@@ -26,7 +26,7 @@ use crate::api::{
     planner_response_json_schema_v1, ApiError, ApiUsage, Mercury2Api, MercuryEditApi,
     ThermalAssessment, PLANNER_RESPONSE_SCHEMA_NAME, THERMAL_ANALYSIS_PROMPT,
 };
-use crate::db::{DbError, ThermalDb};
+use crate::db::{AggregateUpsert, DbError, ThermalDb};
 use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
@@ -799,14 +799,14 @@ impl ExecutionTelemetry {
         self.iterations.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn sync(
+    async fn sync(
         &self,
         db: &ThermalDb,
         scheduler: &Scheduler,
         temperature: f64,
         active_agents: i64,
     ) -> Result<(), EngineError> {
-        db.update_swarm_state(
+        db.enqueue_update_swarm_state(
             self.swarm_id,
             self.agents_spawned.load(Ordering::Relaxed),
             active_agents,
@@ -814,7 +814,8 @@ impl ExecutionTelemetry {
             scheduler.current_cost(),
             temperature,
             self.iterations.load(Ordering::Relaxed),
-        )?;
+        )
+        .await?;
         Ok(())
     }
 }
@@ -942,11 +943,11 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     let run_root = create_run_root(project_root)?;
     let started = Instant::now();
     let parsed_failure = parsed_failure.cloned();
-    let swarm_state = db.get_swarm_state()?;
-    let swarm_id = swarm_state
-        .as_ref()
-        .map(|state| state.id)
-        .unwrap_or(db.init_swarm()?);
+    let swarm_state = db.get_swarm_state_async().await?;
+    let swarm_id = match swarm_state.as_ref() {
+        Some(state) => state.id,
+        None => db.init_swarm_async().await?,
+    };
     let telemetry = Arc::new(ExecutionTelemetry::new(
         swarm_id,
         swarm_state
@@ -962,7 +963,9 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
             .map(|state| state.iteration_count)
             .unwrap_or_default(),
     ));
-    telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+    telemetry
+        .sync(db, scheduler, 0.0, scheduler.active_count() as i64)
+        .await?;
     let mut grouped_steps: BTreeMap<String, Vec<IndexedPlanStep>> = BTreeMap::new();
 
     for (index, step) in plan.steps.iter().cloned().enumerate() {
@@ -974,7 +977,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
 
     let mut file_states = BTreeMap::<String, FileExecutionState>::new();
     for (file_key, steps) in grouped_steps {
-        if db.is_file_locked(&file_key)? {
+        if db.is_file_locked_async(&file_key).await? {
             continue;
         }
 
@@ -985,7 +988,8 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                 .first()
                 .map(|indexed| indexed.step.priority)
                 .unwrap_or_default(),
-        )?;
+        )
+        .await?;
         let relative_path = steps
             .first()
             .map(|indexed| indexed.step.file_path.clone())
@@ -1011,17 +1015,20 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     ] {
         loop {
             let batch =
-                build_dispatch_batch(&file_states, &accepted_snapshot, scheduler, db, phase)?;
+                build_dispatch_batch(&file_states, &accepted_snapshot, scheduler, db, phase)
+                    .await?;
             if batch.is_empty() {
                 break;
             }
 
-            telemetry.sync(
-                db,
-                scheduler,
-                phase_temperature(phase),
-                scheduler.active_count() as i64,
-            )?;
+            telemetry
+                .sync(
+                    db,
+                    scheduler,
+                    phase_temperature(phase),
+                    scheduler.active_count() as i64,
+                )
+                .await?;
             let max_concurrency = scheduler.config().max_concurrency.max(1);
             let partials = stream::iter(batch.into_iter().map(|work_item| {
                 let run_root = run_root.clone();
@@ -1067,7 +1074,10 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     if accepted_snapshot.is_empty() {
-        telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+        telemetry
+            .sync(db, scheduler, 0.0, scheduler.active_count() as i64)
+            .await?;
+        db.flush_async().await?;
         return Ok(summary);
     }
 
@@ -1092,8 +1102,9 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                 &accepted.file_key,
                 &accepted.content,
                 &accepted.agent_id,
-            )?;
-            db.lock_aggregate(&accepted.file_key)?;
+            )
+            .await?;
+            db.enqueue_lock_aggregate(&accepted.file_key).await?;
         }
         summary.applied = true;
     } else {
@@ -1101,7 +1112,10 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         summary.final_bundle_failures += 1;
     }
 
-    telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+    telemetry
+        .sync(db, scheduler, 0.0, scheduler.active_count() as i64)
+        .await?;
+    db.flush_async().await?;
 
     Ok(summary)
 }
@@ -1198,7 +1212,7 @@ struct DispatchContext<'a, E: MercuryEditApi, A: Mercury2Api> {
     parsed_failure: Option<ParsedFailureReport>,
 }
 
-fn build_dispatch_batch(
+async fn build_dispatch_batch(
     file_states: &BTreeMap<String, FileExecutionState>,
     accepted_snapshot: &HashMap<RepoRelativePath, String>,
     scheduler: &Scheduler,
@@ -1218,9 +1232,9 @@ fn build_dispatch_batch(
     let max_concurrency = scheduler.config().max_concurrency.max(1);
     let density_controller = DensityController::new(max_concurrency as i32);
     let dispatch_targets = thermal::dispatch_targets(
-        &db.get_all_aggregates()?,
-        &db.get_all_locks()?,
-        &db.get_active_agents()?,
+        &db.get_all_aggregates_async().await?,
+        &db.get_all_locks_async().await?,
+        &db.get_active_agents_async().await?,
         phase,
         max_concurrency as i32,
     );
@@ -1348,13 +1362,16 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
                 "lint_ok": outcome.verification_signal.map(|signal| signal.lint_ok),
                 "verification_error_count": outcome.verification_errors.len(),
             });
-            context.db.update_agent_status(
-                outcome.log_id,
-                "failed",
-                outcome.total_tokens,
-                outcome.total_cost,
-                Some(&metadata.to_string()),
-            )?;
+            context
+                .db
+                .enqueue_update_agent_status(
+                    outcome.log_id,
+                    "failed",
+                    outcome.total_tokens,
+                    outcome.total_cost,
+                    Some(&metadata.to_string()),
+                )
+                .await?;
         }
     }
 
@@ -1382,13 +1399,16 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
                 "lint_ok": outcome.verification_signal.map(|signal| signal.lint_ok),
                 "verification_error_count": outcome.verification_errors.len(),
             });
-            context.db.update_agent_status(
-                outcome.log_id,
-                "failed",
-                outcome.total_tokens,
-                outcome.total_cost,
-                Some(&metadata.to_string()),
-            )?;
+            context
+                .db
+                .enqueue_update_agent_status(
+                    outcome.log_id,
+                    "failed",
+                    outcome.total_tokens,
+                    outcome.total_cost,
+                    Some(&metadata.to_string()),
+                )
+                .await?;
         } else {
             eligible_candidates.push(outcome);
         }
@@ -1417,13 +1437,16 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
             "lint_ok": duplicate.verification_signal.map(|signal| signal.lint_ok),
             "verification_error_count": duplicate.verification_errors.len(),
         });
-        context.db.update_agent_status(
-            duplicate.log_id,
-            "failed",
-            duplicate.total_tokens,
-            duplicate.total_cost,
-            Some(&metadata.to_string()),
-        )?;
+        context
+            .db
+            .enqueue_update_agent_status(
+                duplicate.log_id,
+                "failed",
+                duplicate.total_tokens,
+                duplicate.total_cost,
+                Some(&metadata.to_string()),
+            )
+            .await?;
     }
 
     let winner_index = ranked_candidates
@@ -1467,13 +1490,16 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
             "lint_ok": winner.verification_signal.map(|signal| signal.lint_ok),
             "verification_error_count": winner.verification_errors.len(),
         });
-        context.db.update_agent_status(
-            winner.log_id,
-            "success",
-            winner.total_tokens,
-            winner.total_cost,
-            Some(&winner_metadata.to_string()),
-        )?;
+        context
+            .db
+            .enqueue_update_agent_status(
+                winner.log_id,
+                "success",
+                winner.total_tokens,
+                winner.total_cost,
+                Some(&winner_metadata.to_string()),
+            )
+            .await?;
 
         for loser in ranked_candidates {
             record_rejected_outcome(&mut summary, &loser);
@@ -1502,13 +1528,16 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
                 "lint_ok": loser.verification_signal.map(|signal| signal.lint_ok),
                 "verification_error_count": loser.verification_errors.len(),
             });
-            context.db.update_agent_status(
-                loser.log_id,
-                "failed",
-                loser.total_tokens,
-                loser.total_cost,
-                Some(&metadata.to_string()),
-            )?;
+            context
+                .db
+                .enqueue_update_agent_status(
+                    loser.log_id,
+                    "failed",
+                    loser.total_tokens,
+                    loser.total_cost,
+                    Some(&metadata.to_string()),
+                )
+                .await?;
         }
 
         Some(AcceptedCandidate {
@@ -1551,21 +1580,27 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
                     "lint_ok": candidate.verification_signal.map(|signal| signal.lint_ok),
                     "verification_error_count": candidate.verification_errors.len(),
                 });
-                context.db.update_agent_status(
-                    candidate.log_id,
-                    "failed",
-                    candidate.total_tokens,
-                    candidate.total_cost,
-                    Some(&metadata.to_string()),
-                )?;
+                context
+                    .db
+                    .enqueue_update_agent_status(
+                        candidate.log_id,
+                        "failed",
+                        candidate.total_tokens,
+                        candidate.total_cost,
+                        Some(&metadata.to_string()),
+                    )
+                    .await?;
             }
         }
-        context.telemetry.sync(
-            context.db,
-            context.scheduler,
-            phase_temperature,
-            context.scheduler.active_count() as i64,
-        )?;
+        context
+            .telemetry
+            .sync(
+                context.db,
+                context.scheduler,
+                phase_temperature,
+                context.scheduler.active_count() as i64,
+            )
+            .await?;
         None
     };
 
@@ -1608,23 +1643,29 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         indexed_step.index + 1,
         candidate_index + 1
     );
-    let log_id = db.log_agent_spawn(
-        &agent_id,
-        &format!("fix:{}", phase),
-        indexed_step.step.file_path.as_str(),
-    )?;
-    db.update_agent_status(log_id, "running", 0, 0.0, None)?;
+    let log_id = db
+        .log_agent_spawn_async(
+            &agent_id,
+            &format!("fix:{}", phase),
+            indexed_step.step.file_path.as_str(),
+        )
+        .await?;
+    db.enqueue_update_agent_status(log_id, "running", 0, 0.0, None)
+        .await?;
     telemetry.record_spawn();
     telemetry.next_iteration();
 
     let permit = SchedulerPermit::new(scheduler.acquire().await?, scheduler);
-    db.increment_density(indexed_step.step.file_path.as_str())?;
-    telemetry.sync(
-        db,
-        scheduler,
-        phase_temperature(phase),
-        scheduler.active_count() as i64,
-    )?;
+    db.enqueue_increment_density(indexed_step.step.file_path.as_str())
+        .await?;
+    telemetry
+        .sync(
+            db,
+            scheduler,
+            phase_temperature(phase),
+            scheduler.active_count() as i64,
+        )
+        .await?;
 
     let result = async {
         let mut total_tokens = 0i64;
@@ -1712,12 +1753,14 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         total_cost += initial_usage.cost_usd;
         telemetry.record_usage(initial_usage.tokens_used);
         scheduler.record_cost(initial_usage.cost_usd)?;
-        telemetry.sync(
-            db,
-            scheduler,
-            phase_temperature(phase),
-            scheduler.active_count() as i64,
-        )?;
+        telemetry
+            .sync(
+                db,
+                scheduler,
+                phase_temperature(phase),
+                scheduler.active_count() as i64,
+            )
+            .await?;
 
         if let Some(reason) = unsafe_candidate_reason(latest_state, &candidate) {
             return Ok(CandidateOutcome {
@@ -1793,7 +1836,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                     seed_history,
                     build_retry_history(&indexed_step.step.instruction, &verify, critique)
                 );
-                db.update_agent_status(
+                db.enqueue_update_agent_status(
                     log_id,
                     "retrying",
                     total_tokens,
@@ -1805,7 +1848,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         })
                         .to_string(),
                     ),
-                )?;
+                )
+                .await?;
                 match patcher
                     .next_edit_with_context(
                         indexed_step.step.file_path.as_str(),
@@ -1831,12 +1875,14 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         total_cost += retry_usage.cost_usd;
                         telemetry.record_usage(retry_usage.tokens_used);
                         scheduler.record_cost(retry_usage.cost_usd)?;
-                        telemetry.sync(
-                            db,
-                            scheduler,
-                            phase_temperature(phase),
-                            scheduler.active_count() as i64,
-                        )?;
+                        telemetry
+                            .sync(
+                                db,
+                                scheduler,
+                                phase_temperature(phase),
+                                scheduler.active_count() as i64,
+                            )
+                            .await?;
 
                         if let Some(reason) = unsafe_candidate_reason(&candidate, &retry_candidate)
                         {
@@ -1932,14 +1978,17 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     }
     .await;
 
-    db.decrement_density(indexed_step.step.file_path.as_str())?;
+    db.enqueue_decrement_density(indexed_step.step.file_path.as_str())
+        .await?;
     drop(permit);
-    telemetry.sync(
-        db,
-        scheduler,
-        phase_temperature(phase),
-        scheduler.active_count() as i64,
-    )?;
+    telemetry
+        .sync(
+            db,
+            scheduler,
+            phase_temperature(phase),
+            scheduler.active_count() as i64,
+        )
+        .await?;
     result
 }
 
@@ -2113,17 +2162,23 @@ fn build_retry_history(instruction: &str, verify: &VerifyResult, critique: &str)
     sections.join("\n\n")
 }
 
-fn ensure_file_aggregate(db: &ThermalDb, file_key: &str, priority: f64) -> Result<(), EngineError> {
+async fn ensure_file_aggregate(
+    db: &ThermalDb,
+    file_key: &str,
+    priority: f64,
+) -> Result<(), EngineError> {
     let score = priority.clamp(0.0, 1.0);
-    if let Some(existing) = db.get_aggregate(file_key)? {
-        db.upsert_aggregate(
+    if let Some(existing) = db.get_aggregate_async(file_key).await? {
+        db.enqueue_upsert_aggregate(
             file_key,
             existing.composite_score.max(score),
             existing.max_score.max(score),
             existing.agent_density,
-        )?;
+        )
+        .await?;
     } else {
-        db.upsert_aggregate(file_key, score, score, 0)?;
+        db.enqueue_upsert_aggregate(file_key, score, score, 0)
+            .await?;
     }
     Ok(())
 }
@@ -2473,22 +2528,25 @@ fn candidate_fanout(
         .min(max_concurrency.max(1))
 }
 
-fn write_cool_lock(
+async fn write_cool_lock(
     db: &ThermalDb,
     file_key: &str,
     content: &str,
     agent_id: &str,
 ) -> Result<(), EngineError> {
     for lock in db
-        .get_all_locks()?
+        .get_all_locks_async()
+        .await?
         .into_iter()
         .filter(|lock| lock.file_path == file_key)
     {
-        db.remove_cool_lock(&lock.file_path, lock.line_start, lock.line_end)?;
+        db.enqueue_remove_cool_lock(&lock.file_path, lock.line_start, lock.line_end)
+            .await?;
     }
 
     let line_end = content.lines().count().max(1) as u32;
-    db.insert_cool_lock(file_key, 1, line_end, &content_hash(content), agent_id)?;
+    db.enqueue_insert_cool_lock(file_key, 1, line_end, &content_hash(content), agent_id)
+        .await?;
     Ok(())
 }
 
@@ -2726,46 +2784,83 @@ impl Scheduler {
         &self.config
     }
 
-    /// Run a thermal decay cycle on the database.
+    fn decay_multiplier(&self, elapsed_seconds: f64) -> f64 {
+        if self.config.decay_half_life_seconds <= 0.0 || elapsed_seconds < 0.0 {
+            1.0
+        } else {
+            0.5_f64.powf(elapsed_seconds / self.config.decay_half_life_seconds)
+        }
+    }
+
+    /// Run a thermal decay cycle on the database using a single set-based update.
     pub fn run_decay_cycle(&self, db: &ThermalDb, elapsed_seconds: f64) -> Result<(), EngineError> {
-        let scores = db.get_all_scores()?;
-        for score in &scores {
-            let decayed = thermal::apply_decay(
-                score.decay_factor,
-                elapsed_seconds,
-                self.config.decay_half_life_seconds,
-            );
-            db.update_decay_factor(score.id, decayed)?;
+        let multiplier = self.decay_multiplier(elapsed_seconds);
+        if (multiplier - 1.0).abs() > f64::EPSILON {
+            db.apply_decay_multiplier(multiplier)?;
         }
         Ok(())
     }
 
-    /// Run a thermal merge cycle: re-aggregate all file scores.
-    pub fn run_merge_cycle(&self, db: &ThermalDb, temperature: f64) -> Result<(), EngineError> {
-        let scores = db.get_all_scores()?;
+    /// Run a thermal decay cycle asynchronously using a single set-based update.
+    pub async fn run_decay_cycle_async(
+        &self,
+        db: &ThermalDb,
+        elapsed_seconds: f64,
+    ) -> Result<(), EngineError> {
+        let multiplier = self.decay_multiplier(elapsed_seconds);
+        if (multiplier - 1.0).abs() > f64::EPSILON {
+            db.apply_decay_multiplier_async(multiplier).await?;
+        }
+        Ok(())
+    }
 
-        // Group scores by file_path
-        let mut file_scores: std::collections::HashMap<String, Vec<f64>> =
-            std::collections::HashMap::new();
-        for s in &scores {
+    fn compute_merge_aggregates(
+        scores: &[crate::db::ThermalScore],
+        densities: &HashMap<String, i32>,
+        temperature: f64,
+    ) -> Result<Vec<AggregateUpsert>, EngineError> {
+        let mut file_scores: HashMap<String, Vec<f64>> = HashMap::new();
+        for s in scores {
             file_scores
                 .entry(s.file_path.clone())
                 .or_default()
                 .push(s.score * s.decay_factor);
         }
 
-        for (file_path, scores_vec) in &file_scores {
-            let composite = thermal::thermal_merge(scores_vec, temperature)?;
+        let mut entries = Vec::with_capacity(file_scores.len());
+        for (file_path, scores_vec) in file_scores {
+            let composite = thermal::thermal_merge(&scores_vec, temperature)?;
             let max = scores_vec.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let density = db.agent_density_at(file_path)?;
-            db.upsert_aggregate(
+            let density = densities.get(&file_path).copied().unwrap_or(0);
+            entries.push(AggregateUpsert {
                 file_path,
-                composite.clamp(0.0, 1.0),
-                max.clamp(0.0, 1.0),
-                density,
-            )?;
+                composite_score: composite.clamp(0.0, 1.0),
+                max_score: max.clamp(0.0, 1.0),
+                agent_density: density,
+            });
         }
+        Ok(entries)
+    }
 
+    /// Run a thermal merge cycle: re-aggregate all file scores in one batched transaction.
+    pub fn run_merge_cycle(&self, db: &ThermalDb, temperature: f64) -> Result<(), EngineError> {
+        let scores = db.get_all_scores()?;
+        let densities = db.get_all_agent_densities()?;
+        let entries = Self::compute_merge_aggregates(&scores, &densities, temperature)?;
+        db.upsert_aggregates_batch(entries)?;
+        Ok(())
+    }
+
+    /// Run a thermal merge cycle asynchronously in one batched transaction.
+    pub async fn run_merge_cycle_async(
+        &self,
+        db: &ThermalDb,
+        temperature: f64,
+    ) -> Result<(), EngineError> {
+        let scores = db.get_all_scores_async().await?;
+        let densities = db.get_all_agent_densities_async().await?;
+        let entries = Self::compute_merge_aggregates(&scores, &densities, temperature)?;
+        db.upsert_aggregates_batch_async(entries).await?;
         Ok(())
     }
 }
@@ -3286,5 +3381,94 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    #[test]
+    fn test_set_based_decay_cycle_matches_half_life() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_thermal_score("src/a.rs", 1, 50, 0.8, "complexity", "plan", "a1")
+            .unwrap();
+        db.upsert_thermal_score("src/b.rs", 1, 50, 0.4, "risk", "plan", "a1")
+            .unwrap();
+
+        let scheduler = Scheduler::new(SchedulerConfig {
+            decay_half_life_seconds: 60.0,
+            ..SchedulerConfig::default()
+        });
+        scheduler.run_decay_cycle(&db, 60.0).unwrap();
+
+        let scores = db.get_all_scores().unwrap();
+        assert_eq!(scores.len(), 2);
+        for score in scores {
+            assert!(
+                (score.decay_factor - 0.5).abs() < 1e-9,
+                "expected 0.5 decay_factor, got {}",
+                score.decay_factor
+            );
+        }
+    }
+
+    #[test]
+    fn test_on_disk_decay_and_merge_cycle_100_files_under_150ms() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("thermal.db");
+        let db = ThermalDb::open(&db_path).unwrap();
+
+        // Seed 100 files x 4 score types = 400 thermal_map rows
+        let mut score_entries = Vec::with_capacity(400);
+        for i in 0..100 {
+            let file_path = format!("src/module_{i:03}.rs");
+            for (score_type, score) in [
+                ("complexity", 0.75),
+                ("dependency", 0.55),
+                ("risk", 0.65),
+                ("churn", 0.45),
+            ] {
+                score_entries.push(crate::db::ThermalScoreUpsert {
+                    file_path: file_path.clone(),
+                    line_start: 1,
+                    line_end: 1000,
+                    score,
+                    score_type: score_type.to_string(),
+                    source_command: "plan".to_string(),
+                    source_agent_id: "planner".to_string(),
+                });
+            }
+        }
+        db.upsert_thermal_scores_batch(score_entries).unwrap();
+
+        // Seed 2000 agent_log rows (20 per file: 1 active + 19 completed)
+        for i in 0..2000 {
+            let file_path = format!("src/module_{:03}.rs", i % 100);
+            let log_id = db
+                .log_agent_spawn(&format!("agent-{i}"), "fix", &file_path)
+                .unwrap();
+            let status = if i / 100 == 0 { "running" } else { "success" };
+            db.update_agent_status(log_id, status, 100, 0.001, None)
+                .unwrap();
+        }
+        db.flush().unwrap();
+
+        let scheduler = Scheduler::new(SchedulerConfig::default());
+        let mut samples_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            scheduler.run_decay_cycle(&db, 60.0).unwrap();
+            scheduler.run_merge_cycle(&db, 1.0).unwrap();
+            samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_ms = samples_ms[samples_ms.len() / 2];
+
+        let aggregates = db.get_all_aggregates().unwrap();
+        assert_eq!(aggregates.len(), 100);
+        assert!(aggregates.iter().all(|agg| agg.agent_density == 1));
+        assert!(
+            median_ms < 150.0,
+            "expected median on-disk decay+merge runtime < 150 ms, got {median_ms:.2} ms (samples: {samples_ms:?})"
+        );
+        eprintln!(
+            "on-disk 100-file (400 thermal_map, 2000 agent_log) decay+merge median: {median_ms:.2} ms (samples: {samples_ms:?})"
+        );
     }
 }
