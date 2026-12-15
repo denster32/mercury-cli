@@ -5,6 +5,7 @@
 //! inside Mercury 2's context window while still giving the model a useful
 //! structural overview of the code it is about to edit.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
@@ -622,7 +623,14 @@ fn should_skip_workspace_copy(relative: &RepoRelativePath) -> bool {
 pub fn parse_file(path: &str, source: &str) -> Result<Vec<Symbol>> {
     let mut parser = parser_for_language(Language::Rust)
         .ok_or_else(|| RepoError::ParseFailed(path.to_string()))?;
+    parse_rust_source_with_parser(path, source, &mut parser)
+}
 
+fn parse_rust_source_with_parser(
+    path: &str,
+    source: &str,
+    parser: &mut Parser,
+) -> Result<Vec<Symbol>> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| RepoError::ParseFailed(path.to_string()))?;
@@ -714,6 +722,68 @@ pub fn parse_file(path: &str, source: &str) -> Result<Vec<Symbol>> {
     Ok(symbols)
 }
 
+struct IndexedDirectory {
+    symbols: Vec<Symbol>,
+    indexed_file_count: usize,
+    language_file_counts: HashMap<String, usize>,
+    total_lines: usize,
+}
+
+fn index_directory_with_languages(
+    dir_path: &str,
+    languages: &RepoLanguages,
+) -> Result<IndexedDirectory> {
+    index_directory_with_languages_using(
+        dir_path,
+        languages,
+        || parser_for_language(Language::Rust),
+        |path| fs::read_to_string(path).map_err(RepoError::from),
+    )
+}
+
+fn index_directory_with_languages_using<P, R>(
+    dir_path: &str,
+    languages: &RepoLanguages,
+    mut create_rust_parser: P,
+    mut read_file: R,
+) -> Result<IndexedDirectory>
+where
+    P: FnMut() -> Option<Parser>,
+    R: FnMut(&Path) -> Result<String>,
+{
+    let mut rust_parser = if languages.rust {
+        create_rust_parser()
+    } else {
+        None
+    };
+    let mut symbols = Vec::new();
+    let mut indexed_file_count: usize = 0;
+    let mut language_file_counts: HashMap<String, usize> = HashMap::new();
+    let mut total_lines: usize = 0;
+
+    walk_source_files(Path::new(dir_path), languages, &mut |path, language| {
+        let source = read_file(path)?;
+        indexed_file_count += 1;
+        *language_file_counts
+            .entry(language.as_str().to_string())
+            .or_insert(0) += 1;
+        total_lines += source.lines().count();
+
+        let path_str = path.to_string_lossy();
+        let syms = parse_file_for_language(&path_str, &source, language, rust_parser.as_mut())?;
+        symbols.extend(syms);
+        Ok(())
+    })?;
+
+    sort_symbols(&mut symbols);
+    Ok(IndexedDirectory {
+        symbols,
+        indexed_file_count,
+        language_file_counts,
+        total_lines,
+    })
+}
+
 /// Recursively walk `dir_path`, parse enabled language files, and return all symbols.
 pub fn parse_directory(dir_path: &str) -> Result<Vec<Symbol>> {
     parse_directory_with_languages(dir_path, &RepoLanguages::default())
@@ -725,21 +795,20 @@ pub fn parse_directory_with_languages(
     dir_path: &str,
     languages: &RepoLanguages,
 ) -> Result<Vec<Symbol>> {
-    let mut all_symbols = Vec::new();
-    walk_source_files(Path::new(dir_path), languages, &mut |path, language| {
-        let source = fs::read_to_string(path)?;
-        let path_str = path.to_string_lossy().to_string();
-        let syms = parse_file_for_language(&path_str, &source, language)?;
-        all_symbols.extend(syms);
-        Ok(())
-    })?;
-    sort_symbols(&mut all_symbols);
-    Ok(all_symbols)
+    Ok(index_directory_with_languages(dir_path, languages)?.symbols)
 }
 
-fn parse_file_for_language(path: &str, source: &str, language: Language) -> Result<Vec<Symbol>> {
+fn parse_file_for_language(
+    path: &str,
+    source: &str,
+    language: Language,
+    rust_parser: Option<&mut Parser>,
+) -> Result<Vec<Symbol>> {
     match language {
-        Language::Rust => parse_file(path, source),
+        Language::Rust => {
+            let parser = rust_parser.ok_or_else(|| RepoError::ParseFailed(path.to_string()))?;
+            parse_rust_source_with_parser(path, source, parser)
+        }
         Language::TypeScript => Ok(parse_typescript_file(path, source)),
         Language::Python | Language::Go | Language::Java => Ok(Vec::new()),
     }
@@ -1522,35 +1591,60 @@ pub fn git_churn_scores(repo_path: &str) -> Result<Vec<ChurnScore>> {
 
         let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
 
-        // Collect per-file delta stats from the diff.
-        let diff_stats = diff.stats()?;
-        let _ = diff_stats; // we iterate deltas instead for per-file info
+        struct CommitDiffAcc<'a> {
+            stats: &'a mut HashMap<String, (u32, u32)>,
+            current_file: Option<String>,
+            current_lines: u32,
+        }
 
-        let num_deltas = diff.deltas().len();
-        for delta_idx in 0..num_deltas {
-            let delta = diff.get_delta(delta_idx);
-            if let Some(delta) = delta {
+        impl CommitDiffAcc<'_> {
+            fn flush(&mut self) {
+                if let Some(fp) = self.current_file.take() {
+                    if self.current_lines > 0 {
+                        if let Some(entry) = self.stats.get_mut(&fp) {
+                            entry.1 += self.current_lines;
+                        }
+                    }
+                    self.current_lines = 0;
+                }
+            }
+        }
+
+        let acc = RefCell::new(CommitDiffAcc {
+            stats: &mut stats,
+            current_file: None,
+            current_lines: 0,
+        });
+
+        diff.foreach(
+            &mut |delta, _progress| {
+                let mut state = acc.borrow_mut();
+                state.flush();
                 let file_path = delta
                     .new_file()
                     .path()
                     .or_else(|| delta.old_file().path())
                     .map(|p| p.to_string_lossy().to_string());
-
                 if let Some(fp) = file_path {
-                    let entry = stats.entry(fp).or_insert((0, 0));
-                    entry.0 += 1; // commit_count
-
-                    // Walk hunks to count changed lines for this delta.
-                    let mut lines_in_delta: u32 = 0;
-                    let patch = git2::Patch::from_diff(&diff, delta_idx);
-                    if let Ok(Some(patch)) = patch {
-                        let (_, additions, deletions) = patch.line_stats().unwrap_or((0, 0, 0));
-                        lines_in_delta = (additions + deletions) as u32;
-                    }
-                    entry.1 += lines_in_delta;
+                    state.stats.entry(fp.clone()).or_insert((0, 0)).0 += 1;
+                    state.current_file = Some(fp);
                 }
-            }
-        }
+                true
+            },
+            None,
+            None,
+            Some(&mut |_delta, _hunk, line| {
+                if matches!(line.origin(), '+' | '-') {
+                    let mut state = acc.borrow_mut();
+                    if state.current_file.is_some() {
+                        state.current_lines += 1;
+                    }
+                }
+                true
+            }),
+        )?;
+
+        acc.borrow_mut().flush();
     }
 
     // Find max raw score for normalisation.
@@ -1596,31 +1690,17 @@ pub fn build_repo_map(dir_path: &str) -> Result<RepoMap> {
 }
 
 pub fn build_repo_map_with_languages(dir_path: &str, languages: &RepoLanguages) -> Result<RepoMap> {
-    let symbols = parse_directory_with_languages(dir_path, languages)?;
-
-    // Count files and total lines.
-    let mut indexed_file_count: usize = 0;
-    let mut language_file_counts: HashMap<String, usize> = HashMap::new();
-    let mut total_lines: usize = 0;
-    walk_source_files(Path::new(dir_path), languages, &mut |path, language| {
-        indexed_file_count += 1;
-        *language_file_counts
-            .entry(language.as_str().to_string())
-            .or_insert(0) += 1;
-        let content = fs::read_to_string(path)?;
-        total_lines += content.lines().count();
-        Ok(())
-    })?;
+    let indexed = index_directory_with_languages(dir_path, languages)?;
 
     // Git churn is best-effort; a missing `.git` folder should not be fatal.
     let churn_scores = git_churn_scores(dir_path).unwrap_or_default();
 
     Ok(RepoMap {
-        symbols,
+        symbols: indexed.symbols,
         churn_scores,
-        indexed_file_count,
-        language_file_counts,
-        total_lines,
+        indexed_file_count: indexed.indexed_file_count,
+        language_file_counts: indexed.language_file_counts,
+        total_lines: indexed.total_lines,
     })
 }
 
@@ -2364,6 +2444,207 @@ const ViewModel = class InternalViewModel {};
         assert!(err
             .to_string()
             .contains("symlink escapes the repository root"));
+    }
+
+    #[test]
+    fn test_index_directory_single_pass_reads_and_single_rust_parser() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn alpha() {}\nstruct Alpha;\n",
+        )
+        .expect("write a.rs");
+        fs::write(
+            dir.path().join("src/b.rs"),
+            "pub fn beta() {}\nenum Beta { One }\n",
+        )
+        .expect("write b.rs");
+        fs::write(
+            dir.path().join("src/c.ts"),
+            "export function gamma(): number {\n  return 1;\n}\n",
+        )
+        .expect("write c.ts");
+
+        let languages = RepoLanguages {
+            rust: true,
+            typescript: true,
+            ..Default::default()
+        };
+
+        let mut parser_inits = 0usize;
+        let mut read_counts: HashMap<PathBuf, usize> = HashMap::new();
+        let indexed = index_directory_with_languages_using(
+            &dir.path().to_string_lossy(),
+            &languages,
+            || {
+                parser_inits += 1;
+                parser_for_language(Language::Rust)
+            },
+            |path| {
+                *read_counts.entry(path.to_path_buf()).or_insert(0) += 1;
+                fs::read_to_string(path).map_err(RepoError::from)
+            },
+        )
+        .expect("index directory");
+
+        assert_eq!(
+            parser_inits, 1,
+            "Rust parser should be initialized once per indexing run"
+        );
+        assert_eq!(read_counts.len(), 3);
+        assert!(
+            read_counts.values().all(|&count| count == 1),
+            "every enabled file should be read exactly once: {read_counts:?}"
+        );
+        assert_eq!(indexed.indexed_file_count, 3);
+        assert_eq!(indexed.language_file_counts.get("rust"), Some(&2));
+        assert_eq!(indexed.language_file_counts.get("typescript"), Some(&1));
+        assert_eq!(indexed.total_lines, 7);
+        assert!(indexed.symbols.iter().any(|s| s.name == "alpha"));
+        assert!(indexed.symbols.iter().any(|s| s.name == "beta"));
+        assert!(indexed.symbols.iter().any(|s| s.name == "gamma"));
+
+        // When Rust is disabled, no Rust parser should be initialized.
+        let ts_only = RepoLanguages {
+            rust: false,
+            python: false,
+            typescript: true,
+            go: false,
+            java: false,
+        };
+        let mut ts_parser_inits = 0usize;
+        let ts_indexed = index_directory_with_languages_using(
+            &dir.path().to_string_lossy(),
+            &ts_only,
+            || {
+                ts_parser_inits += 1;
+                parser_for_language(Language::Rust)
+            },
+            |path| fs::read_to_string(path).map_err(RepoError::from),
+        )
+        .expect("index ts only");
+        assert_eq!(ts_parser_inits, 0);
+        assert_eq!(ts_indexed.indexed_file_count, 1);
+        assert_eq!(ts_indexed.total_lines, 3);
+    }
+
+    #[test]
+    fn test_git_churn_scores_and_build_repo_map_parity_across_commits_and_binaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::create_dir_all(dir.path().join("web")).expect("mkdir web");
+        fs::create_dir_all(dir.path().join("assets")).expect("mkdir assets");
+
+        // Commit 1 (root commit): Rust file (3 lines), TypeScript file (2 lines), binary file.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn one() {}\npub fn two() {}\npub fn three() {}\n",
+        )
+        .expect("write lib.rs");
+        fs::write(
+            dir.path().join("web/app.ts"),
+            "export function render() {\n  return 1;\n}\n",
+        )
+        .expect("write app.ts");
+        fs::write(
+            dir.path().join("assets/logo.bin"),
+            [0_u8, 159, 146, 150, 0, 1, 2, 3],
+        )
+        .expect("write logo.bin");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "root commit"]);
+
+        // Commit 2: modify lib.rs (delete 1 line, add 2 lines = 3 changed lines) and binary file.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn one() {}\npub fn two_updated() {}\npub fn three() {}\npub fn four() {}\n",
+        )
+        .expect("update lib.rs");
+        fs::write(
+            dir.path().join("assets/logo.bin"),
+            [0_u8, 1, 2, 3, 4, 5, 0, 255],
+        )
+        .expect("update logo.bin");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "modify rust and binary"]);
+
+        // Commit 3: delete web/app.ts (3 deleted lines) and add src/helper.rs (1 added line).
+        fs::remove_file(dir.path().join("web/app.ts")).expect("remove app.ts");
+        fs::write(dir.path().join("src/helper.rs"), "pub fn help() {}\n").expect("write helper.rs");
+        run_git(dir.path(), &["add", "-A"]);
+        run_git(dir.path(), &["commit", "-m", "delete ts and add helper"]);
+
+        let scores = git_churn_scores(&dir.path().to_string_lossy()).expect("git_churn_scores");
+        let by_path: HashMap<&str, &ChurnScore> =
+            scores.iter().map(|s| (s.file_path.as_str(), s)).collect();
+
+        // Verify exact commit counts and changed line counts.
+        let lib_rs = by_path.get("src/lib.rs").expect("src/lib.rs churn");
+        assert_eq!(lib_rs.commit_count, 2);
+        assert_eq!(lib_rs.lines_changed, 6); // 3 added in root + 1 deleted + 2 added in commit 2
+
+        let app_ts = by_path.get("web/app.ts").expect("web/app.ts churn");
+        assert_eq!(app_ts.commit_count, 2);
+        assert_eq!(app_ts.lines_changed, 6); // 3 added in root + 3 deleted in commit 3
+
+        let helper_rs = by_path.get("src/helper.rs").expect("src/helper.rs churn");
+        assert_eq!(helper_rs.commit_count, 1);
+        assert_eq!(helper_rs.lines_changed, 1);
+
+        let logo_bin = by_path
+            .get("assets/logo.bin")
+            .expect("assets/logo.bin churn");
+        assert_eq!(logo_bin.commit_count, 2);
+        assert_eq!(
+            logo_bin.lines_changed, 0,
+            "binary deltas must contribute zero changed lines"
+        );
+
+        // Verify normalized scores and descending order (max_raw = 2 + 6 = 8).
+        assert!((lib_rs.normalized_score - 1.0).abs() < f64::EPSILON);
+        assert!((app_ts.normalized_score - 1.0).abs() < f64::EPSILON);
+        assert!((helper_rs.normalized_score - 0.25).abs() < f64::EPSILON);
+        assert!((logo_bin.normalized_score - 0.25).abs() < f64::EPSILON);
+        for window in scores.windows(2) {
+            assert!(
+                window[0].normalized_score >= window[1].normalized_score,
+                "churn scores must be sorted descending"
+            );
+        }
+
+        // Verify build_repo_map_with_languages matches symbols, counts, lines, and churn.
+        let languages = RepoLanguages {
+            rust: true,
+            typescript: true,
+            ..Default::default()
+        };
+        let map = build_repo_map_with_languages(&dir.path().to_string_lossy(), &languages)
+            .expect("build_repo_map_with_languages");
+        assert_eq!(map.indexed_file_count, 2);
+        assert_eq!(map.language_file_counts.get("rust"), Some(&2));
+        assert_eq!(map.total_lines, 5);
+        assert_eq!(map.symbols.len(), 5);
+        assert_eq!(map.churn_scores.len(), 4);
+
+        let formatted = format_repo_map(&map);
+        assert!(formatted.contains("2 files, 5 lines"));
+        assert!(formatted.contains("=== Churn Scores ==="));
+        assert!(formatted.contains("assets/logo.bin: score=0.25, commits=2, lines_changed=0"));
+    }
+
+    #[test]
+    fn test_build_repo_map_non_git_directory_returns_empty_churn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let map = build_repo_map(&dir.path().to_string_lossy()).expect("build_repo_map");
+        assert_eq!(map.indexed_file_count, 1);
+        assert_eq!(map.total_lines, 1);
+        assert_eq!(map.symbols.len(), 1);
+        assert!(map.churn_scores.is_empty());
     }
 
     fn init_git_repo(path: &Path) {
