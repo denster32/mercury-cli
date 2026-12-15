@@ -212,7 +212,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     let lang = fence_lang(req.path);
     let ctx = context_block(req.context);
 
-    let (user, splice): (String, Option<Splice>) = match req.range {
+    let (user, splice, max_tokens): (String, Option<Splice>, u32) = match req.range {
         None => (
             format!(
                 "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
@@ -221,6 +221,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
                 req.instruction
             ),
             None,
+            completion_budget(req.original, 1024),
         ),
         Some(r) => {
             let lines: Vec<&str> = req.original.lines().collect();
@@ -235,6 +236,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
             let before = lines[..r.start - 1].to_vec();
             let region = lines[r.start - 1..r.end].join("\n");
             let after = lines[r.end..].to_vec();
+            let budget = completion_budget(&region, 1024);
             (
                 format!(
                     "{ctx}File `{display}`, code before the region:\n```{lang}\n{}\n```\n\n\
@@ -248,12 +250,13 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
                     req.instruction
                 ),
                 Some((before, after)),
+                budget,
             )
         }
     };
 
     let opts = ChatOptions {
-        max_tokens: Some(completion_budget(req.original, 1024)),
+        max_tokens: Some(max_tokens),
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
@@ -451,5 +454,19 @@ mod tests {
     fn diff_has_headers() {
         let d = unified_diff("x.rs", "a\n", "b\n");
         assert!(d.contains("--- a/x.rs") && d.contains("+b"));
+    }
+
+    #[test]
+    fn completion_budget_applies_floor_scales_and_clamps() {
+        assert_eq!(completion_budget("", 1024), 1024);
+        assert_eq!(completion_budget(&"a".repeat(500), 1024), 1024);
+
+        let small = completion_budget(&"a".repeat(10_000), 1024);
+        let medium = completion_budget(&"a".repeat(50_000), 1024);
+        assert_eq!(small, 4_541);
+        assert_eq!(medium, 21_684);
+        assert!(medium > small);
+
+        assert_eq!(completion_budget(&"a".repeat(100_000), 1024), 32_000);
     }
 }

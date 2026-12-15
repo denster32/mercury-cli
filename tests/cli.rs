@@ -241,6 +241,44 @@ fn line_range_edit_only_replaces_region() {
 }
 
 #[test]
+fn line_range_edit_uses_region_completion_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines: Vec<String> = (1..=1000)
+        .map(|i| format!("line {i:04}: {}", "x".repeat(39)))
+        .collect();
+    let original = format!("{}\n", lines.join("\n"));
+    let expected_full_budget =
+        ((original.len() as f64 / 3.5 * 1.5) as u32 + 256).clamp(1024, 32_000);
+    assert!(expected_full_budget > 1024);
+
+    let file = dir.path().join("big.txt");
+    std::fs::write(&file, &original).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nREWRITTEN\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Full-file edit without --lines uses full-file budget.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "big.txt", "-i", "rewrite"])
+        .assert()
+        .success();
+    assert_eq!(stub.last()["max_tokens"], expected_full_budget);
+
+    // Line-range edit on a small 11-line region uses the region budget (1024 floor)
+    // and only splices the target region.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "big.txt", "-i", "rewrite", "--lines", "10:20", "-w"])
+        .assert()
+        .success();
+    assert_eq!(stub.last()["max_tokens"], 1024);
+
+    let updated = std::fs::read_to_string(&file).unwrap();
+    let mut expected_lines: Vec<String> = lines[..9].to_vec();
+    expected_lines.push("REWRITTEN".to_string());
+    expected_lines.extend(lines[20..].iter().cloned());
+    assert_eq!(updated, format!("{}\n", expected_lines.join("\n")));
+}
+
+#[test]
 fn truncated_output_is_never_applied() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "keep me\n").unwrap();
