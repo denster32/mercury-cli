@@ -381,15 +381,18 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         // Write the file before running tests/lint
-        std::fs::write(file_path, patched_content)?;
+        tokio::fs::write(file_path, patched_content).await?;
 
         // Step 2: run tests
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, project_root) {
+            match self
+                .run_command(&self.config.test_command, project_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -412,7 +415,10 @@ impl<A: Mercury2Api> Verifier<A> {
 
         // Step 3: run linter
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, project_root) {
+            match self
+                .run_command(&self.config.lint_command, project_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -484,7 +490,10 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, workspace_root) {
+            match self
+                .run_command(&self.config.test_command, workspace_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -508,7 +517,10 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, workspace_root) {
+            match self
+                .run_command(&self.config.lint_command, workspace_root)
+                .await
+            {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -561,7 +573,11 @@ impl<A: Mercury2Api> Verifier<A> {
         }
     }
 
-    fn run_command(&self, cmd: &str, working_dir: &Path) -> Result<CommandOutput, EngineError> {
+    async fn run_command(
+        &self,
+        cmd: &str,
+        working_dir: &Path,
+    ) -> Result<CommandOutput, EngineError> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return Err(EngineError::VerificationFailed {
@@ -575,9 +591,11 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         let command_parts = parse_command_parts(trimmed);
-        let mut command = build_allowlisted_verifier_command(&command_parts, working_dir)
+        let std_command = build_allowlisted_verifier_command(&command_parts, working_dir)
             .map_err(|reason| EngineError::VerificationFailed { reason })?;
-        let output = command.output()?;
+        let mut command = tokio::process::Command::from(std_command);
+        command.kill_on_drop(true);
+        let output = command.output().await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1072,7 +1090,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+    prepare_workspace_async(project_root, &final_workspace, &accepted_snapshot).await?;
     let final_verify = verifier
         .verify_workspace(&accepted_snapshot, &final_workspace)
         .await?;
@@ -1080,7 +1098,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     summary.final_verification = Some(final_verify.clone());
 
     let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
+    prepare_workspace_async(project_root, &original_workspace, &HashMap::new()).await?;
     write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
 
     if final_verify.is_ok() {
@@ -1742,7 +1760,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         }
 
         let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
+        prepare_workspace_async(project_root, &attempt_one_root, accepted_snapshot).await?;
         let attempt_one_file = indexed_step
             .step
             .file_path
@@ -1853,7 +1871,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         }
 
                         let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
+                        prepare_workspace_async(project_root, &attempt_two_root, accepted_snapshot)
+                            .await?;
                         let attempt_two_file = indexed_step
                             .step
                             .file_path
@@ -1957,6 +1976,23 @@ fn prepare_workspace(
 ) -> Result<(), EngineError> {
     prepare_repair_workspace(project_root, workspace_root, accepted_states)?;
     Ok(())
+}
+
+async fn prepare_workspace_async(
+    project_root: &Path,
+    workspace_root: &Path,
+    accepted_states: &HashMap<RepoRelativePath, String>,
+) -> Result<(), EngineError> {
+    let project_root = project_root.to_path_buf();
+    let workspace_root = workspace_root.to_path_buf();
+    let accepted_states = accepted_states.clone();
+    tokio::task::spawn_blocking(move || {
+        prepare_workspace(&project_root, &workspace_root, &accepted_states)
+    })
+    .await
+    .map_err(|err| EngineError::VerificationFailed {
+        reason: format!("workspace setup task failed: {err}"),
+    })?
 }
 
 fn write_bundle_diff(
@@ -2965,8 +3001,8 @@ mod tests {
         assert!(!fail.is_ok());
     }
 
-    #[test]
-    fn test_run_command_rejects_shell_composition() {
+    #[tokio::test]
+    async fn test_run_command_rejects_shell_composition() {
         let verifier = Verifier::new(
             VerifyConfig {
                 parse_before_write: false,
@@ -2980,7 +3016,10 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
 
-        let err = match verifier.run_command("printf '%s' 'hello shell' | cat", temp.path()) {
+        let err = match verifier
+            .run_command("printf '%s' 'hello shell' | cat", temp.path())
+            .await
+        {
             Ok(output) => panic!(
                 "expected shell-composition rejection, got success={} command={}",
                 output.success, output.command

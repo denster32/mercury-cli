@@ -722,3 +722,146 @@ async fn first_candidate_uses_grounded_next_edit_context_for_non_patch_instructi
         .edit_history
         .contains("\"file_path\": \"sample.rs\""));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parallel_candidate_verifications_overlap_instead_of_serializing() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    struct StaggeredEditApi {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl MercuryEditApi for StaggeredEditApi {
+        async fn apply(&self, payload: &EditPayload) -> Result<(String, ApiUsage), ApiError> {
+            let call_index = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call_index > 0 {
+                tokio::time::sleep(Duration::from_millis(40 * call_index as u64)).await;
+            }
+            ScriptedEditApi.apply(payload).await
+        }
+
+        async fn complete(
+            &self,
+            payload: &CompletePayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            ScriptedEditApi.complete(payload).await
+        }
+
+        async fn next_edit(
+            &self,
+            _payload: &NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            let call_index = self.calls.fetch_add(1, Ordering::Relaxed);
+            if call_index > 0 {
+                tokio::time::sleep(Duration::from_millis(30 * call_index as u64)).await;
+            }
+            Ok((
+                format!("fn fixed_alt_{call_index}() {{}}\n"),
+                ApiUsage {
+                    tokens_used: 32,
+                    cost_usd: 0.0005,
+                },
+            ))
+        }
+
+        async fn next_edit_with_path(
+            &self,
+            _current_file_path: &str,
+            payload: &NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.next_edit(payload).await
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().join("project");
+    fs::create_dir_all(&project_root).unwrap();
+
+    let bin_dir = temp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let cargo_script = bin_dir.join("cargo");
+    fs::write(&cargo_script, "#!/bin/sh\nsleep 0.4\nexit 0\n").unwrap();
+    let mut permissions = fs::metadata(&cargo_script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&cargo_script, permissions).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let combined_path = format!("{}:{existing_path}", bin_dir.display());
+    let test_command = format!("PATH={combined_path} cargo test");
+
+    // 2 files x 2 candidates each (fanout = 2) = 4 concurrent candidate verifications
+    // plus 1 final bundle verification = 5 total verifier subprocess invocations.
+    let mut steps = Vec::new();
+    for idx in 1..=2 {
+        let filename = format!("file_{idx}.rs");
+        fs::write(
+            project_root.join(&filename),
+            format!("fn old_{idx}() {{}}\n"),
+        )
+        .unwrap();
+        steps.push(PlanStep {
+            file_path: RepoRelativePath::new(&filename).unwrap(),
+            instruction: format!("REPLACE:fn fixed_{idx}() {{}}\n"),
+            priority: 0.9,
+            estimated_tokens: 64,
+        });
+    }
+
+    let plan = ExecutionPlan {
+        steps,
+        constitutional_prompt: String::new(),
+        estimated_cost: 0.0,
+        estimated_tokens: None,
+    };
+
+    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
+    let patcher = Patcher::new(StaggeredEditApi {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let verifier = Verifier::new(
+        VerifyConfig {
+            parse_before_write: true,
+            test_after_write: true,
+            lint_after_write: false,
+            mercury2_critique_on_failure: false,
+            test_command,
+            lint_command: "true".into(),
+        },
+        None::<NoopMercury2>,
+    );
+    let scheduler = Scheduler::new(SchedulerConfig {
+        max_concurrency: 4,
+        max_cost_per_command: 1.0,
+        ..Default::default()
+    });
+
+    let started = Instant::now();
+    let summary = execute_plan_steps(
+        &plan,
+        &patcher,
+        &verifier,
+        &scheduler,
+        &db,
+        &project_root,
+        None,
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(summary.accepted, 2);
+    assert_eq!(summary.verification_failures, 0);
+    assert!(summary.final_bundle_verified);
+    assert!(summary.applied);
+
+    // 4 candidate verifications + 1 final bundle verification at 400ms each:
+    // - Serialized execution takes >= 2000ms (5 * 400ms).
+    // - Concurrent execution overlaps the 4 candidates (~400ms + stagger) plus
+    //   the final bundle (~400ms), completing well under 1500ms.
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "expected concurrent candidate verification to overlap (elapsed: {elapsed:?})"
+    );
+}
