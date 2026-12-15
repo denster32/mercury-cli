@@ -2,7 +2,7 @@
 //! run edit/fill jobs concurrently, optionally write them, optionally verify
 //! with a shell command, and roll every write back if verification fails.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Usage};
@@ -464,6 +464,75 @@ async fn terminate_process_group(child: &mut Child) {
     let _ = child.wait().await;
 }
 
+const VERIFY_TAIL_LINES: usize = 40;
+const MAX_VERIFY_LINE_BYTES: usize = 8 * 1024;
+
+fn push_tail_line(lines: &mut VecDeque<String>, raw: &[u8], max_lines: usize) {
+    if max_lines == 0 {
+        return;
+    }
+    if lines.len() == max_lines {
+        lines.pop_front();
+    }
+    lines.push_back(String::from_utf8_lossy(raw).into_owned());
+}
+
+async fn read_tail_lines<R: AsyncRead + Unpin>(
+    reader: R,
+    max_lines: usize,
+    max_line_bytes: usize,
+) -> std::io::Result<VecDeque<String>> {
+    let mut reader = BufReader::new(reader);
+    let mut lines = VecDeque::with_capacity(max_lines);
+    let mut current = Vec::new();
+    let mut has_data = false;
+    let mut truncated = false;
+
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let chunk = &buf[..nl_pos];
+            if !truncated {
+                let remaining = max_line_bytes.saturating_sub(current.len());
+                let take = chunk.len().min(remaining);
+                current.extend_from_slice(&chunk[..take]);
+                if chunk.len() > remaining {
+                    truncated = true;
+                }
+            }
+            if !truncated && current.last() == Some(&b'\r') {
+                current.pop();
+            }
+            push_tail_line(&mut lines, &current, max_lines);
+            current.clear();
+            has_data = false;
+            truncated = false;
+            reader.consume(nl_pos + 1);
+        } else {
+            if !truncated {
+                let remaining = max_line_bytes.saturating_sub(current.len());
+                let take = buf.len().min(remaining);
+                current.extend_from_slice(&buf[..take]);
+                if buf.len() > remaining {
+                    truncated = true;
+                }
+            }
+            has_data = true;
+            let len = buf.len();
+            reader.consume(len);
+        }
+    }
+
+    if has_data {
+        push_tail_line(&mut lines, &current, max_lines);
+    }
+
+    Ok(lines)
+}
+
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     let started = Instant::now();
     let mut cmd = if cfg!(windows) {
@@ -500,19 +569,23 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    // Stream both pipes into bounded ring buffers so a chatty build cannot
+    // balloon memory; only the tail is ever reported.
     let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout {
-            let _ = out.read_to_end(&mut buf).await;
+        match stdout {
+            Some(out) => read_tail_lines(out, VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+                .await
+                .unwrap_or_default(),
+            None => VecDeque::new(),
         }
-        buf
     });
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut err) = stderr {
-            let _ = err.read_to_end(&mut buf).await;
+        match stderr {
+            Some(err) => read_tail_lines(err, VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+                .await
+                .unwrap_or_default(),
+            None => VecDeque::new(),
         }
-        buf
     });
 
     match tokio::time::timeout(timeout, child.wait()).await {
@@ -540,13 +613,16 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
             }
         }
         Ok(Ok(status)) => {
-            let stdout_bytes = stdout_task.await.unwrap_or_default();
-            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let mut lines = stdout_task.await.unwrap_or_default();
+            let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
-            let mut all = String::from_utf8_lossy(&stdout_bytes).to_string();
-            all.push_str(&String::from_utf8_lossy(&stderr_bytes));
-            let lines: Vec<&str> = all.lines().collect();
-            let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+            for line in stderr_lines {
+                if lines.len() == VERIFY_TAIL_LINES {
+                    lines.pop_front();
+                }
+                lines.push_back(line);
+            }
+            let tail = lines.make_contiguous().join("\n");
             VerifyReport {
                 command: command.into(),
                 passed: status.success(),
@@ -759,6 +835,85 @@ mod tests {
         assert!(!report.passed);
         assert_eq!(report.exit_code, None);
         assert!(report.output_tail.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn read_tail_lines_truncates_to_last_n_lines() {
+        let input = (1..=60).map(|i| format!("line-{i}\n")).collect::<String>();
+        let lines = read_tail_lines(input.as_bytes(), VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(lines.len(), VERIFY_TAIL_LINES);
+        assert_eq!(lines.front().map(String::as_str), Some("line-21"));
+        assert_eq!(lines.back().map(String::as_str), Some("line-60"));
+    }
+
+    #[tokio::test]
+    async fn read_tail_lines_caps_oversized_lines_and_keeps_following() {
+        let mut input = vec![b'a'; 20];
+        input.push(b'\n');
+        input.extend_from_slice(b"short\r\n");
+        input.extend_from_slice(&[b'b'; 15]);
+        let lines = read_tail_lines(input.as_slice(), VERIFY_TAIL_LINES, 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            lines.into_iter().collect::<Vec<_>>(),
+            vec!["aaaaaaaa", "short", "bbbbbbbb"]
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tail_lines_handles_crlf_and_invalid_utf8() {
+        let input: &[u8] = b"first\r\nsecond \xff\xfe end\r\nthird";
+        let lines = read_tail_lines(input, VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            lines.into_iter().collect::<Vec<_>>(),
+            vec!["first", "second \u{FFFD}\u{FFFD} end", "third"]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_truncates_output_to_40_lines() {
+        let cmd = if cfg!(windows) {
+            "for /L %i in (1,1,60) do @echo line-%i"
+        } else {
+            "i=1; while [ $i -le 60 ]; do echo \"line-$i\"; i=$((i+1)); done"
+        };
+        let report = run_verify(cmd, Duration::from_secs(10)).await;
+        assert!(report.passed);
+        let lines: Vec<&str> = report.output_tail.lines().collect();
+        assert_eq!(lines.len(), VERIFY_TAIL_LINES);
+        assert_eq!(lines.first().copied(), Some("line-21"));
+        assert_eq!(lines.last().copied(), Some("line-60"));
+    }
+
+    #[tokio::test]
+    async fn verify_combines_stdout_and_stderr_on_nonzero_exit() {
+        let cmd = "echo out-line && echo err-line 1>&2 && exit 5";
+        let report = run_verify(cmd, Duration::from_secs(10)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, Some(5));
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines, vec!["out-line", "err-line"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_handles_oversized_line_and_invalid_utf8() {
+        let cmd = format!(
+            "head -c {} /dev/zero | tr '\\0' 'x'; printf '\\nhello \\377\\376 world\\n'",
+            MAX_VERIFY_LINE_BYTES + 4096
+        );
+        let report = run_verify(&cmd, Duration::from_secs(10)).await;
+        assert!(report.passed);
+        let lines: Vec<&str> = report.output_tail.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), MAX_VERIFY_LINE_BYTES);
+        assert!(lines[0].bytes().all(|b| b == b'x'));
+        assert_eq!(lines[1], "hello \u{FFFD}\u{FFFD} world");
     }
 }
 
