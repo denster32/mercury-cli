@@ -216,4 +216,6 @@ Add $bin_dir to PATH if needed:
 EOF
 }
 
-main "$@"
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -65,3 +65,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --all-features --verbose
+
+  scripts:
+    name: Scripts (Ruff, ShellCheck, Gate, Installer Smoke)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint Python scripts with pinned Ruff
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/ruff-venv"
+          "${RUNNER_TEMP}/ruff-venv/bin/pip" install --quiet --no-cache-dir "ruff==0.17.6"
+          "${RUNNER_TEMP}/ruff-venv/bin/ruff" check \
+            scripts/check_tier1_gate.py \
+            evals/repair_benchmark/run.py \
+            evals/repair_benchmark/publish.py \
+            evals/v0/run.py \
+            evals/v1_typescript/run.py
+
+      - name: Lint shell scripts with bash -n and ShellCheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/install.sh scripts/test_install.sh
+          shellcheck --severity=style -x scripts/install.sh scripts/test_install.sh
+
+      - name: Validate Tier 1 release gate and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_tier1_gate.py --release-notes-out "${RUNNER_TEMP}/release-notes.md"
+          test -s "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Run offline installer smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test_install.sh
