@@ -7,11 +7,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
@@ -207,11 +210,8 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
 }
 
-pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-    // Notifications (no id) get no response.
-    let id = msg.get("id").cloned()?;
-    Some(match method {
+fn handle_control(id: Value, method: &str, msg: &Value) -> Value {
+    match method {
         "initialize" => response(
             id,
             json!({
@@ -225,49 +225,143 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
         ),
         "ping" => response(id, json!({})),
         "tools/list" => response(id, json!({ "tools": tool_list() })),
-        "tools/call" => {
-            let name = msg["params"]["name"].as_str().unwrap_or("");
-            let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(client, base, name, &args).await {
-                Ok((value, ok)) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
-                        "structuredContent": value,
-                        "isError": !ok
-                    }),
-                ),
-                Err(e) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("{e:#}") }],
-                        "isError": true
-                    }),
-                ),
-            }
-        }
         other => error(id, -32601, format!("method not found: {other}")),
+    }
+}
+
+async fn handle_tool_call(client: &Client, base: &RunOptions, id: Value, msg: &Value) -> Value {
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+    match call_tool(client, base, name, &args).await {
+        Ok((value, ok)) => response(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+                "structuredContent": value,
+                "isError": !ok
+            }),
+        ),
+        Err(e) => response(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": format!("{e:#}") }],
+                "isError": true
+            }),
+        ),
+    }
+}
+
+pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    // Notifications (no id) get no response.
+    let id = msg.get("id").cloned()?;
+    Some(if method == "tools/call" {
+        handle_tool_call(client, base, id, msg).await
+    } else {
+        handle_control(id, method, msg)
     })
 }
 
-pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await? {
+async fn serve_io<R, W>(reader: R, mut writer: W, client: Client, base: RunOptions) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let concurrency = base.concurrency.max(1);
+    let channel_cap = concurrency.saturating_mul(4).max(32);
+    let max_pending = concurrency.saturating_mul(8).max(64);
+
+    let (tx, mut rx) = mpsc::channel::<String>(channel_cap);
+    let writer_handle = tokio::spawn(async move {
+        while let Some(mut line) = rx.recv().await {
+            line.push('\n');
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut tasks = JoinSet::new();
+    let mut lines = reader.lines();
+    let mut writer_closed = false;
+    let mut read_err = None;
+
+    loop {
+        while tasks.try_join_next().is_some() {}
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&client, &base, &msg).await,
-            Err(e) => Some(error(Value::Null, -32700, format!("parse error: {e}"))),
+        let msg = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => msg,
+            Err(e) => {
+                let reply = error(Value::Null, -32700, format!("parse error: {e}"));
+                if tx.send(reply.to_string()).await.is_err() {
+                    writer_closed = true;
+                    break;
+                }
+                continue;
+            }
         };
-        if let Some(r) = reply {
-            stdout.write_all(r.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+        // Notifications (no id) get no response.
+        let Some(id) = msg.get("id").cloned() else {
+            continue;
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == "tools/call" {
+            if tasks.len() >= max_pending {
+                let _ = tasks.join_next().await;
+            }
+            let client = client.clone();
+            let base = base.clone();
+            let sem = Arc::clone(&sem);
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                let reply = handle_tool_call(&client, &base, id, &msg).await;
+                let _ = tx.send(reply.to_string()).await;
+            });
+        } else {
+            let reply = handle_control(id, method, &msg);
+            if tx.send(reply.to_string()).await.is_err() {
+                writer_closed = true;
+                break;
+            }
         }
     }
+
+    if writer_closed {
+        tasks.abort_all();
+    }
+    while tasks.join_next().await.is_some() {}
+    drop(tx);
+
+    let writer_res = writer_handle.await?;
+    if let Some(e) = read_err {
+        return Err(e.into());
+    }
+    writer_res?;
     Ok(())
+}
+
+pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
+    serve_io(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        client,
+        base,
+    )
+    .await
 }
 
 /// Defaults for tool calls made through MCP.
@@ -276,5 +370,64 @@ pub fn default_options(concurrency: usize) -> RunOptions {
         concurrency,
         verify_timeout: Duration::from_secs(600),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Ledger;
+
+    fn dummy_client() -> Client {
+        Client::new(Vec::new(), Ledger::new(None))
+    }
+
+    #[tokio::test]
+    async fn serve_io_handles_control_parse_errors_and_notifications() {
+        let input = [
+            "not valid json".to_string(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
+            json!({"jsonrpc":"2.0","id":3,"method":"unknown/method"}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let (mut client_w, server_r) = tokio::io::duplex(4096);
+        let (server_w, mut client_r) = tokio::io::duplex(4096);
+
+        let write_task = tokio::spawn(async move {
+            client_w.write_all(input.as_bytes()).await.unwrap();
+            client_w.shutdown().await.unwrap();
+        });
+
+        serve_io(
+            BufReader::new(server_r),
+            server_w,
+            dummy_client(),
+            default_options(4),
+        )
+        .await
+        .unwrap();
+        write_task.await.unwrap();
+
+        let mut out = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut client_r, &mut out)
+            .await
+            .unwrap();
+        let replies: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4);
+        assert_eq!(replies[0]["id"], Value::Null);
+        assert_eq!(replies[0]["error"]["code"], -32700);
+        assert_eq!(replies[1]["id"], 1);
+        assert_eq!(replies[1]["result"], json!({}));
+        assert_eq!(replies[2]["id"], 2);
+        assert!(replies[2]["result"]["tools"].is_array());
+        assert_eq!(replies[3]["id"], 3);
+        assert_eq!(replies[3]["error"]["code"], -32601);
     }
 }

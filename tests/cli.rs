@@ -3,8 +3,11 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use serde_json::{json, Value};
@@ -26,36 +29,40 @@ impl Stub {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
+                let reqs = reqs.clone();
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
                     }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(v) = lower.strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).ok();
-                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let n = {
-                    let mut r = reqs.lock().unwrap();
-                    r.push(req.clone());
-                    r.len()
-                };
-                let (status, resp) = handler(&req, n);
-                let text = resp.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                    text.len()
-                );
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let n = {
+                        let mut r = reqs.lock().unwrap();
+                        r.push(req.clone());
+                        r.len()
+                    };
+                    let (status, resp) = handler(&req, n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
             }
         });
         Self { url, requests }
@@ -471,8 +478,14 @@ fn mcp_server_lists_and_calls_tools() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 4, "notification must not get a reply");
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mercury");
-    let tools: Vec<&str> = replies[1]["result"]["tools"]
+    let by_id = |id: i64| {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "mercury");
+    let tools: Vec<&str> = by_id(2)["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -487,16 +500,215 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_batch"
         ]
     );
-    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(by_id(3)["result"]["isError"], false);
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["files"][0]["written"],
+        by_id(3)["result"]["structuredContent"]["files"][0]["written"],
         true
     );
-    assert_eq!(replies[3]["error"]["code"], -32601);
+    assert_eq!(by_id(4)["error"]["code"], -32601);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "b\n"
     );
+}
+
+#[test]
+fn mcp_dispatches_tool_calls_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let in_flight_cb = Arc::clone(&in_flight);
+    let peak_cb = Arc::clone(&peak);
+    let stub = Stub::start(move |req, _| {
+        let cur = in_flight_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_cb.fetch_max(cur, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(250));
+        in_flight_cb.fetch_sub(1, Ordering::SeqCst);
+        (200, reply(&format!("ok:{}", user_prompt(req))))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = (1..=4)
+        .map(|id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": { "prompt": format!("job-{id}") }
+                }
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let started = Instant::now();
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let elapsed = started.elapsed();
+
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    for id in 1..=4 {
+        let r = replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}"));
+        assert_eq!(r["jsonrpc"], "2.0");
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(
+            r["result"]["structuredContent"]["output"],
+            format!("ok:job-{id}")
+        );
+    }
+    assert!(
+        peak.load(Ordering::SeqCst) >= 2,
+        "expected concurrent tool execution, peak in-flight was {}",
+        peak.load(Ordering::SeqCst)
+    );
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "four 250ms MCP tool calls took {:?} (expected concurrent dispatch < 800ms)",
+        elapsed
+    );
+}
+
+#[test]
+fn mcp_respects_concurrency_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let in_flight_cb = Arc::clone(&in_flight);
+    let peak_cb = Arc::clone(&peak);
+    let stub = Stub::start(move |req, _| {
+        let cur = in_flight_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_cb.fetch_max(cur, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        in_flight_cb.fetch_sub(1, Ordering::SeqCst);
+        (200, reply(&user_prompt(req)))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = (1..=4)
+        .map(|id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": { "prompt": format!("bounded-{id}") }
+                }
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "2", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "expected at most 2 concurrent tool calls with -j 2, got {}",
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
+fn mcp_control_requests_do_not_wait_for_slow_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        thread::sleep(Duration::from_millis(400));
+        (200, reply(&format!("slow:{}", user_prompt(req))))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&cfg)
+        .args(["-j", "2", "mcp"])
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let started = Instant::now();
+    for msg in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"slow-1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"slow-2"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+    ] {
+        writeln!(stdin, "{msg}").unwrap();
+    }
+    stdin.flush().unwrap();
+
+    let mut first = String::new();
+    let mut second = String::new();
+    stdout.read_line(&mut first).unwrap();
+    stdout.read_line(&mut second).unwrap();
+    let control_elapsed = started.elapsed();
+
+    let r1: Value = serde_json::from_str(&first).unwrap();
+    let r2: Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(r1["id"], 3);
+    assert_eq!(r1["result"], json!({}));
+    assert_eq!(r2["id"], 4);
+    assert!(r2["result"]["tools"].is_array());
+    assert!(
+        control_elapsed < Duration::from_millis(300),
+        "control requests took {:?} and appeared blocked by 400ms tool calls",
+        control_elapsed
+    );
+
+    // Closing stdin must still drain both in-flight tool calls before exiting.
+    drop(stdin);
+
+    let mut rest = Vec::new();
+    for line in stdout.lines() {
+        let line = line.unwrap();
+        if !line.trim().is_empty() {
+            rest.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(rest.len(), 2);
+    for id in [1, 2] {
+        let r = rest
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing slow tool reply for id {id}"));
+        assert_eq!(r["result"]["isError"], false);
+    }
 }
 
 #[test]

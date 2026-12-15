@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -172,24 +173,37 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
     }
 }
 
-/// Write atomically: temp file in the same directory, then rename.
-async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_temp_path(path: &Path) -> Result<PathBuf> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let name = path
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
-    let tmp = dir
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(dir
         .map(Path::to_path_buf)
         .unwrap_or_default()
-        .join(format!(".{name}.mercury-tmp"));
-    tokio::fs::write(&tmp, content).await?;
+        .join(format!(".{name}.mercury-tmp.{pid}.{seq}")))
+}
+
+/// Write atomically: temp file in the same directory, then rename.
+async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    let tmp = atomic_temp_path(path)?;
+    if let Err(e) = tokio::fs::write(&tmp, content).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
     if let Ok(meta) = tokio::fs::metadata(path).await {
         let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
     }
-    tokio::fs::rename(&tmp, path)
-        .await
-        .with_context(|| format!("writing {}", path.display()))
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
@@ -255,8 +269,8 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
+    let mut files: Vec<FileReport> = stream::iter(0..jobs.len())
+        .map(|i| run_one(client, &jobs[i], opts))
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;
@@ -340,6 +354,39 @@ mod tests {
         std::fs::write(&p, "old").unwrap();
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_temp_path_is_unique_per_call() {
+        let p = Path::new("/tmp/sample.rs");
+        let a = atomic_temp_path(p).unwrap();
+        let b = atomic_temp_path(p).unwrap();
+        assert_ne!(a, b);
+        assert!(a
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".sample.rs.mercury-tmp."));
+    }
+
+    #[tokio::test]
+    async fn concurrent_atomic_writes_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shared.txt");
+        std::fs::write(&p, "init").unwrap();
+
+        let (r1, r2) = tokio::join!(write_atomic(&p, "first"), write_atomic(&p, "second"));
+        #[cfg(unix)]
+        {
+            r1.unwrap();
+            r2.unwrap();
+        }
+        #[cfg(not(unix))]
+        assert!(r1.is_ok() || r2.is_ok());
+
+        let content = std::fs::read_to_string(&p).unwrap();
+        assert!(content == "first" || content == "second");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
