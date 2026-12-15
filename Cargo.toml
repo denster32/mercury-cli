@@ -2,7 +2,7 @@
 name = "mercury-cli"
 version = "2.0.0-alpha.1"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 description = "Fast, cheap code-generation worker for AI agents, backed by diffusion LLMs (local or hosted) with OpenAI-compatible fallbacks"
 license-file = "LICENSE"
 repository = "https://github.com/denster32/mercury-cli"
