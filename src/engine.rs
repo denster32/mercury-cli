@@ -2631,6 +2631,7 @@ fn join_verification_errors(errors: &[String]) -> String {
     errors.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verification_candidate_outcome(
     agent_id: String,
     log_id: i64,
