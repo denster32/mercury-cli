@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::{json, Value};
@@ -2942,6 +2944,7 @@ fn workflow_secret_block(workflow: &str, secret: &str) -> String {
     workflow[absolute_start..end].to_string()
 }
 
+#[cfg(unix)]
 fn command_available(command: &str) -> bool {
     Command::new(command)
         .arg("--version")
@@ -3968,6 +3971,7 @@ fn run_repair_orchestrate(
         .env_remove("LINT_COMMAND")
         .env_remove("REPAIR_GOAL")
         .env_remove("SOURCE_REF")
+        .env_remove("GITHUB_SHA")
         .env_remove("BASE_REF");
     for (k, v) in extra_env {
         cmd.env(k, v);

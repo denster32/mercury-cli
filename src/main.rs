@@ -4206,6 +4206,7 @@ async fn verify_and_accept_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::process::Command;
     use tempfile::tempdir;
 
@@ -4265,6 +4266,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn verification_config_that_passes() -> VerifyConfig {
         VerifyConfig {
             parse_before_write: false,
@@ -4325,12 +4327,14 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn init_git_repo(path: &Path) {
         run_git(path, &["init", "-q"]);
         run_git(path, &["config", "user.email", "mercury@example.com"]);
         run_git(path, &["config", "user.name", "Mercury Tests"]);
     }
 
+    #[cfg(unix)]
     fn run_git(path: &Path, args: &[&str]) {
         let output = Command::new("git")
             .arg("-C")
