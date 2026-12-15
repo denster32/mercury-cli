@@ -714,11 +714,6 @@ pub fn parse_file(path: &str, source: &str) -> Result<Vec<Symbol>> {
     Ok(symbols)
 }
 
-/// Recursively walk `dir_path`, parse enabled language files, and return all symbols.
-pub fn parse_directory(dir_path: &str) -> Result<Vec<Symbol>> {
-    parse_directory_with_languages(dir_path, &RepoLanguages::default())
-}
-
 /// Recursively walk `dir_path`, parse source files for enabled languages,
 /// and return extracted symbols.
 pub fn parse_directory_with_languages(
@@ -1587,14 +1582,10 @@ pub fn git_churn_scores(repo_path: &str) -> Result<Vec<ChurnScore>> {
 
 /// Build a complete [`RepoMap`] for the repository at `dir_path`.
 ///
-/// This combines [`parse_directory`] (symbol extraction) with
+/// This combines [`parse_directory_with_languages`] (symbol extraction) with
 /// [`git_churn_scores`] (change-frequency analysis). If `dir_path` is not
 /// inside a git repository the churn scores will be empty rather than
 /// returning an error.
-pub fn build_repo_map(dir_path: &str) -> Result<RepoMap> {
-    build_repo_map_with_languages(dir_path, &RepoLanguages::default())
-}
-
 pub fn build_repo_map_with_languages(dir_path: &str, languages: &RepoLanguages) -> Result<RepoMap> {
     let symbols = parse_directory_with_languages(dir_path, languages)?;
 

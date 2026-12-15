@@ -802,13 +802,6 @@ impl OscillationTracker {
         })
     }
 
-    pub fn history_for(&self, file_path: &str) -> &[CandidateOutcomeEvent] {
-        self.history
-            .get(file_path)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
     pub fn is_suppressed(&self, file_path: &str) -> bool {
         self.suppressed_files.contains(file_path)
     }
@@ -911,23 +904,6 @@ impl Spawner {
         agents.truncate(self.config.max_agents_per_command);
 
         Ok(agents)
-    }
-
-    /// Register spawned agents in the database.
-    pub fn register_agents(
-        &self,
-        db: &ThermalDb,
-        agents: &mut [Agent],
-        command: &str,
-    ) -> Result<(), SwarmError> {
-        for agent in agents.iter_mut() {
-            let log_id = db.log_agent_spawn(&agent.id, command, &agent.target_file)?;
-            agent.db_log_id = Some(log_id);
-            if agent.role != AgentRole::Monitor {
-                db.increment_density(&agent.target_file)?;
-            }
-        }
-        Ok(())
     }
 }
 

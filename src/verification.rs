@@ -9,9 +9,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::api::{
-    ApiError, ApiUsage, Mercury2Api, ToolCall, ToolDefinition, ToolFunctionDefinition,
-};
+use crate::api::{ApiError, ApiUsage, Mercury2Api, ToolDefinition, ToolFunctionDefinition};
 use crate::engine::VerifyConfig;
 use crate::failure_parser::{
     classify_verifier_command, command_start_index, contains_shell_composition, env_option_arity,
@@ -756,24 +754,6 @@ impl RepoToolExecutor {
             project_root: project_root.into(),
             workspace_root: workspace_root.into(),
         }
-    }
-
-    pub fn execute_tool_call(&self, call: &ToolCall) -> RepoToolResult {
-        let args = match call.function.parse_arguments() {
-            Ok(value) => value,
-            Err(err) => {
-                return RepoToolResult {
-                    tool_call_id: Some(call.id.clone()),
-                    name: call.function.name.clone(),
-                    success: false,
-                    output: redact_sensitive_value(json!({
-                        "error": format!("invalid tool arguments: {err}")
-                    })),
-                }
-            }
-        };
-
-        self.execute_named(Some(call.id.clone()), &call.function.name, args)
     }
 
     pub fn execute_named(
