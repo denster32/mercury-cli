@@ -7,11 +7,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
@@ -29,16 +32,16 @@ fn tool_list() -> Value {
     well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
     converting styles, adding docs/tests) where you already know what to do and want it done fast \
     and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails.",
+    write and verify changes, rolling back all files automatically if it fails (verify implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
                     "instruction": {"type": "string", "description": "Precise description of the change."},
-                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
+                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; applies to a single file only (cheaper and safer for big files)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file."}
+                    "write": {"type": "boolean", "default": false, "description": "Write changes to disk (implied when verify is set)."},
+                    "verify": {"type": "string", "description": "Shell command run after writing (implies write=true); non-zero exit reverts every file."}
                 },
                 "required": ["files", "instruction"]
             }
@@ -112,6 +115,7 @@ async fn call_tool(
     base: &RunOptions,
     name: &str,
     args: &Value,
+    write_lock: Option<&Arc<Mutex<()>>>,
 ) -> Result<(Value, bool)> {
     let write = args.get("write").and_then(Value::as_bool).unwrap_or(false);
     match name {
@@ -122,19 +126,33 @@ async fn call_tool(
             if files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
+            let lines = str_arg(args, "lines").map(String::from);
+            if lines.is_some() && files.len() > 1 {
+                anyhow::bail!("`lines` applies to a single file");
+            }
+            let verify = str_arg(args, "verify").map(String::from);
+            let write = write || verify.is_some();
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
                     task: FileTask::Edit {
                         instruction: instruction.to_string(),
-                        lines: str_arg(args, "lines").map(String::from),
+                        lines: lines.clone(),
                     },
                 })
                 .collect();
+            let _guard = if write {
+                match write_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let opts = RunOptions {
                 write,
-                verify: str_arg(args, "verify").map(String::from),
+                verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 ..base.clone()
             };
@@ -150,6 +168,14 @@ async fn call_tool(
                     marker: str_arg(args, "marker").map(String::from),
                     hint: str_arg(args, "hint").map(String::from),
                 },
+            };
+            let _guard = if write {
+                match write_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                }
+            } else {
+                None
             };
             let opts = RunOptions {
                 write,
@@ -187,6 +213,14 @@ async fn call_tool(
                 .collect::<Vec<_>>()
                 .join("\n");
             let parsed = batch::parse(&jsonl)?;
+            let _guard = if write {
+                match write_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let opts = RunOptions {
                 write,
                 ..base.clone()
@@ -208,6 +242,15 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 }
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
+    handle_inner(client, base, msg, None).await
+}
+
+async fn handle_inner(
+    client: &Client,
+    base: &RunOptions,
+    msg: &Value,
+    write_lock: Option<&Arc<Mutex<()>>>,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     // Notifications (no id) get no response.
     let id = msg.get("id").cloned()?;
@@ -228,7 +271,8 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(client, base, name, &args).await {
+            let call_client = client.with_fresh_ledger();
+            match call_tool(&call_client, base, name, &args, write_lock).await {
                 Ok((value, ok)) => response(
                     id,
                     json!({
@@ -252,21 +296,52 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
 
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(reply) = rx.recv().await {
+            let mut frame = reply.to_string();
+            frame.push('\n');
+            stdout.write_all(frame.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let base = Arc::new(base);
+    let write_lock = Arc::new(Mutex::new(()));
+    let mut tasks = JoinSet::new();
+
     while let Some(line) = lines.next_line().await? {
+        while let Some(res) = tasks.try_join_next() {
+            res.map_err(|e| anyhow::anyhow!("mcp request task failed: {e}"))?;
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&client, &base, &msg).await,
-            Err(e) => Some(error(Value::Null, -32700, format!("parse error: {e}"))),
+        let msg = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => msg,
+            Err(e) => {
+                let _ = tx.send(error(Value::Null, -32700, format!("parse error: {e}")));
+                continue;
+            }
         };
-        if let Some(r) = reply {
-            stdout.write_all(r.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
-        }
+        let client = client.clone();
+        let base = Arc::clone(&base);
+        let write_lock = Arc::clone(&write_lock);
+        let tx = tx.clone();
+        tasks.spawn(async move {
+            if let Some(reply) = handle_inner(&client, &base, &msg, Some(&write_lock)).await {
+                let _ = tx.send(reply);
+            }
+        });
     }
+
+    while let Some(res) = tasks.join_next().await {
+        res.map_err(|e| anyhow::anyhow!("mcp request task failed: {e}"))?;
+    }
+    drop(tx);
+    writer.await??;
     Ok(())
 }
 

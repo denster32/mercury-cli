@@ -249,6 +249,14 @@ impl Client {
         &self.candidates
     }
 
+    /// Clone this client with a fresh spend ledger initialized to the same
+    /// limit, reusing the underlying pooled HTTP client.
+    pub fn with_fresh_ledger(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.ledger = Ledger::new(self.ledger.limit_usd);
+        cloned
+    }
+
     /// Send one chat request, walking the provider list on transport failures.
     pub async fn chat(
         &self,
@@ -466,6 +474,25 @@ mod tests {
         assert!(l.check().is_ok());
         l.record(0.02);
         assert!(matches!(l.check(), Err(ProviderError::Budget { .. })));
+    }
+
+    #[test]
+    fn client_with_fresh_ledger_preserves_limit_and_resets_spend() {
+        let parent = Client::new(vec![("p".into(), provider())], Ledger::new(Some(0.05)));
+        parent.ledger.record(0.06);
+        assert!(matches!(
+            parent.ledger.check(),
+            Err(ProviderError::Budget { .. })
+        ));
+
+        let scoped = parent.with_fresh_ledger();
+        assert_eq!(scoped.ledger.limit_usd, Some(0.05));
+        assert_eq!(scoped.ledger.spent(), 0.0);
+        assert!(scoped.ledger.check().is_ok());
+
+        scoped.ledger.record(0.02);
+        assert!((scoped.ledger.spent() - 0.02).abs() < 1e-9);
+        assert!((parent.ledger.spent() - 0.06).abs() < 1e-9);
     }
 
     #[test]

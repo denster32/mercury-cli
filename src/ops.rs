@@ -187,9 +187,11 @@ async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     if let Ok(meta) = tokio::fs::metadata(path).await {
         let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
     }
-    tokio::fs::rename(&tmp, path)
-        .await
-        .with_context(|| format!("writing {}", path.display()))
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
@@ -255,8 +257,8 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
+    let futs: Vec<_> = jobs.iter().map(|job| run_one(client, job, opts)).collect();
+    let mut files: Vec<FileReport> = stream::iter(futs)
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;
@@ -269,7 +271,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     }
 
     let mut verify = None;
-    if opts.write {
+    if opts.write || opts.verify.is_some() {
         for f in files.iter_mut().filter(|f| f.ok && f.changed) {
             let content = f.new_content.as_deref().unwrap_or_default();
             match write_atomic(Path::new(&f.path), content).await {
@@ -340,6 +342,74 @@ mod tests {
         std::fs::write(&p, "old").unwrap();
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_jobs_verify_implies_write_and_rolls_back_on_failure() {
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":"```\nupdated\n```"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "original\n").unwrap();
+
+        let provider = crate::config::Provider {
+            base_url: format!("http://{addr}/v1"),
+            model: "m".into(),
+            api_key_env: None,
+            diffusion: false,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            timeout_secs: Some(10),
+            request_usage_cost: false,
+        };
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(None),
+        );
+        let jobs = vec![FileJob {
+            path: path.clone(),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: None,
+            },
+        }];
+        let opts = RunOptions {
+            write: false,
+            verify: Some("exit 2".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 1,
+            ..Default::default()
+        };
+
+        let report = run_jobs(&client, &jobs, &opts).await;
+        server.await.unwrap();
+
+        assert!(!report.ok);
+        let verify = report.verify.expect("verify should have executed");
+        assert!(!verify.passed);
+        assert_eq!(verify.exit_code, Some(2));
+        assert!(report.files[0].reverted);
+        assert!(!report.files[0].written);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original\n");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
