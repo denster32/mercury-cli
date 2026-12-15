@@ -5,10 +5,14 @@
 //! agent, engine, and visualization component reads and writes.
 
 use chrono::Utc;
-use rusqlite::{params, Connection, Result as SqlResult};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, Result as SqlResult};
 use serde::Serialize;
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
+
+/// Default SQLite busy timeout used when opening the thermal database.
+pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -25,6 +29,19 @@ pub enum DbError {
 
     #[error("cool zone lock conflict: {file} is locked by agent {locked_by}")]
     LockConflict { file: String, locked_by: String },
+}
+
+impl DbError {
+    /// Returns `true` when the underlying SQLite error is `SQLITE_BUSY` or `SQLITE_LOCKED`.
+    pub fn is_busy_or_locked(&self) -> bool {
+        match self {
+            Self::Sqlite(err) => matches!(
+                err.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            ),
+            _ => false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -106,12 +123,31 @@ pub struct ThermalDb {
 }
 
 impl ThermalDb {
-    /// Open (or create) the thermal database at the given path.
+    /// Open (or create) the thermal database at the given path with WAL mode and busy timeout.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         let db = Self { conn };
         db.initialize_schema()?;
         Ok(db)
+    }
+
+    /// Open an existing thermal database in read-only mode without running schema DDL.
+    pub fn open_read_only(path: &Path) -> Result<Self, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Self { conn })
+    }
+
+    /// Override the SQLite busy timeout on this connection.
+    pub fn set_busy_timeout(&self, timeout: Duration) -> Result<(), DbError> {
+        self.conn.busy_timeout(timeout)?;
+        Ok(())
     }
 
     /// Create an in-memory database (useful for tests).
@@ -842,5 +878,118 @@ mod tests {
         let cold = db.zones_below(0.3).unwrap();
         assert_eq!(cold.len(), 1);
         assert_eq!(cold[0].file_path, "cold.rs");
+    }
+
+    #[test]
+    fn test_open_enables_wal_and_synchronous_normal() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("thermal.db");
+        let db = ThermalDb::open(&db_path).expect("should open db");
+
+        let journal_mode: String = db
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+
+        let synchronous: i64 = db
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "PRAGMA synchronous = NORMAL should be 1");
+
+        let busy_timeout: i64 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+    }
+
+    #[test]
+    fn test_open_read_only_enforces_query_only_and_skips_ddl() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Verify read-only open reads existing data and rejects writes.
+        let db_path = temp.path().join("thermal.db");
+        {
+            let writer = ThermalDb::open(&db_path).unwrap();
+            writer.upsert_aggregate("src/lib.rs", 0.7, 0.9, 1).unwrap();
+        }
+        let reader = ThermalDb::open_read_only(&db_path).expect("should open read-only");
+        let query_only: i64 = reader
+            .conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
+
+        let busy_timeout: i64 = reader
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+
+        let aggregates = reader.get_all_aggregates().unwrap();
+        assert_eq!(aggregates.len(), 1);
+        assert_eq!(aggregates[0].file_path, "src/lib.rs");
+
+        let write_err = reader
+            .upsert_aggregate("src/other.rs", 0.5, 0.5, 0)
+            .expect_err("read-only handle must reject writes");
+        assert!(matches!(write_err, DbError::Sqlite(_)));
+
+        // 2. Verify read-only open skips initialize_schema (does not create tables).
+        let empty_path = temp.path().join("empty.db");
+        {
+            let _raw = Connection::open(&empty_path).unwrap();
+        }
+        let empty_reader = ThermalDb::open_read_only(&empty_path).unwrap();
+        let table_count: i64 = empty_reader
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'thermal_map'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            table_count, 0,
+            "open_read_only must skip schema initialization"
+        );
+    }
+
+    #[test]
+    fn test_db_error_is_busy_or_locked() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("locked.db");
+        {
+            let _init = ThermalDb::open(&db_path).unwrap();
+        }
+
+        let locker = Connection::open(&db_path).unwrap();
+        locker
+            .execute_batch("PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        let reader = ThermalDb::open_read_only(&db_path).unwrap();
+        reader.set_busy_timeout(Duration::from_millis(10)).unwrap();
+
+        let err = reader
+            .get_all_aggregates()
+            .expect_err("exclusive lock should cause SQLITE_BUSY");
+        assert!(
+            err.is_busy_or_locked(),
+            "expected busy/locked error, got: {err}"
+        );
+
+        locker.execute_batch("ROLLBACK;").unwrap();
+        assert!(reader.get_all_aggregates().is_ok());
+
+        let non_lock_err = DbError::ScoreOutOfRange {
+            score: 2.0,
+            file: "a.rs".to_string(),
+            line: 1,
+        };
+        assert!(!non_lock_err.is_busy_or_locked());
     }
 }

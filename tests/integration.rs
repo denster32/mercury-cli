@@ -464,3 +464,86 @@ fn hello() {} // PASS"
         summary.accepted
     );
 }
+
+#[test]
+fn test_cli_status_live_streams_jsonl_without_panic_during_concurrent_writes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_mercury-cli");
+
+    let init = Command::new(bin)
+        .arg("init")
+        .current_dir(temp.path())
+        .output()
+        .expect("mercury-cli init should run");
+    assert!(
+        init.status.success(),
+        "mercury-cli init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let db_path = temp.path().join(".mercury").join("thermal.db");
+    let writer = mercury_cli::db::ThermalDb::open(&db_path).expect("writer should open WAL db");
+    writer
+        .upsert_aggregate("src/lib.rs", 0.72, 0.85, 1)
+        .unwrap();
+
+    let mut child = Command::new(bin)
+        .args(["status", "--live", "--interval-ms", "250"])
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("mercury-cli status --live should spawn");
+
+    let stdout = child.stdout.take().expect("stdout should be piped");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let bytes = reader
+        .read_line(&mut first_line)
+        .expect("should read initial JSONL event");
+    assert!(bytes > 0, "expected live_attached JSONL line on stdout");
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(first_line.trim()).expect("stdout line must be valid JSON");
+    assert_eq!(parsed["event"], "live_attached");
+    assert_eq!(parsed["details"]["mode"], "jsonl");
+    assert_eq!(parsed["details"]["interval_ms"], 250);
+
+    // Concurrent write while status --live is running must succeed.
+    let log_id = writer
+        .log_agent_spawn("agent-live-1", "fix", "src/lib.rs")
+        .unwrap();
+    writer
+        .update_agent_status(log_id, "running", 42, 0.005, None)
+        .unwrap();
+
+    let mut observed_candidate = false;
+    for _ in 0..8 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if event["event"] == "candidate_event" && event["details"]["agent_id"] == "agent-live-1"
+            {
+                observed_candidate = true;
+                break;
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Cannot start a runtime from within a runtime"),
+        "status --live must not panic with nested Tokio runtime: {stderr}"
+    );
+    assert!(
+        observed_candidate,
+        "status --live should observe concurrent DB writes on subsequent ticks; stderr: {stderr}"
+    );
+}

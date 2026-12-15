@@ -456,6 +456,21 @@ fn load_project() -> Result<(MercuryConfig, ThermalDb, PathBuf)> {
     Ok((config, db, project_root))
 }
 
+/// Load the config and open the database in read-only mode (for `status`).
+fn load_project_read_only() -> Result<(MercuryConfig, ThermalDb, PathBuf)> {
+    let mercury_dir = find_mercury_dir()?;
+    let config_path = mercury_dir.join("config.toml");
+    let db_path = mercury_dir.join("thermal.db");
+    let config = MercuryConfig::load(&config_path)?;
+    let db = ThermalDb::open_read_only(&db_path)
+        .context("failed to open thermal database in read-only mode")?;
+    let project_root = mercury_dir
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((config, db, project_root))
+}
+
 const VERIFIER_ALLOWLIST_OVERRIDE_ENV: &str = "MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS";
 const SENSITIVE_ENV_VARS: &[&str] = &[
     "INCEPTION_API_KEY",
@@ -1235,7 +1250,7 @@ fn cmd_init() -> Result<()> {
     Ok(())
 }
 
-fn cmd_status(
+async fn cmd_status(
     db: &ThermalDb,
     heatmap: bool,
     live: bool,
@@ -1250,7 +1265,8 @@ fn cmd_status(
             agents,
             budget,
             validate_live_interval_ms(interval_ms)?,
-        );
+        )
+        .await;
     }
 
     if heatmap || (!agents && !budget) {
@@ -1295,7 +1311,27 @@ fn cmd_status(
     Ok(())
 }
 
-fn cmd_status_live(
+struct LiveStatusPollData {
+    aggregates: Vec<db::ThermalAggregate>,
+    active: Vec<db::AgentLogEntry>,
+    agent_logs: Vec<db::AgentLogEntry>,
+    state: Option<db::SwarmState>,
+}
+
+fn poll_live_status_db(db: &ThermalDb) -> std::result::Result<LiveStatusPollData, db::DbError> {
+    let aggregates = db.get_all_aggregates()?;
+    let active = db.get_active_agents()?;
+    let agent_logs = db.get_agent_logs()?;
+    let state = db.get_swarm_state()?;
+    Ok(LiveStatusPollData {
+        aggregates,
+        active,
+        agent_logs,
+        state,
+    })
+}
+
+async fn cmd_status_live(
     db: &ThermalDb,
     heatmap: bool,
     agents: bool,
@@ -1308,111 +1344,148 @@ fn cmd_status_live(
         LiveRenderMode::JsonStream
     };
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("failed to initialize runtime for live status")?;
+    cmd_status_live_with_shutdown(
+        db,
+        heatmap,
+        agents,
+        budget,
+        interval_ms,
+        render_mode,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await
+}
 
-    runtime.block_on(async {
-        let mut previous_snapshot: Option<LiveStatusSnapshot> = None;
-        let mut event_buffer = VecDeque::new();
+async fn cmd_status_live_with_shutdown<F>(
+    db: &ThermalDb,
+    heatmap: bool,
+    agents: bool,
+    budget: bool,
+    interval_ms: u64,
+    render_mode: LiveRenderMode,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    let mut previous_snapshot: Option<LiveStatusSnapshot> = None;
+    let mut event_buffer = VecDeque::new();
 
-        loop {
-            let aggregates = db.get_all_aggregates()?;
-            let active = db.get_active_agents()?;
-            let agent_logs = db.get_agent_logs()?;
-            let state = db.get_swarm_state()?;
-            let snapshot =
-                build_live_status_snapshot(&aggregates, &active, &agent_logs, state.as_ref());
-            let events = match previous_snapshot.as_ref() {
-                Some(previous) => diff_live_status_events(previous, &snapshot),
-                None => initial_live_status_events(&snapshot, render_mode, interval_ms),
-            };
-            emit_live_status_events(&events, render_mode, &mut event_buffer);
-            previous_snapshot = Some(snapshot.clone());
+    loop {
+        match poll_live_status_db(db) {
+            Ok(LiveStatusPollData {
+                aggregates,
+                active,
+                agent_logs,
+                state,
+            }) => {
+                let snapshot =
+                    build_live_status_snapshot(&aggregates, &active, &agent_logs, state.as_ref());
+                let events = match previous_snapshot.as_ref() {
+                    Some(previous) => diff_live_status_events(previous, &snapshot),
+                    None => initial_live_status_events(&snapshot, render_mode, interval_ms),
+                };
+                emit_live_status_events(&events, render_mode, &mut event_buffer);
+                previous_snapshot = Some(snapshot.clone());
 
-            if render_mode == LiveRenderMode::Terminal {
-                print!("\x1B[2J\x1B[H");
-                println!(
-                    "Mercury live status  |  {}  |  refresh={}ms  |  mode={}  |  ctrl-c to stop\n",
-                    Utc::now().to_rfc3339(),
-                    interval_ms,
-                    render_mode.as_str()
-                );
-
-                if heatmap || (!agents && !budget) {
-                    println!("{}", render_heatmap_to_string(&aggregates, &active));
-                }
-
-                if agents {
-                    if active.is_empty() {
-                        println!("\nActive Agents: 0");
-                    } else {
-                        println!("\nActive Agents ({}):", active.len());
-                        for agent in active.iter().take(12) {
-                            println!(
-                                "  {} | {} | {} | {}",
-                                agent.agent_id, agent.file_path, agent.status, agent.started_at
-                            );
-                        }
-                        if active.len() > 12 {
-                            println!("  ... {} more", active.len() - 12);
-                        }
-                    }
-                }
-
-                if budget {
-                    println!("\nBudget:");
-                    println!("  Total cost: ${:.4}", snapshot.runtime.total_cost_usd);
-                    println!("  Total tokens: {}", snapshot.runtime.total_tokens_used);
+                if render_mode == LiveRenderMode::Terminal {
+                    print!("\x1B[2J\x1B[H");
                     println!(
-                        "  Agents spawned: {}",
-                        snapshot.runtime.total_agents_spawned
+                        "Mercury live status  |  {}  |  refresh={}ms  |  mode={}  |  ctrl-c to stop\n",
+                        Utc::now().to_rfc3339(),
+                        interval_ms,
+                        render_mode.as_str()
                     );
-                    println!("  Active agents: {}", snapshot.runtime.active_agents);
-                    println!("  Temperature: {:.2}", snapshot.runtime.global_temperature);
-                    println!("  Iteration: {}", snapshot.runtime.iteration_count);
-                    if state.is_none() {
-                        println!("  Source: derived from persisted agent logs");
-                    }
-                }
 
-                println!("\nLive Events (latest {}):", LIVE_EVENT_BUFFER_LIMIT);
-                if event_buffer.is_empty() {
-                    println!("  No candidate/runtime events observed yet.");
-                } else {
-                    for line in &event_buffer {
-                        println!("  {line}");
+                    if heatmap || (!agents && !budget) {
+                        println!("{}", render_heatmap_to_string(&aggregates, &active));
                     }
-                }
-            }
 
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    match render_mode {
-                        LiveRenderMode::Terminal => println!("\nStopping live status."),
-                        LiveRenderMode::JsonStream => {
-                            let stop_event = LiveStatusEvent {
-                                event: "live_stopped",
-                                details: serde_json::json!({
-                                    "mode": render_mode.as_str(),
-                                    "reason": "ctrl_c",
-                                    "interval_ms": interval_ms,
-                                }),
-                            };
-                            emit_live_status_events(
-                                &[stop_event],
-                                render_mode,
-                                &mut event_buffer,
-                            );
+                    if agents {
+                        if active.is_empty() {
+                            println!("\nActive Agents: 0");
+                        } else {
+                            println!("\nActive Agents ({}):", active.len());
+                            for agent in active.iter().take(12) {
+                                println!(
+                                    "  {} | {} | {} | {}",
+                                    agent.agent_id, agent.file_path, agent.status, agent.started_at
+                                );
+                            }
+                            if active.len() > 12 {
+                                println!("  ... {} more", active.len() - 12);
+                            }
                         }
                     }
-                    break Ok(());
+
+                    if budget {
+                        println!("\nBudget:");
+                        println!("  Total cost: ${:.4}", snapshot.runtime.total_cost_usd);
+                        println!("  Total tokens: {}", snapshot.runtime.total_tokens_used);
+                        println!(
+                            "  Agents spawned: {}",
+                            snapshot.runtime.total_agents_spawned
+                        );
+                        println!("  Active agents: {}", snapshot.runtime.active_agents);
+                        println!("  Temperature: {:.2}", snapshot.runtime.global_temperature);
+                        println!("  Iteration: {}", snapshot.runtime.iteration_count);
+                        if state.is_none() {
+                            println!("  Source: derived from persisted agent logs");
+                        }
+                    }
+
+                    println!("\nLive Events (latest {}):", LIVE_EVENT_BUFFER_LIMIT);
+                    if event_buffer.is_empty() {
+                        println!("  No candidate/runtime events observed yet.");
+                    } else {
+                        for line in &event_buffer {
+                            println!("  {line}");
+                        }
+                    }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
             }
+            Err(err) if err.is_busy_or_locked() => {
+                let warning =
+                    format!("warning: thermal database busy/locked ({err}); retrying on next tick");
+                if render_mode == LiveRenderMode::Terminal {
+                    push_live_event_line(
+                        &mut event_buffer,
+                        format!("[{}] {warning}", Utc::now().format("%H:%M:%S")),
+                    );
+                }
+                eprintln!("{warning}");
+            }
+            Err(err) => return Err(err.into()),
         }
-    })
+
+        tokio::select! {
+            _ = &mut shutdown => {
+                match render_mode {
+                    LiveRenderMode::Terminal => println!("\nStopping live status."),
+                    LiveRenderMode::JsonStream => {
+                        let stop_event = LiveStatusEvent {
+                            event: "live_stopped",
+                            details: serde_json::json!({
+                                "mode": render_mode.as_str(),
+                                "reason": "ctrl_c",
+                                "interval_ms": interval_ms,
+                            }),
+                        };
+                        emit_live_status_events(
+                            &[stop_event],
+                            render_mode,
+                            &mut event_buffer,
+                        );
+                    }
+                }
+                break Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+        }
+    }
 }
 
 async fn cmd_ask(
@@ -3640,8 +3713,8 @@ async fn main() -> Result<()> {
             agents,
             budget,
         } => {
-            let (_config, db, _root) = load_project()?;
-            cmd_status(&db, heatmap, live, interval_ms, agents, budget)?;
+            let (_config, db, _root) = load_project_read_only()?;
+            cmd_status(&db, heatmap, live, interval_ms, agents, budget).await?;
         }
 
         Commands::Plan { goal, output } => {
@@ -4392,6 +4465,106 @@ mod tests {
             .to_string()
             .contains("status --live requires --interval-ms >= 250"));
         assert_eq!(validate_live_interval_ms(250).unwrap(), 250);
+    }
+
+    #[tokio::test]
+    async fn cmd_status_live_runs_inside_tokio_runtime_with_concurrent_writer() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("thermal.db");
+        let writer = ThermalDb::open(&db_path).expect("writer should open WAL db");
+        let reader = ThermalDb::open_read_only(&db_path).expect("reader should open read-only");
+
+        let writer_path = db_path.clone();
+        let writer_handle = tokio::task::spawn_blocking(move || {
+            let writer_db = ThermalDb::open(&writer_path).unwrap();
+            for i in 0..5 {
+                let log_id = writer_db
+                    .log_agent_spawn(&format!("agent-{i}"), "fix", "src/lib.rs")
+                    .unwrap();
+                writer_db
+                    .upsert_aggregate("src/lib.rs", 0.5 + (i as f64) * 0.05, 0.9, 1)
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(25));
+                writer_db
+                    .update_agent_status(log_id, "success", 120, 0.01, None)
+                    .unwrap();
+            }
+        });
+
+        // Running cmd_status_live directly inside #[tokio::test] must not panic
+        // (no nested Tokio runtime) and should poll cleanly while the writer commits.
+        let timed = tokio::time::timeout(
+            Duration::from_millis(180),
+            cmd_status_live(&reader, true, true, true, 50),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "cmd_status_live should keep polling until shutdown rather than exiting early: {:?}",
+            timed
+        );
+
+        writer_handle.await.unwrap();
+        drop(writer);
+
+        let logs = reader.get_agent_logs().unwrap();
+        assert_eq!(logs.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn cmd_status_live_retries_on_transient_sqlite_busy_and_exits_cleanly() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("busy.db");
+        {
+            let _init = ThermalDb::open(&db_path).unwrap();
+        }
+
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let locker_path = db_path.clone();
+
+        let locker_handle = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&locker_path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = DELETE;").unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.blocking_recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+
+        locked_rx.await.unwrap();
+
+        let reader = ThermalDb::open_read_only(&db_path).unwrap();
+        reader.set_busy_timeout(Duration::from_millis(10)).unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            // Allow at least one SQLITE_BUSY tick, then release the exclusive lock,
+            // allow a subsequent successful poll tick, then trigger shutdown.
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let _ = release_tx.send(());
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let _ = shutdown_tx.send(());
+        });
+
+        let result = cmd_status_live_with_shutdown(
+            &reader,
+            true,
+            false,
+            false,
+            30,
+            LiveRenderMode::JsonStream,
+            async {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await;
+
+        locker_handle.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "cmd_status_live should warn and retry on transient SQLITE_BUSY, got: {result:?}"
+        );
     }
 
     #[test]
