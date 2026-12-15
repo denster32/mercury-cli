@@ -4,12 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::provider::{Client, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
@@ -45,6 +47,7 @@ pub struct RunOptions {
     pub context: Vec<(String, String)>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub write_lock: Option<Arc<Mutex<()>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,6 +143,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 original: &original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
+                context: &opts.context,
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             },
@@ -255,8 +259,8 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
+    let futs: Vec<_> = jobs.iter().map(|job| run_one(client, job, opts)).collect();
+    let mut files: Vec<FileReport> = stream::iter(futs)
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;
@@ -270,6 +274,10 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
 
     let mut verify = None;
     if opts.write {
+        let _write_guard = match &opts.write_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         for f in files.iter_mut().filter(|f| f.ok && f.changed) {
             let content = f.new_content.as_deref().unwrap_or_default();
             match write_atomic(Path::new(&f.path), content).await {

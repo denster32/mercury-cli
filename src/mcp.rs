@@ -7,11 +7,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
@@ -47,14 +50,19 @@ fn tool_list() -> Value {
             "name": "mercury_fill",
             "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
     followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context.",
+    should go; the worker writes the code for that line using the surrounding file as context. \
+    Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
+    automatically if it fails.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {"type": "string"},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "write": {"type": "boolean", "default": false}
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
+                    "write": {"type": "boolean", "default": false},
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file."}
                 },
                 "required": ["file"]
             }
@@ -113,7 +121,10 @@ async fn call_tool(
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
-    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false);
+    let verify = matches!(name, "mercury_edit" | "mercury_fill")
+        .then(|| str_arg(args, "verify").map(String::from))
+        .flatten();
+    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false) || verify.is_some();
     match name {
         "mercury_edit" => {
             let instruction = str_arg(args, "instruction")
@@ -134,7 +145,7 @@ async fn call_tool(
                 .collect();
             let opts = RunOptions {
                 write,
-                verify: str_arg(args, "verify").map(String::from),
+                verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 ..base.clone()
             };
@@ -151,8 +162,16 @@ async fn call_tool(
                     hint: str_arg(args, "hint").map(String::from),
                 },
             };
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .or(base.max_tokens);
             let opts = RunOptions {
                 write,
+                verify,
+                context: ops::read_context(&paths_arg(args, "context_files"))?,
+                max_tokens,
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &[job], &opts).await;
@@ -250,23 +269,95 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
     })
 }
 
-pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
+fn is_mutating_call(msg: &Value) -> bool {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
+    }
+    let name = msg["params"]["name"].as_str().unwrap_or("");
+    if name == "mercury_generate" {
+        return false;
+    }
+    let args = msg["params"].get("arguments");
+    let write = args
+        .and_then(|a| a.get("write"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_verify = matches!(name, "mercury_edit" | "mercury_fill")
+        && args
+            .and_then(|a| a.get("verify"))
+            .and_then(Value::as_str)
+            .is_some();
+    write || has_verify
+}
+
+pub async fn serve(client: Client, mut base: RunOptions) -> Result<()> {
+    base.write_lock = Some(Arc::new(Mutex::new(())));
+    let base = Arc::new(base);
+    let mutating_permits = Arc::new(Semaphore::new(base.concurrency.max(1)));
+
+    let (tx, mut rx) = mpsc::channel::<Value>(64);
+    let writer_handle = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(reply) = rx.recv().await {
+            stdout.write_all(reply.to_string().as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
+
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&client, &base, &msg).await,
-            Err(e) => Some(error(Value::Null, -32700, format!("parse error: {e}"))),
+        while in_flight.try_join_next().is_some() {}
+
+        let msg = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => msg,
+            Err(e) => {
+                let _ = tx
+                    .send(error(Value::Null, -32700, format!("parse error: {e}")))
+                    .await;
+                continue;
+            }
         };
-        if let Some(r) = reply {
-            stdout.write_all(r.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+        if msg.get("id").is_none() {
+            continue;
+        }
+
+        if is_mutating_call(&msg) {
+            let call_client = client.with_fresh_ledger();
+            let base = Arc::clone(&base);
+            let permits = Arc::clone(&mutating_permits);
+            let tx = tx.clone();
+            in_flight.spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                if let Some(reply) = handle(&call_client, &base, &msg).await {
+                    let _ = tx.send(reply).await;
+                }
+            });
+        } else if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+            let call_client = client.with_fresh_ledger();
+            let base = Arc::clone(&base);
+            let tx = tx.clone();
+            in_flight.spawn(async move {
+                if let Some(reply) = handle(&call_client, &base, &msg).await {
+                    let _ = tx.send(reply).await;
+                }
+            });
+        } else if let Some(reply) = handle(&client, &base, &msg).await {
+            let _ = tx.send(reply).await;
         }
     }
+
+    while in_flight.join_next().await.is_some() {}
+    drop(tx);
+    writer_handle.await??;
     Ok(())
 }
 

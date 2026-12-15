@@ -124,7 +124,11 @@ enum Command {
         write: bool,
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
-    Mcp,
+    Mcp {
+        /// Stop issuing requests once this MCP session has spent this many USD across all calls.
+        #[arg(long)]
+        session_max_cost: Option<f64>,
+    },
     /// Check configuration and ping each provider.
     Doctor,
     /// List configured providers.
@@ -393,8 +397,10 @@ async fn run(cli: Cli) -> Result<u8> {
             ));
             Ok(if failed > 0 { exit::PARTIAL } else { exit::OK })
         }
-        Command::Mcp => {
-            let client = ctx.client()?;
+        Command::Mcp { session_max_cost } => {
+            let client = ctx
+                .client()?
+                .with_session_ledger(session_max_cost.map(|limit| Ledger::new(Some(limit))));
             let mut base = mcp::default_options(ctx.concurrency());
             base.temperature = ctx.g.temperature;
             mcp::serve(client, base).await?;
@@ -492,6 +498,7 @@ async fn run_file_jobs(
         context,
         temperature: ctx.g.temperature,
         max_tokens,
+        write_lock: None,
     };
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))

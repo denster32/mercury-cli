@@ -165,6 +165,7 @@ pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
     pub ledger: Arc<Ledger>,
+    pub session_ledger: Option<Arc<Ledger>>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
 }
@@ -240,8 +241,27 @@ impl Client {
             http,
             candidates,
             ledger,
+            session_ledger: None,
             max_retries: 2,
             base_backoff_ms: 400,
+        }
+    }
+
+    pub fn with_session_ledger(mut self, session_ledger: Option<Arc<Ledger>>) -> Self {
+        self.session_ledger = session_ledger;
+        self
+    }
+
+    /// Clone this client with a fresh per-call spend ledger (preserving its limit)
+    /// while sharing the same session-level ledger, if configured.
+    pub fn with_fresh_ledger(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            candidates: self.candidates.clone(),
+            ledger: Ledger::new(self.ledger.limit_usd),
+            session_ledger: self.session_ledger.clone(),
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
         }
     }
 
@@ -259,6 +279,9 @@ impl Client {
         let mut last_err = None;
         for (name, provider) in &self.candidates {
             self.ledger.check()?;
+            if let Some(session) = &self.session_ledger {
+                session.check()?;
+            }
             match self.chat_one(name, provider, messages, opts).await {
                 Ok(mut c) => {
                     c.fell_back_from = failed;
@@ -412,6 +435,9 @@ impl Client {
         };
         if let Some(c) = usage.cost_usd {
             self.ledger.record(c);
+            if let Some(session) = &self.session_ledger {
+                session.record(c);
+            }
         }
         Ok(Completion {
             text,
@@ -466,6 +492,31 @@ mod tests {
         assert!(l.check().is_ok());
         l.record(0.02);
         assert!(matches!(l.check(), Err(ProviderError::Budget { .. })));
+    }
+
+    #[test]
+    fn with_fresh_ledger_resets_call_budget_but_shares_session_budget() {
+        let session = Ledger::new(Some(0.05));
+        let base = Client::new(vec![("p".into(), provider())], Ledger::new(Some(0.01)))
+            .with_session_ledger(Some(session.clone()));
+        base.ledger.record(0.02);
+        session.record(0.02);
+        assert!(matches!(
+            base.ledger.check(),
+            Err(ProviderError::Budget { .. })
+        ));
+
+        let fresh = base.with_fresh_ledger();
+        assert_eq!(fresh.ledger.spent(), 0.0);
+        assert_eq!(fresh.ledger.limit_usd, Some(0.01));
+        assert!(fresh.ledger.check().is_ok());
+        assert_eq!(fresh.session_ledger.as_ref().unwrap().spent(), 0.02);
+
+        fresh.session_ledger.as_ref().unwrap().record(0.03);
+        assert!(matches!(
+            base.session_ledger.as_ref().unwrap().check(),
+            Err(ProviderError::Budget { .. })
+        ));
     }
 
     #[test]
