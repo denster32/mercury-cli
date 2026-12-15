@@ -18,12 +18,16 @@ pub enum ProviderError {
     Connect {
         provider: String,
         url: String,
+        model: String,
+        api_key_env: Option<String>,
         #[source]
         source: reqwest::Error,
     },
     #[error("{provider} returned HTTP {status}: {body}")]
     Http {
         provider: String,
+        model: String,
+        api_key_env: Option<String>,
         status: u16,
         body: String,
     },
@@ -31,6 +35,116 @@ pub enum ProviderError {
     Malformed { provider: String, detail: String },
     #[error("spend limit reached: ${spent:.4} of ${limit:.4} used")]
     Budget { spent: f64, limit: f64 },
+    #[error("all providers failed: {}", format_attempts_inline(attempts))]
+    AllFailed {
+        attempts: Vec<(String, ProviderError)>,
+    },
+}
+
+fn format_attempts_inline(attempts: &[(String, ProviderError)]) -> String {
+    attempts
+        .iter()
+        .map(|(name, err)| format!("{name} ({err})"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    Auth,
+    Billing,
+    NotFound,
+    RateLimit,
+    Upstream,
+    BadRequest,
+    Connect,
+    Timeout,
+    Malformed,
+    Budget,
+    AllFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptDiagnostic {
+    pub provider: String,
+    pub error_code: ErrorKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub cause: String,
+    pub hint: String,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorDiagnostic {
+    pub error_code: ErrorKind,
+    pub summary: String,
+    pub hint: String,
+    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<AttemptDiagnostic>,
+}
+
+fn normalize_single_line(s: &str, max: usize) -> Option<String> {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(truncate(&collapsed, max))
+    }
+}
+
+fn extract_upstream_message(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let extracted = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| v.get("error").and_then(Value::as_str))
+            .or_else(|| v.get("message").and_then(Value::as_str))
+            .or_else(|| v.get("detail").and_then(Value::as_str));
+        if let Some(msg) = extracted {
+            if let Some(clean) = normalize_single_line(msg, 200) {
+                return Some(clean);
+            }
+        }
+    }
+    normalize_single_line(trimmed, 200)
+}
+
+impl ErrorDiagnostic {
+    pub fn from_anyhow(err: &anyhow::Error) -> Option<Self> {
+        err.downcast_ref::<ProviderError>()
+            .map(ProviderError::diagnostic)
+    }
+
+    /// Human-readable multi-line rendering for terminal output and MCP text content.
+    pub fn format_terminal(&self) -> String {
+        let mut out = self.summary.clone();
+        for attempt in &self.attempts {
+            out.push_str(&format!("\n  - {}: {}", attempt.provider, attempt.cause));
+            if !attempt.hint.is_empty() {
+                out.push_str(&format!("\n    hint: {}", attempt.hint));
+            }
+        }
+        if !self.hint.is_empty() {
+            out.push_str(&format!("\n  hint: {}", self.hint));
+        }
+        out
+    }
+}
+
+impl From<&ProviderError> for ErrorDiagnostic {
+    fn from(err: &ProviderError) -> Self {
+        err.diagnostic()
+    }
 }
 
 impl ProviderError {
@@ -47,7 +161,191 @@ impl ProviderError {
                     || *status == 429
                     || *status >= 500
             }
-            ProviderError::Budget { .. } => false,
+            ProviderError::Budget { .. } | ProviderError::AllFailed { .. } => false,
+        }
+    }
+
+    pub fn diagnostic(&self) -> ErrorDiagnostic {
+        match self {
+            ProviderError::Connect {
+                provider,
+                url,
+                source,
+                ..
+            } => {
+                if source.is_timeout() {
+                    ErrorDiagnostic {
+                        error_code: ErrorKind::Timeout,
+                        summary: format!("timed out connecting to {provider} at {url}"),
+                        hint: format!(
+                            "`{provider}` did not respond in time. Check network connectivity or increase `timeout_secs` for `{provider}`."
+                        ),
+                        retryable: true,
+                        http_status: None,
+                        attempts: Vec::new(),
+                    }
+                } else {
+                    let is_local = provider == "local"
+                        || url.contains("127.0.0.1")
+                        || url.contains("localhost");
+                    let hint = if is_local {
+                        format!(
+                            "Start the local server at {url}, or set a hosted provider key (e.g. ZENMUX_API_KEY or OPENROUTER_API_KEY)."
+                        )
+                    } else {
+                        format!(
+                            "Check your network connection and `base_url` ({url}) for `{provider}`."
+                        )
+                    };
+                    ErrorDiagnostic {
+                        error_code: ErrorKind::Connect,
+                        summary: format!("could not reach {provider} at {url}"),
+                        hint,
+                        retryable: true,
+                        http_status: None,
+                        attempts: Vec::new(),
+                    }
+                }
+            }
+            ProviderError::Http {
+                provider,
+                model,
+                api_key_env,
+                status,
+                body,
+            } => {
+                let detail = extract_upstream_message(body);
+                let summary = match detail {
+                    Some(msg) => format!("{provider} returned HTTP {status}: {msg}"),
+                    None => format!("{provider} returned HTTP {status}"),
+                };
+                let (error_code, retryable, hint) = match *status {
+                    401 | 403 => {
+                        let hint = match api_key_env.as_deref() {
+                            Some(env) => {
+                                format!("Check that ${env} is set and valid for `{provider}`.")
+                            }
+                            None => format!(
+                                "Check authentication credentials configured for `{provider}`."
+                            ),
+                        };
+                        (ErrorKind::Auth, false, hint)
+                    }
+                    402 => (
+                        ErrorKind::Billing,
+                        false,
+                        format!(
+                            "Add credits or check billing on your `{provider}` account, or switch providers with `--provider`."
+                        ),
+                    ),
+                    404 => (
+                        ErrorKind::NotFound,
+                        false,
+                        format!(
+                            "Model `{model}` or endpoint was not found on `{provider}`. Check `model` and `base_url` in your config or pass `--model`."
+                        ),
+                    ),
+                    408 => (
+                        ErrorKind::Timeout,
+                        true,
+                        format!(
+                            "`{provider}` timed out. Retry the request or increase `timeout_secs` for `{provider}` in your config."
+                        ),
+                    ),
+                    429 => (
+                        ErrorKind::RateLimit,
+                        true,
+                        format!(
+                            "Rate limited by `{provider}`. Wait briefly and retry, lower `--concurrency`, or try another provider."
+                        ),
+                    ),
+                    500..=599 => (
+                        ErrorKind::Upstream,
+                        true,
+                        format!(
+                            "`{provider}` had a server error (HTTP {status}). Retry shortly or switch providers with `--provider`."
+                        ),
+                    ),
+                    400..=499 => (
+                        ErrorKind::BadRequest,
+                        false,
+                        format!(
+                            "`{provider}` rejected the request (model `{model}`). Check the prompt size, `--extra` parameters, or model compatibility."
+                        ),
+                    ),
+                    _ => (
+                        ErrorKind::Upstream,
+                        false,
+                        format!("Check `{provider}` status and configuration, or run `mercury doctor`."),
+                    ),
+                };
+                ErrorDiagnostic {
+                    error_code,
+                    summary,
+                    hint,
+                    retryable,
+                    http_status: Some(*status),
+                    attempts: Vec::new(),
+                }
+            }
+            ProviderError::Malformed { provider, detail } => {
+                let clean = normalize_single_line(detail, 200).unwrap_or_default();
+                let summary = if clean.is_empty() {
+                    format!("{provider} returned an unreadable response")
+                } else {
+                    format!("{provider} returned an unreadable response: {clean}")
+                };
+                ErrorDiagnostic {
+                    error_code: ErrorKind::Malformed,
+                    summary,
+                    hint: format!(
+                        "Verify `{provider}` serves an OpenAI-compatible `/chat/completions` endpoint and retry."
+                    ),
+                    retryable: true,
+                    http_status: None,
+                    attempts: Vec::new(),
+                }
+            }
+            ProviderError::Budget { spent, limit } => ErrorDiagnostic {
+                error_code: ErrorKind::Budget,
+                summary: format!("spend limit reached: ${spent:.4} of ${limit:.4} used"),
+                hint: "Raise or remove `--max-cost` (or `max_cost_usd` in config) to continue."
+                    .into(),
+                retryable: false,
+                http_status: None,
+                attempts: Vec::new(),
+            },
+            ProviderError::AllFailed { attempts } => {
+                let attempt_diags: Vec<AttemptDiagnostic> = attempts
+                    .iter()
+                    .map(|(name, err)| {
+                        let d = err.diagnostic();
+                        AttemptDiagnostic {
+                            provider: name.clone(),
+                            error_code: d.error_code,
+                            http_status: d.http_status,
+                            cause: d.summary,
+                            hint: d.hint,
+                            retryable: d.retryable,
+                        }
+                    })
+                    .collect();
+                let names: Vec<&str> = attempt_diags.iter().map(|a| a.provider.as_str()).collect();
+                let retryable = attempt_diags.iter().any(|a| a.retryable);
+                ErrorDiagnostic {
+                    error_code: ErrorKind::AllFailed,
+                    summary: format!(
+                        "all {} providers failed ({})",
+                        attempt_diags.len(),
+                        names.join(", ")
+                    ),
+                    hint: "Run `mercury doctor` to inspect provider health and fix the failed provider configurations above."
+                        .into(),
+                    retryable,
+                    http_status: None,
+                    attempts: attempt_diags,
+                }
+            }
         }
     }
 }
@@ -255,23 +553,25 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Completion, ProviderError> {
-        let mut failed = Vec::new();
-        let mut last_err = None;
+        let mut failed: Vec<(String, ProviderError)> = Vec::new();
         for (name, provider) in &self.candidates {
             self.ledger.check()?;
             match self.chat_one(name, provider, messages, opts).await {
                 Ok(mut c) => {
-                    c.fell_back_from = failed;
+                    c.fell_back_from = failed.into_iter().map(|(n, _)| n).collect();
                     return Ok(c);
                 }
                 Err(e) if e.is_transport() => {
-                    failed.push(name.clone());
-                    last_err = Some(e);
+                    failed.push((name.clone(), e));
                 }
                 Err(e) => return Err(e),
             }
         }
-        Err(last_err.expect("at least one candidate provider"))
+        if failed.len() == 1 {
+            Err(failed.pop().expect("one failed provider").1)
+        } else {
+            Err(ProviderError::AllFailed { attempts: failed })
+        }
     }
 
     pub fn build_body(provider: &Provider, messages: &[Message], opts: &ChatOptions) -> Value {
@@ -328,6 +628,8 @@ impl Client {
                     let err = ProviderError::Connect {
                         provider: name.into(),
                         url: url.clone(),
+                        model: provider.model.clone(),
+                        api_key_env: provider.api_key_env.clone(),
                         source: e,
                     };
                     // A refused connection will not heal in a few hundred ms; fail over fast.
@@ -352,6 +654,8 @@ impl Client {
                     let text = resp.text().await.unwrap_or_default();
                     let err = ProviderError::Http {
                         provider: name.into(),
+                        model: provider.model.clone(),
+                        api_key_env: provider.api_key_env.clone(),
                         status,
                         body: truncate(text.trim(), 400),
                     };
@@ -472,20 +776,200 @@ mod tests {
     fn transport_classification() {
         let e = ProviderError::Http {
             provider: "p".into(),
+            model: "m".into(),
+            api_key_env: None,
             status: 400,
             body: String::new(),
         };
         assert!(!e.is_transport());
         let e = ProviderError::Http {
             provider: "p".into(),
+            model: "m".into(),
+            api_key_env: None,
             status: 503,
             body: String::new(),
         };
         assert!(e.is_transport());
+        let all = ProviderError::AllFailed { attempts: vec![] };
+        assert!(!all.is_transport());
     }
 
     #[test]
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("héllo", 2), "h…");
+    }
+
+    #[test]
+    fn http_diagnostics_classify_status_and_extract_json_message() {
+        let auth = ProviderError::Http {
+            provider: "zenmux".into(),
+            model: "inclusionai/llada2.1-flash".into(),
+            api_key_env: Some("ZENMUX_API_KEY".into()),
+            status: 401,
+            body: r#"{"error":{"message":"Invalid API key provided"}}"#.into(),
+        }
+        .diagnostic();
+        assert_eq!(auth.error_code, ErrorKind::Auth);
+        assert_eq!(auth.http_status, Some(401));
+        assert!(!auth.retryable);
+        assert!(auth.summary.contains("HTTP 401"));
+        assert!(auth.summary.contains("Invalid API key provided"));
+        assert!(auth.hint.contains("$ZENMUX_API_KEY"));
+
+        let billing = ProviderError::Http {
+            provider: "openrouter".into(),
+            model: "deepseek/deepseek-v4-flash".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            status: 402,
+            body: r#"{"error":{"message":"Insufficient credits"}}"#.into(),
+        }
+        .diagnostic();
+        assert_eq!(billing.error_code, ErrorKind::Billing);
+        assert!(!billing.retryable);
+        assert!(billing.hint.contains("credits"));
+
+        let not_found = ProviderError::Http {
+            provider: "openrouter".into(),
+            model: "bad/model".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            status: 404,
+            body: r#"{"detail":"Model not found"}"#.into(),
+        }
+        .diagnostic();
+        assert_eq!(not_found.error_code, ErrorKind::NotFound);
+        assert!(not_found.hint.contains("bad/model"));
+
+        let rate_limit = ProviderError::Http {
+            provider: "openrouter".into(),
+            model: "m".into(),
+            api_key_env: None,
+            status: 429,
+            body: r#"{"message":"Too many requests"}"#.into(),
+        }
+        .diagnostic();
+        assert_eq!(rate_limit.error_code, ErrorKind::RateLimit);
+        assert!(rate_limit.retryable);
+
+        let upstream = ProviderError::Http {
+            provider: "openrouter".into(),
+            model: "m".into(),
+            api_key_env: None,
+            status: 503,
+            body: "service\n  unavailable".into(),
+        }
+        .diagnostic();
+        assert_eq!(upstream.error_code, ErrorKind::Upstream);
+        assert!(upstream.retryable);
+        assert!(!upstream.summary.contains('\n'));
+
+        let bad_req = ProviderError::Http {
+            provider: "stub".into(),
+            model: "m".into(),
+            api_key_env: None,
+            status: 400,
+            body: r#"{"error":"bad"}"#.into(),
+        }
+        .diagnostic();
+        assert_eq!(bad_req.error_code, ErrorKind::BadRequest);
+        assert!(!bad_req.retryable);
+        assert!(bad_req.summary.contains("HTTP 400"));
+    }
+
+    #[test]
+    fn budget_and_malformed_diagnostics() {
+        let budget = ProviderError::Budget {
+            spent: 0.1234,
+            limit: 0.1,
+        }
+        .diagnostic();
+        assert_eq!(budget.error_code, ErrorKind::Budget);
+        assert!(!budget.retryable);
+        assert!(budget.summary.contains("spend limit"));
+        assert!(budget.hint.contains("--max-cost"));
+
+        let malformed = ProviderError::Malformed {
+            provider: "local".into(),
+            detail: "no choices in response".into(),
+        }
+        .diagnostic();
+        assert_eq!(malformed.error_code, ErrorKind::Malformed);
+        assert!(malformed.retryable);
+    }
+
+    #[test]
+    fn all_failed_preserves_order_and_anyhow_downcast() {
+        let err = ProviderError::AllFailed {
+            attempts: vec![
+                (
+                    "zenmux".into(),
+                    ProviderError::Http {
+                        provider: "zenmux".into(),
+                        model: "llada".into(),
+                        api_key_env: Some("ZENMUX_API_KEY".into()),
+                        status: 401,
+                        body: r#"{"error":{"message":"bad key"}}"#.into(),
+                    },
+                ),
+                (
+                    "openrouter".into(),
+                    ProviderError::Http {
+                        provider: "openrouter".into(),
+                        model: "deepseek".into(),
+                        api_key_env: Some("OPENROUTER_API_KEY".into()),
+                        status: 429,
+                        body: r#"{"error":"rate limit"}"#.into(),
+                    },
+                ),
+            ],
+        };
+        let anyhow_err: anyhow::Error = err.into();
+        let diag = ErrorDiagnostic::from_anyhow(&anyhow_err).expect("downcast succeeds");
+        assert_eq!(diag.error_code, ErrorKind::AllFailed);
+        assert!(diag.retryable);
+        assert_eq!(diag.attempts.len(), 2);
+        assert_eq!(diag.attempts[0].provider, "zenmux");
+        assert_eq!(diag.attempts[0].error_code, ErrorKind::Auth);
+        assert_eq!(diag.attempts[1].provider, "openrouter");
+        assert_eq!(diag.attempts[1].error_code, ErrorKind::RateLimit);
+
+        let rendered = diag.format_terminal();
+        assert!(rendered.contains("all 2 providers failed (zenmux, openrouter)"));
+        assert!(rendered.contains("- zenmux:"));
+        assert!(rendered.contains("$ZENMUX_API_KEY"));
+        assert!(rendered.contains("- openrouter:"));
+    }
+
+    #[tokio::test]
+    async fn chat_fallback_exhaustion_returns_all_failed_with_connect_hint() {
+        let dead1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url1 = format!("http://{}/v1", dead1.local_addr().unwrap());
+        drop(dead1);
+        let dead2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url2 = format!("http://{}/v1", dead2.local_addr().unwrap());
+        drop(dead2);
+
+        let mut p1 = provider();
+        p1.base_url = url1;
+        let mut p2 = provider();
+        p2.base_url = url2;
+
+        let mut client = Client::new(
+            vec![("local".into(), p1), ("backup".into(), p2)],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        let diag = err.diagnostic();
+        assert_eq!(diag.error_code, ErrorKind::AllFailed);
+        assert_eq!(diag.attempts.len(), 2);
+        assert_eq!(diag.attempts[0].provider, "local");
+        assert_eq!(diag.attempts[0].error_code, ErrorKind::Connect);
+        assert!(diag.attempts[0].hint.contains("local server"));
+        assert_eq!(diag.attempts[1].provider, "backup");
+        assert_eq!(diag.attempts[1].error_code, ErrorKind::Connect);
     }
 }

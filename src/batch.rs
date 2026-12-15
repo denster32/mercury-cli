@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ops::{self, FileJob, FileTask, RunOptions};
-use crate::provider::Client;
+use crate::provider::{Client, ErrorDiagnostic};
 use crate::tasks::{self, GenRequest};
 
 #[derive(Debug, Deserialize)]
@@ -135,7 +135,13 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
                             "id": id, "ok": !r.truncated, "output": r.output,
                             "truncated": r.truncated, "meta": r.meta
                         }),
-                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        Err(e) => {
+                            let mut v = json!({ "id": id, "ok": false, "error": format!("{e:#}") });
+                            if let Some(diag) = ErrorDiagnostic::from_anyhow(&e) {
+                                v["diagnostic"] = json!(diag);
+                            }
+                            v
+                        }
                     },
                 }
             }

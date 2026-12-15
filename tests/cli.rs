@@ -531,3 +531,267 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+#[test]
+fn fallback_exhaustion_reports_all_attempts_in_text_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/v1", dead.local_addr().unwrap());
+    drop(dead);
+    let auth_fail = Stub::start(|_, _| {
+        (
+            401,
+            json!({"error": {"message": "Invalid API key provided"}}),
+        )
+    });
+    let secret = "sk-super-secret-value-never-leak";
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["down", "hosted"]
+[providers.down]
+base_url = "{dead_url}"
+model = "local-model"
+[providers.hosted]
+base_url = "{}"
+model = "hosted-model"
+api_key_env = "MERCURY_TEST_HOSTED_KEY"
+"#,
+            auth_fail.url
+        ),
+    );
+
+    // JSON mode
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_HOSTED_KEY", secret)
+        .args(["--json", "gen", "hi"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains(secret));
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("all providers failed"));
+    let diag = &v["diagnostic"];
+    assert_eq!(diag["error_code"], "all_failed");
+    assert_eq!(diag["retryable"], true);
+    let attempts = diag["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["provider"], "down");
+    assert_eq!(attempts[0]["error_code"], "connect");
+    assert_eq!(attempts[1]["provider"], "hosted");
+    assert_eq!(attempts[1]["error_code"], "auth");
+    assert_eq!(attempts[1]["http_status"], 401);
+    assert!(attempts[1]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("$MERCURY_TEST_HOSTED_KEY"));
+
+    // Text mode
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_HOSTED_KEY", secret)
+        .args(["gen", "hi"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains(secret));
+    assert!(stderr.contains("all 2 providers failed (down, hosted)"));
+    assert!(stderr.contains("- down:"));
+    assert!(stderr.contains("- hosted:"));
+    assert!(stderr.contains("$MERCURY_TEST_HOSTED_KEY"));
+    assert!(stderr.contains("hint:"));
+}
+
+#[test]
+fn doctor_renders_compact_text_hints_and_json_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok_stub = Stub::start(|_, _| (200, reply("ok")));
+    let bad_stub = Stub::start(|_, _| {
+        (
+            404,
+            json!({"error": {"message": "Model missing-model\nnot found"}}),
+        )
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["good", "broken"]
+[providers.good]
+base_url = "{}"
+model = "good-model"
+[providers.broken]
+base_url = "{}"
+model = "missing-model"
+"#,
+            ok_stub.url, bad_stub.url
+        ),
+    );
+
+    // JSON mode
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    let broken = providers.iter().find(|p| p["name"] == "broken").unwrap();
+    assert_eq!(broken["status"], "error");
+    assert!(broken["detail"].as_str().unwrap().contains("HTTP 404"));
+    assert!(!broken["detail"].as_str().unwrap().contains('\n'));
+    assert_eq!(broken["diagnostic"]["error_code"], "not_found");
+    assert_eq!(broken["diagnostic"]["http_status"], 404);
+    assert!(broken["diagnostic"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("missing-model"));
+
+    // Text mode
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("broken"));
+    assert!(stdout.contains("HTTP 404"));
+    assert!(stdout.contains("Next steps:"));
+    assert!(stdout.contains("broken: Model `missing-model`"));
+}
+
+#[test]
+fn batch_attaches_diagnostic_for_provider_errors_only() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let fail = Stub::start(|_, _| (402, json!({"error": {"message": "Insufficient credits"}})));
+    let cfg = stub_config(dir.path(), &fail.url);
+    let jobs = r#"{"id":"g","op":"gen","prompt":"hi"}
+{"id":"e","op":"edit","file":"a.txt","instruction":"x"}
+{"id":"missing","op":"edit","file":"nope.txt","instruction":"x"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+
+    // Failed gen job has both error string and structured diagnostic
+    assert_eq!(lines[0]["id"], "g");
+    assert_eq!(lines[0]["ok"], false);
+    assert!(lines[0]["error"].as_str().unwrap().contains("HTTP 402"));
+    assert_eq!(lines[0]["diagnostic"]["error_code"], "billing");
+    assert_eq!(lines[0]["diagnostic"]["http_status"], 402);
+
+    // Failed edit job (provider error) has both error string and structured diagnostic
+    assert_eq!(lines[1]["id"], "e");
+    assert_eq!(lines[1]["ok"], false);
+    assert!(lines[1]["error"].as_str().unwrap().contains("HTTP 402"));
+    assert_eq!(lines[1]["diagnostic"]["error_code"], "billing");
+
+    // Non-provider error (missing file) has error string and no diagnostic
+    assert_eq!(lines[2]["id"], "missing");
+    assert_eq!(lines[2]["ok"], false);
+    assert!(lines[2]["error"].is_string());
+    assert!(lines[2].get("diagnostic").is_none());
+}
+
+#[test]
+fn mcp_tools_call_returns_structured_content_on_provider_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/v1", dead.local_addr().unwrap());
+    drop(dead);
+    let auth_fail = Stub::start(|_, _| (401, json!({"error": {"message": "bad key"}})));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["down", "hosted"]
+[providers.down]
+base_url = "{dead_url}"
+model = "m1"
+[providers.hosted]
+base_url = "{}"
+model = "m2"
+api_key_env = "MERCURY_TEST_MCP_KEY"
+"#,
+            auth_fail.url
+        ),
+    );
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_MCP_KEY", "dummy-key")
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+
+    // mercury_generate error: structuredContent has ErrorDiagnostic directly
+    let gen_res = &replies[0]["result"];
+    assert_eq!(gen_res["isError"], true);
+    assert!(gen_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("all 2 providers failed"));
+    let sc = &gen_res["structuredContent"];
+    assert_eq!(sc["error_code"], "all_failed");
+    assert_eq!(sc["retryable"], true);
+    assert!(sc["hint"].is_string());
+    let attempts = sc["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["provider"], "down");
+    assert_eq!(attempts[1]["provider"], "hosted");
+    assert_eq!(attempts[1]["error_code"], "auth");
+
+    // mercury_edit error: structuredContent.files[0].diagnostic populated
+    let edit_res = &replies[1]["result"];
+    assert_eq!(edit_res["isError"], true);
+    assert_eq!(
+        edit_res["structuredContent"]["files"][0]["diagnostic"]["error_code"],
+        "all_failed"
+    );
+
+    // Non-provider argument error: isError true, no structuredContent
+    let arg_res = &replies[2]["result"];
+    assert_eq!(arg_res["isError"], true);
+    assert!(arg_res.get("structuredContent").is_none());
+}

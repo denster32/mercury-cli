@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
-use crate::provider::Client;
+use crate::provider::{Client, ErrorDiagnostic};
 use crate::tasks::{self, GenRequest};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -237,13 +237,21 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
                         "isError": !ok
                     }),
                 ),
-                Err(e) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("{e:#}") }],
-                        "isError": true
-                    }),
-                ),
+                Err(e) => {
+                    let payload = if let Some(diag) = ErrorDiagnostic::from_anyhow(&e) {
+                        json!({
+                            "content": [{ "type": "text", "text": diag.format_terminal() }],
+                            "structuredContent": diag,
+                            "isError": true
+                        })
+                    } else {
+                        json!({
+                            "content": [{ "type": "text", "text": format!("{e:#}") }],
+                            "isError": true
+                        })
+                    };
+                    response(id, payload)
+                }
             }
         }
         other => error(id, -32601, format!("method not found: {other}")),

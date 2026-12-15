@@ -11,7 +11,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::provider::{Client, Usage};
+use crate::provider::{Client, ErrorDiagnostic, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -60,6 +60,8 @@ pub struct FileReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<ErrorDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     #[serde(skip)]
     pub new_content: Option<String>,
@@ -93,7 +95,11 @@ impl RunReport {
     }
 }
 
-fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
+fn failed(
+    path: &Path,
+    err: impl std::fmt::Display,
+    diagnostic: Option<ErrorDiagnostic>,
+) -> FileReport {
     FileReport {
         path: path.display().to_string(),
         ok: false,
@@ -102,6 +108,7 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         reverted: false,
         diff: String::new(),
         error: Some(err.to_string()),
+        diagnostic,
         meta: None,
         new_content: None,
         original: None,
@@ -111,13 +118,13 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
 async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
-        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display()), None),
     };
     let result = match &job.task {
         FileTask::Edit { instruction, lines } => {
             let range = match lines.as_deref().map(str::parse::<LineRange>).transpose() {
                 Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("bad line range: {e}")),
+                Err(e) => return failed(&job.path, format!("bad line range: {e}"), None),
             };
             tasks::edit(
                 client,
@@ -148,7 +155,10 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         .map(|o| (o.new_content, o.meta)),
     };
     match result {
-        Err(e) => failed(&job.path, format!("{e:#}")),
+        Err(e) => {
+            let diagnostic = ErrorDiagnostic::from_anyhow(&e);
+            failed(&job.path, format!("{e:#}"), diagnostic)
+        }
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
@@ -164,6 +174,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 written: false,
                 reverted: false,
                 error: None,
+                diagnostic: None,
                 meta: Some(meta),
                 new_content: Some(new_content),
                 original: Some(original),

@@ -11,7 +11,7 @@ use mercury::batch;
 use mercury::config::{self, Config};
 use mercury::mcp;
 use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
-use mercury::provider::{ChatOptions, Client, Ledger, Message};
+use mercury::provider::{ChatOptions, Client, ErrorDiagnostic, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 
 /// Exit codes are part of the agent-facing contract.
@@ -218,7 +218,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     } else {
         for f in &report.files {
             if let Some(e) = &f.error {
-                eprintln!("mercury: error: {e}");
+                if let Some(diag) = &f.diagnostic {
+                    eprintln!("mercury: error ({}): {}", f.path, diag.format_terminal());
+                } else {
+                    eprintln!("mercury: error: {e}");
+                }
             } else if !write {
                 print!("{}", f.diff);
             } else if f.reverted {
@@ -517,6 +521,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     let mut any_ok = false;
+    let mut hints: Vec<(String, String)> = Vec::new();
     for (name, p) in &ctx.cfg.providers {
         let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
         if !p.is_ready() {
@@ -543,8 +548,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                     row["reply"] = json!(c.text.trim());
                 }
                 Err(e) => {
+                    let diag = e.diagnostic();
                     row["status"] = json!("error");
-                    row["detail"] = json!(e.to_string());
+                    row["detail"] = json!(diag.summary);
+                    hints.push((name.clone(), diag.hint.clone()));
+                    row["diagnostic"] = json!(diag);
                 }
             }
         }
@@ -569,8 +577,16 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             "{}",
             serde_json::to_string_pretty(&json!({ "providers": rows }))?
         );
-    } else if !any_ok {
-        println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
+    } else {
+        if !hints.is_empty() {
+            println!("\nNext steps:");
+            for (name, hint) in &hints {
+                println!("  {name}: {hint}");
+            }
+        }
+        if !any_ok {
+            println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
+        }
     }
     Ok(if any_ok { exit::OK } else { exit::ERROR })
 }
@@ -593,7 +609,13 @@ async fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             if json {
-                println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
+                let mut payload = json!({ "ok": false, "error": format!("{e:#}") });
+                if let Some(diag) = ErrorDiagnostic::from_anyhow(&e) {
+                    payload["diagnostic"] = json!(diag);
+                }
+                println!("{payload}");
+            } else if let Some(diag) = ErrorDiagnostic::from_anyhow(&e) {
+                eprintln!("mercury: error: {}", diag.format_terminal());
             } else {
                 eprintln!("mercury: error: {e:#}");
             }
