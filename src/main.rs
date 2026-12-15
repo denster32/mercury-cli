@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
+use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -270,8 +271,9 @@ enum Commands {
 
     /// Ask Mercury 2 a question about the codebase.
     Ask {
-        /// The query to ask.
-        query: String,
+        /// The query to ask (use '-' or pipe stdin when omitted).
+        #[arg(allow_hyphen_values = true)]
+        query: Option<String>,
         /// Reasoning effort: instant, low, medium, high.
         #[arg(long)]
         reasoning_effort: Option<String>,
@@ -285,8 +287,9 @@ enum Commands {
 
     /// The killer command: plan, index, patch, verify, commit.
     Fix {
-        /// Issue or description of what to fix.
-        description: String,
+        /// Issue or description of what to fix (use '-' or pipe stdin when omitted).
+        #[arg(allow_hyphen_values = true)]
+        description: Option<String>,
         /// Maximum number of agents to spawn.
         #[arg(long, default_value = "20")]
         max_agents: usize,
@@ -296,6 +299,9 @@ enum Commands {
         /// Emit compact CI-safe runtime events instead of interactive progress output.
         #[arg(long)]
         noninteractive: bool,
+        /// Run synthesis and verification in an isolated sandbox and emit the verified diff without modifying the working tree.
+        #[arg(long, alias = "patch-only")]
+        dry_run: bool,
     },
 
     /// Watch an allowlisted verifier command and auto-repair failures.
@@ -322,10 +328,26 @@ enum EditAction {
     /// Apply a concrete replacement snippet or patch to a file.
     Apply {
         /// The file to edit.
-        file: String,
-        /// Concrete replacement code or patch content for Mercury Edit apply.
-        #[arg(long = "update-snippet")]
-        update_snippet: String,
+        #[arg(value_name = "FILE", required_unless_present = "file_flag")]
+        file: Option<String>,
+        /// The file to edit (flag form).
+        #[arg(long = "file", value_name = "PATH", conflicts_with = "file")]
+        file_flag: Option<String>,
+        /// Concrete replacement code or patch content for Mercury Edit apply (use '-' to read from stdin).
+        #[arg(
+            long = "update-snippet",
+            allow_hyphen_values = true,
+            conflicts_with = "update_file",
+            required_unless_present = "update_file"
+        )]
+        update_snippet: Option<String>,
+        /// Read the update snippet from a file (use '-' to read from stdin).
+        #[arg(
+            long = "update-file",
+            value_name = "PATH",
+            conflicts_with = "update_snippet"
+        )]
+        update_file: Option<PathBuf>,
         /// Dry run — show diff without writing.
         #[arg(long)]
         dry_run: bool,
@@ -335,13 +357,15 @@ enum EditAction {
     },
     /// Autocomplete at a cursor position.
     Complete {
-        /// File and optional line (file.rs:42).
-        file: String,
+        /// File and optional line (file.rs:42), or '-' / '-:42' to read from stdin.
+        #[arg(allow_hyphen_values = true)]
+        file: Option<String>,
     },
     /// Predict the next edit based on file content and cursor context.
     Next {
-        /// File and optional line (file.rs:42).
-        file: String,
+        /// File and optional line (file.rs:42), or '-' / '-:42' to read from stdin.
+        #[arg(allow_hyphen_values = true)]
+        file: Option<String>,
     },
 }
 
@@ -1449,8 +1473,7 @@ async fn cmd_ask(
         mercury_cli::api::Mercury2Api::chat(&client, &system, &user_msg, 4096).await?;
 
     println!("{response}");
-    println!("\n---");
-    println!(
+    eprintln!(
         "Tokens: {} | Cost: ${:.4}",
         usage.tokens_used, usage.cost_usd
     );
@@ -1508,7 +1531,7 @@ async fn cmd_plan(
         );
         println!("     {}", step.instruction);
     }
-    print_assessment_summary(&plan.steps, &assessments);
+    print_assessment_summary(&plan.steps, &assessments, false);
 
     // Display heatmap
     let aggregates = db.get_all_aggregates()?;
@@ -1600,6 +1623,7 @@ struct RepoFileFingerprint {
     len: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_fix(
     config: &MercuryConfig,
     db: &ThermalDb,
@@ -1608,6 +1632,8 @@ async fn cmd_fix(
     max_agents: usize,
     max_cost: f64,
     noninteractive: bool,
+    emit_json_events: bool,
+    dry_run: bool,
 ) -> Result<()> {
     let _ = cmd_fix_with_verify_config(
         config,
@@ -1620,6 +1646,8 @@ async fn cmd_fix(
             verify_config: build_verify_config(config),
             parsed_failure: None,
             noninteractive,
+            emit_json_events,
+            dry_run,
         },
     )
     .await?;
@@ -1633,6 +1661,8 @@ struct FixCommandRequest<'a> {
     verify_config: VerifyConfig,
     parsed_failure: Option<&'a failure_parser::ParsedFailureReport>,
     noninteractive: bool,
+    emit_json_events: bool,
+    dry_run: bool,
 }
 
 async fn cmd_fix_with_verify_config(
@@ -1648,12 +1678,21 @@ async fn cmd_fix_with_verify_config(
         verify_config,
         parsed_failure,
         noninteractive,
+        emit_json_events,
+        dry_run,
     } = request;
     let started_at = Utc::now();
     let started = Instant::now();
     let artifact_root = create_run_artifact_root(project_root)?;
     let description_redacted = redact_secrets(description);
     let start_security = security_runtime_context(noninteractive, None);
+    let emit_human = |line: &str| {
+        if dry_run {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     let benchmark_verifier = FixBenchmarkVerifier {
         parse_before_write: verify_config.parse_before_write,
         test_after_write: verify_config.test_after_write,
@@ -1688,7 +1727,7 @@ async fn cmd_fix_with_verify_config(
             }),
         );
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_run_rejected_allowlist",
             serde_json::json!({
                 "description": description_redacted,
@@ -1706,28 +1745,33 @@ async fn cmd_fix_with_verify_config(
             "description": description_redacted,
             "max_agents": max_agents,
             "max_cost": max_cost,
+            "dry_run": dry_run,
             "artifact_root": artifact_root.display().to_string(),
             "security": start_security.clone(),
         }),
     )?;
     emit_runtime_event(
-        noninteractive,
+        emit_json_events,
         "fix_run_started",
         serde_json::json!({
             "description": description_redacted,
             "max_agents": max_agents,
             "max_cost": max_cost,
+            "dry_run": dry_run,
             "artifact_root": artifact_root.display().to_string(),
             "security": start_security.clone(),
         }),
     );
 
-    if !noninteractive {
-        println!("Mercury Fix: {}", description_redacted);
-        println!("  Max agents: {max_agents}");
-        println!("  Max cost: ${max_cost:.2}");
-        println!("  Artifact bundle: {}", artifact_root.display());
-        println!();
+    if !emit_json_events {
+        emit_human(&format!("Mercury Fix: {}", description_redacted));
+        emit_human(&format!("  Max agents: {max_agents}"));
+        emit_human(&format!("  Max cost: ${max_cost:.2}"));
+        if dry_run {
+            emit_human("  Mode: dry-run (patch only, working tree untouched)");
+        }
+        emit_human(&format!("  Artifact bundle: {}", artifact_root.display()));
+        emit_human("");
     }
 
     let run: Result<FixCommandOutcome> = async {
@@ -1736,15 +1780,15 @@ async fn cmd_fix_with_verify_config(
 
         // Step 2: Index
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_stage",
             serde_json::json!({
                 "stage": "index_repository",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
-            println!("[1/7] Indexing repository...");
+        if !emit_json_events {
+            emit_human("[1/7] Indexing repository...");
         }
         let repo_languages = config.repo_languages();
         let repo_map =
@@ -1753,16 +1797,16 @@ async fn cmd_fix_with_verify_config(
 
         // Step 3: Plan
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_stage",
             serde_json::json!({
                 "stage": "plan_repair",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
-            println!("[2/7] Planning with Mercury 2...");
-            println!("  Grounding repair context...");
+        if !emit_json_events {
+            emit_human("[2/7] Planning with Mercury 2...");
+            emit_human("  Grounding repair context...");
         }
         let api_key = api::resolve_api_key(&config.api.api_key_env)?;
         let grounding_client = Mercury2Client::new(api_key.clone())
@@ -1797,19 +1841,19 @@ async fn cmd_fix_with_verify_config(
         let (plan, assessments) = planner
             .plan(&planner_description, &repo_map_str, project_root)
             .await?;
-        if !noninteractive {
-            println!(
+        if !emit_json_events {
+            emit_human(&format!(
                 "  Plan estimate: ${:.4}{}",
                 plan.estimated_cost,
                 plan.estimated_tokens
                     .map(|tokens| format!(" | tokens: {tokens}"))
                     .unwrap_or_default()
-            );
+            ));
         }
 
         store_assessments(db, &plan.steps, &assessments, "fix")?;
-        if !noninteractive {
-            print_assessment_summary(&plan.steps, &assessments);
+        if !emit_json_events {
+            print_assessment_summary(&plan.steps, &assessments, dry_run);
         }
         write_audit_event(
             &artifact_root,
@@ -1822,7 +1866,7 @@ async fn cmd_fix_with_verify_config(
             }),
         )?;
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_plan_ready",
             serde_json::json!({
                 "plan_steps": plan.steps.len(),
@@ -1841,49 +1885,52 @@ async fn cmd_fix_with_verify_config(
 
         // Step 4: Scaffold (cool zones)
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_stage",
             serde_json::json!({
                 "stage": "scaffold_cool_zones",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
-            println!("[3/7] Scaffolding cool zones...");
+        if !emit_json_events {
+            emit_human("[3/7] Scaffolding cool zones...");
         }
         let cool_zones = db.zones_below(config.thermal.cool_threshold)?;
-        if !noninteractive {
-            println!("  {} cool zone files identified", cool_zones.len());
+        if !emit_json_events {
+            emit_human(&format!(
+                "  {} cool zone files identified",
+                cool_zones.len()
+            ));
         }
 
         // Step 5: Resolve (hot zones)
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_stage",
             serde_json::json!({
                 "stage": "resolve_hot_zones",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
-            println!("[4/7] Resolving hot zones...");
+        if !emit_json_events {
+            emit_human("[4/7] Resolving hot zones...");
         }
         let hot_zones = db.zones_above(config.thermal.hot_threshold)?;
-        if !noninteractive {
-            println!("  {} hot zone files identified", hot_zones.len());
+        if !emit_json_events {
+            emit_human(&format!("  {} hot zone files identified", hot_zones.len()));
         }
 
         // Step 6: Execute planned edits with verification gating
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_stage",
             serde_json::json!({
                 "stage": "patch_and_verify",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
-            println!("[5/7] Patching and verifying plan steps...");
+        if !emit_json_events {
+            emit_human("[5/7] Patching and verifying plan steps...");
         }
         let edit_client =
             MercuryEditClient::new(api_key.clone(), config.api.mercury_edit_endpoint.clone())
@@ -1907,7 +1954,7 @@ async fn cmd_fix_with_verify_config(
                 None
             },
         );
-        let execution_summary: StepExecutionSummary = engine::execute_plan_steps(
+        let execution_summary: StepExecutionSummary = engine::execute_plan_steps_with_options(
             &plan,
             &patcher,
             &verifier,
@@ -1915,6 +1962,7 @@ async fn cmd_fix_with_verify_config(
             db,
             project_root,
             grounded_context.parsed_failure.as_ref(),
+            !dry_run,
         )
         .await?;
         let final_security =
@@ -1927,18 +1975,20 @@ async fn cmd_fix_with_verify_config(
                 "rejected_steps": execution_summary.rejected,
                 "verification_failures": execution_summary.verification_failures,
                 "applied": execution_summary.applied,
+                "dry_run": dry_run,
                 "final_bundle_verified": execution_summary.final_bundle_verified,
                 "security": final_security.clone(),
             }),
         )?;
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_execution_complete",
             serde_json::json!({
                 "accepted_steps": execution_summary.accepted,
                 "rejected_steps": execution_summary.rejected,
                 "verification_failures": execution_summary.verification_failures,
                 "applied": execution_summary.applied,
+                "dry_run": dry_run,
                 "final_bundle_verified": execution_summary.final_bundle_verified,
                 "artifact_root": artifact_root.display().to_string(),
                 "security": final_security.clone(),
@@ -1947,41 +1997,44 @@ async fn cmd_fix_with_verify_config(
 
         // Step 7: Anneal + report
         emit_runtime_event(
-            noninteractive,
+            emit_json_events,
             "fix_stage",
             serde_json::json!({
                 "stage": "anneal_and_report",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
-            println!("[6/7] Annealing...");
+        if !emit_json_events {
+            emit_human("[6/7] Annealing...");
         }
         scheduler.run_decay_cycle(db, config.thermal.decay_half_life_seconds)?;
         scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
 
-        if !noninteractive {
-            println!("[7/7] Complete!");
+        if !emit_json_events {
+            emit_human("[7/7] Complete!");
         }
 
         let aggregates = db.get_all_aggregates()?;
-        if !noninteractive && !aggregates.is_empty() {
+        if !emit_json_events && !aggregates.is_empty() {
             let active = db.get_active_agents()?;
-            println!("\nFinal Thermal Map:");
-            println!("{}", render_heatmap_to_string(&aggregates, &active));
+            emit_human("\nFinal Thermal Map:");
+            emit_human(&render_heatmap_to_string(&aggregates, &active));
         }
 
-        if !noninteractive {
-            println!("\nExecution summary:");
-            println!("  Accepted steps: {}", execution_summary.accepted);
-            println!("  Rejected steps: {}", execution_summary.rejected);
-            println!(
+        if !emit_json_events {
+            emit_human("\nExecution summary:");
+            emit_human(&format!("  Accepted steps: {}", execution_summary.accepted));
+            emit_human(&format!("  Rejected steps: {}", execution_summary.rejected));
+            emit_human(&format!(
                 "  Verification failures: {}",
                 execution_summary.verification_failures
-            );
+            ));
 
-            println!("\nCost: ${:.4}", scheduler.current_cost());
-            println!("Budget remaining: ${:.4}", scheduler.budget_remaining());
+            emit_human(&format!("\nCost: ${:.4}", scheduler.current_cost()));
+            emit_human(&format!(
+                "Budget remaining: ${:.4}",
+                scheduler.budget_remaining()
+            ));
         }
 
         let finished_at = Utc::now();
@@ -2137,6 +2190,17 @@ async fn cmd_fix_with_verify_config(
             &agent_logs,
             summary_artifacts,
         )?;
+        let verified_dry_run_diff =
+            if dry_run && execution_summary.final_bundle_verified && diff_patch_path.exists() {
+                let patch = std::fs::read_to_string(&diff_patch_path)?;
+                if patch.trim().is_empty() {
+                    None
+                } else {
+                    Some(patch)
+                }
+            } else {
+                None
+            };
         write_audit_event(
             &artifact_root,
             "fix_run_completed",
@@ -2145,22 +2209,34 @@ async fn cmd_fix_with_verify_config(
                 "total_cost_usd": total_cost_usd,
                 "budget_remaining_usd": budget_remaining_usd,
                 "artifact_root": artifact_root.display().to_string(),
+                "dry_run": dry_run,
+                "applied": execution_summary.applied,
+                "final_bundle_verified": execution_summary.final_bundle_verified,
                 "security": final_security.clone(),
             }),
         )?;
-        emit_runtime_event(
-            noninteractive,
-            "fix_run_completed",
-            serde_json::json!({
-                "duration_ms": duration_ms,
-                "total_cost_usd": total_cost_usd,
-                "budget_remaining_usd": budget_remaining_usd,
-                "artifact_root": artifact_root.display().to_string(),
-                "security": final_security,
-            }),
-        );
-        if !noninteractive {
-            println!("Artifacts written to {}", artifact_root.display());
+        let mut completed_details = serde_json::json!({
+            "duration_ms": duration_ms,
+            "total_cost_usd": total_cost_usd,
+            "budget_remaining_usd": budget_remaining_usd,
+            "artifact_root": artifact_root.display().to_string(),
+            "dry_run": dry_run,
+            "applied": execution_summary.applied,
+            "final_bundle_verified": execution_summary.final_bundle_verified,
+            "security": final_security,
+        });
+        if dry_run {
+            completed_details["diff"] = serde_json::json!(verified_dry_run_diff);
+        }
+        emit_runtime_event(emit_json_events, "fix_run_completed", completed_details);
+        if !emit_json_events {
+            emit_human(&format!("Artifacts written to {}", artifact_root.display()));
+            if let Some(diff) = verified_dry_run_diff {
+                print!("{diff}");
+                if !diff.ends_with('\n') {
+                    println!();
+                }
+            }
         }
 
         Ok(FixCommandOutcome {
@@ -2201,7 +2277,7 @@ async fn cmd_fix_with_verify_config(
                 }),
             );
             emit_runtime_event(
-                noninteractive,
+                emit_json_events,
                 "fix_run_failed",
                 serde_json::json!({
                     "description": description_redacted,
@@ -2416,6 +2492,8 @@ async fn execute_watch_cycle(
                     verify_config,
                     parsed_failure: initial_run.parsed_failure.as_ref(),
                     noninteractive,
+                    emit_json_events: noninteractive,
+                    dry_run: false,
                 },
             )
             .await
@@ -2681,12 +2759,23 @@ fn store_assessments(
     Ok(())
 }
 
-fn print_assessment_summary(steps: &[engine::PlanStep], assessments: &[api::ThermalAssessment]) {
+fn print_assessment_summary(
+    steps: &[engine::PlanStep],
+    assessments: &[api::ThermalAssessment],
+    to_stderr: bool,
+) {
     if assessments.is_empty() {
         return;
     }
 
-    println!("\nAssessment contributions (complexity/dependency/risk/churn):");
+    let emit = |line: &str| {
+        if to_stderr {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    emit("\nAssessment contributions (complexity/dependency/risk/churn):");
     for (i, assessment) in assessments.iter().enumerate() {
         let file_path = steps
             .get(i)
@@ -2697,7 +2786,7 @@ fn print_assessment_summary(steps: &[engine::PlanStep], assessments: &[api::Ther
             + assessment.risk_score
             + assessment.churn_score)
             / 4.0;
-        println!(
+        emit(&format!(
             "  - {} => c:{:.2} d:{:.2} r:{:.2} h:{:.2} avg:{:.2}",
             file_path,
             assessment.complexity_score,
@@ -2705,7 +2794,7 @@ fn print_assessment_summary(steps: &[engine::PlanStep], assessments: &[api::Ther
             assessment.risk_score,
             assessment.churn_score,
             overall
-        );
+        ));
     }
 }
 
@@ -3471,11 +3560,11 @@ fn join_line_window(lines: &[&str], start_line: usize, end_line: usize) -> Strin
 }
 
 fn build_next_edit_cli_context(
-    relative_path: &RepoRelativePath,
+    current_file_path: &str,
     content: &str,
     requested_line: u32,
 ) -> Result<NextEditCliContext> {
-    let relative = relative_path.as_str().to_string();
+    let relative = current_file_path.to_string();
     let lines = content.lines().collect::<Vec<_>>();
 
     if lines.is_empty() {
@@ -3654,6 +3743,7 @@ async fn main() -> Result<()> {
             reasoning_effort,
         } => {
             let (config, db, _root) = load_project()?;
+            let query = read_input_arg_or_stdin(query.as_deref(), true, "query")?;
             let effort = reasoning_effort.as_deref().and_then(parse_reasoning_effort);
             cmd_ask(&config, &db, &query, effort).await?;
         }
@@ -3673,10 +3763,19 @@ async fn main() -> Result<()> {
             match action {
                 EditAction::Apply {
                     file,
+                    file_flag,
                     update_snippet,
+                    update_file,
                     dry_run,
                     force,
                 } => {
+                    let file = file
+                        .or(file_flag)
+                        .ok_or_else(|| anyhow!("missing target file path for edit apply"))?;
+                    let update_snippet = resolve_edit_apply_snippet(
+                        update_snippet.as_deref(),
+                        update_file.as_deref(),
+                    )?;
                     let relative_path = parse_cli_repo_relative_path(&file, &project_root)?;
                     let file_path = relative_path.resolve_under(&project_root)?;
                     let content = std::fs::read_to_string(&file_path)?;
@@ -3684,9 +3783,9 @@ async fn main() -> Result<()> {
                     if dry_run {
                         let diff =
                             render_edit_apply_dry_run_diff(&relative_path, &content, &patched)?;
-                        println!("--- Dry run (not written) ---");
+                        eprintln!("--- Dry run (not written) ---");
                         if diff.trim().is_empty() {
-                            println!("No changes.");
+                            eprintln!("No changes.");
                         } else {
                             print!("{diff}");
                             if !diff.ends_with('\n') {
@@ -3694,7 +3793,7 @@ async fn main() -> Result<()> {
                             }
                         }
                     } else if force {
-                        println!("WARNING: verification bypassed due to --force");
+                        eprintln!("WARNING: verification bypassed due to --force");
                         atomic_write_string(&file_path, &patched)?;
                         println!("Patched {relative_path}");
                     } else {
@@ -3716,18 +3815,16 @@ async fn main() -> Result<()> {
                             .await?;
                         println!("Patched {relative_path}");
                     }
-                    println!(
+                    eprintln!(
                         "Tokens: {} | Cost: ${:.4}",
                         usage.tokens_used, usage.cost_usd
                     );
                 }
                 EditAction::Complete { file } => {
-                    let (relative_path, line) = parse_file_line(&file, &project_root)?;
-                    let path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&path)?;
+                    let target = read_edit_input_target(file.as_deref(), &project_root, true)?;
                     // Split at the cursor line for FIM prompt/suffix
-                    let lines: Vec<&str> = content.lines().collect();
-                    let split_at = (line as usize).min(lines.len());
+                    let lines: Vec<&str> = target.content.lines().collect();
+                    let split_at = (target.line as usize).min(lines.len());
                     let prompt = lines[..split_at].join("\n");
                     let suffix = if split_at < lines.len() {
                         lines[split_at..].join("\n")
@@ -3736,20 +3833,22 @@ async fn main() -> Result<()> {
                     };
                     let (result, usage) = patcher.complete(&prompt, &suffix).await?;
                     println!("{result}");
-                    println!(
+                    eprintln!(
                         "Tokens: {} | Cost: ${:.4}",
                         usage.tokens_used, usage.cost_usd
                     );
                 }
                 EditAction::Next { file } => {
-                    let (relative_path, line) = parse_file_line(&file, &project_root)?;
-                    let path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&path)?;
-                    let context = build_next_edit_cli_context(&relative_path, &content, line)?;
+                    let target = read_edit_input_target(file.as_deref(), &project_root, false)?;
+                    let context = build_next_edit_cli_context(
+                        &target.display_path,
+                        &target.content,
+                        target.line,
+                    )?;
                     let (result, usage) = patcher
                         .next_edit_with_context(
                             &context.current_file_path,
-                            &content,
+                            &target.content,
                             &context.code_to_edit,
                             &context.cursor,
                             &context.recent_snippets,
@@ -3757,7 +3856,7 @@ async fn main() -> Result<()> {
                         )
                         .await?;
                     println!("{result}");
-                    println!(
+                    eprintln!(
                         "Tokens: {} | Cost: ${:.4}",
                         usage.tokens_used, usage.cost_usd
                     );
@@ -3770,9 +3869,16 @@ async fn main() -> Result<()> {
             max_agents,
             max_cost,
             noninteractive,
+            dry_run,
         } => {
             let (config, db, root) = load_project()?;
-            let noninteractive = is_noninteractive_mode(noninteractive);
+            let description = read_input_arg_or_stdin(description.as_deref(), true, "description")?;
+            let security_noninteractive = is_noninteractive_mode(noninteractive);
+            let emit_json_events = if dry_run {
+                noninteractive
+            } else {
+                security_noninteractive
+            };
             cmd_fix(
                 &config,
                 &db,
@@ -3780,7 +3886,9 @@ async fn main() -> Result<()> {
                 &description,
                 max_agents,
                 max_cost,
-                noninteractive,
+                security_noninteractive,
+                emit_json_events,
+                dry_run,
             )
             .await?;
         }
@@ -3843,6 +3951,140 @@ fn parse_reasoning_effort(s: &str) -> Option<api::ReasoningEffort> {
         "high" => Some(api::ReasoningEffort::High),
         _ => None,
     }
+}
+
+struct EditBufferInput {
+    display_path: String,
+    content: String,
+    line: u32,
+}
+
+fn read_input_arg_or_stdin(
+    arg: Option<&str>,
+    allow_non_tty_default: bool,
+    label: &str,
+) -> Result<String> {
+    let mut stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    read_input_arg_or_reader(arg, allow_non_tty_default, label, is_tty, &mut stdin)
+}
+
+fn read_input_arg_or_reader<R: Read>(
+    arg: Option<&str>,
+    allow_non_tty_default: bool,
+    label: &str,
+    stdin_is_tty: bool,
+    reader: &mut R,
+) -> Result<String> {
+    match arg {
+        Some("-") => {
+            let mut buf = String::new();
+            reader
+                .read_to_string(&mut buf)
+                .with_context(|| format!("failed to read {label} from stdin"))?;
+            if buf.trim().is_empty() {
+                return Err(anyhow!("empty {label} received on stdin"));
+            }
+            Ok(buf)
+        }
+        Some(value) => Ok(value.to_string()),
+        None if allow_non_tty_default && !stdin_is_tty => {
+            let mut buf = String::new();
+            reader
+                .read_to_string(&mut buf)
+                .with_context(|| format!("failed to read {label} from stdin"))?;
+            if buf.trim().is_empty() {
+                return Err(anyhow!("empty {label} received on stdin"));
+            }
+            Ok(buf)
+        }
+        None => Err(anyhow!(
+            "missing {label}: pass it as an argument, use '-', or pipe input via stdin"
+        )),
+    }
+}
+
+fn resolve_edit_apply_snippet(
+    update_snippet: Option<&str>,
+    update_file: Option<&Path>,
+) -> Result<String> {
+    if let Some(path) = update_file {
+        let raw = if path == Path::new("-") {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read update snippet from stdin")?;
+            buf
+        } else {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read --update-file '{}'", path.display()))?
+        };
+        if raw.trim().is_empty() {
+            return Err(anyhow!("update snippet is empty"));
+        }
+        return Ok(raw);
+    }
+
+    read_input_arg_or_stdin(update_snippet, false, "update snippet")
+}
+
+/// Parse "-" or "-:42" into `Some(explicit_line_opt)` when the target refers to stdin.
+fn parse_stdin_line_spec(input: &str) -> Option<Option<u32>> {
+    if input == "-" {
+        return Some(None);
+    }
+    if let Some(rest) = input.strip_prefix("-:") {
+        if let Ok(line) = rest.parse::<u32>() {
+            return Some(Some(line));
+        }
+    }
+    None
+}
+
+fn read_edit_input_target(
+    input: Option<&str>,
+    project_root: &Path,
+    default_stdin_cursor_to_end: bool,
+) -> Result<EditBufferInput> {
+    let mut stdin = std::io::stdin();
+    let stdin_is_tty = stdin.is_terminal();
+
+    let stdin_line = match input {
+        Some(spec) => parse_stdin_line_spec(spec),
+        None if !stdin_is_tty => Some(None),
+        None => {
+            return Err(anyhow!(
+                "missing file argument: pass a file path, use '-' (or '-:LINE'), or pipe a buffer via stdin"
+            ));
+        }
+    };
+
+    if let Some(explicit_line) = stdin_line {
+        let mut content = String::new();
+        stdin
+            .read_to_string(&mut content)
+            .context("failed to read buffer from stdin")?;
+        let line = match explicit_line {
+            Some(line) => line,
+            None if default_stdin_cursor_to_end => content.lines().count() as u32,
+            None => 1,
+        };
+        return Ok(EditBufferInput {
+            display_path: "stdin".to_string(),
+            content,
+            line,
+        });
+    }
+
+    let spec = input.expect("non-stdin branch requires an input argument");
+    let (relative_path, line) = parse_file_line(spec, project_root)?;
+    let path = relative_path.resolve_under(project_root)?;
+    let content = std::fs::read_to_string(&path)?;
+    Ok(EditBufferInput {
+        display_path: relative_path.as_str().to_string(),
+        content,
+        line,
+    })
 }
 
 /// Parse "file.rs:42" into (RepoRelativePath, line_number).
@@ -4383,6 +4625,127 @@ mod tests {
             RepoRelativePath::new("src/main.rs").unwrap()
         );
         assert_eq!(default_line, 1);
+    }
+
+    #[test]
+    fn read_input_arg_or_reader_handles_literal_dash_and_non_tty_stdin() {
+        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            read_input_arg_or_reader(Some("hello"), true, "query", true, &mut empty).unwrap(),
+            "hello"
+        );
+
+        let mut piped = std::io::Cursor::new(b"line 1\nline 2\n".to_vec());
+        assert_eq!(
+            read_input_arg_or_reader(Some("-"), false, "query", true, &mut piped).unwrap(),
+            "line 1\nline 2\n"
+        );
+
+        let mut omitted_piped = std::io::Cursor::new(b"piped prompt\n".to_vec());
+        assert_eq!(
+            read_input_arg_or_reader(None, true, "query", false, &mut omitted_piped).unwrap(),
+            "piped prompt\n"
+        );
+
+        let mut tty_empty = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(read_input_arg_or_reader(None, true, "query", true, &mut tty_empty).is_err());
+
+        let mut blank_stdin = std::io::Cursor::new(b"   \n".to_vec());
+        assert!(
+            read_input_arg_or_reader(Some("-"), true, "query", false, &mut blank_stdin).is_err()
+        );
+    }
+
+    #[test]
+    fn parse_stdin_line_spec_recognizes_dash_and_dash_with_line() {
+        assert_eq!(parse_stdin_line_spec("-"), Some(None));
+        assert_eq!(parse_stdin_line_spec("-:42"), Some(Some(42)));
+        assert_eq!(parse_stdin_line_spec("src/lib.rs:42"), None);
+        assert_eq!(parse_stdin_line_spec("-:abc"), None);
+    }
+
+    #[test]
+    fn cli_parses_stdin_update_file_and_fix_dry_run_flags() {
+        let parsed = Cli::try_parse_from([
+            "mercury",
+            "edit",
+            "apply",
+            "--file",
+            "src/lib.rs",
+            "--update-snippet",
+            "-",
+            "--dry-run",
+        ])
+        .expect("edit apply --file --update-snippet - should parse");
+        match parsed.command {
+            Commands::Edit {
+                action:
+                    EditAction::Apply {
+                        file,
+                        file_flag,
+                        update_snippet,
+                        update_file,
+                        dry_run,
+                        ..
+                    },
+            } => {
+                assert!(file.is_none());
+                assert_eq!(file_flag.as_deref(), Some("src/lib.rs"));
+                assert_eq!(update_snippet.as_deref(), Some("-"));
+                assert!(update_file.is_none());
+                assert!(dry_run);
+            }
+            _ => panic!("expected EditAction::Apply"),
+        }
+
+        let parsed_update_file = Cli::try_parse_from([
+            "mercury",
+            "edit",
+            "apply",
+            "src/lib.rs",
+            "--update-file",
+            "patch.txt",
+        ])
+        .expect("edit apply --update-file should parse");
+        match parsed_update_file.command {
+            Commands::Edit {
+                action:
+                    EditAction::Apply {
+                        file,
+                        update_snippet,
+                        update_file,
+                        ..
+                    },
+            } => {
+                assert_eq!(file.as_deref(), Some("src/lib.rs"));
+                assert!(update_snippet.is_none());
+                assert_eq!(update_file.as_deref(), Some(Path::new("patch.txt")));
+            }
+            _ => panic!("expected EditAction::Apply"),
+        }
+
+        let parsed_patch_only =
+            Cli::try_parse_from(["mercury", "fix", "--patch-only", "-"]).expect("fix --patch-only");
+        match parsed_patch_only.command {
+            Commands::Fix {
+                description,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(description.as_deref(), Some("-"));
+                assert!(dry_run);
+            }
+            _ => panic!("expected Commands::Fix"),
+        }
+
+        let parsed_complete_stdin =
+            Cli::try_parse_from(["mercury", "edit", "complete", "-:12"]).expect("complete -:12");
+        match parsed_complete_stdin.command {
+            Commands::Edit {
+                action: EditAction::Complete { file },
+            } => assert_eq!(file.as_deref(), Some("-:12")),
+            _ => panic!("expected EditAction::Complete"),
+        }
     }
 
     #[test]

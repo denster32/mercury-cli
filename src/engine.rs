@@ -939,6 +939,31 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     project_root: &Path,
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<StepExecutionSummary, EngineError> {
+    execute_plan_steps_with_options(
+        plan,
+        patcher,
+        verifier,
+        scheduler,
+        db,
+        project_root,
+        parsed_failure,
+        true,
+    )
+    .await
+}
+
+/// Execute a plan's steps in isolated sandboxes, optionally skipping writes to `project_root`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_plan_steps_with_options<E: MercuryEditApi, A: Mercury2Api>(
+    plan: &ExecutionPlan,
+    patcher: &Patcher<E>,
+    verifier: &Verifier<A>,
+    scheduler: &Scheduler,
+    db: &ThermalDb,
+    project_root: &Path,
+    parsed_failure: Option<&ParsedFailureReport>,
+    apply_to_project: bool,
+) -> Result<StepExecutionSummary, EngineError> {
     let run_root = create_run_root(project_root)?;
     let started = Instant::now();
     let parsed_failure = parsed_failure.cloned();
@@ -1085,17 +1110,19 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
 
     if final_verify.is_ok() {
         summary.time_to_verified_repair_ms = Some(started.elapsed().as_millis() as u64);
-        apply_changes_atomically(project_root, &accepted_snapshot)?;
-        for accepted in accepted_candidates.values() {
-            write_cool_lock(
-                db,
-                &accepted.file_key,
-                &accepted.content,
-                &accepted.agent_id,
-            )?;
-            db.lock_aggregate(&accepted.file_key)?;
+        if apply_to_project {
+            apply_changes_atomically(project_root, &accepted_snapshot)?;
+            for accepted in accepted_candidates.values() {
+                write_cool_lock(
+                    db,
+                    &accepted.file_key,
+                    &accepted.content,
+                    &accepted.agent_id,
+                )?;
+                db.lock_aggregate(&accepted.file_key)?;
+            }
+            summary.applied = true;
         }
-        summary.applied = true;
     } else {
         summary.verification_failures += 1;
         summary.final_bundle_failures += 1;
@@ -1964,15 +1991,23 @@ fn write_bundle_diff(
     original_workspace: &Path,
     final_workspace: &Path,
 ) -> Result<(), EngineError> {
+    let original_rel = original_workspace
+        .strip_prefix(run_root)
+        .unwrap_or(original_workspace);
+    let final_rel = final_workspace
+        .strip_prefix(run_root)
+        .unwrap_or(final_workspace);
     let output = Command::new("git")
         .args([
             "--no-pager",
             "diff",
             "--no-index",
             "--no-color",
-            original_workspace.to_string_lossy().as_ref(),
-            final_workspace.to_string_lossy().as_ref(),
+            "--",
+            original_rel.to_string_lossy().as_ref(),
+            final_rel.to_string_lossy().as_ref(),
         ])
+        .current_dir(run_root)
         .output()?;
 
     let status = output.status.code().unwrap_or_default();
@@ -1985,7 +2020,15 @@ fn write_bundle_diff(
         });
     }
 
-    std::fs::write(run_root.join("accepted.patch"), output.stdout)?;
+    let patch_bytes = match String::from_utf8(output.stdout) {
+        Ok(diff) => diff
+            .replace("a/original-bundle/", "a/")
+            .replace("b/final-bundle/", "b/")
+            .into_bytes(),
+        Err(err) => err.into_bytes(),
+    };
+
+    std::fs::write(run_root.join("accepted.patch"), patch_bytes)?;
     Ok(())
 }
 
