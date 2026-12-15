@@ -61,7 +61,7 @@ mercury edit handler.go -i "..." -c types.go -c errors.go           # read-only 
 
 # Fill: put `MERCURY:FILL <hint>` on a line and let the model write it.
 mercury fill src/parse.rs --write
-mercury fill app.py --hint "validate the payload and raise ValueError" --write
+mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
 
 # Gen: free-form generation (prompt from the argument or stdin).
 mercury gen "20 realistic JSON user fixtures with name, email, signup_date" > fixtures.json
@@ -70,6 +70,7 @@ mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line.
 mercury batch jobs.jsonl --write
+mercury batch jobs.jsonl --verify "cargo check"
 
 # Agents: run as an MCP tool server.
 mercury mcp
@@ -80,10 +81,10 @@ Global flags work with every command: `--provider`, `--model`, `--json`, `-q`, `
 ### Batch file format
 
 ```jsonl
-{"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar"}
+{"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "context": ["src/types.rs"]}
 {"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "lines": "10:40"}
-{"id": "c", "op": "fill", "file": "src/c.rs", "hint": "implement Display"}
-{"id": "d", "op": "gen",  "prompt": "a regex for semver", "code": true}
+{"id": "c", "op": "fill", "file": "src/c.rs", "hint": "implement Display", "max_tokens": 512}
+{"id": "d", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
 ```
 
 ### Exit codes

@@ -67,6 +67,12 @@ pub struct FileReport {
     original: Option<String>,
 }
 
+impl FileReport {
+    pub(crate) fn original(&self) -> Option<&str> {
+        self.original.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub command: String,
@@ -140,6 +146,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 original: &original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
+                context: &opts.context,
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             },
@@ -173,7 +180,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
 }
 
 /// Write atomically: temp file in the same directory, then rename.
-async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let name = path
         .file_name()

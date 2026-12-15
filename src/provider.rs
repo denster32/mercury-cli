@@ -167,6 +167,7 @@ pub struct Client {
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +243,7 @@ impl Client {
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -313,7 +315,15 @@ impl Client {
             "{}/chat/completions",
             provider.base_url.trim_end_matches('/')
         );
-        let body = Self::build_body(provider, messages, opts);
+        let body = if self.extra.is_empty() {
+            Self::build_body(provider, messages, opts)
+        } else {
+            let mut merged = opts.clone();
+            let mut extra = self.extra.clone();
+            extra.extend(opts.extra.clone());
+            merged.extra = extra;
+            Self::build_body(provider, messages, &merged)
+        };
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {

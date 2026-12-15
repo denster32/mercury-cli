@@ -16,17 +16,17 @@ Do it yourself when the change needs investigation, design decisions, multi-step
 ## How to call it
 
 ```bash
-# 1. Preview (default): prints a unified diff, touches nothing
+# 1. Preview (default): prints a unified diff (or `mercury: no change to <path>` on stderr), touches nothing
 mercury edit path/a.rs path/b.rs -i "<precise instruction>"
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q"
 
 # 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
-mercury fill path/file.py --write
+mercury fill path/file.py -c path/types.py --verify "pytest -q"
 
-# 4. Many independent jobs at once
-mercury batch jobs.jsonl --write --json
+# 4. Many independent jobs at once (supports --verify with rollback)
+mercury batch jobs.jsonl --verify "cargo check -q"
 
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs

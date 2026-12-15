@@ -8,6 +8,7 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -15,7 +16,7 @@ use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ops::{self, FileJob, FileTask, RunOptions};
+use crate::ops::{self, FileJob, FileTask, RunOptions, VerifyReport};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
@@ -40,11 +41,32 @@ struct RawJob {
     system: Option<String>,
     #[serde(default)]
     code: bool,
+    #[serde(default, alias = "context_files")]
+    context: Vec<PathBuf>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
 }
 
 pub enum Job {
-    File { id: Value, job: FileJob },
-    Gen { id: Value, req: GenRequest },
+    File {
+        id: Value,
+        job: FileJob,
+        context: Vec<PathBuf>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    },
+    Gen {
+        id: Value,
+        req: GenRequest,
+        context_files: Vec<PathBuf>,
+    },
+}
+
+pub struct BatchReport {
+    pub results: Vec<Value>,
+    pub verify: Option<VerifyReport>,
 }
 
 pub fn parse(input: &str) -> Result<Vec<Job>> {
@@ -74,6 +96,9 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                         lines: raw.lines.clone(),
                     },
                 },
+                context: raw.context,
+                max_tokens: raw.max_tokens,
+                temperature: raw.temperature,
             },
             "fill" => Job::File {
                 id,
@@ -84,6 +109,9 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                         hint: raw.hint.clone(),
                     },
                 },
+                context: raw.context,
+                max_tokens: raw.max_tokens,
+                temperature: raw.temperature,
             },
             "gen" => Job::Gen {
                 id,
@@ -95,9 +123,10 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                     system: raw.system.clone(),
                     context: Vec::new(),
                     code_only: raw.code,
-                    max_tokens: None,
-                    temperature: None,
+                    max_tokens: raw.max_tokens,
+                    temperature: raw.temperature,
                 },
+                context_files: raw.context,
             },
             other => bail!(
                 "batch line {}: unknown op `{other}` (expected edit, fill or gen)",
@@ -109,40 +138,140 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
-/// Run all jobs; returns one JSON value per job in input order.
-/// File jobs never write here unless `opts.write` is set; verification is not
-/// run per job (use `mercury edit --verify` for verified multi-file changes).
-pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Value> {
-    let per_job = RunOptions {
+/// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
+pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
+    let base_per_job = RunOptions {
         verify: None,
         concurrency: 1,
         ..opts.clone()
     };
-    stream::iter(jobs)
+    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = stream::iter(jobs)
         .map(|job| {
-            let per_job = per_job.clone();
+            let mut per_job = base_per_job.clone();
             async move {
                 match job {
-                    Job::File { id, job } => {
+                    Job::File {
+                        id,
+                        job,
+                        context,
+                        max_tokens,
+                        temperature,
+                    } => {
+                        if !context.is_empty() {
+                            match ops::read_context(&context) {
+                                Ok(ctx) => per_job.context.extend(ctx),
+                                Err(e) => {
+                                    return (
+                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if max_tokens.is_some() {
+                            per_job.max_tokens = max_tokens;
+                        }
+                        if temperature.is_some() {
+                            per_job.temperature = temperature;
+                        }
+                        let path = job.path.clone();
                         let mut report = ops::run_jobs(client, &[job], &per_job).await;
                         let file = report.files.remove(0);
+                        let written_original = if file.written {
+                            file.original().map(|o| (path, o.to_string()))
+                        } else {
+                            None
+                        };
                         let mut v = serde_json::to_value(&file).unwrap_or_default();
                         v["id"] = id;
-                        v
+                        (v, written_original)
                     }
-                    Job::Gen { id, req } => match tasks::generate(client, &req).await {
-                        Ok(r) => json!({
-                            "id": id, "ok": !r.truncated, "output": r.output,
-                            "truncated": r.truncated, "meta": r.meta
-                        }),
-                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                    },
+                    Job::Gen {
+                        id,
+                        mut req,
+                        context_files,
+                    } => {
+                        if !opts.context.is_empty() {
+                            req.context.extend(opts.context.iter().cloned());
+                        }
+                        if !context_files.is_empty() {
+                            match ops::read_context(&context_files) {
+                                Ok(ctx) => req.context.extend(ctx),
+                                Err(e) => {
+                                    return (
+                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if req.temperature.is_none() {
+                            req.temperature = opts.temperature;
+                        }
+                        if req.max_tokens.is_none() {
+                            req.max_tokens = opts.max_tokens;
+                        }
+                        let v = match tasks::generate(client, &req).await {
+                            Ok(r) => json!({
+                                "id": id, "ok": !r.truncated, "output": r.output,
+                                "truncated": r.truncated, "meta": r.meta
+                            }),
+                            Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        };
+                        (v, None)
+                    }
                 }
             }
         })
         .buffered(opts.concurrency.max(1))
         .collect()
-        .await
+        .await;
+
+    let mut results = Vec::with_capacity(outcomes.len());
+    let mut originals: HashMap<PathBuf, String> = HashMap::new();
+    let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
+    for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
+        results.push(val);
+        if let Some((path, content)) = orig {
+            originals.entry(path.clone()).or_insert(content);
+            written_indices.push((idx, path));
+        }
+    }
+
+    let mut verify = None;
+    if opts.write {
+        if let Some(cmd) = &opts.verify {
+            if !written_indices.is_empty() {
+                let report = ops::run_verify(cmd, opts.verify_timeout).await;
+                if !report.passed {
+                    let mut reverted_paths = HashSet::new();
+                    for (path, original) in &originals {
+                        if ops::write_atomic(path, original).await.is_ok() {
+                            reverted_paths.insert(path.clone());
+                        }
+                    }
+                    for (idx, path) in &written_indices {
+                        if reverted_paths.contains(path) {
+                            if let Some(obj) = results[*idx].as_object_mut() {
+                                obj.insert("written".into(), json!(false));
+                                obj.insert("reverted".into(), json!(true));
+                            }
+                        }
+                    }
+                }
+                verify = Some(report);
+            }
+        }
+    }
+
+    BatchReport { results, verify }
+}
+
+/// Run all jobs; returns one JSON value per job in input order.
+/// File jobs never write here unless `opts.write` is set. If `opts.verify` is set,
+/// verification runs once after all jobs finish and rolls back written files on failure.
+pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Value> {
+    run_with_report(client, jobs, opts).await.results
 }
 
 #[cfg(test)]
