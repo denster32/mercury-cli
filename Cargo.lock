@@ -723,6 +723,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "futures",
+ "libc",
  "predicates",
  "rand 0.8.8",
  "reqwest",
