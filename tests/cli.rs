@@ -1865,3 +1865,199 @@ model = "local-model"
         .code(1)
         .stdout(predicates::str::contains("No provider answered."));
 }
+
+#[test]
+fn fallback_exhaustion_lists_all_providers_with_hints_and_redacts_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/v1", dead.local_addr().unwrap());
+    drop(dead);
+
+    let secret = "sk-super-secret-test-key-9999";
+    let auth_fail = Stub::start(move |_, _| {
+        (
+            401,
+            json!({"error": {"message": format!("Invalid API key: {secret}")}}),
+        )
+    });
+    let not_found = Stub::start(|_, _| (404, json!({"error": {"message": "Model not found"}})));
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["local", "zenmux", "openrouter"]
+[providers.local]
+base_url = "{dead_url}"
+model = "local-dllm"
+[providers.zenmux]
+base_url = "{}"
+model = "zenmux-dllm"
+api_key_env = "MERCURY_TEST_ZENMUX_KEY"
+[providers.openrouter]
+base_url = "{}"
+model = "missing/model-v9"
+api_key_env = "MERCURY_TEST_OR_KEY"
+"#,
+            auth_fail.url, not_found.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ZENMUX_KEY", secret)
+        .env("MERCURY_TEST_OR_KEY", "or-test-key-1234")
+        .args(["gen", "hi"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("all 3 providers failed"),
+        "stderr: {stderr}"
+    );
+    let p_local = stderr.find("- local:").expect("local attempt");
+    let p_zenmux = stderr.find("- zenmux:").expect("zenmux attempt");
+    let p_or = stderr.find("- openrouter:").expect("openrouter attempt");
+    assert!(p_local < p_zenmux && p_zenmux < p_or, "stderr: {stderr}");
+    assert!(stderr.contains("connection refused"), "stderr: {stderr}");
+    assert!(stderr.contains("MERCURY_LOCAL_URL"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("error sending request"),
+        "raw reqwest error leaked: {stderr}"
+    );
+    assert!(stderr.contains("HTTP 401"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("MERCURY_TEST_ZENMUX_KEY"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains(secret), "secret leaked: {stderr}");
+    assert!(stderr.contains("HTTP 404"), "stderr: {stderr}");
+    assert!(stderr.contains("missing/model-v9"), "stderr: {stderr}");
+    assert!(stderr.contains(&not_found.url), "stderr: {stderr}");
+
+    // --json preserves {ok: false, error: ...} schema and redacts secrets.
+    let json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ZENMUX_KEY", secret)
+        .env("MERCURY_TEST_OR_KEY", "or-test-key-1234")
+        .args(["--json", "gen", "hi"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    let err = v["error"].as_str().unwrap();
+    assert!(err.contains("all 3 providers failed"));
+    assert!(!err.contains(secret));
+}
+
+#[test]
+fn http_status_hints_for_billing_and_rate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let billing = Stub::start(|_, _| (402, json!({"error": {"message": "Insufficient credits"}})));
+    let cfg = stub_config(dir.path(), &billing.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("HTTP 402"))
+        .stderr(predicates::str::contains("credits"));
+
+    let rate_limit = Stub::start(|_, _| (429, json!({"message": "Too many requests"})));
+    let cfg = stub_config(dir.path(), &rate_limit.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("HTTP 429"))
+        .stderr(predicates::str::contains("-j"))
+        .stderr(predicates::str::contains("fallback"));
+}
+
+#[test]
+fn doctor_batch_and_mcp_surface_enriched_errors_without_breaking_schemas() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_fail = Stub::start(|_, _| (401, json!({"error": {"message": "Bad token"}})));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "MERCURY_TEST_STUB_KEY"
+"#,
+            auth_fail.url
+        ),
+    );
+
+    // 1. mercury doctor --json
+    let doc_json = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_STUB_KEY", "sk-doctor-secret-1234")
+        .args(["--json", "doctor"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&doc_json.stdout).unwrap();
+    let stub_row = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "stub")
+        .unwrap();
+    assert_eq!(stub_row["status"], "error");
+    let detail = stub_row["detail"].as_str().unwrap();
+    assert!(detail.contains("HTTP 401"));
+    assert!(detail.contains("MERCURY_TEST_STUB_KEY"));
+    assert!(
+        !detail.contains('\n'),
+        "doctor detail must be single-line: {detail}"
+    );
+
+    // 2. mercury batch JSONL
+    let batch_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_STUB_KEY", "sk-doctor-secret-1234")
+        .args(["batch"])
+        .write_stdin(r#"{"id":"g1","op":"gen","prompt":"hi"}"#)
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let line: Value =
+        serde_json::from_str(String::from_utf8(batch_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(line["id"], "g1");
+    assert_eq!(line["ok"], false);
+    assert!(line["error"]
+        .as_str()
+        .unwrap()
+        .contains("MERCURY_TEST_STUB_KEY"));
+
+    // 3. mercury mcp tools/call
+    let mcp_in = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": { "prompt": "hi" }
+        }
+    })
+    .to_string();
+    let mcp_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_STUB_KEY", "sk-doctor-secret-1234")
+        .arg("mcp")
+        .write_stdin(mcp_in)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let reply: Value =
+        serde_json::from_str(String::from_utf8(mcp_out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("HTTP 401"));
+    assert!(text.contains("MERCURY_TEST_STUB_KEY"));
+}
