@@ -531,3 +531,53 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+#[test]
+fn batch_failover_skips_tripped_primary_for_later_waves() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = Stub::start(|_, _| (503, json!({"error": "unavailable"})));
+    let fallback = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "fallback"]
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+[providers.fallback]
+base_url = "{}"
+model = "f-model"
+"#,
+            primary.url, fallback.url
+        ),
+    );
+    let jobs: String = (0..16)
+        .map(|i| format!(r#"{{"id":"j{i}","op":"gen","prompt":"job {i}"}}"#))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "8", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 16);
+    for row in &lines {
+        assert_eq!(row["ok"], true);
+        assert_eq!(row["meta"]["provider"], "fallback");
+        assert_eq!(row["meta"]["fell_back_from"], json!(["primary"]));
+    }
+    assert_eq!(fallback.count(), 16);
+    assert!(
+        primary.count() <= 24,
+        "expected Wave 2+ to skip tripped primary (<= 24 hits), got {}",
+        primary.count()
+    );
+}
