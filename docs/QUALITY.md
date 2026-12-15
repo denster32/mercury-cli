@@ -8,12 +8,14 @@ Use this alongside `docs/known-limitations.md`, `docs/supported-rust-verifier-cl
 
 ## Current CI Gates
 
-`Mercury CLI CI` (`.github/workflows/ci.yml`) runs on pushes/PRs to `main` and currently enforces:
+`Mercury CLI CI` (`.github/workflows/ci.yml`) runs on pushes/PRs to `main` with `RUSTFLAGS=-Dwarnings` set globally and currently enforces:
 
 - `cargo check --locked --all-features`
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets --all-features -- -D warnings`
 - `cargo test --locked --all-features --verbose` on `ubuntu-24.04`, `macos-14`, and `windows-latest`
+
+Contributors and coding agents can run the exact same gate locally via `scripts/ci-check.sh --full` (or `scripts/ci-check.sh --fast` for formatting and clippy only) and install native `.githooks/pre-commit` and `.githooks/pre-push` hooks with `scripts/setup-hooks.sh`.
 
 Current caveats:
 

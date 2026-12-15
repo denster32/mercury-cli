@@ -329,13 +329,26 @@ Implementation detail, trust boundaries, and roadmap notes live in [docs/ARCHITE
 
 ## Development
 
+Install the native git hooks once after cloning, then run the full local CI parity script before pushing:
+
 ```bash
-cargo fmt --all
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features --verbose
+scripts/setup-hooks.sh
+scripts/ci-check.sh --full
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development and release guidance.
+For fast format and clippy checks during iteration, run `scripts/ci-check.sh --fast`.
+
+To run the exact `.github/workflows/ci.yml` commands directly (including on Windows without a POSIX shell, using `$env:RUSTFLAGS = "-Dwarnings"` in PowerShell):
+
+```bash
+export RUSTFLAGS=-Dwarnings
+cargo check --locked --all-features
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features --verbose
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for development, hook, and release guidance.
 
 ## Security
 

@@ -7,8 +7,11 @@ Mercury CLI is trying to become a trustworthy repair tool, not just a model wrap
 ```bash
 git clone https://github.com/denster32/mercury-cli
 cd mercury-cli
+scripts/setup-hooks.sh
 cargo build
 ```
+
+`scripts/setup-hooks.sh` configures Git to use the tracked hooks in `.githooks/` (`pre-commit` runs `scripts/ci-check.sh --fast`, and `pre-push` runs `scripts/ci-check.sh --full`).
 
 Set an API key for local testing:
 
@@ -19,12 +22,32 @@ export MERCURY_API_KEY="$INCEPTION_API_KEY"
 
 ## Before opening a pull request
 
-Run the local checks:
+Run the full local CI parity check (matches `.github/workflows/ci.yml`):
 
 ```bash
-cargo fmt --all
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features --verbose
+scripts/ci-check.sh --full
+```
+
+For quick formatting and clippy feedback during iteration, run `scripts/ci-check.sh --fast` (to fix formatting before re-checking, run `cargo fmt --all`).
+
+If you prefer to run the commands directly — or are on Windows without a POSIX shell — set `RUSTFLAGS=-Dwarnings` and run the exact CI commands:
+
+```bash
+export RUSTFLAGS=-Dwarnings
+cargo check --locked --all-features
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features --verbose
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:RUSTFLAGS = "-Dwarnings"
+cargo check --locked --all-features
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features --verbose
 ```
 
 If your change affects repair execution, also include targeted evidence for the changed behavior. Good evidence includes:
