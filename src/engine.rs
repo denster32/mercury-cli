@@ -682,6 +682,8 @@ pub struct StepExecutionSummary {
     pub time_to_verified_repair_ms: Option<u64>,
     pub final_bundle_verified: bool,
     pub applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub run_root: Option<PathBuf>,
     pub final_verification: Option<VerifyResult>,
 }
@@ -752,6 +754,9 @@ impl StepExecutionSummary {
         );
         self.final_bundle_verified |= other.final_bundle_verified;
         self.applied |= other.applied;
+        if self.run_id.is_none() {
+            self.run_id = other.run_id;
+        }
         if self.run_root.is_none() {
             self.run_root = other.run_root;
         }
@@ -771,16 +776,16 @@ fn merge_min_duration(current: Option<u64>, other: Option<u64>) -> Option<u64> {
 }
 
 struct ExecutionTelemetry {
-    swarm_id: i64,
+    run_id: String,
     agents_spawned: AtomicI64,
     total_tokens: AtomicI64,
     iterations: AtomicI64,
 }
 
 impl ExecutionTelemetry {
-    fn new(swarm_id: i64, agents_spawned: i64, total_tokens: i64, iterations: i64) -> Self {
+    fn new(run_id: String, agents_spawned: i64, total_tokens: i64, iterations: i64) -> Self {
         Self {
-            swarm_id,
+            run_id,
             agents_spawned: AtomicI64::new(agents_spawned),
             total_tokens: AtomicI64::new(total_tokens),
             iterations: AtomicI64::new(iterations),
@@ -806,8 +811,8 @@ impl ExecutionTelemetry {
         temperature: f64,
         active_agents: i64,
     ) -> Result<(), EngineError> {
-        db.update_swarm_state(
-            self.swarm_id,
+        db.update_swarm_state_for_run(
+            &self.run_id,
             self.agents_spawned.load(Ordering::Relaxed),
             active_agents,
             self.total_tokens.load(Ordering::Relaxed),
@@ -939,16 +944,41 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     project_root: &Path,
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<StepExecutionSummary, EngineError> {
-    let run_root = create_run_root(project_root)?;
+    let run_id = crate::new_run_id();
+    execute_plan_steps_for_run(
+        plan,
+        patcher,
+        verifier,
+        scheduler,
+        db,
+        project_root,
+        parsed_failure,
+        &run_id,
+    )
+    .await
+}
+
+/// Execute a plan's steps scoped to an explicit `run_id`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_plan_steps_for_run<E: MercuryEditApi, A: Mercury2Api>(
+    plan: &ExecutionPlan,
+    patcher: &Patcher<E>,
+    verifier: &Verifier<A>,
+    scheduler: &Scheduler,
+    db: &ThermalDb,
+    project_root: &Path,
+    parsed_failure: Option<&ParsedFailureReport>,
+    run_id: &str,
+) -> Result<StepExecutionSummary, EngineError> {
+    let run_root = create_run_root(project_root, run_id)?;
     let started = Instant::now();
     let parsed_failure = parsed_failure.cloned();
-    let swarm_state = db.get_swarm_state()?;
-    let swarm_id = swarm_state
-        .as_ref()
-        .map(|state| state.id)
-        .unwrap_or(db.init_swarm()?);
+    let swarm_state = db.get_swarm_state_for_run(Some(run_id))?;
+    if swarm_state.is_none() {
+        db.init_swarm_for_run(run_id)?;
+    }
     let telemetry = Arc::new(ExecutionTelemetry::new(
-        swarm_id,
+        run_id.to_string(),
         swarm_state
             .as_ref()
             .map(|state| state.total_agents_spawned)
@@ -998,6 +1028,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     let mut summary = StepExecutionSummary {
+        run_id: Some(run_id.to_string()),
         run_root: Some(run_root.clone()),
         ..StepExecutionSummary::default()
     };
@@ -1943,9 +1974,11 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     result
 }
 
-fn create_run_root(project_root: &Path) -> Result<PathBuf, EngineError> {
-    let run_id = format!("run-{}", Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
-    let run_root = project_root.join(".mercury").join("worktrees").join(run_id);
+fn create_run_root(project_root: &Path, run_id: &str) -> Result<PathBuf, EngineError> {
+    let run_root = project_root
+        .join(".mercury")
+        .join("worktrees")
+        .join(format!("run-{run_id}"));
     std::fs::create_dir_all(&run_root)?;
     Ok(run_root)
 }

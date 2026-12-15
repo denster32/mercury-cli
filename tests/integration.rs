@@ -464,3 +464,277 @@ fn hello() {} // PASS"
         summary.accepted
     );
 }
+
+#[test]
+fn test_concurrent_runs_have_distinct_directories_and_isolated_swarm_state() {
+    use mercury_cli::api::{ApiError, ApiUsage, CompletePayload, EditPayload, NextEditPayload};
+    use mercury_cli::engine::{
+        execute_plan_steps, ExecutionPlan, Patcher, PlanStep, Scheduler, SchedulerConfig, Verifier,
+        VerifyConfig,
+    };
+    use mercury_cli::repo::RepoRelativePath;
+    use mercury_cli::{api::Mercury2Api, api::MercuryEditApi};
+    use std::future::Future;
+    use std::sync::{Arc, Barrier};
+
+    struct FixedUsageEditApi {
+        tokens: i64,
+        cost: f64,
+    }
+
+    impl MercuryEditApi for FixedUsageEditApi {
+        fn apply(
+            &self,
+            payload: &EditPayload,
+        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
+            let out = payload.update_snippet.clone();
+            let usage = ApiUsage {
+                tokens_used: self.tokens,
+                cost_usd: self.cost,
+            };
+            async move { Ok((out, usage)) }
+        }
+
+        fn complete(
+            &self,
+            _payload: &CompletePayload,
+        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
+            async { Ok((String::new(), ApiUsage::default())) }
+        }
+
+        fn next_edit(
+            &self,
+            _payload: &NextEditPayload,
+        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
+            async { Ok((String::new(), ApiUsage::default())) }
+        }
+
+        fn next_edit_with_path(
+            &self,
+            _current_file_path: &str,
+            payload: &NextEditPayload,
+        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
+            self.next_edit(payload)
+        }
+    }
+
+    struct NoopMercury2;
+
+    impl Mercury2Api for NoopMercury2 {
+        fn chat(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
+            async { Err(ApiError::MaxRetries(0)) }
+        }
+
+        fn chat_json(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> impl Future<Output = Result<(mercury_cli::api::ThermalAssessment, ApiUsage), ApiError>> + Send
+        {
+            async { Err(ApiError::MaxRetries(0)) }
+        }
+
+        fn chat_json_schema_value(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+            _schema_name: &str,
+            _schema: serde_json::Value,
+        ) -> impl Future<Output = Result<(serde_json::Value, ApiUsage), ApiError>> + Send {
+            async { Err(ApiError::MaxRetries(0)) }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().to_path_buf();
+    std::fs::create_dir_all(project_root.join(".mercury")).unwrap();
+    std::fs::write(project_root.join("alpha.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(project_root.join("beta.rs"), "fn beta() {}\n").unwrap();
+    let db_path = project_root.join(".mercury").join("thermal.db");
+    // Pre-initialize database file so both parallel runs hit the same SQLite DB.
+    let _init_db = mercury_cli::db::ThermalDb::open(&db_path).unwrap();
+    drop(_init_db);
+
+    let barrier = Arc::new(Barrier::new(2));
+
+    let spawn_run = |file_name: &'static str, replacement: &'static str, tokens: i64, cost: f64| {
+        let project_root = project_root.clone();
+        let db_path = db_path.clone();
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            barrier.wait();
+            rt.block_on(async {
+                let db = mercury_cli::db::ThermalDb::open(&db_path).unwrap();
+                let plan = ExecutionPlan {
+                    steps: vec![PlanStep {
+                        file_path: RepoRelativePath::new(file_name).unwrap(),
+                        instruction: replacement.to_string(),
+                        priority: 0.5,
+                        estimated_tokens: tokens as u32,
+                    }],
+                    constitutional_prompt: String::new(),
+                    estimated_cost: 0.0,
+                    estimated_tokens: None,
+                };
+                let scheduler = Scheduler::new(SchedulerConfig {
+                    max_cost_per_command: 1.0,
+                    ..Default::default()
+                });
+                let patcher = Patcher::new(FixedUsageEditApi { tokens, cost });
+                let verifier = Verifier::new(
+                    VerifyConfig {
+                        parse_before_write: true,
+                        test_after_write: false,
+                        lint_after_write: false,
+                        mercury2_critique_on_failure: false,
+                        test_command: "true".into(),
+                        lint_command: "true".into(),
+                    },
+                    None::<NoopMercury2>,
+                );
+                execute_plan_steps(
+                    &plan,
+                    &patcher,
+                    &verifier,
+                    &scheduler,
+                    &db,
+                    &project_root,
+                    None,
+                )
+                .await
+                .unwrap()
+            })
+        })
+    };
+
+    let handle_a = spawn_run("alpha.rs", "fn alpha() { let _a = 1; }\n", 111, 0.011);
+    let handle_b = spawn_run("beta.rs", "fn beta() { let _b = 2; }\n", 222, 0.022);
+
+    let summary_a = handle_a.join().expect("run A should not panic");
+    let summary_b = handle_b.join().expect("run B should not panic");
+
+    let run_id_a = summary_a.run_id.expect("run A should have a run_id");
+    let run_id_b = summary_b.run_id.expect("run B should have a run_id");
+    assert_ne!(
+        run_id_a, run_id_b,
+        "parallel runs must get distinct run_ids"
+    );
+
+    let root_a = summary_a.run_root.expect("run A should have a run_root");
+    let root_b = summary_b.run_root.expect("run B should have a run_root");
+    assert_ne!(
+        root_a, root_b,
+        "parallel runs must get distinct worktree directories"
+    );
+    assert!(root_a.is_dir(), "run A worktree directory should exist");
+    assert!(root_b.is_dir(), "run B worktree directory should exist");
+
+    let db = mercury_cli::db::ThermalDb::open(&db_path).unwrap();
+    let state_a = db
+        .get_swarm_state_for_run(Some(&run_id_a))
+        .unwrap()
+        .expect("run A swarm_state row should exist");
+    let state_b = db
+        .get_swarm_state_for_run(Some(&run_id_b))
+        .unwrap()
+        .expect("run B swarm_state row should exist");
+
+    assert_ne!(
+        state_a.id, state_b.id,
+        "parallel runs must have separate swarm_state rows"
+    );
+    assert_eq!(state_a.run_id.as_deref(), Some(run_id_a.as_str()));
+    assert_eq!(state_b.run_id.as_deref(), Some(run_id_b.as_str()));
+    assert_eq!(state_a.total_tokens_used, 111);
+    assert_eq!(state_b.total_tokens_used, 222);
+    assert_eq!(state_a.total_agents_spawned, 1);
+    assert_eq!(state_b.total_agents_spawned, 1);
+}
+
+#[test]
+fn test_status_cli_supports_run_id_and_defaults_to_latest() {
+    let temp = tempfile::tempdir().unwrap();
+
+    #[allow(deprecated)]
+    let init_output = assert_cmd::Command::cargo_bin("mercury-cli")
+        .unwrap()
+        .current_dir(temp.path())
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(init_output.status.success());
+
+    let db_path = temp.path().join(".mercury").join("thermal.db");
+    let db = mercury_cli::db::ThermalDb::open(&db_path).unwrap();
+    db.init_swarm_for_run("run-first").unwrap();
+    db.update_swarm_state_for_run("run-first", 2, 0, 1200, 0.12, 0.5, 1)
+        .unwrap();
+    db.init_swarm_for_run("run-second").unwrap();
+    db.update_swarm_state_for_run("run-second", 4, 1, 3400, 0.34, 0.8, 3)
+        .unwrap();
+    drop(db);
+
+    // Default status --budget should remain backward-compatible and show latest run.
+    #[allow(deprecated)]
+    let default_out = assert_cmd::Command::cargo_bin("mercury-cli")
+        .unwrap()
+        .current_dir(temp.path())
+        .args(["status", "--budget"])
+        .output()
+        .unwrap();
+    assert!(default_out.status.success());
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_stdout.contains("Run ID: run-second"),
+        "{default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("Total tokens: 3400"),
+        "{default_stdout}"
+    );
+
+    // Explicit --run-id should deterministically inspect the requested run.
+    #[allow(deprecated)]
+    let scoped_out = assert_cmd::Command::cargo_bin("mercury-cli")
+        .unwrap()
+        .current_dir(temp.path())
+        .args(["status", "--budget", "--run-id", "run-first"])
+        .output()
+        .unwrap();
+    assert!(scoped_out.status.success());
+    let scoped_stdout = String::from_utf8_lossy(&scoped_out.stdout);
+    assert!(
+        scoped_stdout.contains("Run ID: run-first"),
+        "{scoped_stdout}"
+    );
+    assert!(
+        scoped_stdout.contains("Total tokens: 1200"),
+        "{scoped_stdout}"
+    );
+
+    // Unknown --run-id should report clearly without crashing.
+    #[allow(deprecated)]
+    let missing_out = assert_cmd::Command::cargo_bin("mercury-cli")
+        .unwrap()
+        .current_dir(temp.path())
+        .args(["status", "--budget", "--run-id", "run-missing"])
+        .output()
+        .unwrap();
+    assert!(missing_out.status.success());
+    let missing_stdout = String::from_utf8_lossy(&missing_out.stdout);
+    assert!(
+        missing_stdout.contains("No swarm session found for run ID: run-missing"),
+        "{missing_stdout}"
+    );
+}

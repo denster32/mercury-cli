@@ -266,6 +266,9 @@ enum Commands {
         /// Show budget consumption.
         #[arg(long)]
         budget: bool,
+        /// Inspect swarm state for a specific run ID (defaults to the most recent run).
+        #[arg(long)]
+        run_id: Option<String>,
     },
 
     /// Ask Mercury 2 a question about the codebase.
@@ -677,6 +680,7 @@ struct CandidateLiveState {
 
 #[derive(Debug, Clone, PartialEq)]
 struct RuntimeOverview {
+    run_id: Option<String>,
     active_agents: i64,
     total_agents_spawned: i64,
     total_tokens_used: i64,
@@ -778,6 +782,7 @@ fn build_runtime_overview(
     let total_cost_from_logs: f64 = logs.iter().map(|entry| entry.cost_usd).sum();
 
     RuntimeOverview {
+        run_id: state.and_then(|value| value.run_id.clone()),
         active_agents: active_agents.len() as i64,
         total_agents_spawned: state
             .map(|value| value.total_agents_spawned)
@@ -964,6 +969,7 @@ fn runtime_state_event(runtime: &RuntimeOverview, backlog: bool) -> LiveStatusEv
     LiveStatusEvent {
         event: "runtime_state",
         details: serde_json::json!({
+            "run_id": runtime.run_id,
             "active_agents": runtime.active_agents,
             "total_agents_spawned": runtime.total_agents_spawned,
             "total_tokens_used": runtime.total_tokens_used,
@@ -1242,6 +1248,7 @@ fn cmd_status(
     interval_ms: u64,
     agents: bool,
     budget: bool,
+    run_id: Option<&str>,
 ) -> Result<()> {
     if live {
         return cmd_status_live(
@@ -1250,6 +1257,7 @@ fn cmd_status(
             agents,
             budget,
             validate_live_interval_ms(interval_ms)?,
+            run_id,
         );
     }
 
@@ -1280,13 +1288,18 @@ fn cmd_status(
     }
 
     if budget {
-        if let Some(state) = db.get_swarm_state()? {
+        if let Some(state) = db.get_swarm_state_for_run(run_id)? {
             println!("\nBudget:");
+            if let Some(ref id) = state.run_id {
+                println!("  Run ID: {id}");
+            }
             println!("  Total cost: ${:.4}", state.total_cost_usd);
             println!("  Total tokens: {}", state.total_tokens_used);
             println!("  Agents spawned: {}", state.total_agents_spawned);
             println!("  Temperature: {:.2}", state.global_temperature);
             println!("  Iteration: {}", state.iteration_count);
+        } else if let Some(requested) = run_id {
+            println!("No swarm session found for run ID: {requested}");
         } else {
             println!("No swarm session active.");
         }
@@ -1301,6 +1314,7 @@ fn cmd_status_live(
     agents: bool,
     budget: bool,
     interval_ms: u64,
+    run_id: Option<&str>,
 ) -> Result<()> {
     let render_mode = if std::io::stdout().is_terminal() {
         LiveRenderMode::Terminal
@@ -1321,7 +1335,7 @@ fn cmd_status_live(
             let aggregates = db.get_all_aggregates()?;
             let active = db.get_active_agents()?;
             let agent_logs = db.get_agent_logs()?;
-            let state = db.get_swarm_state()?;
+            let state = db.get_swarm_state_for_run(run_id)?;
             let snapshot =
                 build_live_status_snapshot(&aggregates, &active, &agent_logs, state.as_ref());
             let events = match previous_snapshot.as_ref() {
@@ -1363,6 +1377,9 @@ fn cmd_status_live(
 
                 if budget {
                     println!("\nBudget:");
+                    if let Some(ref id) = snapshot.runtime.run_id {
+                        println!("  Run ID: {id}");
+                    }
                     println!("  Total cost: ${:.4}", snapshot.runtime.total_cost_usd);
                     println!("  Total tokens: {}", snapshot.runtime.total_tokens_used);
                     println!(
@@ -1651,7 +1668,8 @@ async fn cmd_fix_with_verify_config(
     } = request;
     let started_at = Utc::now();
     let started = Instant::now();
-    let artifact_root = create_run_artifact_root(project_root)?;
+    let run_id = mercury_cli::new_run_id();
+    let artifact_root = create_run_artifact_root(project_root, &run_id)?;
     let description_redacted = redact_secrets(description);
     let start_security = security_runtime_context(noninteractive, None);
     let benchmark_verifier = FixBenchmarkVerifier {
@@ -1668,6 +1686,7 @@ async fn cmd_fix_with_verify_config(
         let duration_ms = started.elapsed().as_millis() as u64;
         let _ = write_fix_failure_artifacts(
             &artifact_root,
+            &run_id,
             &description_redacted,
             max_agents,
             max_cost,
@@ -1682,6 +1701,7 @@ async fn cmd_fix_with_verify_config(
             &artifact_root,
             "fix_run_rejected_allowlist",
             serde_json::json!({
+                "run_id": run_id,
                 "description": description_redacted,
                 "error": error,
                 "security": start_security.clone(),
@@ -1691,6 +1711,7 @@ async fn cmd_fix_with_verify_config(
             noninteractive,
             "fix_run_rejected_allowlist",
             serde_json::json!({
+                "run_id": run_id,
                 "description": description_redacted,
                 "artifact_root": artifact_root.display().to_string(),
                 "error": error,
@@ -1703,6 +1724,7 @@ async fn cmd_fix_with_verify_config(
         &artifact_root,
         "fix_run_started",
         serde_json::json!({
+            "run_id": run_id,
             "description": description_redacted,
             "max_agents": max_agents,
             "max_cost": max_cost,
@@ -1714,6 +1736,7 @@ async fn cmd_fix_with_verify_config(
         noninteractive,
         "fix_run_started",
         serde_json::json!({
+            "run_id": run_id,
             "description": description_redacted,
             "max_agents": max_agents,
             "max_cost": max_cost,
@@ -1724,6 +1747,7 @@ async fn cmd_fix_with_verify_config(
 
     if !noninteractive {
         println!("Mercury Fix: {}", description_redacted);
+        println!("  Run ID: {run_id}");
         println!("  Max agents: {max_agents}");
         println!("  Max cost: ${max_cost:.2}");
         println!("  Artifact bundle: {}", artifact_root.display());
@@ -1732,7 +1756,7 @@ async fn cmd_fix_with_verify_config(
 
     let run: Result<FixCommandOutcome> = async {
         // Step 1: Init swarm session
-        let _swarm_id = db.init_swarm()?;
+        let _swarm_id = db.init_swarm_for_run(&run_id)?;
 
         // Step 2: Index
         emit_runtime_event(
@@ -1907,7 +1931,7 @@ async fn cmd_fix_with_verify_config(
                 None
             },
         );
-        let execution_summary: StepExecutionSummary = engine::execute_plan_steps(
+        let execution_summary: StepExecutionSummary = engine::execute_plan_steps_for_run(
             &plan,
             &patcher,
             &verifier,
@@ -1915,6 +1939,7 @@ async fn cmd_fix_with_verify_config(
             db,
             project_root,
             grounded_context.parsed_failure.as_ref(),
+            &run_id,
         )
         .await?;
         let final_security =
@@ -1923,6 +1948,7 @@ async fn cmd_fix_with_verify_config(
             &artifact_root,
             "fix_execution_complete",
             serde_json::json!({
+                "run_id": run_id,
                 "accepted_steps": execution_summary.accepted,
                 "rejected_steps": execution_summary.rejected,
                 "verification_failures": execution_summary.verification_failures,
@@ -1935,6 +1961,7 @@ async fn cmd_fix_with_verify_config(
             noninteractive,
             "fix_execution_complete",
             serde_json::json!({
+                "run_id": run_id,
                 "accepted_steps": execution_summary.accepted,
                 "rejected_steps": execution_summary.rejected,
                 "verification_failures": execution_summary.verification_failures,
@@ -2001,7 +2028,7 @@ async fn cmd_fix_with_verify_config(
         let agent_logs = db.get_agent_logs()?;
         write_json_artifact(&artifact_root.join("agent-logs.json"), &agent_logs)?;
         write_json_artifact(&artifact_root.join("thermal-aggregates.json"), &aggregates)?;
-        let swarm_state = db.get_swarm_state()?;
+        let swarm_state = db.get_swarm_state_for_run(Some(&run_id))?;
         if let Some(state) = swarm_state.as_ref() {
             write_json_artifact(&artifact_root.join("swarm-state.json"), &state)?;
         }
@@ -2018,6 +2045,7 @@ async fn cmd_fix_with_verify_config(
             .as_ref()
             .map(|path| path.display().to_string());
         let metadata = FixRunMetadata {
+            run_id: run_id.clone(),
             description: description_redacted.clone(),
             max_agents,
             max_cost,
@@ -2141,6 +2169,7 @@ async fn cmd_fix_with_verify_config(
             &artifact_root,
             "fix_run_completed",
             serde_json::json!({
+                "run_id": run_id,
                 "duration_ms": duration_ms,
                 "total_cost_usd": total_cost_usd,
                 "budget_remaining_usd": budget_remaining_usd,
@@ -2152,6 +2181,7 @@ async fn cmd_fix_with_verify_config(
             noninteractive,
             "fix_run_completed",
             serde_json::json!({
+                "run_id": run_id,
                 "duration_ms": duration_ms,
                 "total_cost_usd": total_cost_usd,
                 "budget_remaining_usd": budget_remaining_usd,
@@ -2180,6 +2210,7 @@ async fn cmd_fix_with_verify_config(
             let error = redact_secrets(&err.to_string());
             let _ = write_fix_failure_artifacts(
                 &artifact_root,
+                &run_id,
                 &description_redacted,
                 max_agents,
                 max_cost,
@@ -2194,6 +2225,7 @@ async fn cmd_fix_with_verify_config(
                 &artifact_root,
                 "fix_run_failed",
                 serde_json::json!({
+                    "run_id": run_id,
                     "description": description_redacted,
                     "error": error,
                     "artifact_root": artifact_root.display().to_string(),
@@ -2204,6 +2236,7 @@ async fn cmd_fix_with_verify_config(
                 noninteractive,
                 "fix_run_failed",
                 serde_json::json!({
+                    "run_id": run_id,
                     "description": description_redacted,
                     "error": error,
                     "artifact_root": artifact_root.display().to_string(),
@@ -2335,7 +2368,8 @@ async fn execute_watch_cycle(
 ) -> Result<WatchCycleOutcome> {
     let started_at = Utc::now();
     let started = Instant::now();
-    let artifact_root = create_run_artifact_root(project_root)?;
+    let run_id = mercury_cli::new_run_id();
+    let artifact_root = create_run_artifact_root(project_root, &run_id)?;
     let command_display = command_parts.join(" ");
     let command_display_redacted = redact_secrets(&command_display);
     let watch_security = security_runtime_context(noninteractive, None);
@@ -2344,6 +2378,7 @@ async fn execute_watch_cycle(
         noninteractive,
         "watch_cycle_started",
         serde_json::json!({
+            "run_id": run_id,
             "command": command_display_redacted,
             "artifact_root": artifact_root.display().to_string(),
             "repair_requested": repair,
@@ -2745,6 +2780,7 @@ const FIX_BENCHMARK_RUN_SCHEMA_NAME: &str = "mercury-repair-benchmark-case-v1";
 
 #[derive(Debug, Serialize)]
 struct FixRunMetadata {
+    run_id: String,
     description: String,
     max_agents: usize,
     max_cost: f64,
@@ -3168,6 +3204,7 @@ fn write_watch_summary_index(artifact_root: &Path, record: &WatchRunRecord) -> R
 #[allow(clippy::too_many_arguments)]
 fn write_fix_failure_artifacts(
     artifact_root: &Path,
+    run_id: &str,
     description: &str,
     max_agents: usize,
     max_cost: f64,
@@ -3179,6 +3216,7 @@ fn write_fix_failure_artifacts(
     security: &SecurityRuntimeContext,
 ) -> Result<()> {
     let metadata = FixRunMetadata {
+        run_id: run_id.to_string(),
         description: description.to_string(),
         max_agents,
         max_cost,
@@ -3257,15 +3295,17 @@ fn write_fix_failure_artifacts(
     Ok(())
 }
 
-fn create_run_artifact_root(project_root: &Path) -> Result<PathBuf> {
-    let run_id = format!("run-{}", Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
-    let root = project_root.join(".mercury").join("runs").join(run_id);
+fn create_run_artifact_root(project_root: &Path, run_id: &str) -> Result<PathBuf> {
+    let root = project_root
+        .join(".mercury")
+        .join("runs")
+        .join(format!("run-{run_id}"));
     std::fs::create_dir_all(&root)?;
     Ok(root)
 }
 
 fn create_cli_worktree_root(project_root: &Path) -> Result<PathBuf> {
-    let run_id = format!("edit-{}", Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
+    let run_id = format!("edit-{}", mercury_cli::new_run_id());
     Ok(project_root.join(".mercury").join("worktrees").join(run_id))
 }
 
@@ -3639,9 +3679,18 @@ async fn main() -> Result<()> {
             interval_ms,
             agents,
             budget,
+            run_id,
         } => {
             let (_config, db, _root) = load_project()?;
-            cmd_status(&db, heatmap, live, interval_ms, agents, budget)?;
+            cmd_status(
+                &db,
+                heatmap,
+                live,
+                interval_ms,
+                agents,
+                budget,
+                run_id.as_deref(),
+            )?;
         }
 
         Commands::Plan { goal, output } => {
@@ -4315,6 +4364,7 @@ mod tests {
     fn sample_swarm_state() -> db::SwarmState {
         db::SwarmState {
             id: 1,
+            run_id: Some("20260311T115900.000Z-1234-deadbeef".to_string()),
             total_agents_spawned: 5,
             active_agents: 2,
             total_tokens_used: 4096,
@@ -4882,5 +4932,32 @@ mod tests {
             details["items"][0],
             Value::String("normal=value".to_string())
         );
+    }
+
+    #[test]
+    fn artifact_and_worktree_roots_are_unique_per_invocation() {
+        let temp = tempdir().unwrap();
+        let run_a = create_run_artifact_root(temp.path(), &mercury_cli::new_run_id()).unwrap();
+        let run_b = create_run_artifact_root(temp.path(), &mercury_cli::new_run_id()).unwrap();
+        assert_ne!(run_a, run_b);
+        assert!(run_a.is_dir());
+        assert!(run_b.is_dir());
+
+        let wt_a = create_cli_worktree_root(temp.path()).unwrap();
+        let wt_b = create_cli_worktree_root(temp.path()).unwrap();
+        assert_ne!(wt_a, wt_b);
+    }
+
+    #[test]
+    fn cli_status_parses_optional_run_id() {
+        let cli = Cli::try_parse_from(["mercury", "status", "--budget", "--run-id", "run-123"])
+            .expect("status --run-id should parse");
+        match cli.command {
+            Commands::Status { budget, run_id, .. } => {
+                assert!(budget);
+                assert_eq!(run_id.as_deref(), Some("run-123"));
+            }
+            _ => panic!("expected Status command"),
+        }
     }
 }

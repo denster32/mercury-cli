@@ -8,6 +8,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, Result as SqlResult};
 use serde::Serialize;
 use std::path::Path;
+use std::time::Duration;
 use thiserror::Error;
 
 // ---------------------------------------------------------------------------
@@ -76,6 +77,8 @@ pub struct AgentLogEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct SwarmState {
     pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub total_agents_spawned: i64,
     pub active_agents: i64,
     pub total_tokens_used: i64,
@@ -109,6 +112,7 @@ impl ThermalDb {
     /// Open (or create) the thermal database at the given path.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         let db = Self { conn };
         db.initialize_schema()?;
         Ok(db)
@@ -167,6 +171,7 @@ impl ThermalDb {
 
             CREATE TABLE IF NOT EXISTS swarm_state (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT,
                 total_agents_spawned INTEGER DEFAULT 0,
                 active_agents INTEGER DEFAULT 0,
                 total_tokens_used INTEGER DEFAULT 0,
@@ -190,6 +195,37 @@ impl ThermalDb {
             CREATE INDEX IF NOT EXISTS idx_thermal_file ON thermal_map(file_path);
             CREATE INDEX IF NOT EXISTS idx_aggregate_score ON thermal_aggregate(composite_score DESC);
             ",
+        )?;
+        self.migrate_swarm_state_run_id()?;
+        Ok(())
+    }
+
+    fn migrate_swarm_state_run_id(&self) -> Result<(), DbError> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(swarm_state)")?;
+        let has_run_id = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<SqlResult<Vec<_>>>()?
+            .into_iter()
+            .any(|column| column == "run_id");
+
+        if !has_run_id {
+            match self
+                .conn
+                .execute("ALTER TABLE swarm_state ADD COLUMN run_id TEXT", [])
+            {
+                Ok(_) => {}
+                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                    if msg.contains("duplicate column name") =>
+                {
+                    // Another concurrent process already added the column.
+                }
+                Err(err) => return Err(DbError::from(err)),
+            }
+        }
+
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_swarm_state_run_id ON swarm_state(run_id)",
+            [],
         )?;
         Ok(())
     }
@@ -500,42 +536,71 @@ impl ThermalDb {
     // swarm_state CRUD
     // -----------------------------------------------------------------------
 
-    /// Initialize a new swarm session.
+    /// Initialize a new swarm session with a freshly generated run_id.
     pub fn init_swarm(&self) -> Result<i64, DbError> {
+        self.init_swarm_for_run(&crate::new_run_id())
+    }
+
+    /// Initialize a new swarm session scoped to the given `run_id`.
+    pub fn init_swarm_for_run(&self, run_id: &str) -> Result<i64, DbError> {
         self.conn.execute(
-            "INSERT INTO swarm_state (total_agents_spawned, active_agents, total_tokens_used, total_cost_usd)
-             VALUES (0, 0, 0, 0.0)",
-            [],
+            "INSERT INTO swarm_state (run_id, total_agents_spawned, active_agents, total_tokens_used, total_cost_usd)
+             VALUES (?1, 0, 0, 0, 0.0)",
+            params![run_id],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
     /// Get the current (latest) swarm state.
     pub fn get_swarm_state(&self) -> Result<Option<SwarmState>, DbError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, total_agents_spawned, active_agents, total_tokens_used,
-                    total_cost_usd, global_temperature, iteration_count, started_at
-             FROM swarm_state ORDER BY id DESC LIMIT 1",
-        )?;
-        let mut rows = stmt.query_map([], |row| {
+        self.get_swarm_state_for_run(None)
+    }
+
+    /// Get the swarm state for a specific `run_id`, or the latest row when `run_id` is `None`.
+    pub fn get_swarm_state_for_run(
+        &self,
+        run_id: Option<&str>,
+    ) -> Result<Option<SwarmState>, DbError> {
+        let map_row = |row: &rusqlite::Row<'_>| -> SqlResult<SwarmState> {
             Ok(SwarmState {
                 id: row.get(0)?,
-                total_agents_spawned: row.get(1)?,
-                active_agents: row.get(2)?,
-                total_tokens_used: row.get(3)?,
-                total_cost_usd: row.get(4)?,
-                global_temperature: row.get(5)?,
-                iteration_count: row.get(6)?,
-                started_at: row.get(7)?,
+                run_id: row.get(1)?,
+                total_agents_spawned: row.get(2)?,
+                active_agents: row.get(3)?,
+                total_tokens_used: row.get(4)?,
+                total_cost_usd: row.get(5)?,
+                global_temperature: row.get(6)?,
+                iteration_count: row.get(7)?,
+                started_at: row.get(8)?,
             })
-        })?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
+        };
+
+        if let Some(run_id) = run_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, run_id, total_agents_spawned, active_agents, total_tokens_used,
+                        total_cost_usd, global_temperature, iteration_count, started_at
+                 FROM swarm_state WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map(params![run_id], map_row)?;
+            match rows.next() {
+                Some(row) => Ok(Some(row?)),
+                None => Ok(None),
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, run_id, total_agents_spawned, active_agents, total_tokens_used,
+                        total_cost_usd, global_temperature, iteration_count, started_at
+                 FROM swarm_state ORDER BY id DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map([], map_row)?;
+            match rows.next() {
+                Some(row) => Ok(Some(row?)),
+                None => Ok(None),
+            }
         }
     }
 
-    /// Update swarm state counters.
+    /// Update swarm state counters by row id.
     #[allow(clippy::too_many_arguments)]
     pub fn update_swarm_state(
         &self,
@@ -564,12 +629,51 @@ impl ThermalDb {
         Ok(())
     }
 
-    /// Add cost and tokens to the current swarm session.
+    /// Update swarm state counters for a specific `run_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_swarm_state_for_run(
+        &self,
+        run_id: &str,
+        agents_spawned: i64,
+        active: i64,
+        tokens: i64,
+        cost: f64,
+        temperature: f64,
+        iteration: i64,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE swarm_state SET total_agents_spawned = ?1, active_agents = ?2,
+             total_tokens_used = ?3, total_cost_usd = ?4, global_temperature = ?5,
+             iteration_count = ?6 WHERE run_id = ?7",
+            params![
+                agents_spawned,
+                active,
+                tokens,
+                cost,
+                temperature,
+                iteration,
+                run_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Add cost and tokens to the current swarm session by row id.
     pub fn add_cost(&self, swarm_id: i64, tokens: i64, cost: f64) -> Result<(), DbError> {
         self.conn.execute(
             "UPDATE swarm_state SET total_tokens_used = total_tokens_used + ?1,
              total_cost_usd = total_cost_usd + ?2 WHERE id = ?3",
             params![tokens, cost, swarm_id],
+        )?;
+        Ok(())
+    }
+
+    /// Add cost and tokens to a specific swarm run.
+    pub fn add_cost_for_run(&self, run_id: &str, tokens: i64, cost: f64) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE swarm_state SET total_tokens_used = total_tokens_used + ?1,
+             total_cost_usd = total_cost_usd + ?2 WHERE run_id = ?3",
+            params![tokens, cost, run_id],
         )?;
         Ok(())
     }
@@ -784,8 +888,100 @@ mod tests {
         let id = db.init_swarm().unwrap();
         db.add_cost(id, 1000, 0.05).unwrap();
         let state = db.get_swarm_state().unwrap().unwrap();
+        assert!(state.run_id.is_some());
         assert_eq!(state.total_tokens_used, 1000);
         assert!((state.total_cost_usd - 0.05).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_swarm_state_run_id_isolation() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.init_swarm_for_run("run-alpha").unwrap();
+        db.init_swarm_for_run("run-beta").unwrap();
+
+        db.update_swarm_state_for_run("run-alpha", 3, 1, 1200, 0.12, 0.8, 2)
+            .unwrap();
+        db.update_swarm_state_for_run("run-beta", 7, 2, 3400, 0.34, 0.4, 5)
+            .unwrap();
+        db.add_cost_for_run("run-alpha", 300, 0.03).unwrap();
+
+        let alpha = db
+            .get_swarm_state_for_run(Some("run-alpha"))
+            .unwrap()
+            .unwrap();
+        let beta = db
+            .get_swarm_state_for_run(Some("run-beta"))
+            .unwrap()
+            .unwrap();
+        let latest = db.get_swarm_state_for_run(None).unwrap().unwrap();
+
+        assert_eq!(alpha.run_id.as_deref(), Some("run-alpha"));
+        assert_eq!(alpha.total_agents_spawned, 3);
+        assert_eq!(alpha.total_tokens_used, 1500);
+        assert!((alpha.total_cost_usd - 0.15).abs() < 1e-10);
+        assert_eq!(alpha.iteration_count, 2);
+
+        assert_eq!(beta.run_id.as_deref(), Some("run-beta"));
+        assert_eq!(beta.total_agents_spawned, 7);
+        assert_eq!(beta.total_tokens_used, 3400);
+        assert!((beta.total_cost_usd - 0.34).abs() < 1e-10);
+        assert_eq!(beta.iteration_count, 5);
+
+        assert_eq!(latest.run_id.as_deref(), Some("run-beta"));
+        assert!(db
+            .get_swarm_state_for_run(Some("run-missing"))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_migrate_legacy_swarm_state_without_run_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("legacy-thermal.db");
+
+        // Create a legacy database lacking the run_id column.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE swarm_state (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    total_agents_spawned INTEGER DEFAULT 0,
+                    active_agents INTEGER DEFAULT 0,
+                    total_tokens_used INTEGER DEFAULT 0,
+                    total_cost_usd REAL DEFAULT 0.0,
+                    global_temperature REAL DEFAULT 1.0,
+                    iteration_count INTEGER DEFAULT 0,
+                    started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO swarm_state (total_agents_spawned, active_agents, total_tokens_used, total_cost_usd, global_temperature, iteration_count)
+                VALUES (4, 0, 2500, 0.25, 0.5, 3);
+                ",
+            )
+            .unwrap();
+        }
+
+        // Opening via ThermalDb should migrate idempotently without dropping prior rows.
+        let db = ThermalDb::open(&db_path).unwrap();
+        let legacy = db.get_swarm_state().unwrap().unwrap();
+        assert_eq!(legacy.run_id, None);
+        assert_eq!(legacy.total_agents_spawned, 4);
+        assert_eq!(legacy.total_tokens_used, 2500);
+
+        // Re-opening should be completely idempotent.
+        drop(db);
+        let db = ThermalDb::open(&db_path).unwrap();
+        db.init_swarm_for_run("run-after-migration").unwrap();
+        db.add_cost_for_run("run-after-migration", 500, 0.05)
+            .unwrap();
+
+        let migrated = db
+            .get_swarm_state_for_run(Some("run-after-migration"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(migrated.run_id.as_deref(), Some("run-after-migration"));
+        assert_eq!(migrated.total_tokens_used, 500);
+        assert!((db.total_cost().unwrap() - 0.30).abs() < 1e-10);
     }
 
     #[test]
