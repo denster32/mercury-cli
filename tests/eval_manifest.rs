@@ -1371,6 +1371,140 @@ fn release_workflow_requires_manual_version_to_match_manifest_version() {
     }
 }
 
+fn find_workflow_run_block_interpolations(workflow: &str) -> Vec<(usize, String)> {
+    let mut violations = Vec::new();
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed_start = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed_start.len();
+
+        let (run_value, block_base_indent) = if let Some(rest) = trimmed_start.strip_prefix("run:")
+        {
+            (Some(rest), indent)
+        } else if let Some(rest) = trimmed_start.strip_prefix("- run:") {
+            (Some(rest), indent)
+        } else {
+            (None, indent)
+        };
+
+        if let Some(rest) = run_value {
+            let trimmed_rest = rest.trim();
+            if trimmed_rest.contains("${{") {
+                violations.push((i + 1, line.to_string()));
+            }
+
+            let is_block_scalar = trimmed_rest.starts_with('|') || trimmed_rest.starts_with('>');
+            i += 1;
+
+            if is_block_scalar {
+                while i < lines.len() {
+                    let body_line = lines[i];
+                    let body_trimmed = body_line.trim();
+                    if body_trimmed.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    let body_indent = body_line.len() - body_line.trim_start_matches(' ').len();
+                    if body_indent <= block_base_indent {
+                        break;
+                    }
+                    if body_line.contains("${{") {
+                        violations.push((i + 1, body_line.to_string()));
+                    }
+                    i += 1;
+                }
+            } else {
+                while i < lines.len() {
+                    let cont_line = lines[i];
+                    if cont_line.trim().is_empty() {
+                        break;
+                    }
+                    let cont_indent = cont_line.len() - cont_line.trim_start_matches(' ').len();
+                    if cont_indent <= block_base_indent {
+                        break;
+                    }
+                    if cont_line.contains("${{") {
+                        violations.push((i + 1, cont_line.to_string()));
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    violations
+}
+
+#[test]
+fn workflows_do_not_interpolate_expressions_inside_run_blocks() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflows_dir = repo_root.join(".github/workflows");
+    let mut workflow_paths: Vec<_> = fs::read_dir(&workflows_dir)
+        .expect(".github/workflows directory should exist")
+        .map(|entry| entry.expect("workflow dir entry should be readable").path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
+        .collect();
+    workflow_paths.sort();
+
+    assert!(
+        !workflow_paths.is_empty(),
+        "expected at least one workflow file under .github/workflows"
+    );
+
+    let mut all_violations = Vec::new();
+    for path in &workflow_paths {
+        let content = fs::read_to_string(path).expect("workflow file should be readable");
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("<unknown>");
+        for (line_no, line) in find_workflow_run_block_interpolations(&content) {
+            all_violations.push(format!("{file_name}:L{line_no}: {}", line.trim()));
+        }
+    }
+
+    assert!(
+        all_violations.is_empty(),
+        "found direct GitHub Actions expression interpolation inside `run:` blocks:\n{}",
+        all_violations.join("\n")
+    );
+
+    // Sanity-check that the scanner catches inline, list-item, and multiline interpolations
+    // while permitting safe env-bound expressions.
+    let unsafe_sample = "\
+jobs:
+  demo:
+    steps:
+      - name: Safe step
+        env:
+          INPUT_VAL: ${{ inputs.safe }}
+        run: echo \"$INPUT_VAL\"
+      - name: Inline unsafe
+        run: echo \"${{ inputs.inline }}\"
+      - run: echo \"${{ inputs.list_item }}\"
+      - name: Multiline unsafe
+        run: |
+          set -euo pipefail
+          echo \"${{ steps.prev.outputs.val }}\"
+";
+    let detected = find_workflow_run_block_interpolations(unsafe_sample);
+    assert_eq!(
+        detected.len(),
+        3,
+        "scanner should flag inline, list-item, and multiline run-block interpolations: {detected:?}"
+    );
+}
+
 #[test]
 fn repair_benchmark_checked_in_report_matches_generator_output() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));

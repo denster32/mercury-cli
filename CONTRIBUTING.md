@@ -27,6 +27,14 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features --verbose
 ```
 
+If you edit `.github/workflows/*.yml`, also run the workflow security lint and contract tests locally:
+
+```bash
+pipx run zizmor --offline --strict-collection --no-progress --config .github/zizmor.yml .github/workflows/*.yml
+go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -ignore 'key "inception_api_key" is duplicated in "secrets" section' .github/workflows/*.yml
+cargo test --locked --test eval_manifest
+```
+
 If your change affects repair execution, also include targeted evidence for the changed behavior. Good evidence includes:
 
 - same-file multi-step edit regression coverage

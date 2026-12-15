@@ -59,49 +59,93 @@ jobs:
       - name: Run quality benchmark
         env:
           INCEPTION_API_KEY: ${{ secrets.inception_api_key || secrets.INCEPTION_API_KEY || secrets.MERCURY_API_KEY }}
+          QUALITY_AGENT_COUNT: ${{ inputs.quality_agent_count }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
+          MAX_COST: ${{ inputs.max_cost }}
+          QUALITY_CASE_LIMIT: ${{ inputs.quality_case_limit }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ ! "$QUALITY_AGENT_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "quality_agent_count must be a positive integer, got '$QUALITY_AGENT_COUNT'" >&2
+            exit 1
+          fi
+          if [[ ! "$TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "timeout_seconds must be a positive integer, got '$TIMEOUT_SECONDS'" >&2
+            exit 1
+          fi
+          if [[ ! "$MAX_COST" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            echo "max_cost must be a valid non-negative number, got '$MAX_COST'" >&2
+            exit 1
+          fi
+          if [[ -n "$QUALITY_CASE_LIMIT" && ! "$QUALITY_CASE_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "quality_case_limit must be a positive integer when provided, got '$QUALITY_CASE_LIMIT'" >&2
+            exit 1
+          fi
           args=(
             --suite evals/v0/tier1-manifest.json
             --binary target/release/mercury-cli
             --mode quality
-            --agent-count "${{ inputs.quality_agent_count }}"
-            --timeout-seconds "${{ inputs.timeout_seconds }}"
-            --max-cost "${{ inputs.max_cost }}"
+            --agent-count "$QUALITY_AGENT_COUNT"
+            --timeout-seconds "$TIMEOUT_SECONDS"
+            --max-cost "$MAX_COST"
             --output-dir evals/repair_benchmark/reports/quality
-            --run-id "quality-${{ github.run_id }}-${{ github.run_attempt }}"
+            --run-id "quality-${RUN_ID}-${RUN_ATTEMPT}"
             --clean-output
           )
-          if [[ -n "${{ inputs.quality_case_limit }}" ]]; then
-            args+=(--limit "${{ inputs.quality_case_limit }}")
+          if [[ -n "$QUALITY_CASE_LIMIT" ]]; then
+            args+=(--limit "$QUALITY_CASE_LIMIT")
           fi
           python3 evals/repair_benchmark/run.py "${args[@]}"
 
       - name: Run agent-sweep benchmark
         env:
           INCEPTION_API_KEY: ${{ secrets.inception_api_key || secrets.INCEPTION_API_KEY || secrets.MERCURY_API_KEY }}
+          REPRESENTATIVE_COUNT: ${{ inputs.representative_count }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds }}
+          MAX_COST: ${{ inputs.max_cost }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
         run: |
+          set -euo pipefail
+          if [[ ! "$REPRESENTATIVE_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "representative_count must be a positive integer, got '$REPRESENTATIVE_COUNT'" >&2
+            exit 1
+          fi
+          if [[ ! "$TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "timeout_seconds must be a positive integer, got '$TIMEOUT_SECONDS'" >&2
+            exit 1
+          fi
+          if [[ ! "$MAX_COST" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            echo "max_cost must be a valid non-negative number, got '$MAX_COST'" >&2
+            exit 1
+          fi
           python3 evals/repair_benchmark/run.py \
             --suite evals/v0/tier1-manifest.json \
             --binary target/release/mercury-cli \
             --mode agent-sweep \
-            --representative-count "${{ inputs.representative_count }}" \
+            --representative-count "$REPRESENTATIVE_COUNT" \
             --agent-count 1 \
             --agent-count 2 \
             --agent-count 4 \
             --agent-count 8 \
-            --timeout-seconds "${{ inputs.timeout_seconds }}" \
-            --max-cost "${{ inputs.max_cost }}" \
+            --timeout-seconds "$TIMEOUT_SECONDS" \
+            --max-cost "$MAX_COST" \
             --output-dir evals/repair_benchmark/reports/agent-sweep \
-            --run-id "agent-sweep-${{ github.run_id }}-${{ github.run_attempt }}" \
+            --run-id "agent-sweep-${RUN_ID}-${RUN_ATTEMPT}" \
             --clean-output
 
       - name: Render public benchmark surface
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           python3 evals/repair_benchmark/publish.py \
-            --quality-report "evals/repair_benchmark/reports/quality/run-quality-${{ github.run_id }}-${{ github.run_attempt }}/report.json" \
-            --agent-sweep-report "evals/repair_benchmark/reports/agent-sweep/run-agent-sweep-${{ github.run_id }}-${{ github.run_attempt }}/report.json" \
+            --quality-report "evals/repair_benchmark/reports/quality/run-quality-${RUN_ID}-${RUN_ATTEMPT}/report.json" \
+            --agent-sweep-report "evals/repair_benchmark/reports/agent-sweep/run-agent-sweep-${RUN_ID}-${RUN_ATTEMPT}/report.json" \
             --output-dir docs/benchmarks
 
       - name: Validate benchmark artifact contract

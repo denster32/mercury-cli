@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
+      prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,6 +39,8 @@ jobs:
       - name: Resolve release version
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
           MANIFEST_VERSION="$(python3 - <<'PY'
@@ -52,7 +54,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
 
           if [[ -z "$VERSION" ]]; then
@@ -74,7 +76,9 @@ jobs:
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Validate checked-in Tier 1 benchmark gate
-        run: python3 scripts/check_tier1_gate.py --current-version "${{ steps.version.outputs.version }}"
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: python3 scripts/check_tier1_gate.py --current-version "$RELEASE_VERSION"
 
   build-and-release:
     name: Build and release (${{ matrix.label }})
@@ -100,9 +104,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Render benchmark-tied release notes
+        env:
+          RELEASE_VERSION: ${{ needs.tier1-release-gate.outputs.version }}
         run: |
           python3 scripts/check_tier1_gate.py \
-            --current-version "${{ needs.tier1-release-gate.outputs.version }}" \
+            --current-version "$RELEASE_VERSION" \
             --release-notes-out release-notes.md
 
       - name: Build release binary
@@ -111,10 +117,13 @@ jobs:
       - name: Package release archive
         id: package
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.tier1-release-gate.outputs.version }}
+          ARCHIVE_TARGET: ${{ matrix.archive_target }}
         run: |
           set -euo pipefail
-          VERSION="${{ needs.tier1-release-gate.outputs.version }}"
-          PACKAGE_ROOT="mercury-${VERSION}-${{ matrix.archive_target }}"
+          VERSION="$RELEASE_VERSION"
+          PACKAGE_ROOT="mercury-${VERSION}-${ARCHIVE_TARGET}"
           ARCHIVE="${PACKAGE_ROOT}.tar.gz"
 
           mkdir -p "$PACKAGE_ROOT"
@@ -138,9 +147,11 @@ jobs:
         if: matrix.archive_target == 'x86_64-unknown-linux-gnu'
         id: benchmark_bundle
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.tier1-release-gate.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ needs.tier1-release-gate.outputs.version }}"
+          VERSION="$RELEASE_VERSION"
           PACKAGE_ROOT="mercury-benchmarks-${VERSION}"
           ARCHIVE="${PACKAGE_ROOT}.tar.gz"
 

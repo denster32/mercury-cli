@@ -804,7 +804,9 @@ jobs:
       - name: Publish run summary
         if: always()
         shell: bash
-        run: cat "${{ steps.orchestrate.outputs.artifact_dir }}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          ARTIFACT_DIR: ${{ steps.orchestrate.outputs.artifact_dir }}
+        run: cat "$ARTIFACT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Push repair branch when eligible
         if: steps.orchestrate.outputs.repair_verified == 'true' && inputs.dry_run != true

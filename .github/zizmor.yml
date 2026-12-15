@@ -1,0 +1,15 @@
+# Scoped zizmor policy for GitHub Actions workflow security linting.
+# Enforces template-injection and other workflow injection checks in strict mode
+# while deferring unrelated hardening audits (action SHA pinning, permissions
+# refactoring, credential persistence, cache poisoning) to dedicated follow-ups.
+rules:
+  artipacked:
+    disable: true
+  cache-poisoning:
+    disable: true
+  excessive-permissions:
+    disable: true
+  superfluous-actions:
+    disable: true
+  unpinned-uses:
+    disable: true

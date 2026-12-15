@@ -14,6 +14,7 @@ Use this alongside `docs/known-limitations.md`, `docs/supported-rust-verifier-cl
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets --all-features -- -D warnings`
 - `cargo test --locked --all-features --verbose` on `ubuntu-24.04`, `macos-14`, and `windows-latest`
+- `workflow-lint` on `ubuntu-24.04`: `zizmor --offline --strict-collection --no-progress --config .github/zizmor.yml .github/workflows/*.yml` and `actionlint` against `.github/workflows/*.yml`
 
 Current caveats:
 

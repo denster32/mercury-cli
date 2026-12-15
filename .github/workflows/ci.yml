@@ -65,3 +65,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --all-features --verbose
+
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run zizmor workflow security audit
+        run: pipx run zizmor --offline --strict-collection --no-progress --config .github/zizmor.yml .github/workflows/*.yml
+      - name: Run actionlint workflow lint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 -ignore 'key "inception_api_key" is duplicated in "secrets" section' .github/workflows/*.yml

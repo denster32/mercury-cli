@@ -48,10 +48,12 @@ jobs:
       - name: Package archive and checksum
         id: package
         shell: bash
+        env:
+          ARCHIVE_TARGET: ${{ matrix.archive_target }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_SHA::7}"
-          PACKAGE_ROOT="mercury-${VERSION}-${{ matrix.archive_target }}"
+          PACKAGE_ROOT="mercury-${VERSION}-${ARCHIVE_TARGET}"
           ARCHIVE="${PACKAGE_ROOT}.tar.gz"
 
           mkdir -p "$PACKAGE_ROOT"
