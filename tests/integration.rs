@@ -305,7 +305,6 @@ fn test_budget_enforcement() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[allow(clippy::manual_async_fn)]
 async fn test_fix_executes_verification_gate() {
     use mercury_cli::api::{ApiError, ApiUsage, CompletePayload, EditPayload, NextEditPayload};
     use mercury_cli::engine::{
@@ -314,78 +313,73 @@ async fn test_fix_executes_verification_gate() {
     };
     use mercury_cli::repo::RepoRelativePath;
     use mercury_cli::{api::Mercury2Api, api::MercuryEditApi};
-    use std::future::Future;
     use std::path::Path;
 
     struct TestEditApi;
 
     impl MercuryEditApi for TestEditApi {
-        fn apply(
-            &self,
-            payload: &EditPayload,
-        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
+        async fn apply(&self, payload: &EditPayload) -> Result<(String, ApiUsage), ApiError> {
             let out = if payload.update_snippet.contains("PASS") {
                 payload.update_snippet.clone()
             } else {
                 payload.original_code.clone() + payload.update_snippet.as_str()
             };
-            async move { Ok((out, ApiUsage::default())) }
+            Ok((out, ApiUsage::default()))
         }
 
-        fn complete(
+        async fn complete(
             &self,
             _payload: &CompletePayload,
-        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
-            async { Ok((String::new(), ApiUsage::default())) }
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((String::new(), ApiUsage::default()))
         }
 
-        fn next_edit(
+        async fn next_edit(
             &self,
             _payload: &NextEditPayload,
-        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
-            async { Ok((String::new(), ApiUsage::default())) }
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((String::new(), ApiUsage::default()))
         }
 
-        fn next_edit_with_path(
+        async fn next_edit_with_path(
             &self,
             _current_file_path: &str,
             payload: &NextEditPayload,
-        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
-            self.next_edit(payload)
+        ) -> Result<(String, ApiUsage), ApiError> {
+            self.next_edit(payload).await
         }
     }
 
     struct NoopMercury2;
 
     impl Mercury2Api for NoopMercury2 {
-        fn chat(
+        async fn chat(
             &self,
             _system: &str,
             _user: &str,
             _max_tokens: u32,
-        ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
-            async { Err(ApiError::MaxRetries(0)) }
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Err(ApiError::MaxRetries(0))
         }
 
-        fn chat_json(
+        async fn chat_json(
             &self,
             _system: &str,
             _user: &str,
             _max_tokens: u32,
-        ) -> impl Future<Output = Result<(mercury_cli::api::ThermalAssessment, ApiUsage), ApiError>> + Send
-        {
-            async { Err(ApiError::MaxRetries(0)) }
+        ) -> Result<(mercury_cli::api::ThermalAssessment, ApiUsage), ApiError> {
+            Err(ApiError::MaxRetries(0))
         }
 
-        fn chat_json_schema_value(
+        async fn chat_json_schema_value(
             &self,
             _system: &str,
             _user: &str,
             _max_tokens: u32,
             _schema_name: &str,
             _schema: serde_json::Value,
-        ) -> impl Future<Output = Result<(serde_json::Value, ApiUsage), ApiError>> + Send {
-            async { Err(ApiError::MaxRetries(0)) }
+        ) -> Result<(serde_json::Value, ApiUsage), ApiError> {
+            Err(ApiError::MaxRetries(0))
         }
     }
 

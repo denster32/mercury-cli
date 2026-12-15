@@ -900,8 +900,7 @@ impl Spawner {
 
         // Phase 3: monitor agents (1 per monitor_ratio execution agents)
         let execution_count = agents.len();
-        if self.config.monitor_ratio > 0 {
-            let monitor_count = execution_count / self.config.monitor_ratio;
+        if let Some(monitor_count) = execution_count.checked_div(self.config.monitor_ratio) {
             for i in 0..monitor_count {
                 agents.push(Agent::new_monitor(i, constitutional_prompt));
             }
@@ -1180,5 +1179,88 @@ mod tests {
         let has_hot = agents.iter().any(|a| a.role == AgentRole::HotZone);
         assert!(has_cool);
         assert!(has_hot);
+    }
+
+    #[test]
+    fn test_spawner_monitor_ratio_zero() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_aggregate("cool1.rs", 0.1, 0.2, 0).unwrap();
+        db.upsert_aggregate("cool2.rs", 0.1, 0.2, 0).unwrap();
+        db.upsert_aggregate("hot1.rs", 0.85, 0.95, 0).unwrap();
+        db.upsert_aggregate("hot2.rs", 0.85, 0.95, 0).unwrap();
+
+        let spawner = Spawner::new(SpawnerConfig {
+            monitor_ratio: 0,
+            ..SpawnerConfig::default()
+        });
+        let agents = spawner
+            .spawn_agents(&db, 10, "constitutional", 0.7, 0.3)
+            .unwrap();
+
+        let monitor_count = agents
+            .iter()
+            .filter(|a| a.role == AgentRole::Monitor)
+            .count();
+        assert_eq!(monitor_count, 0);
+        assert_eq!(agents.len(), 4);
+    }
+
+    #[test]
+    fn test_spawner_monitor_ratio_greater_than_execution_count() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_aggregate("cool1.rs", 0.1, 0.2, 0).unwrap();
+        db.upsert_aggregate("hot1.rs", 0.85, 0.95, 0).unwrap();
+
+        let spawner = Spawner::new(SpawnerConfig {
+            monitor_ratio: 5,
+            ..SpawnerConfig::default()
+        });
+        let agents = spawner
+            .spawn_agents(&db, 10, "constitutional", 0.7, 0.3)
+            .unwrap();
+
+        let monitor_count = agents
+            .iter()
+            .filter(|a| a.role == AgentRole::Monitor)
+            .count();
+        assert_eq!(monitor_count, 0);
+        assert_eq!(agents.len(), 2);
+    }
+
+    #[test]
+    fn test_spawner_monitor_ratio_positive() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_aggregate("cool1.rs", 0.1, 0.2, 0).unwrap();
+        db.upsert_aggregate("cool2.rs", 0.1, 0.2, 0).unwrap();
+        db.upsert_aggregate("hot1.rs", 0.85, 0.95, 0).unwrap();
+        db.upsert_aggregate("hot2.rs", 0.85, 0.95, 0).unwrap();
+
+        let spawner_even = Spawner::new(SpawnerConfig {
+            monitor_ratio: 2,
+            ..SpawnerConfig::default()
+        });
+        let agents_even = spawner_even
+            .spawn_agents(&db, 10, "constitutional", 0.7, 0.3)
+            .unwrap();
+        let monitors_even = agents_even
+            .iter()
+            .filter(|a| a.role == AgentRole::Monitor)
+            .count();
+        assert_eq!(monitors_even, 2);
+        assert_eq!(agents_even.len(), 6);
+
+        let spawner_rem = Spawner::new(SpawnerConfig {
+            monitor_ratio: 3,
+            ..SpawnerConfig::default()
+        });
+        let agents_rem = spawner_rem
+            .spawn_agents(&db, 10, "constitutional", 0.7, 0.3)
+            .unwrap();
+        let monitors_rem = agents_rem
+            .iter()
+            .filter(|a| a.role == AgentRole::Monitor)
+            .count();
+        assert_eq!(monitors_rem, 1);
+        assert_eq!(agents_rem.len(), 5);
     }
 }
