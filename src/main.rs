@@ -11,10 +11,11 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +25,8 @@ use toml_edit::{value as toml_value, DocumentMut, Item, Table};
 use mercury_cli::api::{self, Mercury2Client, MercuryEditClient};
 use mercury_cli::db::{self, ThermalDb};
 use mercury_cli::engine::{
-    self, Scheduler, SchedulerConfig, StepExecutionSummary, Verifier, VerifyConfig,
+    self, ExecutePlanOptions, Scheduler, SchedulerConfig, StepExecutionSummary, Verifier,
+    VerifyConfig,
 };
 use mercury_cli::failure_parser::{self, CargoCommandKind};
 use mercury_cli::repo::{self, RepoRelativePath};
@@ -79,6 +81,8 @@ pub struct MercuryConfig {
     pub constitutional: ConstitutionalConfig,
     #[serde(default)]
     pub repo: RepoConfig,
+    #[serde(default)]
+    pub retention: RetentionConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -154,6 +158,34 @@ pub struct RepoLanguagesConfig {
 
 fn default_true() -> bool {
     true
+}
+
+const DEFAULT_RETENTION_MAX_RUNS: usize = 20;
+const DEFAULT_RETENTION_MAX_AGE_DAYS: u64 = 7;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetentionConfig {
+    #[serde(default = "default_retention_max_runs")]
+    pub max_runs: usize,
+    #[serde(default = "default_retention_max_age_days")]
+    pub max_age_days: u64,
+}
+
+fn default_retention_max_runs() -> usize {
+    DEFAULT_RETENTION_MAX_RUNS
+}
+
+fn default_retention_max_age_days() -> u64 {
+    DEFAULT_RETENTION_MAX_AGE_DAYS
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            max_runs: DEFAULT_RETENTION_MAX_RUNS,
+            max_age_days: DEFAULT_RETENTION_MAX_AGE_DAYS,
+        }
+    }
 }
 
 impl Default for RepoLanguagesConfig {
@@ -296,6 +328,9 @@ enum Commands {
         /// Emit compact CI-safe runtime events instead of interactive progress output.
         #[arg(long)]
         noninteractive: bool,
+        /// Retain candidate and bundle worktrees under `.mercury/worktrees/` for debugging.
+        #[arg(long)]
+        keep_worktrees: bool,
     },
 
     /// Watch an allowlisted verifier command and auto-repair failures.
@@ -308,6 +343,9 @@ enum Commands {
         /// Run a single CI-safe watch cycle with compact runtime events.
         #[arg(long)]
         noninteractive: bool,
+        /// Retain candidate and bundle worktrees under `.mercury/worktrees/` for debugging.
+        #[arg(long)]
+        keep_worktrees: bool,
     },
 
     /// Get or set configuration values.
@@ -420,6 +458,8 @@ const SUPPORTED_CONFIG_KEYS: &[(&str, ConfigValueKind)] = &[
     ("constitutional.style_guide", ConfigValueKind::String),
     ("constitutional.architecture_rules", ConfigValueKind::String),
     ("constitutional.naming_conventions", ConfigValueKind::String),
+    ("retention.max_runs", ConfigValueKind::Integer),
+    ("retention.max_age_days", ConfigValueKind::Integer),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1600,6 +1640,7 @@ struct RepoFileFingerprint {
     len: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_fix(
     config: &MercuryConfig,
     db: &ThermalDb,
@@ -1608,6 +1649,7 @@ async fn cmd_fix(
     max_agents: usize,
     max_cost: f64,
     noninteractive: bool,
+    keep_worktrees: bool,
 ) -> Result<()> {
     let _ = cmd_fix_with_verify_config(
         config,
@@ -1620,6 +1662,8 @@ async fn cmd_fix(
             verify_config: build_verify_config(config),
             parsed_failure: None,
             noninteractive,
+            keep_worktrees,
+            artifact_root_override: None,
         },
     )
     .await?;
@@ -1633,6 +1677,8 @@ struct FixCommandRequest<'a> {
     verify_config: VerifyConfig,
     parsed_failure: Option<&'a failure_parser::ParsedFailureReport>,
     noninteractive: bool,
+    keep_worktrees: bool,
+    artifact_root_override: Option<PathBuf>,
 }
 
 async fn cmd_fix_with_verify_config(
@@ -1648,10 +1694,20 @@ async fn cmd_fix_with_verify_config(
         verify_config,
         parsed_failure,
         noninteractive,
+        keep_worktrees,
+        artifact_root_override,
     } = request;
     let started_at = Utc::now();
     let started = Instant::now();
-    let artifact_root = create_run_artifact_root(project_root)?;
+    let is_standalone_run = artifact_root_override.is_none();
+    let artifact_root = match artifact_root_override {
+        Some(root) => {
+            std::fs::create_dir_all(&root)?;
+            root
+        }
+        None => create_run_artifact_root(project_root)?,
+    };
+    let cleanup_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
     let description_redacted = redact_secrets(description);
     let start_security = security_runtime_context(noninteractive, None);
     let benchmark_verifier = FixBenchmarkVerifier {
@@ -1907,7 +1963,7 @@ async fn cmd_fix_with_verify_config(
                 None
             },
         );
-        let execution_summary: StepExecutionSummary = engine::execute_plan_steps(
+        let execution_summary: StepExecutionSummary = engine::execute_plan_steps_with_options(
             &plan,
             &patcher,
             &verifier,
@@ -1915,6 +1971,10 @@ async fn cmd_fix_with_verify_config(
             db,
             project_root,
             grounded_context.parsed_failure.as_ref(),
+            ExecutePlanOptions {
+                keep_worktrees,
+                cleanup_warnings: Some(Arc::clone(&cleanup_warnings)),
+            },
         )
         .await?;
         let final_security =
@@ -2041,7 +2101,9 @@ async fn cmd_fix_with_verify_config(
         };
         write_json_artifact(&artifact_root.join("metadata.json"), &metadata)?;
         let diff_patch_path = artifact_root.join("diff.patch");
-        if let Some(run_root) = execution_summary.run_root.as_ref() {
+        if let Some(patch_bytes) = execution_summary.accepted_patch.as_deref() {
+            std::fs::write(&diff_patch_path, patch_bytes)?;
+        } else if let Some(run_root) = execution_summary.run_root.as_ref() {
             copy_if_exists(&run_root.join("accepted.patch"), &diff_patch_path)?;
         }
         let accepted_patch_bytes = patch_size_bytes(&diff_patch_path)?;
@@ -2145,6 +2207,8 @@ async fn cmd_fix_with_verify_config(
                 "total_cost_usd": total_cost_usd,
                 "budget_remaining_usd": budget_remaining_usd,
                 "artifact_root": artifact_root.display().to_string(),
+                "keep_worktrees": keep_worktrees,
+                "sandbox_run_root": sandbox_run_root.clone(),
                 "security": final_security.clone(),
             }),
         )?;
@@ -2156,11 +2220,18 @@ async fn cmd_fix_with_verify_config(
                 "total_cost_usd": total_cost_usd,
                 "budget_remaining_usd": budget_remaining_usd,
                 "artifact_root": artifact_root.display().to_string(),
+                "keep_worktrees": keep_worktrees,
+                "sandbox_run_root": sandbox_run_root.clone(),
                 "security": final_security,
             }),
         );
         if !noninteractive {
             println!("Artifacts written to {}", artifact_root.display());
+            if keep_worktrees {
+                if let Some(run_root) = execution_summary.run_root.as_ref() {
+                    println!("Retained worktrees at {}", run_root.display());
+                }
+            }
         }
 
         Ok(FixCommandOutcome {
@@ -2172,7 +2243,19 @@ async fn cmd_fix_with_verify_config(
     }
     .await;
 
-    match run {
+    if let Ok(warnings) = cleanup_warnings.lock() {
+        for warning in warnings.iter() {
+            let _ = write_audit_event(
+                &artifact_root,
+                "worktree_cleanup_warning",
+                serde_json::json!({
+                    "warning": warning,
+                }),
+            );
+        }
+    }
+
+    let result = match run {
         Ok(outcome) => Ok(outcome),
         Err(err) => {
             let finished_at = Utc::now();
@@ -2212,7 +2295,13 @@ async fn cmd_fix_with_verify_config(
             );
             Err(err)
         }
+    };
+
+    if is_standalone_run {
+        prune_run_artifacts_and_log(project_root, &artifact_root, &config.retention);
     }
+
+    result
 }
 
 async fn cmd_watch(
@@ -2222,6 +2311,7 @@ async fn cmd_watch(
     command: &str,
     repair: bool,
     noninteractive: bool,
+    keep_worktrees: bool,
 ) -> Result<()> {
     let watch_parts = verification::parse_allowlisted_verifier_parts(command)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
@@ -2290,6 +2380,7 @@ async fn cmd_watch(
             &watch_parts,
             repair,
             noninteractive,
+            keep_worktrees,
         )
         .await?;
         print_watch_cycle_result(&outcome, noninteractive);
@@ -2332,6 +2423,7 @@ async fn execute_watch_cycle(
     command_parts: &[String],
     repair: bool,
     noninteractive: bool,
+    keep_worktrees: bool,
 ) -> Result<WatchCycleOutcome> {
     let started_at = Utc::now();
     let started = Instant::now();
@@ -2405,6 +2497,7 @@ async fn execute_watch_cycle(
                     target.verifier_command
                 );
             }
+            let repair_artifact_root = artifact_root.join("repair");
             match cmd_fix_with_verify_config(
                 config,
                 db,
@@ -2416,6 +2509,8 @@ async fn execute_watch_cycle(
                     verify_config,
                     parsed_failure: initial_run.parsed_failure.as_ref(),
                     noninteractive,
+                    keep_worktrees,
+                    artifact_root_override: Some(repair_artifact_root),
                 },
             )
             .await
@@ -2437,38 +2532,6 @@ async fn execute_watch_cycle(
                         applied: outcome.execution_summary.applied,
                         error: None,
                     });
-                    copy_if_exists(
-                        &outcome.artifact_root.join("diff.patch"),
-                        &artifact_root.join("repair").join("diff.patch"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("execution-summary.json"),
-                        &artifact_root.join("repair").join("execution-summary.json"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("final-verification.json"),
-                        &artifact_root.join("repair").join("final-verification.json"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("metadata.json"),
-                        &artifact_root.join("repair").join("metadata.json"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("benchmark-run.json"),
-                        &artifact_root.join("repair").join("benchmark-run.json"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("summary-index.json"),
-                        &artifact_root.join("repair").join("summary-index.json"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("plan.json"),
-                        &artifact_root.join("repair").join("plan.json"),
-                    )?;
-                    copy_if_exists(
-                        &outcome.artifact_root.join("grounded-context.json"),
-                        &artifact_root.join("repair").join("grounded-context.json"),
-                    )?;
 
                     let repair_security = security_runtime_context(
                         noninteractive,
@@ -2623,6 +2686,8 @@ async fn execute_watch_cycle(
             "security": record.security.clone(),
         }),
     );
+
+    prune_run_artifacts_and_log(project_root, &artifact_root, &config.retention);
 
     Ok(WatchCycleOutcome {
         artifact_root,
@@ -3258,10 +3323,159 @@ fn write_fix_failure_artifacts(
 }
 
 fn create_run_artifact_root(project_root: &Path) -> Result<PathBuf> {
-    let run_id = format!("run-{}", Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
-    let root = project_root.join(".mercury").join("runs").join(run_id);
-    std::fs::create_dir_all(&root)?;
-    Ok(root)
+    let runs_dir = project_root.join(".mercury").join("runs");
+    std::fs::create_dir_all(&runs_dir)?;
+    let base_id = format!("run-{}", Utc::now().format("%Y%m%dT%H%M%S%.3fZ"));
+    let mut candidate = runs_dir.join(&base_id);
+    let mut suffix = 1usize;
+    while candidate.exists() {
+        candidate = runs_dir.join(format!("{base_id}-{suffix}"));
+        suffix += 1;
+    }
+    std::fs::create_dir_all(&candidate)?;
+    Ok(candidate)
+}
+
+fn parse_run_dir_timestamp(name: &str, path: &Path) -> DateTime<Utc> {
+    if let Some(rest) = name.strip_prefix("run-") {
+        let timestamp_part = rest.split('-').next().unwrap_or(rest);
+        if let Ok(naive) = NaiveDateTime::parse_from_str(timestamp_part, "%Y%m%dT%H%M%S%.fZ") {
+            return DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
+        }
+        if let Ok(naive) = NaiveDateTime::parse_from_str(timestamp_part, "%Y%m%dT%H%M%SZ") {
+            return DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
+        }
+    }
+
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now)
+}
+
+fn prune_run_artifacts(
+    project_root: &Path,
+    active_run_root: &Path,
+    retention: &RetentionConfig,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let runs_dir = project_root.join(".mercury").join("runs");
+    if !runs_dir.is_dir() {
+        return warnings;
+    }
+
+    let active_canonical = std::fs::canonicalize(active_run_root).ok();
+    let active_in_runs_dir = active_run_root.parent().is_some_and(|parent| {
+        parent == runs_dir
+            || std::fs::canonicalize(parent)
+                .ok()
+                .zip(std::fs::canonicalize(&runs_dir).ok())
+                .is_some_and(|(a, b)| a == b)
+    });
+
+    let read_dir = match std::fs::read_dir(&runs_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            warnings.push(format!(
+                "failed to read run artifacts directory {}: {err}",
+                runs_dir.display()
+            ));
+            return warnings;
+        }
+    };
+
+    let mut candidates = Vec::<(DateTime<Utc>, String, PathBuf)>::new();
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to inspect entry in {}: {err}",
+                    runs_dir.display()
+                ));
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to inspect file type for {}: {err}",
+                    entry.path().display()
+                ));
+                continue;
+            }
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("run-") {
+            continue;
+        }
+
+        let path = entry.path();
+        let is_active = path == active_run_root
+            || active_canonical
+                .as_ref()
+                .zip(std::fs::canonicalize(&path).ok())
+                .is_some_and(|(a, b)| *a == b);
+        if is_active {
+            continue;
+        }
+
+        let timestamp = parse_run_dir_timestamp(&name, &path);
+        candidates.push((timestamp, name, path));
+    }
+
+    // Sort newest first so we keep the most recent runs.
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+
+    let max_other_runs = if active_in_runs_dir {
+        retention.max_runs.saturating_sub(1)
+    } else {
+        retention.max_runs
+    };
+    let cutoff = if retention.max_age_days > 0 {
+        Some(Utc::now() - chrono::Duration::days(retention.max_age_days as i64))
+    } else {
+        None
+    };
+
+    for (index, (timestamp, _name, path)) in candidates.into_iter().enumerate() {
+        let exceeds_count = index >= max_other_runs;
+        let exceeds_age = cutoff.is_some_and(|limit| timestamp < limit);
+        if exceeds_count || exceeds_age {
+            if let Err(err) = std::fs::remove_dir_all(&path) {
+                warnings.push(format!(
+                    "failed to prune expired run directory {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    warnings
+}
+
+fn prune_run_artifacts_and_log(
+    project_root: &Path,
+    active_run_root: &Path,
+    retention: &RetentionConfig,
+) {
+    let warnings = prune_run_artifacts(project_root, active_run_root, retention);
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+        let _ = write_audit_event(
+            active_run_root,
+            "run_retention_warning",
+            serde_json::json!({
+                "warning": warning,
+            }),
+        );
+    }
 }
 
 fn create_cli_worktree_root(project_root: &Path) -> Result<PathBuf> {
@@ -3289,8 +3503,14 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<()> {
         "mercury-{}.tmp",
         Utc::now().timestamp_nanos_opt().unwrap_or_default()
     ));
-    std::fs::write(&temp_path, content)?;
-    std::fs::rename(&temp_path, path)?;
+    if let Err(err) = std::fs::write(&temp_path, content) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -3618,6 +3838,10 @@ java = false
 style_guide = ""
 architecture_rules = ""
 naming_conventions = ""
+
+[retention]
+max_runs = 20
+max_age_days = 7
 "#;
 
 // ---------------------------------------------------------------------------
@@ -3770,6 +3994,7 @@ async fn main() -> Result<()> {
             max_agents,
             max_cost,
             noninteractive,
+            keep_worktrees,
         } => {
             let (config, db, root) = load_project()?;
             let noninteractive = is_noninteractive_mode(noninteractive);
@@ -3781,6 +4006,7 @@ async fn main() -> Result<()> {
                 max_agents,
                 max_cost,
                 noninteractive,
+                keep_worktrees,
             )
             .await?;
         }
@@ -3789,10 +4015,20 @@ async fn main() -> Result<()> {
             command,
             repair,
             noninteractive,
+            keep_worktrees,
         } => {
             let (config, db, root) = load_project()?;
             let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_watch(&config, &db, &root, &command, repair, noninteractive).await?;
+            cmd_watch(
+                &config,
+                &db,
+                &root,
+                &command,
+                repair,
+                noninteractive,
+                keep_worktrees,
+            )
+            .await?;
         }
 
         Commands::Config { action } => match action {
@@ -4251,6 +4487,7 @@ mod tests {
                 naming_conventions: String::new(),
             },
             repo: RepoConfig::default(),
+            retention: RetentionConfig::default(),
         }
     }
 
@@ -4881,6 +5118,125 @@ mod tests {
         assert_eq!(
             details["items"][0],
             Value::String("normal=value".to_string())
+        );
+    }
+
+    #[test]
+    fn retention_config_defaults_when_omitted_and_supports_config_set() {
+        let legacy_toml = DEFAULT_CONFIG
+            .split("[retention]")
+            .next()
+            .expect("default config should contain [retention]");
+        let parsed: MercuryConfig =
+            toml::from_str(legacy_toml).expect("legacy config without [retention] must parse");
+        assert_eq!(parsed.retention.max_runs, DEFAULT_RETENTION_MAX_RUNS);
+        assert_eq!(
+            parsed.retention.max_age_days,
+            DEFAULT_RETENTION_MAX_AGE_DAYS
+        );
+
+        let temp = tempdir().expect("tempdir");
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(&config_path, legacy_toml).expect("write legacy config");
+
+        update_config_key(&config_path, "retention.max_runs", "5")
+            .expect("retention.max_runs should be supported");
+        update_config_key(&config_path, "retention.max_age_days", "3")
+            .expect("retention.max_age_days should be supported");
+
+        let updated = MercuryConfig::load(&config_path).expect("reload updated config");
+        assert_eq!(updated.retention.max_runs, 5);
+        assert_eq!(updated.retention.max_age_days, 3);
+    }
+
+    #[test]
+    fn create_run_artifact_root_and_pruning_enforces_max_runs_and_preserves_active_and_non_run_entries(
+    ) {
+        let temp = tempdir().expect("tempdir");
+        let project_root = temp.path();
+        let runs_dir = project_root.join(".mercury").join("runs");
+        std::fs::create_dir_all(&runs_dir).expect("mkdir runs");
+
+        // Create non-run entries that must never be touched by retention pruning.
+        let notes_dir = runs_dir.join("notes");
+        std::fs::create_dir_all(&notes_dir).expect("mkdir notes");
+        std::fs::write(notes_dir.join("keep.txt"), "keep\n").expect("write keep");
+        std::fs::write(runs_dir.join("README.txt"), "do not remove\n").expect("write readme");
+
+        // Create an expired run older than max_age_days.
+        let expired_run = runs_dir.join("run-20200101T000000.000Z");
+        std::fs::create_dir_all(&expired_run).expect("mkdir expired run");
+
+        // Create 5 runs via create_run_artifact_root and prune with max_runs = 3.
+        let mut created = Vec::new();
+        for _ in 0..5 {
+            created.push(create_run_artifact_root(project_root).expect("create run root"));
+        }
+        let active_run = created.last().expect("active run").clone();
+
+        let retention = RetentionConfig {
+            max_runs: 3,
+            max_age_days: 7,
+        };
+        let warnings = prune_run_artifacts(project_root, &active_run, &retention);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        let remaining_run_dirs = std::fs::read_dir(&runs_dir)
+            .expect("read runs dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    && entry.file_name().to_string_lossy().starts_with("run-")
+            })
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            remaining_run_dirs.len(),
+            3,
+            "retention pruning should keep at most max_runs directories: {remaining_run_dirs:?}"
+        );
+        assert!(
+            active_run.exists(),
+            "active run directory must never be pruned"
+        );
+        assert!(
+            !expired_run.exists(),
+            "expired run older than max_age_days should be pruned"
+        );
+        assert!(
+            notes_dir.join("keep.txt").exists(),
+            "non-run directory should be ignored by pruning"
+        );
+        assert!(
+            runs_dir.join("README.txt").exists(),
+            "non-run file should be ignored by pruning"
+        );
+    }
+
+    #[test]
+    fn atomic_write_string_cleans_up_temp_file_on_rename_error() {
+        let temp = tempdir().expect("tempdir");
+        // Pointing at an existing directory causes std::fs::rename(file, dir) to fail.
+        let target_dir = temp.path().join("target.rs");
+        std::fs::create_dir_all(&target_dir).expect("mkdir target dir");
+
+        let err = atomic_write_string(&target_dir, "fn test() {}\n")
+            .expect_err("renaming a file over a directory must fail");
+        assert!(!err.to_string().is_empty());
+
+        let remaining_temps = std::fs::read_dir(temp.path())
+            .expect("read temp dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.contains(".mercury-") && name.ends_with(".tmp")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_temps.is_empty(),
+            "atomic_write_string should leave zero .mercury-*.tmp files on rename error: {remaining_temps:?}"
         );
     }
 }

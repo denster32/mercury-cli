@@ -71,7 +71,7 @@ What to expect:
 - Mercury runs the watched command immediately.
 - If the command is already green, the cycle is recorded as `passed_without_repair`.
 - If the command is red and supported, Mercury invokes the existing `fix` flow with a verifier config targeted to that exact Rust command.
-- Candidate verification runs in isolated repo-copy/worktree paths under `.mercury/worktrees/`; only accepted edits are copied back after verification.
+- Candidate verification runs in isolated repo-copy/worktree paths under `.mercury/worktrees/`; only accepted edits are copied back after verification, and Mercury automatically unregisters and removes each worktree and run directory when verification finishes. Pass `--keep-worktrees` if you want to retain the worktrees on disk for post-mortem debugging.
 - If Mercury applies a fix, it reruns the watched command and records whether the result is now green.
 - The loop then waits for the next repository change and repeats until you stop it.
 
@@ -93,7 +93,7 @@ A green local case study is the `repaired_and_verified` path.
 
 ## Step 4: Inspect the Bundle
 
-Open the printed bundle under `.mercury/runs/<run-id>/`.
+Open the printed bundle under `.mercury/runs/<run-id>/`. By default, Mercury automatically prunes older `run-*` bundles after each `fix` and `watch` cycle according to `[retention]` in `.mercury/config.toml` (`max_runs = 20`, `max_age_days = 7`), while always keeping the active run bundle and ignoring non-`run-*` entries.
 
 Expected watch-level artifacts:
 
@@ -105,26 +105,21 @@ Expected watch-level artifacts:
 - `confirmation.failure.json` when a structured failure parse is available for the confirmation rerun
 - `audit.log`
 
-Expected nested repair artifacts when the fix flow ran:
+Expected nested repair artifacts when the fix flow ran (written directly into `<run-id>/repair/` instead of creating a duplicate top-level fix bundle):
 
-- `repair/diff.patch`
+- `repair/plan.json`
+- `repair/assessments.json`
+- `repair/grounded-context.json`
 - `repair/execution-summary.json`
-- `repair/final-verification.json`
+- `repair/final-verification.json` when final verification ran
+- `repair/agent-logs.json`
+- `repair/thermal-aggregates.json`
 - `repair/metadata.json`
-- `repair/plan.json` and `repair/grounded-context.json` when they exist in the source `fix` artifact root
-
-If the fix run produced its own artifact root, `watch.json` also records that source bundle path. Open that source bundle when you need the full `fix` evidence set:
-
-- `plan.json`
-- `assessments.json`
-- `execution-summary.json`
-- `final-verification.json` when final verification ran
-- `agent-logs.json`
-- `thermal-aggregates.json`
-- `metadata.json`
-- `diff.patch` when an accepted patch was produced
-- `swarm-state.json` when runtime state was captured
-- `audit.log`
+- `repair/benchmark-run.json`
+- `repair/summary-index.json`
+- `repair/diff.patch` when an accepted patch was produced
+- `repair/swarm-state.json` when runtime state was captured
+- `repair/audit.log`
 
 Minimum sanity check for a reproducible local handoff:
 
@@ -166,8 +161,16 @@ If the local run is good enough to share, either commit the accepted change and 
 
 ## Cleanup
 
+By default, Mercury automatically unregisters and deletes candidate/bundle worktrees under `.mercury/worktrees/` as soon as each run finishes (unless `--keep-worktrees` was passed), and automatically prunes `.mercury/runs/run-*` bundles to stay within `[retention]` (`max_runs = 20`, `max_age_days = 7` in `.mercury/config.toml`).
+
+To clear retained run bundles (or any debug worktrees kept with `--keep-worktrees`) manually and clean up the demo branch:
+
 ```bash
 git status --short
+# Optional: remove all local Mercury run bundles (and any debug worktrees kept via --keep-worktrees)
+rm -rf .mercury/runs .mercury/worktrees
+git worktree prune --expire now
+
 # Keep the accepted fix for follow-up commit, or discard the demo branch:
 git checkout main
 git branch -D demo/local-red-green

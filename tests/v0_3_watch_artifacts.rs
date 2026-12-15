@@ -1444,3 +1444,217 @@ fn read_json(path: PathBuf) -> Value {
     serde_json::from_slice(&fs::read(path).expect("json artifact should be readable"))
         .expect("json artifact should parse")
 }
+
+fn init_git_commit(root: &Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "mercury@example.com"][..],
+        &["config", "user.name", "Mercury Tests"][..],
+        &["add", "Cargo.toml", "src/lib.rs"][..],
+        &["commit", "-q", "-m", "initial fixture"][..],
+    ] {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Tests")
+            .env("GIT_AUTHOR_EMAIL", "mercury@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Tests")
+            .env("GIT_COMMITTER_EMAIL", "mercury@example.com")
+            .output()
+            .expect("git command should run");
+        assert!(
+            output.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn registered_mercury_worktrees(root: &Path) -> Vec<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("git worktree list should run");
+    assert!(output.status.success(), "git worktree list should succeed");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("worktree ") && line.contains(".mercury"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn worktree_run_dirs(root: &Path) -> Vec<PathBuf> {
+    let worktrees_dir = root.join(".mercury").join("worktrees");
+    if !worktrees_dir.is_dir() {
+        return Vec::new();
+    }
+    fs::read_dir(worktrees_dir)
+        .expect("worktrees dir should be readable")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("run-"))
+        })
+        .collect()
+}
+
+#[test]
+fn fix_tears_down_worktrees_and_run_dir_by_default_while_preserving_diff_patch() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    let fixed_source = write_failing_rust_library(temp.path());
+    init_git_commit(temp.path());
+
+    let stub = StubServer::start(fixed_source.clone());
+    rewrite_config_for_stub(temp.path(), &stub);
+
+    let bin = mercury_bin();
+    Command::new(&bin)
+        .current_dir(temp.path())
+        .env("INCEPTION_API_KEY", "test-inception-key")
+        .args([
+            "fix",
+            "repair the failing Rust test",
+            "--max-agents",
+            "2",
+            "--max-cost",
+            "0.25",
+            "--noninteractive",
+        ])
+        .assert()
+        .success();
+
+    assert!(
+        registered_mercury_worktrees(temp.path()).is_empty(),
+        "fix should leave zero Mercury worktrees registered in git worktree list"
+    );
+    assert!(
+        worktree_run_dirs(temp.path()).is_empty(),
+        "fix should remove run-* directories under .mercury/worktrees/ by default"
+    );
+
+    let artifact_root = wait_for_latest_run_dir(temp.path());
+    let diff_patch = fs::read_to_string(artifact_root.join("diff.patch"))
+        .expect("diff.patch should be preserved even after worktree run_root removal");
+    assert!(
+        !diff_patch.trim().is_empty(),
+        "diff.patch should contain the accepted patch"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("src/lib.rs")).expect("read fixed file"),
+        fixed_source
+    );
+}
+
+#[test]
+fn fix_keep_worktrees_retains_worktrees_and_reports_root_path() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    let fixed_source = write_failing_rust_library(temp.path());
+    init_git_commit(temp.path());
+
+    let stub = StubServer::start(fixed_source);
+    rewrite_config_for_stub(temp.path(), &stub);
+
+    let bin = mercury_bin();
+    let output = Command::new(&bin)
+        .current_dir(temp.path())
+        .env("INCEPTION_API_KEY", "test-inception-key")
+        .args([
+            "fix",
+            "repair the failing Rust test",
+            "--max-agents",
+            "2",
+            "--max-cost",
+            "0.25",
+            "--keep-worktrees",
+            "--noninteractive",
+        ])
+        .output()
+        .expect("mercury fix --keep-worktrees should execute");
+    assert!(
+        output.status.success(),
+        "mercury fix --keep-worktrees should succeed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let run_dirs = worktree_run_dirs(temp.path());
+    assert_eq!(
+        run_dirs.len(),
+        1,
+        "--keep-worktrees should retain the run worktree directory on disk"
+    );
+    let retained_root = &run_dirs[0];
+    assert!(
+        retained_root.join("final-bundle").exists(),
+        "--keep-worktrees should retain final-bundle worktree"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&retained_root.display().to_string()),
+        "stdout should print the retained worktree root path `{}`: {stdout}",
+        retained_root.display()
+    );
+}
+
+#[test]
+fn watch_repair_writes_single_run_bundle_and_cleans_up_worktrees() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    let fixed_source = write_failing_rust_library(temp.path());
+    init_git_commit(temp.path());
+
+    let stub = StubServer::start(fixed_source);
+    rewrite_config_for_stub(temp.path(), &stub);
+
+    let bin = mercury_bin();
+    Command::new(&bin)
+        .current_dir(temp.path())
+        .env("INCEPTION_API_KEY", "test-inception-key")
+        .args([
+            "watch",
+            "cargo test --quiet",
+            "--repair",
+            "--noninteractive",
+        ])
+        .assert()
+        .success();
+
+    let runs_root = temp.path().join(".mercury").join("runs");
+    let run_dirs = read_run_dirs_descending(&runs_root).expect("runs dir should exist");
+    assert_eq!(
+        run_dirs.len(),
+        1,
+        "watch --repair should create exactly one run bundle instead of duplicating a separate fix bundle: {run_dirs:?}"
+    );
+    let watch_root = &run_dirs[0];
+    let repair_root = watch_root.join("repair");
+    assert!(repair_root.join("execution-summary.json").exists());
+    assert!(repair_root.join("metadata.json").exists());
+    assert!(repair_root.join("benchmark-run.json").exists());
+    assert!(repair_root.join("summary-index.json").exists());
+    assert!(repair_root.join("plan.json").exists());
+    assert!(repair_root.join("diff.patch").exists());
+
+    let watch_record = read_json(watch_root.join("watch.json"));
+    assert_eq!(
+        watch_record["repair"]["fix_artifact_root"],
+        Value::String(repair_root.display().to_string())
+    );
+    assert!(
+        registered_mercury_worktrees(temp.path()).is_empty(),
+        "watch --repair should leave zero Mercury worktrees registered in git worktree list"
+    );
+    assert!(
+        worktree_run_dirs(temp.path()).is_empty(),
+        "watch --repair should remove run-* directories under .mercury/worktrees/ by default"
+    );
+}

@@ -434,11 +434,62 @@ pub fn prepare_repair_workspace(
     Ok(())
 }
 
+/// Verify that `target_path` resides strictly inside `<project_root>/.mercury/worktrees/`.
+fn ensure_within_worktrees_root(project_root: &Path, target_path: &Path) -> Result<()> {
+    let worktrees_root = project_root.join(".mercury").join("worktrees");
+    let relative = target_path.strip_prefix(&worktrees_root).map_err(|_| {
+        RepoError::InvalidRepoRelativePath {
+            path: target_path.display().to_string(),
+            reason: "worktree cleanup path must reside under .mercury/worktrees/".to_string(),
+        }
+    })?;
+
+    let mut has_normal_component = false;
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) => has_normal_component = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(RepoError::InvalidRepoRelativePath {
+                    path: target_path.display().to_string(),
+                    reason: "worktree cleanup path cannot traverse outside .mercury/worktrees/"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
+    if !has_normal_component {
+        return Err(RepoError::InvalidRepoRelativePath {
+            path: target_path.display().to_string(),
+            reason: "worktree cleanup path must point to a child inside .mercury/worktrees/"
+                .to_string(),
+        });
+    }
+
+    if worktrees_root.exists() && target_path.exists() {
+        let canonical_worktrees = fs::canonicalize(&worktrees_root)?;
+        let canonical_target = fs::canonicalize(target_path)?;
+        if !canonical_target.starts_with(&canonical_worktrees)
+            || canonical_target == canonical_worktrees
+        {
+            return Err(RepoError::InvalidRepoRelativePath {
+                path: target_path.display().to_string(),
+                reason: "worktree cleanup target escapes .mercury/worktrees/".to_string(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 /// Remove an isolated repair workspace if it exists.
 ///
 /// For git-backed workspaces this first unregisters the worktree from git,
-/// then removes any remaining on-disk directory.
+/// then removes any remaining on-disk directory. Only paths verified to reside
+/// strictly under `<project_root>/.mercury/worktrees/` are ever modified.
 pub fn cleanup_repair_workspace(project_root: &Path, workspace_root: &Path) -> Result<()> {
+    ensure_within_worktrees_root(project_root, workspace_root)?;
     if !workspace_root.exists() {
         return Ok(());
     }
@@ -469,6 +520,25 @@ pub fn cleanup_repair_workspace(project_root: &Path, workspace_root: &Path) -> R
         fs::remove_dir_all(workspace_root)?;
     }
 
+    Ok(())
+}
+
+/// Remove a worktree run root directory under `<project_root>/.mercury/worktrees/`.
+pub fn cleanup_worktree_run_root(project_root: &Path, run_root: &Path) -> Result<()> {
+    ensure_within_worktrees_root(project_root, run_root)?;
+    if run_root.exists() {
+        fs::remove_dir_all(run_root)?;
+    }
+    if Repository::discover(project_root).is_ok() {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(project_root)
+            .arg("worktree")
+            .arg("prune")
+            .arg("--expire")
+            .arg("now")
+            .status();
+    }
     Ok(())
 }
 
@@ -2364,6 +2434,70 @@ const ViewModel = class InternalViewModel {};
         assert!(err
             .to_string()
             .contains("symlink escapes the repository root"));
+    }
+
+    #[test]
+    fn test_cleanup_repair_workspace_rejects_paths_outside_worktrees_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_dir = dir.path().join("src");
+        fs::create_dir_all(&user_dir).expect("mkdir src");
+        fs::write(user_dir.join("lib.rs"), "pub fn keep() {}\n").expect("write lib");
+
+        let err = cleanup_repair_workspace(dir.path(), &user_dir)
+            .expect_err("path outside .mercury/worktrees/ must be rejected");
+        assert!(matches!(err, RepoError::InvalidRepoRelativePath { .. }));
+        assert!(user_dir.join("lib.rs").exists());
+
+        let worktrees_root = dir.path().join(".mercury").join("worktrees");
+        fs::create_dir_all(&worktrees_root).expect("mkdir worktrees");
+        let err = cleanup_worktree_run_root(dir.path(), &worktrees_root)
+            .expect_err("worktrees root itself must not be deleted");
+        assert!(matches!(err, RepoError::InvalidRepoRelativePath { .. }));
+        assert!(worktrees_root.exists());
+
+        let traversal = worktrees_root.join("..").join("..").join("src");
+        let err = cleanup_repair_workspace(dir.path(), &traversal)
+            .expect_err("parent traversal out of .mercury/worktrees/ must be rejected");
+        assert!(matches!(err, RepoError::InvalidRepoRelativePath { .. }));
+        assert!(user_dir.join("lib.rs").exists());
+    }
+
+    #[test]
+    fn test_cleanup_repair_workspace_unregisters_git_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src").join("lib.rs"), "fn main() {}\n").expect("write lib");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        let run_root = dir
+            .path()
+            .join(".mercury")
+            .join("worktrees")
+            .join("run-cleanup-test");
+        let workspace_root = run_root.join("attempt-1");
+        prepare_repair_workspace(dir.path(), &workspace_root, &HashMap::new())
+            .expect("prepare worktree");
+        assert!(workspace_root.exists());
+
+        cleanup_repair_workspace(dir.path(), &workspace_root).expect("cleanup worktree");
+        assert!(!workspace_root.exists());
+
+        cleanup_worktree_run_root(dir.path(), &run_root).expect("cleanup run root");
+        assert!(!run_root.exists());
+
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .expect("git worktree list");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains(".mercury/worktrees"),
+            "no Mercury worktrees should remain registered: {stdout}"
+        );
     }
 
     fn init_git_repo(path: &Path) {

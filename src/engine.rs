@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{
     atomic::{AtomicI64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Instant;
 use std::{collections::HashMap, path::PathBuf};
@@ -31,7 +31,10 @@ use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
 };
-use crate::repo::{prepare_repair_workspace, RepoError, RepoRelativePath};
+use crate::repo::{
+    cleanup_repair_workspace, cleanup_worktree_run_root, prepare_repair_workspace, RepoError,
+    RepoRelativePath,
+};
 use crate::swarm::DensityController;
 use crate::thermal::{self, ThermalError};
 use crate::verification::build_allowlisted_verifier_command;
@@ -659,6 +662,15 @@ pub struct VerifyResult {
     pub errors: Vec<String>,
 }
 
+/// Runtime options controlling `execute_plan_steps_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct ExecutePlanOptions {
+    /// Retain candidate and bundle worktrees under `.mercury/worktrees/` for debugging.
+    pub keep_worktrees: bool,
+    /// Optional shared buffer populated with any non-fatal worktree cleanup warnings.
+    pub cleanup_warnings: Option<Arc<Mutex<Vec<String>>>>,
+}
+
 /// Aggregate execution results for `fix` step orchestration.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StepExecutionSummary {
@@ -684,6 +696,10 @@ pub struct StepExecutionSummary {
     pub applied: bool,
     pub run_root: Option<PathBuf>,
     pub final_verification: Option<VerifyResult>,
+    #[serde(skip)]
+    pub accepted_patch: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup_warnings: Vec<String>,
 }
 
 impl StepExecutionSummary {
@@ -758,6 +774,10 @@ impl StepExecutionSummary {
         if self.final_verification.is_none() {
             self.final_verification = other.final_verification;
         }
+        if self.accepted_patch.is_none() {
+            self.accepted_patch = other.accepted_patch;
+        }
+        self.cleanup_warnings.extend(other.cleanup_warnings);
     }
 }
 
@@ -929,6 +949,93 @@ struct FocusedEditContext {
     recent_snippets: String,
 }
 
+fn record_cleanup_warning(warnings: &Arc<Mutex<Vec<String>>>, message: String) {
+    eprintln!("warning: {message}");
+    if let Ok(mut guard) = warnings.lock() {
+        guard.push(message);
+    }
+}
+
+struct WorktreeGuard {
+    project_root: PathBuf,
+    workspace_root: PathBuf,
+    keep: bool,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
+impl WorktreeGuard {
+    fn new(
+        project_root: &Path,
+        workspace_root: &Path,
+        keep: bool,
+        warnings: &Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+            workspace_root: workspace_root.to_path_buf(),
+            keep,
+            warnings: Arc::clone(warnings),
+        }
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(err) = cleanup_repair_workspace(&self.project_root, &self.workspace_root) {
+            record_cleanup_warning(
+                &self.warnings,
+                format!(
+                    "failed to clean up worktree {}: {err}",
+                    self.workspace_root.display()
+                ),
+            );
+        }
+    }
+}
+
+struct RunRootGuard {
+    project_root: PathBuf,
+    run_root: PathBuf,
+    keep: bool,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
+impl RunRootGuard {
+    fn new(
+        project_root: &Path,
+        run_root: &Path,
+        keep: bool,
+        warnings: &Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+            run_root: run_root.to_path_buf(),
+            keep,
+            warnings: Arc::clone(warnings),
+        }
+    }
+}
+
+impl Drop for RunRootGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(err) = cleanup_worktree_run_root(&self.project_root, &self.run_root) {
+            record_cleanup_warning(
+                &self.warnings,
+                format!(
+                    "failed to remove worktree run directory {}: {err}",
+                    self.run_root.display()
+                ),
+            );
+        }
+    }
+}
+
 /// Execute a plan's steps by patching and verifying each candidate edit.
 pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     plan: &ExecutionPlan,
@@ -939,7 +1046,38 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     project_root: &Path,
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<StepExecutionSummary, EngineError> {
+    execute_plan_steps_with_options(
+        plan,
+        patcher,
+        verifier,
+        scheduler,
+        db,
+        project_root,
+        parsed_failure,
+        ExecutePlanOptions::default(),
+    )
+    .await
+}
+
+/// Execute a plan's steps with explicit worktree retention and cleanup warning options.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_plan_steps_with_options<E: MercuryEditApi, A: Mercury2Api>(
+    plan: &ExecutionPlan,
+    patcher: &Patcher<E>,
+    verifier: &Verifier<A>,
+    scheduler: &Scheduler,
+    db: &ThermalDb,
+    project_root: &Path,
+    parsed_failure: Option<&ParsedFailureReport>,
+    options: ExecutePlanOptions,
+) -> Result<StepExecutionSummary, EngineError> {
+    let keep_worktrees = options.keep_worktrees;
+    let cleanup_warnings = options
+        .cleanup_warnings
+        .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
     let run_root = create_run_root(project_root)?;
+    let run_root_guard =
+        RunRootGuard::new(project_root, &run_root, keep_worktrees, &cleanup_warnings);
     let started = Instant::now();
     let parsed_failure = parsed_failure.cloned();
     let swarm_state = db.get_swarm_state()?;
@@ -1027,6 +1165,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                 let run_root = run_root.clone();
                 let telemetry = Arc::clone(&telemetry);
                 let parsed_failure = parsed_failure.clone();
+                let cleanup_warnings = Arc::clone(&cleanup_warnings);
                 async move {
                     execute_dispatch_work_item(
                         work_item,
@@ -1040,6 +1179,8 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                             telemetry: &telemetry,
                             started_at: started,
                             parsed_failure,
+                            keep_worktrees,
+                            cleanup_warnings,
                         },
                     )
                     .await
@@ -1068,20 +1209,45 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
 
     if accepted_snapshot.is_empty() {
         telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+        drop(run_root_guard);
+        if let Ok(warnings) = cleanup_warnings.lock() {
+            summary.cleanup_warnings.extend(warnings.iter().cloned());
+        }
         return Ok(summary);
     }
 
-    let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
-    let final_verify = verifier
-        .verify_workspace(&accepted_snapshot, &final_workspace)
-        .await?;
-    summary.final_bundle_verified = final_verify.is_ok();
-    summary.final_verification = Some(final_verify.clone());
+    let final_verify = {
+        let final_workspace = run_root.join("final-bundle");
+        let _final_guard = WorktreeGuard::new(
+            project_root,
+            &final_workspace,
+            keep_worktrees,
+            &cleanup_warnings,
+        );
+        prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+        let final_verify = verifier
+            .verify_workspace(&accepted_snapshot, &final_workspace)
+            .await?;
+        summary.final_bundle_verified = final_verify.is_ok();
+        summary.final_verification = Some(final_verify.clone());
 
-    let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
-    write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
+        let original_workspace = run_root.join("original-bundle");
+        let _original_guard = WorktreeGuard::new(
+            project_root,
+            &original_workspace,
+            keep_worktrees,
+            &cleanup_warnings,
+        );
+        prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
+        let patch_bytes = write_bundle_diff(
+            &run_root,
+            &original_workspace,
+            &final_workspace,
+            keep_worktrees,
+        )?;
+        summary.accepted_patch = Some(patch_bytes);
+        final_verify
+    };
 
     if final_verify.is_ok() {
         summary.time_to_verified_repair_ms = Some(started.elapsed().as_millis() as u64);
@@ -1102,6 +1268,11 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+
+    drop(run_root_guard);
+    if let Ok(warnings) = cleanup_warnings.lock() {
+        summary.cleanup_warnings.extend(warnings.iter().cloned());
+    }
 
     Ok(summary)
 }
@@ -1196,6 +1367,8 @@ struct DispatchContext<'a, E: MercuryEditApi, A: Mercury2Api> {
     telemetry: &'a ExecutionTelemetry,
     started_at: Instant,
     parsed_failure: Option<ParsedFailureReport>,
+    keep_worktrees: bool,
+    cleanup_warnings: Arc<Mutex<Vec<String>>>,
 }
 
 fn build_dispatch_batch(
@@ -1320,6 +1493,8 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
             &step_root,
             context.telemetry,
             context.parsed_failure.as_ref(),
+            context.keep_worktrees,
+            &context.cleanup_warnings,
         )
     }))
     .buffer_unordered(work_item.fanout)
@@ -1602,6 +1777,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     step_root: &Path,
     telemetry: &ExecutionTelemetry,
     initial_parsed_failure: Option<&ParsedFailureReport>,
+    keep_worktrees: bool,
+    cleanup_warnings: &Arc<Mutex<Vec<String>>>,
 ) -> Result<CandidateOutcome, EngineError> {
     let agent_id = format!(
         "fix-step-{:04}-candidate-{:02}",
@@ -1742,14 +1919,22 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         }
 
         let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
-        let attempt_one_file = indexed_step
-            .step
-            .file_path
-            .resolve_under(&attempt_one_root)?;
-        let verify = verifier
-            .verify(&attempt_one_file, &candidate, &attempt_one_root)
-            .await?;
+        let verify = {
+            let _attempt_one_guard = WorktreeGuard::new(
+                project_root,
+                &attempt_one_root,
+                keep_worktrees,
+                cleanup_warnings,
+            );
+            prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
+            let attempt_one_file = indexed_step
+                .step
+                .file_path
+                .resolve_under(&attempt_one_root)?;
+            verifier
+                .verify(&attempt_one_file, &candidate, &attempt_one_root)
+                .await?
+        };
 
         if verify.is_ok() {
             return Ok(verification_candidate_outcome(
@@ -1853,19 +2038,27 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         }
 
                         let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
-                        let attempt_two_file = indexed_step
-                            .step
-                            .file_path
-                            .resolve_under(&attempt_two_root)?;
-                        let retry_verify = verifier
-                            .verify_internal(
-                                &attempt_two_file,
-                                &retry_candidate,
+                        let retry_verify = {
+                            let _attempt_two_guard = WorktreeGuard::new(
+                                project_root,
                                 &attempt_two_root,
-                                false,
-                            )
-                            .await?;
+                                keep_worktrees,
+                                cleanup_warnings,
+                            );
+                            prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
+                            let attempt_two_file = indexed_step
+                                .step
+                                .file_path
+                                .resolve_under(&attempt_two_root)?;
+                            verifier
+                                .verify_internal(
+                                    &attempt_two_file,
+                                    &retry_candidate,
+                                    &attempt_two_root,
+                                    false,
+                                )
+                                .await?
+                        };
 
                         if retry_verify.is_ok() {
                             return Ok(verification_candidate_outcome(
@@ -1963,7 +2156,8 @@ fn write_bundle_diff(
     run_root: &Path,
     original_workspace: &Path,
     final_workspace: &Path,
-) -> Result<(), EngineError> {
+    write_to_disk: bool,
+) -> Result<Vec<u8>, EngineError> {
     let output = Command::new("git")
         .args([
             "--no-pager",
@@ -1985,42 +2179,83 @@ fn write_bundle_diff(
         });
     }
 
-    std::fs::write(run_root.join("accepted.patch"), output.stdout)?;
-    Ok(())
+    if write_to_disk {
+        std::fs::write(run_root.join("accepted.patch"), &output.stdout)?;
+    }
+    Ok(output.stdout)
+}
+
+fn cleanup_staged_temp_files(staged_writes: &[(PathBuf, PathBuf)]) {
+    for (_, temp_path) in staged_writes {
+        if temp_path.exists() {
+            let _ = std::fs::remove_file(temp_path);
+        }
+    }
 }
 
 fn apply_changes_atomically(
     project_root: &Path,
     accepted_states: &HashMap<RepoRelativePath, String>,
 ) -> Result<(), EngineError> {
+    apply_changes_atomically_with_rename(project_root, accepted_states, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+fn apply_changes_atomically_with_rename<F>(
+    project_root: &Path,
+    accepted_states: &HashMap<RepoRelativePath, String>,
+    mut rename_fn: F,
+) -> Result<(), EngineError>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let mut originals = HashMap::<PathBuf, Option<Vec<u8>>>::new();
     let mut staged_writes = Vec::<(PathBuf, PathBuf)>::new();
 
-    for (relative_path, content) in accepted_states {
-        let target_path = relative_path.resolve_under(project_root)?;
+    for (index, (relative_path, content)) in accepted_states.iter().enumerate() {
+        let target_path = match relative_path.resolve_under(project_root) {
+            Ok(path) => path,
+            Err(err) => {
+                cleanup_staged_temp_files(&staged_writes);
+                return Err(EngineError::Repo(err));
+            }
+        };
         let original = match std::fs::read(&target_path) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(EngineError::Io(err)),
+            Err(err) => {
+                cleanup_staged_temp_files(&staged_writes);
+                return Err(EngineError::Io(err));
+            }
         };
         originals.insert(target_path.clone(), original);
 
         if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                cleanup_staged_temp_files(&staged_writes);
+                return Err(EngineError::Io(err));
+            }
         }
 
         let temp_path = target_path.with_extension(format!(
-            "mercury-{}.tmp",
+            "mercury-{}-{index}.tmp",
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
-        std::fs::write(&temp_path, content)?;
+        if let Err(err) = std::fs::write(&temp_path, content) {
+            let _ = std::fs::remove_file(&temp_path);
+            cleanup_staged_temp_files(&staged_writes);
+            return Err(EngineError::Io(err));
+        }
         staged_writes.push((target_path, temp_path));
     }
 
     let mut applied_targets = Vec::<PathBuf>::new();
     for (target_path, temp_path) in &staged_writes {
-        if let Err(err) = std::fs::rename(temp_path, target_path) {
-            rollback_atomic_targets(&applied_targets, &originals)?;
+        if let Err(err) = rename_fn(temp_path, target_path) {
+            let rollback_result = rollback_atomic_targets(&applied_targets, &originals);
+            cleanup_staged_temp_files(&staged_writes);
+            rollback_result?;
             return Err(EngineError::Io(err));
         }
         applied_targets.push(target_path.clone());
@@ -2037,8 +2272,14 @@ fn rollback_atomic_targets(
         match originals.get(target_path).cloned().flatten() {
             Some(original) => {
                 let rollback_path = target_path.with_extension("mercury-rollback.tmp");
-                std::fs::write(&rollback_path, original)?;
-                std::fs::rename(&rollback_path, target_path)?;
+                if let Err(err) = std::fs::write(&rollback_path, original) {
+                    let _ = std::fs::remove_file(&rollback_path);
+                    return Err(EngineError::Io(err));
+                }
+                if let Err(err) = std::fs::rename(&rollback_path, target_path) {
+                    let _ = std::fs::remove_file(&rollback_path);
+                    return Err(EngineError::Io(err));
+                }
             }
             None => {
                 if target_path.exists() {
@@ -3286,5 +3527,73 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    #[test]
+    fn test_apply_changes_atomically_rolls_back_and_removes_all_temp_files_on_rename_failure() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project_root = temp.path();
+        std::fs::create_dir_all(project_root.join("src")).expect("mkdir src");
+
+        let file_a = project_root.join("src").join("a.rs");
+        let file_b = project_root.join("src").join("b.rs");
+        let file_c = project_root.join("src").join("c.rs");
+        std::fs::write(&file_a, "fn a_original() {}\n").expect("write a");
+        std::fs::write(&file_b, "fn b_original() {}\n").expect("write b");
+
+        let mut accepted = HashMap::new();
+        accepted.insert(
+            RepoRelativePath::new("src/a.rs").unwrap(),
+            "fn a_patched() {}\n".to_string(),
+        );
+        accepted.insert(
+            RepoRelativePath::new("src/b.rs").unwrap(),
+            "fn b_patched() {}\n".to_string(),
+        );
+        accepted.insert(
+            RepoRelativePath::new("src/c.rs").unwrap(),
+            "fn c_new() {}\n".to_string(),
+        );
+
+        let mut rename_calls = 0usize;
+        let err = apply_changes_atomically_with_rename(project_root, &accepted, |from, to| {
+            rename_calls += 1;
+            if rename_calls == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated rename failure",
+                ));
+            }
+            std::fs::rename(from, to)
+        })
+        .expect_err("simulated rename failure must return an error");
+
+        assert!(matches!(err, EngineError::Io(_)));
+        assert_eq!(
+            std::fs::read_to_string(&file_a).expect("read a"),
+            "fn a_original() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_b).expect("read b"),
+            "fn b_original() {}\n"
+        );
+        assert!(
+            !file_c.exists(),
+            "newly created file should be absent after rollback"
+        );
+
+        let remaining_temps = std::fs::read_dir(project_root.join("src"))
+            .expect("read src dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.contains(".mercury-") && name.ends_with(".tmp")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_temps.is_empty(),
+            "expected zero leftover .mercury-*.tmp files, found: {remaining_temps:?}"
+        );
     }
 }
