@@ -469,7 +469,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
-                        "ready": p.is_ready(),
+                        "ready": ctx.cfg.is_provider_ready(name),
                     })
                 })
                 .collect();
@@ -489,14 +489,18 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.fallback.join(" → ")
                 );
                 for r in rows {
+                    let name = r["name"].as_str().unwrap_or("");
+                    let status = if r["ready"].as_bool() == Some(true) {
+                        "ready"
+                    } else if name == "local" && !ctx.cfg.is_local_configured() {
+                        "not configured"
+                    } else {
+                        "no key"
+                    };
                     println!(
-                        "{:<12} {:<6} {:<10} {}  ({})",
-                        r["name"].as_str().unwrap_or(""),
-                        if r["ready"].as_bool() == Some(true) {
-                            "ready"
-                        } else {
-                            "no key"
-                        },
+                        "{:<12} {:<14} {:<10} {}  ({})",
+                        name,
+                        status,
                         if r["diffusion"].as_bool() == Some(true) {
                             "diffusion"
                         } else {
@@ -565,32 +569,61 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
+    let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
+        Some(name) if name != "auto" => {
+            let (k, p) =
+                ctx.cfg.providers.get_key_value(name).with_context(|| {
+                    format!("unknown provider `{name}` (see `mercury providers`)")
+                })?;
+            vec![(k, p)]
+        }
+        _ => ctx.cfg.providers.iter().collect(),
+    };
+
+    let config_files: Vec<String> = ctx
+        .cfg
+        .sources
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     let mut rows = Vec::new();
     println_if(
         !ctx.g.json,
         &format!(
             "config files: {}",
-            if ctx.cfg.sources.is_empty() {
+            if config_files.is_empty() {
                 "(none, using built-in presets)".to_string()
             } else {
-                ctx.cfg
-                    .sources
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                config_files.join(", ")
             }
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     let mut any_ok = false;
-    for (name, p) in &ctx.cfg.providers {
-        let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
-        if !p.is_ready() {
-            row["status"] = json!("missing_key");
-            row["detail"] = json!(format!("set ${}", p.api_key_env.as_deref().unwrap_or("")));
+    for (name, p) in targets {
+        let mut provider = p.clone();
+        if let Some(m) = &ctx.g.model {
+            provider.model = m.clone();
+            provider.diffusion = config::looks_like_diffusion(m);
+        }
+        let mut row = json!({
+            "name": name,
+            "model": provider.model,
+            "base_url": provider.base_url,
+            "diffusion": provider.diffusion
+        });
+        if !ctx.cfg.is_provider_ready(name) {
+            if name == "local" && !ctx.cfg.is_local_configured() {
+                row["status"] = json!("not_configured");
+                row["detail"] = json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
+            } else {
+                row["status"] = json!("missing_key");
+                row["detail"] = json!(format!(
+                    "set ${}",
+                    provider.api_key_env.as_deref().unwrap_or("")
+                ));
+            }
         } else {
-            let mut provider = p.clone();
             provider.timeout_secs = Some(20);
             let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
             client.max_retries = 0;
@@ -620,7 +653,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
         if !ctx.g.json {
             println!(
-                "{:<12} {:<12} {}{}",
+                "{:<12} {:<14} {}{}",
                 name,
                 row["status"].as_str().unwrap_or(""),
                 row.get("latency_ms")
@@ -634,7 +667,10 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     if ctx.g.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "providers": rows }))?
+            serde_json::to_string_pretty(&json!({
+                "config_files": config_files,
+                "providers": rows
+            }))?
         );
     } else if !any_ok {
         println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");

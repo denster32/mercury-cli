@@ -983,3 +983,153 @@ fn gen_quiet_suppresses_truncation_warning_on_stderr() {
     let noisy_stderr = String::from_utf8(noisy_out.stderr).unwrap();
     assert!(noisy_stderr.contains("warning: output hit max_tokens and was cut off"));
 }
+
+#[test]
+fn providers_clean_env_marks_local_not_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let local = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(local["ready"], false);
+
+    let text_out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    let local_line = text.lines().find(|l| l.starts_with("local")).unwrap();
+    assert!(
+        local_line.contains("not configured"),
+        "expected `not configured` in: {local_line}"
+    );
+}
+
+#[test]
+fn init_then_doctor_skips_unconfigured_local() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .arg("init")
+        .assert()
+        .success();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "doctor"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let config_files: Vec<&str> = v["config_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    assert!(
+        config_files.iter().any(|p| p.ends_with(".mercury.toml")),
+        "expected .mercury.toml in config_files: {config_files:?}"
+    );
+    let local = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(local["status"], "not_configured");
+    assert_eq!(local["in_auto"], false);
+}
+
+#[test]
+fn doctor_respects_provider_and_model_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .args([
+            "doctor",
+            "--provider",
+            "zenmux",
+            "--model",
+            "custom-model",
+            "--json",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["config_files"].as_array().unwrap().len(), 1);
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "zenmux");
+    assert_eq!(providers[0]["model"], "custom-model");
+    assert_eq!(providers[0]["status"], "missing_key");
+
+    // Also verify against a live stub server that --model is sent in the request.
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg_stub = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg_stub)
+        .args([
+            "doctor",
+            "--provider",
+            "stub",
+            "--model",
+            "override-model",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "stub");
+    assert_eq!(providers[0]["model"], "override-model");
+    assert_eq!(providers[0]["status"], "ok");
+    assert_eq!(stub.last()["model"], "override-model");
+}
+
+#[test]
+fn doctor_unknown_provider_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    mercury(dir.path(), &cfg)
+        .args(["doctor", "--provider", "nope"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unknown provider `nope`"));
+}
