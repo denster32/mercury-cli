@@ -176,6 +176,8 @@ fn fix_allowlist_override_reaches_missing_api_key_without_rejection() {
         .arg("fix")
         .arg("repair the failing tests")
         .env("MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS", "1")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .env_remove("INCEPTION_API_KEY")
         .env_remove("MERCURY_API_KEY")
         .output()
