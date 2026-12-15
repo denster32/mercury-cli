@@ -1,105 +1,109 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mercury_cli::api::{
-    ApiError, ApiUsage, CompletePayload, EditPayload, Mercury2Api, MercuryEditApi, NextEditPayload,
-    ThermalAssessment,
-};
-use mercury_cli::db::ThermalDb;
-use mercury_cli::engine::{
-    execute_plan_steps, ExecutionPlan, Patcher, PlanStep, Scheduler, SchedulerConfig, Verifier,
-    VerifyConfig, WorkspaceSlotPool,
-};
-use mercury_cli::repo::{
-    cargo_target_slot_dir, worktree_pool_root, worktree_slot_dir, RepoRelativePath,
-};
-use serde_json::Value;
+use mercury_cli::engine::WorkspaceSlotPool;
+use mercury_cli::repo::{cargo_target_slot_dir, worktree_pool_root, worktree_slot_dir};
 use tempfile::tempdir;
 
-struct NoopMercury2;
+#[cfg(unix)]
+mod unix_mocks {
+    use mercury_cli::api::{
+        ApiError, ApiUsage, CompletePayload, EditPayload, Mercury2Api, MercuryEditApi,
+        NextEditPayload, ThermalAssessment,
+    };
+    use serde_json::Value;
 
-impl Mercury2Api for NoopMercury2 {
-    async fn chat(
-        &self,
-        _system: &str,
-        _user: &str,
-        _max_tokens: u32,
-    ) -> Result<(String, ApiUsage), ApiError> {
-        Ok((String::new(), ApiUsage::default()))
+    pub struct NoopMercury2;
+
+    impl Mercury2Api for NoopMercury2 {
+        async fn chat(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((String::new(), ApiUsage::default()))
+        }
+
+        async fn chat_json(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> Result<(ThermalAssessment, ApiUsage), ApiError> {
+            Err(ApiError::MaxRetries(0))
+        }
+
+        async fn chat_json_schema_value(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+            _schema_name: &str,
+            _schema: Value,
+        ) -> Result<(Value, ApiUsage), ApiError> {
+            Err(ApiError::MaxRetries(0))
+        }
     }
 
-    async fn chat_json(
-        &self,
-        _system: &str,
-        _user: &str,
-        _max_tokens: u32,
-    ) -> Result<(ThermalAssessment, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
+    pub struct FixedPatchEditApi {
+        pub patched_content: String,
     }
 
-    async fn chat_json_schema_value(
-        &self,
-        _system: &str,
-        _user: &str,
-        _max_tokens: u32,
-        _schema_name: &str,
-        _schema: Value,
-    ) -> Result<(Value, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
-    }
-}
+    impl MercuryEditApi for FixedPatchEditApi {
+        async fn apply(&self, _payload: &EditPayload) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.patched_content.clone(),
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.0001,
+                },
+            ))
+        }
 
-struct FixedPatchEditApi {
-    patched_content: String,
-}
+        async fn next_edit(
+            &self,
+            _payload: &NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.patched_content.clone(),
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.0001,
+                },
+            ))
+        }
 
-impl MercuryEditApi for FixedPatchEditApi {
-    async fn apply(&self, _payload: &EditPayload) -> Result<(String, ApiUsage), ApiError> {
-        Ok((
-            self.patched_content.clone(),
-            ApiUsage {
-                tokens_used: 16,
-                cost_usd: 0.0001,
-            },
-        ))
-    }
+        async fn next_edit_with_path(
+            &self,
+            _file_path: &str,
+            _payload: &NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.patched_content.clone(),
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.0001,
+                },
+            ))
+        }
 
-    async fn next_edit(&self, _payload: &NextEditPayload) -> Result<(String, ApiUsage), ApiError> {
-        Ok((
-            self.patched_content.clone(),
-            ApiUsage {
-                tokens_used: 16,
-                cost_usd: 0.0001,
-            },
-        ))
-    }
-
-    async fn next_edit_with_path(
-        &self,
-        _file_path: &str,
-        _payload: &NextEditPayload,
-    ) -> Result<(String, ApiUsage), ApiError> {
-        Ok((
-            self.patched_content.clone(),
-            ApiUsage {
-                tokens_used: 16,
-                cost_usd: 0.0001,
-            },
-        ))
-    }
-
-    async fn complete(&self, _payload: &CompletePayload) -> Result<(String, ApiUsage), ApiError> {
-        Ok((
-            self.patched_content.clone(),
-            ApiUsage {
-                tokens_used: 16,
-                cost_usd: 0.0001,
-            },
-        ))
+        async fn complete(
+            &self,
+            _payload: &CompletePayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.patched_content.clone(),
+                ApiUsage {
+                    tokens_used: 16,
+                    cost_usd: 0.0001,
+                },
+            ))
+        }
     }
 }
 
@@ -230,7 +234,16 @@ async fn slot_pool_drop_cleans_up_worktrees_on_error_path() {
 #[tokio::test]
 async fn execute_plan_steps_runs_concurrent_candidates_in_distinct_slots_and_preserves_accepted_patch(
 ) {
+    use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
+
+    use mercury_cli::db::ThermalDb;
+    use mercury_cli::engine::{
+        execute_plan_steps, ExecutionPlan, Patcher, PlanStep, Scheduler, SchedulerConfig, Verifier,
+        VerifyConfig,
+    };
+    use mercury_cli::repo::RepoRelativePath;
+    use unix_mocks::{FixedPatchEditApi, NoopMercury2};
 
     let temp = tempdir().expect("tempdir");
     let project_root = temp.path().join("repo");
