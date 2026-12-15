@@ -2,6 +2,7 @@
 //! run edit/fill jobs concurrently, optionally write them, optionally verify
 //! with a shell command, and roll every write back if verification fails.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -251,15 +252,38 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     }
 }
 
+/// Poll futures with `buffer_unordered` up to `concurrency.max(1)` in-flight
+/// slots and restore results to their exact input order before returning.
+pub(crate) async fn run_unordered_in_order<I, T, Fut, F>(
+    items: I,
+    concurrency: usize,
+    mut f: F,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+        .map(move |(idx, item)| {
+            let fut = f(item);
+            async move { (idx, fut.await) }
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await;
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, value)| value).collect()
+}
+
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
-        .buffered(opts.concurrency.max(1))
-        .collect()
-        .await;
+    let mut files: Vec<FileReport> = run_unordered_in_order(jobs.iter(), opts.concurrency, |job| {
+        run_one(client, job, opts)
+    })
+    .await;
 
     let mut usage = Usage::default();
     for f in &files {
@@ -341,5 +365,41 @@ mod tests {
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unordered_helper_restores_input_order_when_earlier_jobs_finish_last() {
+        let delays_ms = [80u64, 5, 5, 5, 5, 5];
+        let out = run_unordered_in_order(delays_ms.iter().enumerate(), 3, |(i, &ms)| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            i
+        })
+        .await;
+        assert_eq!(out, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn unordered_helper_clamps_zero_and_one_to_sequential() {
+        for concurrency in [0usize, 1usize] {
+            let completion = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let out = run_unordered_in_order(0..4usize, concurrency, |i| {
+                let completion = std::sync::Arc::clone(&completion);
+                async move {
+                    tokio::time::sleep(Duration::from_millis((4 - i) as u64 * 10)).await;
+                    completion.lock().unwrap().push(i);
+                    i
+                }
+            })
+            .await;
+            assert_eq!(out, vec![0, 1, 2, 3]);
+            assert_eq!(*completion.lock().unwrap(), vec![0, 1, 2, 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unordered_helper_handles_empty_input() {
+        let out: Vec<usize> =
+            run_unordered_in_order(std::iter::empty::<usize>(), 4, |i| async move { i }).await;
+        assert!(out.is_empty());
     }
 }

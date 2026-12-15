@@ -11,7 +11,6 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -118,31 +117,28 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
         concurrency: 1,
         ..opts.clone()
     };
-    stream::iter(jobs)
-        .map(|job| {
-            let per_job = per_job.clone();
-            async move {
-                match job {
-                    Job::File { id, job } => {
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        let mut v = serde_json::to_value(&file).unwrap_or_default();
-                        v["id"] = id;
-                        v
-                    }
-                    Job::Gen { id, req } => match tasks::generate(client, &req).await {
-                        Ok(r) => json!({
-                            "id": id, "ok": !r.truncated, "output": r.output,
-                            "truncated": r.truncated, "meta": r.meta
-                        }),
-                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                    },
+    ops::run_unordered_in_order(jobs, opts.concurrency, |job| {
+        let per_job = per_job.clone();
+        async move {
+            match job {
+                Job::File { id, job } => {
+                    let mut report = ops::run_jobs(client, &[job], &per_job).await;
+                    let file = report.files.remove(0);
+                    let mut v = serde_json::to_value(&file).unwrap_or_default();
+                    v["id"] = id;
+                    v
                 }
+                Job::Gen { id, req } => match tasks::generate(client, &req).await {
+                    Ok(r) => json!({
+                        "id": id, "ok": !r.truncated, "output": r.output,
+                        "truncated": r.truncated, "meta": r.meta
+                    }),
+                    Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                },
             }
-        })
-        .buffered(opts.concurrency.max(1))
-        .collect()
-        .await
+        }
+    })
+    .await
 }
 
 #[cfg(test)]
