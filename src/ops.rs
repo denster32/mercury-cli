@@ -558,6 +558,31 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     }
 }
 
+/// Poll futures with `buffer_unordered` up to `concurrency.max(1)` in-flight
+/// slots and restore results to their exact input order before returning.
+/// Unlike `buffered`, a slow early job doesn't stop later slots from refilling.
+pub(crate) async fn run_unordered_in_order<I, T, Fut, F>(
+    items: I,
+    concurrency: usize,
+    mut f: F,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+        .map(move |(idx, item)| {
+            let fut = f(item);
+            async move { (idx, fut.await) }
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await;
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, value)| value).collect()
+}
+
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
@@ -568,19 +593,16 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     } else {
         vec![None; jobs.len()]
     };
-    let mut files: Vec<FileReport> = stream::iter(0..jobs.len())
-        .map(|i| {
-            let dup = dups[i].clone();
-            async move {
-                match dup {
-                    Some(e) => failed(&jobs[i].path, e),
-                    None => run_one(client, &jobs[i], opts).await,
-                }
+    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), opts.concurrency, |i| {
+        let dup = dups[i].clone();
+        async move {
+            match dup {
+                Some(e) => failed(&jobs[i].path, e),
+                None => run_one(client, &jobs[i], opts).await,
             }
-        })
-        .buffered(opts.concurrency.max(1))
-        .collect()
-        .await;
+        }
+    })
+    .await;
 
     let mut usage = Usage::default();
     for f in &files {
@@ -737,5 +759,36 @@ mod tests {
         assert!(!report.passed);
         assert_eq!(report.exit_code, None);
         assert!(report.output_tail.contains("timed out"));
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unordered_completion_is_returned_in_input_order() {
+        let delays = [60u64, 5, 30, 1];
+        let out = run_unordered_in_order(delays.iter().enumerate(), 4, |(i, &ms)| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            i
+        })
+        .await;
+        assert_eq!(out, vec![0, 1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn slow_head_does_not_block_other_slots() {
+        // One slow job plus many fast ones with 2 slots: with `buffered` the fast
+        // jobs would wait behind the slow head; here they finish around it.
+        let started = Instant::now();
+        let out = run_unordered_in_order(0..9usize, 2, |i| async move {
+            let ms = if i == 0 { 200 } else { 20 };
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            i
+        })
+        .await;
+        assert_eq!(out, (0..9).collect::<Vec<_>>());
+        assert!(started.elapsed() < Duration::from_millis(330));
     }
 }
