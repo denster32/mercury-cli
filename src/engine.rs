@@ -2018,10 +2018,14 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             ),
                         ];
                         rank_candidate_outcomes(&mut failed_candidates);
-                        return Ok(failed_candidates
+                        let mut best_failed = failed_candidates
                             .into_iter()
                             .next()
-                            .expect("failed verification candidates should be present"));
+                            .expect("failed verification candidates should be present");
+                        best_failed.retry_attempts = 1;
+                        best_failed.total_tokens = total_tokens;
+                        best_failed.total_cost = total_cost;
+                        return Ok(best_failed);
                     }
                     Err(err) => {
                         initial_failure_outcome.retry_attempts = 1;
@@ -2668,6 +2672,7 @@ fn join_verification_errors(errors: &[String]) -> String {
     errors.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verification_candidate_outcome(
     agent_id: String,
     log_id: i64,
