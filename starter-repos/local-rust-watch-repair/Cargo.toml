@@ -1,7 +1,0 @@
-[package]
-name = "mercury-watch-repair-demo"
-version = "1.0.0-beta.1"
-edition = "2021"
-
-[lib]
-path = "src/lib.rs"

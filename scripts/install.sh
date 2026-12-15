@@ -3,19 +3,20 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Install Mercury CLI from a GitHub release asset.
+Install the mercury CLI from a GitHub release asset (SHA-256 verified).
 
 Usage:
   install.sh [--version <tag-or-version>] [--bin-dir <dir>] [--repo <owner/name>]
 
 Examples:
-  install.sh --version v1.0.0-beta.1
+  install.sh --version v2.0.0-alpha.1
   install.sh --version 1.0.0 --bin-dir "$HOME/.local/bin"
 
 Notes:
   - Omitting --version installs the latest non-prerelease GitHub release.
-  - Explicit prerelease installs require --version (for example v1.0.0-beta.1).
-  - Official archives currently exist only for macOS arm64 and Linux x86_64.
+  - Prerelease installs require an explicit --version (for example v2.0.0-alpha.1).
+  - Release archives exist for macOS arm64, Linux x86_64 and Linux arm64.
+  - Other platforms: cargo install --git https://github.com/denster32/mercury-cli
 EOF
 }
 
@@ -79,6 +80,9 @@ detect_archive_target() {
         x86_64|amd64)
           printf '%s\n' "x86_64-unknown-linux-gnu"
           ;;
+        arm64|aarch64)
+          printf '%s\n' "aarch64-unknown-linux-gnu"
+          ;;
         *)
           echo "unsupported Linux architecture: $arch_name" >&2
           exit 1
@@ -114,25 +118,42 @@ download_release_asset() {
 install_binary() {
   local extracted_root="$1"
   local bin_dir="$2"
-  local source_binary="$extracted_root/mercury-cli"
-  local compat_binary="$bin_dir/mercury"
-  local primary_binary="$bin_dir/mercury-cli"
+  local source_binary="$extracted_root/mercury"
+  local primary_binary="$bin_dir/mercury"
+  local compat_binary="$bin_dir/mercury-cli"
 
   if [[ ! -f "$source_binary" ]]; then
-    source_binary="$extracted_root/mercury"
+    source_binary="$extracted_root/mercury-cli"
   fi
 
   if [[ ! -f "$source_binary" ]]; then
-    echo "release archive did not contain mercury-cli or mercury" >&2
+    echo "release archive did not contain mercury or mercury-cli" >&2
     exit 1
   fi
 
   mkdir -p "$bin_dir"
   install -m 0755 "$source_binary" "$primary_binary"
-  ln -sf "mercury-cli" "$compat_binary"
+  ln -sf "mercury" "$compat_binary"
 
-  echo "installed mercury-cli to $primary_binary"
+  echo "installed mercury to $primary_binary"
   echo "compatibility alias available at $compat_binary"
+}
+
+verify_checksum() {
+  local archive_path="$1"
+  local checksum_path="$2"
+  local expected actual
+  expected="$(awk '{print $1}' "$checksum_path")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive_path" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$archive_path" | awk '{print $1}')"
+  fi
+  if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+    echo "checksum mismatch for $(basename "$archive_path"): expected '$expected', got '$actual'" >&2
+    exit 1
+  fi
+  echo "verified SHA-256 $actual"
 }
 
 main() {
@@ -195,12 +216,15 @@ main() {
   local archive_name="mercury-${version}-${archive_target}.tar.gz"
   local asset_url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
 
-  local temp_dir
-  temp_dir="$(mktemp -d)"
-  trap 'rm -rf "$temp_dir"' EXIT
+  # Global (not local) so the EXIT trap can still see it after main returns.
+  MERCURY_INSTALL_TMP="$(mktemp -d)"
+  trap 'rm -rf "${MERCURY_INSTALL_TMP:-}"' EXIT
+  local temp_dir="$MERCURY_INSTALL_TMP"
 
   local archive_path="$temp_dir/$archive_name"
   download_release_asset "$asset_url" "$archive_path"
+  download_release_asset "${asset_url}.sha256" "${archive_path}.sha256"
+  verify_checksum "$archive_path" "${archive_path}.sha256"
   tar -xzf "$archive_path" -C "$temp_dir"
   install_binary "$temp_dir/mercury-${version}-${archive_target}" "$bin_dir"
 
@@ -208,8 +232,10 @@ main() {
 
 Release tag: $tag
 Archive target: $archive_target
-Benchmark publication bundle, when present, is published separately as:
-  mercury-benchmarks-${version}.tar.gz
+
+Next steps:
+  mercury doctor          # check providers
+  claude mcp add mercury -- mercury mcp   # expose to Claude Code as tools
 
 Add $bin_dir to PATH if needed:
   export PATH="$bin_dir:\$PATH"

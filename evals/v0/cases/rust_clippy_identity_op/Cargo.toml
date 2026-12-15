@@ -1,7 +1,0 @@
-[package]
-name = "rust_clippy_identity_op"
-version = "1.0.0-beta.1"
-edition = "2021"
-
-[lib]
-path = "src/lib.rs"
