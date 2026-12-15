@@ -61,6 +61,56 @@ impl Stub {
         Self { url, requests }
     }
 
+    fn start_concurrent(
+        handler: impl Fn(&Value, usize) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs = requests.clone();
+        let handler: Arc<Handler> = Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let reqs = reqs.clone();
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let n = {
+                        let mut r = reqs.lock().unwrap();
+                        r.push(req.clone());
+                        r.len()
+                    };
+                    let (status, resp) = handler(&req, n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        Self { url, requests }
+    }
+
     fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
@@ -530,4 +580,473 @@ fn providers_lists_presets() {
         .map(|p| p["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
+}
+
+#[test]
+fn batch_serializes_same_file_via_alias_and_preserves_both_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "line1\nline2\n").unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("step1") {
+            assert!(
+                p.contains("line1\nline2"),
+                "step1 should see initial file content, got: {p}"
+            );
+            (200, reply("```\nLINE1\nline2\n```"))
+        } else if p.contains("step2") {
+            assert!(
+                p.contains("LINE1\nline2"),
+                "step2 must see step1's written content, got: {p}"
+            );
+            (200, reply("```\nLINE1\nLINE2\n```"))
+        } else {
+            panic!("unexpected prompt: {p}");
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"first","op":"edit","file":"a.txt","instruction":"step1"}
+{"id":"second","op":"edit","file":"./a.txt","instruction":"step2"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "first");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+    assert_eq!(lines[1]["id"], "second");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["written"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "LINE1\nLINE2\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_serializes_same_file_via_symlink_and_preserves_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real.txt");
+    let link = dir.path().join("link.txt");
+    std::fs::write(&real, "alpha\nbeta\n").unwrap();
+    symlink(&real, &link).unwrap();
+
+    let stub = Stub::start_concurrent(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("step1") {
+            (200, reply("```\nALPHA\nbeta\n```"))
+        } else {
+            assert!(
+                p.contains("ALPHA\nbeta"),
+                "symlink job must read updated content from step1: {p}"
+            );
+            (200, reply("```\nALPHA\nBETA\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"1","op":"edit","file":"real.txt","instruction":"step1"}
+{"id":"2","op":"edit","file":"link.txt","instruction":"step2"}"#;
+    mercury(dir.path(), &cfg)
+        .args(["-j", "4", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success();
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must remain intact"
+    );
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "ALPHA\nBETA\n");
+}
+
+#[test]
+fn batch_dry_run_chains_in_memory_diffs_without_touching_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("step1") {
+            (200, reply("```\nONE\ntwo\n```"))
+        } else {
+            assert!(
+                p.contains("ONE\ntwo"),
+                "dry-run step2 must receive step1's in-memory content: {p}"
+            );
+            (200, reply("```\nONE\nTWO\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"1","op":"edit","file":"a.txt","instruction":"step1"}
+{"id":"2","op":"edit","file":"./a.txt","instruction":"step2"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["written"], false);
+    assert!(lines[0]["diff"].as_str().unwrap().contains("+ONE"));
+    assert_eq!(lines[1]["written"], false);
+    assert!(lines[1]["diff"].as_str().unwrap().contains("+TWO"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+}
+
+#[test]
+fn batch_runs_distinct_files_concurrently() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+
+    // Gate both requests until 2 requests are simultaneously in flight (with a timeout so failure never hangs).
+    let gate = Arc::new((StdMutex::new(0usize), Condvar::new()));
+    let gate_clone = gate.clone();
+    let saw_concurrent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_clone = saw_concurrent.clone();
+
+    let stub = Stub::start_concurrent(move |req, _| {
+        let (lock, cvar) = &*gate_clone;
+        let mut count = lock.lock().unwrap();
+        *count += 1;
+        if *count >= 2 {
+            saw_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            cvar.notify_all();
+        } else {
+            let (guard, _) = cvar
+                .wait_timeout_while(count, Duration::from_secs(5), |c| *c < 2)
+                .unwrap();
+            if *guard >= 2 {
+                saw_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let p = user_prompt(req);
+        if p.contains("a.txt") {
+            (200, reply("```\nA\n```"))
+        } else {
+            (200, reply("```\nB\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"a","op":"edit","file":"a.txt","instruction":"upper"}
+{"id":"b","op":"edit","file":"b.txt","instruction":"upper"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "2", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(
+        saw_concurrent.load(std::sync::atomic::Ordering::SeqCst),
+        "distinct files in batch must run concurrently"
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["id"], "a");
+    assert_eq!(lines[1]["id"], "b");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "B\n"
+    );
+}
+
+#[test]
+fn batch_failure_on_path_fails_downstream_jobs_deterministically() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig-a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig-b\n").unwrap();
+
+    let stub = Stub::start_concurrent(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("a.txt") {
+            let mut r = reply("```\nhalf");
+            r["choices"][0]["finish_reason"] = json!("length");
+            (200, r)
+        } else {
+            (200, reply("```\nnew-b\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"a1","op":"edit","file":"a.txt","instruction":"step1"}
+{"id":"b1","op":"edit","file":"b.txt","instruction":"update-b"}
+{"id":"a2","op":"edit","file":"./a.txt","instruction":"step2"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["id"], "a1");
+    assert_eq!(lines[0]["ok"], false);
+    assert_eq!(lines[1]["id"], "b1");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[2]["id"], "a2");
+    assert_eq!(lines[2]["ok"], false);
+    assert!(
+        lines[2]["error"].as_str().unwrap().contains("prior job"),
+        "downstream job must report prior job failure: {}",
+        lines[2]
+    );
+    // Stub should only be called for a1 and b1 (NOT a2).
+    assert_eq!(stub.count(), 2);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig-a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "new-b\n"
+    );
+}
+
+#[test]
+fn edit_verify_rollback_restores_initial_content_after_multiple_jobs_on_same_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("v0") {
+            (200, reply("```\nv1\n```"))
+        } else {
+            assert!(p.contains("v1"), "second job must see v1, got: {p}");
+            (200, reply("```\nv2\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.txt",
+            "./a.txt",
+            "-i",
+            "bump version",
+            "--verify",
+            "exit 7",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("all changes rolled back"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v0\n",
+        "rollback must restore pre-run v0 snapshot, not intermediate v1"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edit_verify_rollback_failure_reports_incomplete_and_exits_1() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "original\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Human-readable output: must warn about incomplete rollback and exit 1 (not 3).
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "work/a.txt",
+            "-i",
+            "change",
+            "--verify",
+            "chmod 555 work && exit 7",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("rollback INCOMPLETE"),
+        "stderr must report incomplete rollback: {stderr}"
+    );
+    assert!(
+        !stderr.contains("all changes rolled back"),
+        "stderr must not claim all changes rolled back: {stderr}"
+    );
+    assert!(
+        stderr.contains("rollback failed"),
+        "stderr must include per-file rollback error: {stderr}"
+    );
+
+    // Restore permissions and reset file for JSON mode check.
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(work.join("a.txt"), "original\n").unwrap();
+
+    let out_json = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "work/a.txt",
+            "-i",
+            "change",
+            "--verify",
+            "chmod 555 work && exit 7",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    // Restore permissions before assertions so tempdir cleans up cleanly even on failure.
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let report: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["rollback_incomplete"], true);
+    assert_eq!(report["files"][0]["ok"], false);
+    assert_eq!(report["files"][0]["written"], true);
+    assert!(report["files"][0]["rollback_error"].as_str().is_some());
+    assert!(report["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("rollback failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_edit_verify_rollback_failure_propagates_structured_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("a.txt"), "original\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": {
+                "files": ["work/a.txt"],
+                "instruction": "change",
+                "write": true,
+                "verify": "chmod 555 work && exit 7"
+            }
+        }
+    })
+    .to_string();
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    let sc = &reply["result"]["structuredContent"];
+    assert_eq!(sc["ok"], false);
+    assert_eq!(sc["rollback_incomplete"], true);
+    assert_eq!(sc["files"][0]["ok"], false);
+    assert_eq!(sc["files"][0]["written"], true);
+    assert!(sc["files"][0]["rollback_error"].as_str().is_some());
+    assert!(sc["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("rollback failed"));
+}
+
+#[test]
+fn mcp_batch_serializes_same_file_and_preserves_order() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("step1") {
+            (200, reply("```\nv1\n```"))
+        } else {
+            assert!(p.contains("v1"), "step2 must see v1, got: {p}");
+            (200, reply("```\nv2\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_batch",
+            "arguments": {
+                "write": true,
+                "jobs": [
+                    {"id": "j1", "op": "edit", "file": "a.txt", "instruction": "step1"},
+                    {"id": "j2", "op": "edit", "file": "./a.txt", "instruction": "step2"}
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], false);
+    let results = reply["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["id"], "j1");
+    assert_eq!(results[1]["id"], "j2");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "v2\n"
+    );
 }

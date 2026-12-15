@@ -232,6 +232,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         if let Some(v) = &report.verify {
             if v.passed {
                 eprintln!("mercury: verify passed: {}", v.command);
+            } else if report.has_rollback_failures() {
+                eprintln!(
+                    "mercury: verify FAILED ({}), rollback INCOMPLETE (some files could not be restored):\n{}",
+                    v.command, v.output_tail
+                );
             } else {
                 eprintln!(
                     "mercury: verify FAILED ({}), all changes rolled back:\n{}",
@@ -254,7 +259,9 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             fmt_cost(report.usage.cost_usd),
         ));
     }
-    if report.verify.as_ref().is_some_and(|v| !v.passed) {
+    if report.has_rollback_failures() {
+        exit::ERROR
+    } else if report.verify.as_ref().is_some_and(|v| !v.passed) {
         exit::VERIFY_FAILED
     } else if !report.ok {
         exit::PARTIAL

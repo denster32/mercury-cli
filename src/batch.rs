@@ -8,6 +8,7 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -109,40 +110,95 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+enum Lane {
+    FileChain(Vec<(usize, Value, FileJob)>),
+    Gen(usize, Value, GenRequest),
+}
+
 /// Run all jobs; returns one JSON value per job in input order.
+/// Jobs targeting the same canonical file path run sequentially in input order
+/// (chaining writes or in-memory dry-run diffs and propagating failures), while
+/// distinct file paths and `gen` jobs run concurrently up to `opts.concurrency`.
 /// File jobs never write here unless `opts.write` is set; verification is not
 /// run per job (use `mercury edit --verify` for verified multi-file changes).
 pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Value> {
-    let per_job = RunOptions {
+    let total = jobs.len();
+    let mut lanes: Vec<Lane> = Vec::new();
+    let mut file_lane_idx: HashMap<PathBuf, usize> = HashMap::new();
+
+    for (idx, job) in jobs.into_iter().enumerate() {
+        match job {
+            Job::File { id, job } => {
+                let key = ops::canonical_key(&job.path).await;
+                if let Some(&lane_i) = file_lane_idx.get(&key) {
+                    if let Lane::FileChain(items) = &mut lanes[lane_i] {
+                        items.push((idx, id, job));
+                    }
+                } else {
+                    let lane_i = lanes.len();
+                    file_lane_idx.insert(key, lane_i);
+                    lanes.push(Lane::FileChain(vec![(idx, id, job)]));
+                }
+            }
+            Job::Gen { id, req } => {
+                lanes.push(Lane::Gen(idx, id, req));
+            }
+        }
+    }
+
+    let per_chain = RunOptions {
         verify: None,
         concurrency: 1,
         ..opts.clone()
     };
-    stream::iter(jobs)
-        .map(|job| {
-            let per_job = per_job.clone();
+
+    let lane_outputs: Vec<Vec<(usize, Value)>> = stream::iter(lanes)
+        .map(|lane| {
+            let per_chain = per_chain.clone();
             async move {
-                match job {
-                    Job::File { id, job } => {
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        let mut v = serde_json::to_value(&file).unwrap_or_default();
-                        v["id"] = id;
-                        v
+                match lane {
+                    Lane::FileChain(items) => {
+                        let (meta_ids, file_jobs): (Vec<(usize, Value)>, Vec<FileJob>) = items
+                            .into_iter()
+                            .map(|(idx, id, job)| ((idx, id), job))
+                            .unzip();
+                        let report = ops::run_jobs(client, &file_jobs, &per_chain).await;
+                        meta_ids
+                            .into_iter()
+                            .zip(report.files)
+                            .map(|((idx, id), file)| {
+                                let mut v = serde_json::to_value(&file).unwrap_or_default();
+                                v["id"] = id;
+                                (idx, v)
+                            })
+                            .collect()
                     }
-                    Job::Gen { id, req } => match tasks::generate(client, &req).await {
-                        Ok(r) => json!({
-                            "id": id, "ok": !r.truncated, "output": r.output,
-                            "truncated": r.truncated, "meta": r.meta
-                        }),
-                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                    },
+                    Lane::Gen(idx, id, req) => {
+                        let v = match tasks::generate(client, &req).await {
+                            Ok(r) => json!({
+                                "id": id, "ok": !r.truncated, "output": r.output,
+                                "truncated": r.truncated, "meta": r.meta
+                            }),
+                            Err(e) => {
+                                json!({ "id": id, "ok": false, "error": format!("{e:#}") })
+                            }
+                        };
+                        vec![(idx, v)]
+                    }
                 }
             }
         })
-        .buffered(opts.concurrency.max(1))
+        .buffer_unordered(opts.concurrency.max(1))
         .collect()
-        .await
+        .await;
+
+    let mut ordered: Vec<Option<Value>> = vec![None; total];
+    for group in lane_outputs {
+        for (idx, val) in group {
+            ordered[idx] = Some(val);
+        }
+    }
+    ordered.into_iter().map(Option::unwrap).collect()
 }
 
 #[cfg(test)]

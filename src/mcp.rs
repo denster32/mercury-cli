@@ -132,9 +132,10 @@ async fn call_tool(
                     },
                 })
                 .collect();
+            let verify = str_arg(args, "verify").map(String::from);
             let opts = RunOptions {
-                write,
-                verify: str_arg(args, "verify").map(String::from),
+                write: write || verify.is_some(),
+                verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 ..base.clone()
             };
