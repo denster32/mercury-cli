@@ -1372,6 +1372,26 @@ fn release_workflow_requires_manual_version_to_match_manifest_version() {
 }
 
 #[test]
+fn build_workflow_passes_archive_path_to_python_checksum_step() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = fs::read_to_string(repo_root.join(".github/workflows/build.yml"))
+        .expect("build workflow should exist");
+
+    assert!(
+        workflow.contains("ARCHIVE_PATH=\"$ARCHIVE\""),
+        "build workflow should pass ARCHIVE_PATH=\"$ARCHIVE\" to python"
+    );
+    assert!(
+        workflow.contains("os.environ[\"ARCHIVE_PATH\"]"),
+        "build workflow should read os.environ[\"ARCHIVE_PATH\"] in python"
+    );
+    assert!(
+        !workflow.contains("Path(\"${ARCHIVE}\")"),
+        "build workflow should not embed unexpanded Path(\"${{ARCHIVE}}\") in single-quoted python heredoc"
+    );
+}
+
+#[test]
 fn repair_benchmark_checked_in_report_matches_generator_output() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let checked_in =
