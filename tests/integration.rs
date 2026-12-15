@@ -364,7 +364,13 @@ async fn test_fix_executes_verification_gate() {
             _user: &str,
             _max_tokens: u32,
         ) -> impl Future<Output = Result<(String, ApiUsage), ApiError>> + Send {
-            async { Err(ApiError::MaxRetries(0)) }
+            async {
+                Err(ApiError::MaxRetries {
+                    attempts: 0,
+                    last_status: None,
+                    last_error: String::new(),
+                })
+            }
         }
 
         fn chat_json(
@@ -374,7 +380,13 @@ async fn test_fix_executes_verification_gate() {
             _max_tokens: u32,
         ) -> impl Future<Output = Result<(mercury_cli::api::ThermalAssessment, ApiUsage), ApiError>> + Send
         {
-            async { Err(ApiError::MaxRetries(0)) }
+            async {
+                Err(ApiError::MaxRetries {
+                    attempts: 0,
+                    last_status: None,
+                    last_error: String::new(),
+                })
+            }
         }
 
         fn chat_json_schema_value(
@@ -385,7 +397,13 @@ async fn test_fix_executes_verification_gate() {
             _schema_name: &str,
             _schema: serde_json::Value,
         ) -> impl Future<Output = Result<(serde_json::Value, ApiUsage), ApiError>> + Send {
-            async { Err(ApiError::MaxRetries(0)) }
+            async {
+                Err(ApiError::MaxRetries {
+                    attempts: 0,
+                    last_status: None,
+                    last_error: String::new(),
+                })
+            }
         }
     }
 

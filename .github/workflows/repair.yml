@@ -154,14 +154,39 @@ jobs:
           import traceback
           from pathlib import Path
 
-          def run_bash(command: str, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-              return subprocess.run(
-                  ["bash", "-lc", command],
-                  cwd=str(cwd),
-                  env=env,
-                  text=True,
-                  capture_output=True,
-              )
+          def run_bash(
+              command: str,
+              cwd: Path,
+              env: dict[str, str],
+              timeout_secs: int | None = None,
+          ) -> subprocess.CompletedProcess[str]:
+              try:
+                  return subprocess.run(
+                      ["bash", "-lc", command],
+                      cwd=str(cwd),
+                      env=env,
+                      text=True,
+                      capture_output=True,
+                      timeout=timeout_secs,
+                  )
+              except subprocess.TimeoutExpired as exc:
+                  stdout = (
+                      exc.stdout.decode("utf-8", errors="replace")
+                      if isinstance(exc.stdout, bytes)
+                      else (exc.stdout or "")
+                  )
+                  stderr = (
+                      exc.stderr.decode("utf-8", errors="replace")
+                      if isinstance(exc.stderr, bytes)
+                      else (exc.stderr or "")
+                  )
+                  timeout_note = f"\n[mercury-ci] command timed out after {timeout_secs}s\n"
+                  return subprocess.CompletedProcess(
+                      args=exc.cmd,
+                      returncode=124,
+                      stdout=stdout,
+                      stderr=f"{stderr}{timeout_note}",
+                  )
 
           def git_output(args: list[str], cwd: Path) -> str:
               return subprocess.check_output(args, cwd=str(cwd), text=True).strip()
@@ -426,6 +451,8 @@ jobs:
           status = "internal_error"
           baseline_reproduced = False
           repair_verified = False
+          repair_timed_out = False
+          repair_timeout_secs = int(os.environ.get("REPAIR_TIMEOUT_SECS") or "1800")
           final_bundle_verified = False
           applied = False
           post_verify_exit = None
@@ -515,7 +542,13 @@ jobs:
                       f"--max-agents {shlex.quote(max_agents)} --max-cost {shlex.quote(max_cost)} "
                       "--noninteractive"
                   )
-                  repair = run_bash(repair_cmd, worktree_dir, env)
+                  repair = run_bash(
+                      repair_cmd,
+                      worktree_dir,
+                      env,
+                      timeout_secs=repair_timeout_secs,
+                  )
+                  repair_timed_out = repair.returncode == 124
                   write_text(logs_dir / "repair.stdout.log", repair.stdout)
                   write_text(logs_dir / "repair.stderr.log", repair.stderr)
 
@@ -564,13 +597,19 @@ jobs:
                   repair_verified = all(
                       [
                           baseline_reproduced,
+                          not repair_timed_out,
                           final_bundle_verified,
                           applied,
                           post_verify.returncode == 0,
                           bool(diff_text.strip()),
                       ]
                   )
-                  status = "verified_patch_ready" if repair_verified else "repair_not_verified"
+                  if repair_timed_out:
+                      status = "repair_timed_out"
+                  elif repair_verified:
+                      status = "verified_patch_ready"
+                  else:
+                      status = "repair_not_verified"
 
               environment_payload = {
                   "repository": os.environ.get("GITHUB_REPOSITORY"),
@@ -588,6 +627,7 @@ jobs:
                   "lint_command": (os.environ.get("LINT_COMMAND") or "").strip() or None,
                   "max_agents": os.environ.get("MAX_AGENTS"),
                   "max_cost": os.environ.get("MAX_COST"),
+                  "repair_timeout_secs": repair_timeout_secs,
                   "noninteractive_fix": True,
                   "worktree_dir": str(worktree_dir),
                   "mercury_run_dir": str(run_dir) if run_dir else None,
@@ -596,6 +636,8 @@ jobs:
                   "status": status,
                   "baseline_reproduced": baseline_reproduced,
                   "repair_verified": repair_verified,
+                  "repair_timed_out": repair_timed_out,
+                  "repair_timeout_secs": repair_timeout_secs,
                   "final_bundle_verified": final_bundle_verified,
                   "applied": applied,
                   "dry_run": dry_run,
@@ -621,6 +663,7 @@ jobs:
                   f"- Final bundle verified: `{str(final_bundle_verified).lower()}`",
                   f"- Patch applied: `{str(applied).lower()}`",
                   f"- Dry run: `{str(dry_run).lower()}`",
+                  f"- Repair command timeout: `{repair_timeout_secs}s` (timed out: `{str(repair_timed_out).lower()}`)",
                   "- Mercury fix invocation: `fix --noninteractive` (CI-safe log mode)",
                   f"- Post-repair verifier exit: `{post_verify_exit if post_verify_exit is not None else 'n/a'}`",
                   f"- Non-.mercury diff bytes: `{diff_bytes}`",

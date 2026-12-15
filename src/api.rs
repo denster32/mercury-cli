@@ -55,6 +55,18 @@ const COST_PER_1K_OUTPUT: f64 = 0.00075;
 /// Default model for Mercury Edit endpoints (apply / fim / next-edit).
 const MERCURY_EDIT_MODEL: &str = "mercury-edit";
 
+/// Default TCP/TLS connect timeout for outbound Mercury API requests (seconds).
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// Default total request timeout for outbound Mercury API requests (seconds).
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
+
+/// Maximum backoff / Retry-After wait duration per retry attempt (milliseconds).
+const MAX_RETRY_DELAY_MS: u64 = 30_000;
+
+/// Maximum length in bytes of an error response body retained in [`ApiError`].
+const MAX_ERROR_BODY_BYTES: usize = 512;
+
 // ---------------------------------------------------------------------------
 // Reasoning effort
 // ---------------------------------------------------------------------------
@@ -92,15 +104,96 @@ Respond ONLY with valid JSON, no markdown, no preamble."#;
 // Error type
 // ---------------------------------------------------------------------------
 
+/// Truncate an error response body on a UTF-8 character boundary.
+pub(crate) fn truncate_error_body(body: &str, max_bytes: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = trimmed.len().saturating_sub(end);
+    format!(
+        "{}... [truncated, {omitted} bytes omitted]",
+        &trimmed[..end]
+    )
+}
+
+fn recovery_hint_for_status(status: u16) -> Option<&'static str> {
+    match status {
+        401 => Some(
+            "Verify that INCEPTION_API_KEY (or MERCURY_API_KEY) is set to a valid, non-expired API key.",
+        ),
+        403 => Some(
+            "Verify that INCEPTION_API_KEY (or MERCURY_API_KEY) is valid and your account has permission for this endpoint/model.",
+        ),
+        429 => Some(
+            "Rate limit reached. Wait briefly before retrying, or reduce [scheduler].max_concurrency / increase backoff_base_ms in .mercury/config.toml.",
+        ),
+        500..=599 => Some(
+            "Upstream Mercury API returned a server error. Retry shortly or check Inception Labs service status.",
+        ),
+        _ => None,
+    }
+}
+
+fn format_http_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!(
+            "HTTP request timed out: {err}\nHint: Check network connectivity and upstream latency, or increase [api].connect_timeout_secs / request_timeout_secs in .mercury/config.toml."
+        )
+    } else if err.is_connect() {
+        format!(
+            "HTTP connection failed: {err}\nHint: Verify network connectivity and the endpoint URL in .mercury/config.toml."
+        )
+    } else {
+        format!("HTTP error: {err}")
+    }
+}
+
+fn format_api_status(status: u16, body: &str) -> String {
+    let summary = if body.trim().is_empty() {
+        "(empty response body)".to_string()
+    } else {
+        body.to_string()
+    };
+    match recovery_hint_for_status(status) {
+        Some(hint) => format!("API returned status {status}: {summary}\nHint: {hint}"),
+        None => format!("API returned status {status}: {summary}"),
+    }
+}
+
+fn format_max_retries(attempts: u32, last_status: Option<u16>, last_error: &str) -> String {
+    let summary = if last_error.trim().is_empty() {
+        "(no details)".to_string()
+    } else {
+        last_error.to_string()
+    };
+    match last_status {
+        Some(status) => {
+            let base = format!(
+                "max retries exceeded after {attempts} attempt(s) (last status {status}): {summary}"
+            );
+            match recovery_hint_for_status(status) {
+                Some(hint) => format!("{base}\nHint: {hint}"),
+                None => base,
+            }
+        }
+        None => format!("max retries exceeded after {attempts} attempt(s): {summary}"),
+    }
+}
+
 /// Errors that can occur when talking to Mercury APIs.
 #[derive(thiserror::Error, Debug)]
 pub enum ApiError {
     /// An underlying HTTP / network error from `reqwest`.
-    #[error("HTTP error: {0}")]
+    #[error("{}", format_http_error(.0))]
     Http(#[from] reqwest::Error),
 
     /// The API returned a non-success status code.
-    #[error("API returned status {status}: {body}")]
+    #[error("{}", format_api_status(*.status, .body))]
     ApiStatus {
         /// HTTP status code.
         status: u16,
@@ -126,8 +219,15 @@ pub enum ApiError {
     },
 
     /// Retries exhausted without a successful response.
-    #[error("max retries ({0}) exceeded")]
-    MaxRetries(u32),
+    #[error("{}", format_max_retries(*.attempts, *.last_status, .last_error))]
+    MaxRetries {
+        /// Total number of attempts performed before giving up.
+        attempts: u32,
+        /// Last HTTP status code received, if any.
+        last_status: Option<u16>,
+        /// Truncated response body or transport error summary.
+        last_error: String,
+    },
 
     /// The required API key environment variable is not set.
     #[error("missing API key: set {0} environment variable")]
@@ -628,14 +728,65 @@ fn format_next_edit_prompt(current_file_path: &str, payload: &NextEditPayload) -
     .join("\n\n")
 }
 
+fn build_http_client(connect_timeout: Duration, request_timeout: Duration) -> Client {
+    Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .unwrap_or_else(|err| {
+            warn!(
+                error = %err,
+                "failed to build reqwest client with configured timeouts; falling back to default client"
+            );
+            Client::new()
+        })
+}
+
 fn is_retryable(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
 }
 
-fn retry_delay_ms(config: TransportConfig, attempts: u32) -> u64 {
-    config
+fn retry_delay_ms_with_entropy(config: TransportConfig, attempts: u32, entropy: u64) -> u64 {
+    let base = config
         .backoff_base_ms
         .saturating_mul(2u64.saturating_pow(attempts.saturating_sub(1)))
+        .min(MAX_RETRY_DELAY_MS);
+    if base == 0 {
+        return 0;
+    }
+    let half = base / 2;
+    let span = base.saturating_sub(half);
+    let jitter = entropy % (span.saturating_add(1));
+    half.saturating_add(jitter).min(MAX_RETRY_DELAY_MS)
+}
+
+fn retry_delay_ms(config: TransportConfig, attempts: u32) -> u64 {
+    let entropy = uuid::Uuid::new_v4().as_u128() as u64;
+    retry_delay_ms_with_entropy(config, attempts, entropy)
+}
+
+fn parse_retry_after_ms(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+    max_cap_ms: u64,
+) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(seconds.saturating_mul(1000).min(max_cap_ms));
+    }
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta_ms = (parsed.with_timezone(&chrono::Utc) - now).num_milliseconds();
+        let clamped = delta_ms.max(0) as u64;
+        return Some(clamped.min(max_cap_ms));
+    }
+    None
 }
 
 fn estimate_cost(usage: &UsageBlock) -> f64 {
@@ -688,14 +839,18 @@ async fn post_json_with_retry_raw(
         let status = response.status().as_u16();
 
         if !response.status().is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let retry_after_ms =
+                parse_retry_after_ms(response.headers(), chrono::Utc::now(), MAX_RETRY_DELAY_MS);
+            let raw_body = response.text().await.unwrap_or_default();
+            let body = truncate_error_body(&raw_body, MAX_ERROR_BODY_BYTES);
 
             if is_retryable(status) && attempts <= config.retry_limit {
-                let delay = retry_delay_ms(config, attempts);
+                let delay = retry_after_ms.unwrap_or_else(|| retry_delay_ms(config, attempts));
                 warn!(
                     status,
                     attempt = attempts,
                     delay_ms = delay,
+                    retry_after_honored = retry_after_ms.is_some(),
                     endpoint = log_label,
                     "retryable API error, backing off"
                 );
@@ -704,7 +859,11 @@ async fn post_json_with_retry_raw(
             }
 
             if attempts > config.retry_limit && is_retryable(status) {
-                return Err(ApiError::MaxRetries(config.retry_limit));
+                return Err(ApiError::MaxRetries {
+                    attempts,
+                    last_status: Some(status),
+                    last_error: body,
+                });
             }
 
             return Err(ApiError::ApiStatus { status, body });
@@ -923,6 +1082,10 @@ pub struct Mercury2Client {
     pub min_request_interval_ms: u64,
     /// Optional reasoning effort level for Mercury 2.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Connect timeout applied to outbound HTTP connections.
+    pub connect_timeout: Duration,
+    /// Total request timeout applied to outbound HTTP requests.
+    pub request_timeout: Duration,
     transport_state: TransportState,
 }
 
@@ -939,8 +1102,10 @@ impl Mercury2Client {
 
     /// Create a new client with an explicit API key.
     pub fn new(api_key: String) -> Self {
+        let connect_timeout = Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS);
+        let request_timeout = Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS);
         Self {
-            http: Client::new(),
+            http: build_http_client(connect_timeout, request_timeout),
             api_key,
             base_url: MERCURY2_BASE_URL.to_string(),
             model: MERCURY2_MODEL.to_string(),
@@ -949,8 +1114,18 @@ impl Mercury2Client {
             budget_limit: None,
             min_request_interval_ms: 0,
             reasoning_effort: None,
+            connect_timeout,
+            request_timeout,
             transport_state: TransportState::default(),
         }
+    }
+
+    /// Override the HTTP connect and total request timeouts.
+    pub fn with_timeouts(mut self, connect_timeout: Duration, request_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.request_timeout = request_timeout;
+        self.http = build_http_client(connect_timeout, request_timeout);
+        self
     }
 
     /// Override the base URL (useful for integration tests against a local stub).
@@ -1259,6 +1434,10 @@ pub struct MercuryEditClient {
     pub budget_limit: Option<f64>,
     /// Minimum delay between outbound requests from this client.
     pub min_request_interval_ms: u64,
+    /// Connect timeout applied to outbound HTTP connections.
+    pub connect_timeout: Duration,
+    /// Total request timeout applied to outbound HTTP requests.
+    pub request_timeout: Duration,
     transport_state: TransportState,
 }
 
@@ -1275,16 +1454,28 @@ impl MercuryEditClient {
 
     /// Create a new edit client with an explicit API key and base URL.
     pub fn new(api_key: String, base_url: String) -> Self {
+        let connect_timeout = Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS);
+        let request_timeout = Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS);
         Self {
-            http: Client::new(),
+            http: build_http_client(connect_timeout, request_timeout),
             api_key,
             base_url,
             retry_limit: 3,
             backoff_base_ms: 500,
             budget_limit: None,
             min_request_interval_ms: 0,
+            connect_timeout,
+            request_timeout,
             transport_state: TransportState::default(),
         }
+    }
+
+    /// Override the HTTP connect and total request timeouts.
+    pub fn with_timeouts(mut self, connect_timeout: Duration, request_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.request_timeout = request_timeout;
+        self.http = build_http_client(connect_timeout, request_timeout);
+        self
     }
 
     /// Set retry parameters.
@@ -1503,7 +1694,39 @@ mod tests {
 
     struct StubResponse {
         status_line: &'static str,
+        headers: Vec<(String, String)>,
         body: Vec<u8>,
+        delay: Duration,
+    }
+
+    impl StubResponse {
+        fn ok(body: Vec<u8>) -> Self {
+            Self {
+                status_line: "200 OK",
+                headers: Vec::new(),
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn with_status(status_line: &'static str, body: Vec<u8>) -> Self {
+            Self {
+                status_line,
+                headers: Vec::new(),
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+            self.headers.push((name.into(), value.into()));
+            self
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
     }
 
     struct ApiStubServer {
@@ -1544,13 +1767,26 @@ mod tests {
                             .lock()
                             .expect("stub response queue poisoned")
                             .pop_front()
-                            .unwrap_or_else(|| StubResponse {
-                                status_line: "500 Internal Server Error",
-                                body: br#"{"error":"no stub response queued"}"#.to_vec(),
+                            .unwrap_or_else(|| {
+                                StubResponse::with_status(
+                                    "500 Internal Server Error",
+                                    br#"{"error":"no stub response queued"}"#.to_vec(),
+                                )
                             });
 
-                        write_http_response(&mut stream, response)
-                            .expect("stub response should be writable");
+                        if !response.delay.is_zero() {
+                            let deadline = std::time::Instant::now() + response.delay;
+                            while std::time::Instant::now() < deadline
+                                && !worker_shutdown.load(Ordering::Acquire)
+                            {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            if worker_shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+
+                        let _ = write_http_response(&mut stream, response);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -1587,11 +1823,15 @@ mod tests {
     }
 
     fn write_http_response(stream: &mut TcpStream, response: StubResponse) -> std::io::Result<()> {
-        let headers = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        let mut headers = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             response.status_line,
             response.body.len()
         );
+        for (name, value) in response.headers {
+            headers.push_str(&format!("{name}: {value}\r\n"));
+        }
+        headers.push_str("\r\n");
         stream.write_all(headers.as_bytes())?;
         stream.write_all(&response.body)?;
         stream.flush()
@@ -1744,8 +1984,16 @@ mod tests {
 
     #[test]
     fn error_display_max_retries() {
-        let err = ApiError::MaxRetries(5);
-        assert_eq!(format!("{err}"), "max retries (5) exceeded");
+        let err = ApiError::MaxRetries {
+            attempts: 4,
+            last_status: Some(429),
+            last_error: "rate limited".into(),
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains("4 attempt(s)"));
+        assert!(msg.contains("last status 429"));
+        assert!(msg.contains("rate limited"));
+        assert!(msg.contains("Hint:"));
     }
 
     #[test]
@@ -2230,14 +2478,8 @@ mod tests {
     #[tokio::test]
     async fn chat_retries_after_malformed_outer_json_response() {
         let server = ApiStubServer::start(vec![
-            StubResponse {
-                status_line: "200 OK",
-                body: br#"{"choices":"#.to_vec(),
-            },
-            StubResponse {
-                status_line: "200 OK",
-                body: chat_completion_response("ok"),
-            },
+            StubResponse::ok(br#"{"choices":"#.to_vec()),
+            StubResponse::ok(chat_completion_response("ok")),
         ]);
 
         let client = Mercury2Client::new("test-key".into())
@@ -2265,17 +2507,11 @@ mod tests {
             "additionalProperties": false
         });
         let server = ApiStubServer::start(vec![
-            StubResponse {
-                status_line: "200 OK",
-                body: chat_completion_response("{\"ok\":"),
-            },
-            StubResponse {
-                status_line: "200 OK",
-                body: chat_completion_response(
-                    &serde_json::to_string(&json!({ "ok": true }))
-                        .expect("structured response should serialize"),
-                ),
-            },
+            StubResponse::ok(chat_completion_response("{\"ok\":")),
+            StubResponse::ok(chat_completion_response(
+                &serde_json::to_string(&json!({ "ok": true }))
+                    .expect("structured response should serialize"),
+            )),
         ]);
 
         let client = Mercury2Client::new("test-key".into())
@@ -2290,5 +2526,279 @@ mod tests {
         assert_eq!(value["ok"], true);
         assert_eq!(usage.tokens_used, 2);
         assert_eq!(server.request_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn mercury2_client_times_out_against_stalled_server() {
+        let server =
+            ApiStubServer::start(vec![StubResponse::ok(chat_completion_response("too-late"))
+                .with_delay(Duration::from_secs(2))]);
+
+        let client = Mercury2Client::new("test-key".into())
+            .with_base_url(server.url())
+            .with_timeouts(Duration::from_secs(1), Duration::from_millis(120))
+            .with_retries(0, 1);
+
+        let started = Instant::now();
+        let err = client
+            .chat("system", "user", 64)
+            .await
+            .expect_err("stalled server should trigger request timeout");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout should fail promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        match &err {
+            ApiError::Http(inner) => assert!(inner.is_timeout(), "expected timeout error: {inner}"),
+            other => panic!("expected ApiError::Http timeout, got {other:?}"),
+        }
+        let msg = format!("{err}");
+        assert!(msg.contains("timed out"));
+        assert!(msg.contains("Hint:"));
+        assert!(!msg.contains("test-key"));
+    }
+
+    #[tokio::test]
+    async fn mercury_edit_client_times_out_against_stalled_server() {
+        let server =
+            ApiStubServer::start(vec![StubResponse::ok(chat_completion_response("too-late"))
+                .with_delay(Duration::from_secs(2))]);
+
+        let client = MercuryEditClient::new("edit-secret-key".into(), server.url())
+            .with_timeouts(Duration::from_secs(1), Duration::from_millis(120))
+            .with_retries(0, 1);
+
+        let payload = EditPayload {
+            original_code: "fn a() {}".into(),
+            update_snippet: "fn a() { println!(\"hi\"); }".into(),
+            max_tokens: 128,
+        };
+
+        let started = Instant::now();
+        let err = client
+            .apply(&payload)
+            .await
+            .expect_err("stalled edit server should trigger request timeout");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout should fail promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        match &err {
+            ApiError::Http(inner) => assert!(inner.is_timeout(), "expected timeout error: {inner}"),
+            other => panic!("expected ApiError::Http timeout, got {other:?}"),
+        }
+        let msg = format!("{err}");
+        assert!(msg.contains("timed out"));
+        assert!(msg.contains("Hint:"));
+        assert!(!msg.contains("edit-secret-key"));
+    }
+
+    #[test]
+    fn retry_delay_ms_applies_bounded_jitter_and_cap() {
+        let cfg = TransportConfig {
+            retry_limit: 5,
+            backoff_base_ms: 500,
+            budget_limit: None,
+            min_request_interval_ms: 0,
+        };
+
+        // Deterministic bounds check
+        assert_eq!(retry_delay_ms_with_entropy(cfg, 1, 0), 250);
+        assert_eq!(retry_delay_ms_with_entropy(cfg, 1, 250), 500);
+        assert_eq!(retry_delay_ms_with_entropy(cfg, 2, 0), 500);
+        assert_eq!(retry_delay_ms_with_entropy(cfg, 2, 500), 1000);
+
+        // Cap check for large attempt count
+        let capped_low = retry_delay_ms_with_entropy(cfg, 20, 0);
+        let capped_high = retry_delay_ms_with_entropy(cfg, 20, MAX_RETRY_DELAY_MS / 2);
+        assert_eq!(capped_low, MAX_RETRY_DELAY_MS / 2);
+        assert_eq!(capped_high, MAX_RETRY_DELAY_MS);
+
+        // Random sampling check: all within [250, 500] and not all identical
+        let mut samples = Vec::new();
+        for _ in 0..32 {
+            let delay = retry_delay_ms(cfg, 1);
+            assert!((250..=500).contains(&delay), "delay out of bounds: {delay}");
+            samples.push(delay);
+        }
+        let first = samples[0];
+        assert!(
+            samples.iter().any(|&d| d != first),
+            "expected jitter to vary across samples: {samples:?}"
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_handles_delta_seconds_http_date_and_cap() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let now = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2026 07:28:00 GMT")
+            .expect("valid rfc2822 date")
+            .with_timezone(&chrono::Utc);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_retry_after_ms(&headers, now, 30_000), Some(5_000));
+
+        // Capped delta seconds
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("9999"));
+        assert_eq!(parse_retry_after_ms(&headers, now, 30_000), Some(30_000));
+
+        // HTTP-date 10 seconds in the future
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:28:10 GMT"),
+        );
+        assert_eq!(parse_retry_after_ms(&headers, now, 30_000), Some(10_000));
+
+        // HTTP-date far in the future is capped
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 08:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_ms(&headers, now, 30_000), Some(30_000));
+
+        // Past HTTP-date clamps to 0
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2026 07:27:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_ms(&headers, now, 30_000), Some(0));
+
+        // Garbage header returns None
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
+        assert_eq!(parse_retry_after_ms(&headers, now, 30_000), None);
+    }
+
+    #[tokio::test]
+    async fn post_json_with_retry_raw_honors_retry_after_header() {
+        let server = ApiStubServer::start(vec![
+            StubResponse::with_status("429 Too Many Requests", b"slow down".to_vec())
+                .with_header("Retry-After", "1"),
+            StubResponse::ok(chat_completion_response("recovered")),
+        ]);
+
+        let client = Mercury2Client::new("test-key".into())
+            .with_base_url(server.url())
+            .with_retries(2, 1);
+
+        let started = Instant::now();
+        let (content, _usage) = client
+            .chat("system", "user", 64)
+            .await
+            .expect("client should recover after Retry-After wait");
+
+        assert_eq!(content, "recovered");
+        assert_eq!(server.request_count(), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(850),
+            "expected Retry-After: 1 to delay retry, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn max_retries_retains_last_status_and_truncated_body() {
+        let long_body = "🔥".repeat(200); // 800 UTF-8 bytes (> 512)
+        let server = ApiStubServer::start(vec![
+            StubResponse::with_status("503 Service Unavailable", long_body.as_bytes().to_vec()),
+            StubResponse::with_status("503 Service Unavailable", long_body.as_bytes().to_vec()),
+        ]);
+
+        let client = Mercury2Client::new("test-key".into())
+            .with_base_url(server.url())
+            .with_retries(1, 1);
+
+        let err = client
+            .chat("system", "user", 64)
+            .await
+            .expect_err("persistent 503 should exhaust retries");
+
+        match &err {
+            ApiError::MaxRetries {
+                attempts,
+                last_status,
+                last_error,
+            } => {
+                assert_eq!(*attempts, 2);
+                assert_eq!(*last_status, Some(503));
+                assert!(last_error.contains("[truncated,"));
+                assert!(last_error.len() < long_body.len());
+            }
+            other => panic!("expected ApiError::MaxRetries, got {other:?}"),
+        }
+        let msg = format!("{err}");
+        assert!(msg.contains("503"));
+        assert!(msg.contains("Hint:"));
+    }
+
+    #[test]
+    fn truncate_error_body_respects_utf8_boundaries() {
+        let emoji_body = "🚀".repeat(200); // 800 bytes, 4 bytes per char
+        let truncated = truncate_error_body(&emoji_body, 513); // 513 is mid-character
+        assert!(truncated.starts_with(&"🚀".repeat(128))); // 128 * 4 = 512 bytes
+        assert!(truncated.contains("[truncated, 288 bytes omitted]"));
+
+        let short = truncate_error_body("  short error  ", 512);
+        assert_eq!(short, "short error");
+    }
+
+    #[tokio::test]
+    async fn non_retryable_status_truncates_body_and_includes_recovery_hints() {
+        let long_body = "x".repeat(900);
+        for (status_line, expected_status, expected_hint_fragment) in [
+            ("401 Unauthorized", 401u16, "INCEPTION_API_KEY"),
+            ("403 Forbidden", 403u16, "permission"),
+        ] {
+            let server = ApiStubServer::start(vec![StubResponse::with_status(
+                status_line,
+                long_body.as_bytes().to_vec(),
+            )]);
+            let client = Mercury2Client::new("super-secret-token".into())
+                .with_base_url(server.url())
+                .with_retries(2, 1);
+
+            let err = client
+                .chat("system", "user", 64)
+                .await
+                .expect_err("auth error should not succeed");
+
+            assert_eq!(server.request_count(), 1, "auth error should not retry");
+            match &err {
+                ApiError::ApiStatus { status, body } => {
+                    assert_eq!(*status, expected_status);
+                    assert!(body.contains("[truncated,"));
+                }
+                other => panic!("expected ApiError::ApiStatus, got {other:?}"),
+            }
+            let msg = format!("{err}");
+            assert!(msg.contains(&expected_status.to_string()));
+            assert!(msg.contains(expected_hint_fragment));
+            assert!(!msg.contains("super-secret-token"));
+        }
+
+        // Verify 429 and 5xx hints on ApiStatus display as well
+        let rate_msg = format!(
+            "{}",
+            ApiError::ApiStatus {
+                status: 429,
+                body: "too many requests".into()
+            }
+        );
+        assert!(rate_msg.contains("Rate limit"));
+        assert!(rate_msg.contains("max_concurrency"));
+
+        let server_msg = format!(
+            "{}",
+            ApiError::ApiStatus {
+                status: 502,
+                body: "bad gateway".into()
+            }
+        );
+        assert!(server_msg.contains("server error"));
     }
 }

@@ -81,11 +81,52 @@ pub struct MercuryConfig {
     pub repo: RepoConfig,
 }
 
+fn default_connect_timeout_secs() -> u64 {
+    api::DEFAULT_CONNECT_TIMEOUT_SECS
+}
+
+fn default_request_timeout_secs() -> u64 {
+    api::DEFAULT_REQUEST_TIMEOUT_SECS
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ApiConfig {
     pub mercury2_endpoint: String,
     pub mercury_edit_endpoint: String,
     pub api_key_env: String,
+    #[serde(default = "default_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+}
+
+impl ApiConfig {
+    fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.connect_timeout_secs.max(1))
+    }
+
+    fn request_timeout(&self) -> Duration {
+        Duration::from_secs(self.request_timeout_secs.max(1))
+    }
+}
+
+fn build_mercury2_client(config: &MercuryConfig, api_key: String) -> Mercury2Client {
+    Mercury2Client::new(api_key)
+        .with_base_url(config.api.mercury2_endpoint.clone())
+        .with_timeouts(config.api.connect_timeout(), config.api.request_timeout())
+        .with_retries(
+            config.scheduler.retry_limit,
+            config.scheduler.backoff_base_ms,
+        )
+}
+
+fn build_mercury_edit_client(config: &MercuryConfig, api_key: String) -> MercuryEditClient {
+    MercuryEditClient::new(api_key, config.api.mercury_edit_endpoint.clone())
+        .with_timeouts(config.api.connect_timeout(), config.api.request_timeout())
+        .with_retries(
+            config.scheduler.retry_limit,
+            config.scheduler.backoff_base_ms,
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,6 +426,8 @@ const SUPPORTED_CONFIG_KEYS: &[(&str, ConfigValueKind)] = &[
     ("api.mercury2_endpoint", ConfigValueKind::String),
     ("api.mercury_edit_endpoint", ConfigValueKind::String),
     ("api.api_key_env", ConfigValueKind::String),
+    ("api.connect_timeout_secs", ConfigValueKind::Integer),
+    ("api.request_timeout_secs", ConfigValueKind::Integer),
     ("scheduler.max_concurrency", ConfigValueKind::Integer),
     ("scheduler.max_cost_per_command", ConfigValueKind::Float),
     ("scheduler.max_agents_per_command", ConfigValueKind::Integer),
@@ -1423,12 +1466,7 @@ async fn cmd_ask(
 ) -> Result<()> {
     let api_key = api::resolve_api_key(&config.api.api_key_env)?;
 
-    let mut client = Mercury2Client::new(api_key)
-        .with_base_url(config.api.mercury2_endpoint.clone())
-        .with_retries(
-            config.scheduler.retry_limit,
-            config.scheduler.backoff_base_ms,
-        );
+    let mut client = build_mercury2_client(config, api_key);
     if let Some(e) = effort {
         client = client.with_reasoning_effort(e);
     }
@@ -1472,12 +1510,7 @@ async fn cmd_plan(
     let repo_map = repo::build_repo_map_with_languages(".", &repo_languages)?;
     let repo_map_str = repo::format_repo_map(&repo_map);
 
-    let client = Mercury2Client::new(api_key.clone())
-        .with_base_url(config.api.mercury2_endpoint.clone())
-        .with_retries(
-            config.scheduler.retry_limit,
-            config.scheduler.backoff_base_ms,
-        );
+    let client = build_mercury2_client(config, api_key.clone());
 
     let planner = engine::Planner::new(client, config.constitutional_prompt());
 
@@ -1765,12 +1798,7 @@ async fn cmd_fix_with_verify_config(
             println!("  Grounding repair context...");
         }
         let api_key = api::resolve_api_key(&config.api.api_key_env)?;
-        let grounding_client = Mercury2Client::new(api_key.clone())
-            .with_base_url(config.api.mercury2_endpoint.clone())
-            .with_retries(
-                config.scheduler.retry_limit,
-                config.scheduler.backoff_base_ms,
-            );
+        let grounding_client = build_mercury2_client(config, api_key.clone());
         let grounded_context = verification::gather_grounded_repair_context(
             &grounding_client,
             project_root,
@@ -1786,12 +1814,7 @@ async fn cmd_fix_with_verify_config(
 
         let planner_description = format!("{description}\n\n{}", grounded_context.planner_brief());
 
-        let planner_client = Mercury2Client::new(api_key.clone())
-            .with_base_url(config.api.mercury2_endpoint.clone())
-            .with_retries(
-                config.scheduler.retry_limit,
-                config.scheduler.backoff_base_ms,
-            );
+        let planner_client = build_mercury2_client(config, api_key.clone());
 
         let planner = engine::Planner::new(planner_client, config.constitutional_prompt());
         let (plan, assessments) = planner
@@ -1885,20 +1908,10 @@ async fn cmd_fix_with_verify_config(
         if !noninteractive {
             println!("[5/7] Patching and verifying plan steps...");
         }
-        let edit_client =
-            MercuryEditClient::new(api_key.clone(), config.api.mercury_edit_endpoint.clone())
-                .with_retries(
-                    config.scheduler.retry_limit,
-                    config.scheduler.backoff_base_ms,
-                );
+        let edit_client = build_mercury_edit_client(config, api_key.clone());
         let patcher = engine::Patcher::new(edit_client);
 
-        let verifier_client = Mercury2Client::new(api_key.clone())
-            .with_base_url(config.api.mercury2_endpoint.clone())
-            .with_retries(
-                config.scheduler.retry_limit,
-                config.scheduler.backoff_base_ms,
-            );
+        let verifier_client = build_mercury2_client(config, api_key.clone());
         let verifier = Verifier::new(
             verify_config.clone(),
             if config.verification.mercury2_critique_on_failure {
@@ -3577,6 +3590,8 @@ const DEFAULT_CONFIG: &str = r#"[api]
 mercury2_endpoint = "https://api.inceptionlabs.ai/v1/chat/completions"
 mercury_edit_endpoint = "https://api.inceptionlabs.ai/v1"
 api_key_env = "INCEPTION_API_KEY"
+connect_timeout_secs = 15
+request_timeout_secs = 120
 
 [scheduler]
 max_concurrency = 20
@@ -3662,12 +3677,7 @@ async fn main() -> Result<()> {
             let (config, _db, project_root) = load_project()?;
             let api_key = api::resolve_api_key(&config.api.api_key_env)?;
 
-            let edit_client =
-                MercuryEditClient::new(api_key.clone(), config.api.mercury_edit_endpoint.clone())
-                    .with_retries(
-                        config.scheduler.retry_limit,
-                        config.scheduler.backoff_base_ms,
-                    );
+            let edit_client = build_mercury_edit_client(&config, api_key.clone());
             let patcher = engine::Patcher::new(edit_client);
 
             match action {
@@ -3698,12 +3708,7 @@ async fn main() -> Result<()> {
                         atomic_write_string(&file_path, &patched)?;
                         println!("Patched {relative_path}");
                     } else {
-                        let verify_client = Mercury2Client::new(api_key.clone())
-                            .with_base_url(config.api.mercury2_endpoint.clone())
-                            .with_retries(
-                                config.scheduler.retry_limit,
-                                config.scheduler.backoff_base_ms,
-                            );
+                        let verify_client = build_mercury2_client(&config, api_key.clone());
                         let verifier = Verifier::new(
                             build_verify_config(&config),
                             if config.verification.mercury2_critique_on_failure {
@@ -4215,6 +4220,8 @@ mod tests {
                 mercury2_endpoint: "https://example.invalid/chat".to_string(),
                 mercury_edit_endpoint: "https://example.invalid/edit".to_string(),
                 api_key_env: "INCEPTION_API_KEY".to_string(),
+                connect_timeout_secs: api::DEFAULT_CONNECT_TIMEOUT_SECS,
+                request_timeout_secs: api::DEFAULT_REQUEST_TIMEOUT_SECS,
             },
             scheduler: SchedulerConfigToml {
                 max_concurrency: 2,
@@ -4882,5 +4889,63 @@ mod tests {
             details["items"][0],
             Value::String("normal=value".to_string())
         );
+    }
+
+    #[test]
+    fn default_config_and_legacy_config_parse_timeout_fields() {
+        let parsed_default: MercuryConfig =
+            toml::from_str(DEFAULT_CONFIG).expect("DEFAULT_CONFIG should parse");
+        assert_eq!(
+            parsed_default.api.connect_timeout_secs,
+            api::DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            parsed_default.api.request_timeout_secs,
+            api::DEFAULT_REQUEST_TIMEOUT_SECS
+        );
+
+        // Legacy config without timeout fields should load cleanly using defaults.
+        let legacy_toml = DEFAULT_CONFIG
+            .replace("connect_timeout_secs = 15\n", "")
+            .replace("request_timeout_secs = 120\n", "");
+        let parsed_legacy: MercuryConfig =
+            toml::from_str(&legacy_toml).expect("legacy config without timeouts should parse");
+        assert_eq!(
+            parsed_legacy.api.connect_timeout_secs,
+            api::DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            parsed_legacy.api.request_timeout_secs,
+            api::DEFAULT_REQUEST_TIMEOUT_SECS
+        );
+
+        // Explicit timeout overrides should be parsed and wired into clients.
+        let custom_toml = DEFAULT_CONFIG
+            .replace("connect_timeout_secs = 15", "connect_timeout_secs = 7")
+            .replace("request_timeout_secs = 120", "request_timeout_secs = 45");
+        let parsed_custom: MercuryConfig =
+            toml::from_str(&custom_toml).expect("custom timeout config should parse");
+        assert_eq!(parsed_custom.api.connect_timeout_secs, 7);
+        assert_eq!(parsed_custom.api.request_timeout_secs, 45);
+
+        let m2 = build_mercury2_client(&parsed_custom, "key".into());
+        assert_eq!(m2.connect_timeout, Duration::from_secs(7));
+        assert_eq!(m2.request_timeout, Duration::from_secs(45));
+
+        let edit = build_mercury_edit_client(&parsed_custom, "key".into());
+        assert_eq!(edit.connect_timeout, Duration::from_secs(7));
+        assert_eq!(edit.request_timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn top_level_mercury_error_api_preserves_actionable_guidance() {
+        let err = MercuryError::Api(api::ApiError::ApiStatus {
+            status: 401,
+            body: "invalid api key".into(),
+        });
+        let rendered = format!("{err}");
+        assert!(rendered.contains("API error:"));
+        assert!(rendered.contains("401"));
+        assert!(rendered.contains("INCEPTION_API_KEY"));
     }
 }

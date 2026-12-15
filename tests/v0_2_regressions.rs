@@ -148,7 +148,11 @@ impl Mercury2Api for NoopMercury2 {
         _user: &str,
         _max_tokens: u32,
     ) -> Result<(String, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
+        Err(ApiError::MaxRetries {
+            attempts: 0,
+            last_status: None,
+            last_error: String::new(),
+        })
     }
 
     async fn chat_json(
@@ -157,7 +161,11 @@ impl Mercury2Api for NoopMercury2 {
         _user: &str,
         _max_tokens: u32,
     ) -> Result<(mercury_cli::api::ThermalAssessment, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
+        Err(ApiError::MaxRetries {
+            attempts: 0,
+            last_status: None,
+            last_error: String::new(),
+        })
     }
 
     async fn chat_json_schema_value(
@@ -168,7 +176,11 @@ impl Mercury2Api for NoopMercury2 {
         _schema_name: &str,
         _schema: serde_json::Value,
     ) -> Result<(serde_json::Value, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
+        Err(ApiError::MaxRetries {
+            attempts: 0,
+            last_status: None,
+            last_error: String::new(),
+        })
     }
 }
 
@@ -201,7 +213,11 @@ impl Mercury2Api for CritiqueMercury2 {
         _user: &str,
         _max_tokens: u32,
     ) -> Result<(mercury_cli::api::ThermalAssessment, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
+        Err(ApiError::MaxRetries {
+            attempts: 0,
+            last_status: None,
+            last_error: String::new(),
+        })
     }
 
     async fn chat_json_schema_value(
@@ -212,7 +228,11 @@ impl Mercury2Api for CritiqueMercury2 {
         _schema_name: &str,
         _schema: serde_json::Value,
     ) -> Result<(serde_json::Value, ApiUsage), ApiError> {
-        Err(ApiError::MaxRetries(0))
+        Err(ApiError::MaxRetries {
+            attempts: 0,
+            last_status: None,
+            last_error: String::new(),
+        })
     }
 }
 
