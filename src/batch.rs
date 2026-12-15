@@ -144,11 +144,32 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
         concurrency: 1,
         ..opts.clone()
     };
-    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = stream::iter(jobs)
-        .map(|job| {
+    // Two jobs writing the same file would race; refuse the later duplicates.
+    let mut dup_iter = if opts.write {
+        ops::duplicate_targets(jobs.iter().filter_map(|j| match j {
+            Job::File { job, .. } => Some(job.path.as_path()),
+            Job::Gen { .. } => None,
+        }))
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let dups: Vec<Option<ops::DuplicateTargetError>> = jobs
+        .iter()
+        .map(|j| match j {
+            Job::File { .. } => dup_iter.next().flatten(),
+            Job::Gen { .. } => None,
+        })
+        .collect();
+    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = stream::iter(jobs.into_iter().zip(dups))
+        .map(|(job, dup)| {
             let mut per_job = base_per_job.clone();
             async move {
                 match job {
+                    Job::File { id, .. } if dup.is_some() => (
+                        json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
+                        None,
+                    ),
                     Job::File {
                         id,
                         job,

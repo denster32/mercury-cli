@@ -1602,3 +1602,74 @@ fn doctor_unknown_provider_errors() {
         .code(1)
         .stderr(predicates::str::contains("unknown provider `nope`"));
 }
+
+#[test]
+fn duplicate_write_targets_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nB\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // edit: the same file twice (via an alias) runs once; the duplicate fails.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "edit", "a.txt", "./a.txt", "-i", "x", "--write"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"][0]["written"], true);
+    assert!(v["files"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate target"));
+    assert_eq!(stub.count(), 1);
+
+    // batch: same rule across jobs.
+    let jobs = r#"{"id":"1","op":"edit","file":"a.txt","instruction":"x"}
+{"id":"2","op":"edit","file":"a.txt","instruction":"y"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["ok"], false);
+
+    // No temp files are left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains("mercury-tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn write_through_symlink_keeps_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("real.txt"), "old\n").unwrap();
+    std::os::unix::fs::symlink("real.txt", dir.path().join("link.txt")).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "link.txt", "-i", "x", "--write"])
+        .assert()
+        .success();
+    assert!(std::fs::symlink_metadata(dir.path().join("link.txt"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("real.txt")).unwrap(),
+        "new\n"
+    );
+}

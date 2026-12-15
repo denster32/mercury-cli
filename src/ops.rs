@@ -2,18 +2,107 @@
 //! run edit/fill jobs concurrently, optionally write them, optionally verify
 //! with a shell command, and roll every write back if verification fails.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "duplicate target path `{canonical}` (from `{first}` and `{second}`)",
+    canonical = canonical.display(),
+    first = first.display(),
+    second = second.display()
+)]
+pub struct DuplicateTargetError {
+    pub canonical: PathBuf,
+    pub first: PathBuf,
+    pub second: PathBuf,
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_target_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = normalize_lexical(&abs);
+
+    // Canonicalize the deepest existing ancestor so symlinks in parent directories
+    // are resolved even when the leaf file does not exist yet.
+    let mut tail = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
+    normalized
+}
+
+
+/// For each path, the duplicate-target error if an earlier path in the list
+/// resolves to the same file (relative aliases, `..`, symlinks). Two jobs
+/// writing one file would race and the later write would silently win.
+pub fn duplicate_targets<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Vec<Option<DuplicateTargetError>> {
+    let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
+    paths
+        .into_iter()
+        .map(|path| {
+            let canonical = normalize_target_path(path);
+            if let Some(first) = seen.get(&canonical) {
+                Some(DuplicateTargetError {
+                    canonical,
+                    first: first.clone(),
+                    second: path.to_path_buf(),
+                })
+            } else {
+                seen.insert(canonical, path.to_path_buf());
+                None
+            }
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -180,25 +269,103 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
     }
 }
 
-/// Write atomically: temp file in the same directory, then rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("temp file guard still armed")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let suffix: u64 = rand::random();
+        let tmp = dir.join(format!(".{name}.mercury-tmp.{pid}.{suffix:016x}"));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating temp file in {}", dir.display()));
+            }
+        }
+    }
+    bail!(
+        "failed to allocate unique temporary filename in {}",
+        dir.display()
+    )
+}
+
+/// Write atomically: resolve symlinks, write to a unique exclusive temp file
+/// in the resolved target directory, sync, preserve permissions, then rename.
 pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let name = path
+    let target = match tokio::fs::canonicalize(path).await {
+        Ok(resolved) => resolved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
-    let tmp = dir
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
-        .join(format!(".{name}.mercury-tmp"));
-    tokio::fs::write(&tmp, content).await?;
-    if let Ok(meta) = tokio::fs::metadata(path).await {
-        let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
+
+    let (tmp_path, file) = create_unique_temp(dir, &name).await?;
+    let mut guard = TempFileGuard::new(tmp_path);
+
+    let write_result = async {
+        let mut file = file;
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok::<(), std::io::Error>(())
     }
-    tokio::fs::rename(&tmp, path)
+    .await;
+    write_result.with_context(|| format!("writing temp file for {}", target.display()))?;
+
+    if let Ok(meta) = tokio::fs::metadata(&target).await {
+        if meta.is_file() {
+            tokio::fs::set_permissions(guard.path(), meta.permissions())
+                .await
+                .with_context(|| {
+                    format!("setting permissions on temp file for {}", target.display())
+                })?;
+        }
+    }
+
+    tokio::fs::rename(guard.path(), &target)
         .await
-        .with_context(|| format!("writing {}", path.display()))
+        .with_context(|| format!("writing {}", target.display()))?;
+    guard.disarm();
+    Ok(())
 }
+
 
 #[cfg(unix)]
 const VERIFY_TERM_GRACE: Duration = Duration::from_secs(2);
@@ -397,8 +564,22 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
+    // Writing one file from two jobs would race; refuse the later duplicates.
+    let dups = if opts.write {
+        duplicate_targets(jobs.iter().map(|j| j.path.as_path()))
+    } else {
+        vec![None; jobs.len()]
+    };
     let mut files: Vec<FileReport> = stream::iter(0..jobs.len())
-        .map(|i| run_one(client, &jobs[i], opts))
+        .map(|i| {
+            let dup = dups[i].clone();
+            async move {
+                match dup {
+                    Some(e) => failed(&jobs[i].path, e),
+                    None => run_one(client, &jobs[i], opts).await,
+                }
+            }
+        })
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;
