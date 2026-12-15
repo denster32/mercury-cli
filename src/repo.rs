@@ -434,6 +434,34 @@ pub fn prepare_repair_workspace(
     Ok(())
 }
 
+/// RAII guard that removes an isolated repair workspace when dropped.
+#[derive(Debug)]
+pub struct RepairWorkspaceGuard {
+    project_root: PathBuf,
+    workspace_root: PathBuf,
+}
+
+impl RepairWorkspaceGuard {
+    /// Create a guard that cleans up `workspace_root` under `project_root` on drop.
+    pub fn new(project_root: impl Into<PathBuf>, workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            project_root: project_root.into(),
+            workspace_root: workspace_root.into(),
+        }
+    }
+
+    /// Path to the guarded workspace root.
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+}
+
+impl Drop for RepairWorkspaceGuard {
+    fn drop(&mut self) {
+        let _ = cleanup_repair_workspace(&self.project_root, &self.workspace_root);
+    }
+}
+
 /// Remove an isolated repair workspace if it exists.
 ///
 /// For git-backed workspaces this first unregisters the worktree from git,
@@ -607,6 +635,8 @@ fn should_skip_workspace_copy(relative: &RepoRelativePath) -> bool {
         || relative.starts_with("target/")
         || relative == ".mercury/worktrees"
         || relative.starts_with(".mercury/worktrees/")
+        || relative == ".mercury/cargo-target"
+        || relative.starts_with(".mercury/cargo-target/")
         || relative == ".mercury/runs"
         || relative.starts_with(".mercury/runs/")
 }
@@ -2364,6 +2394,92 @@ const ViewModel = class InternalViewModel {};
         assert!(err
             .to_string()
             .contains("symlink escapes the repository root"));
+    }
+
+    #[test]
+    fn test_copy_filtered_repo_tree_skips_mercury_cargo_target() {
+        assert!(should_skip_workspace_copy(
+            &RepoRelativePath::new(".mercury/cargo-target").unwrap()
+        ));
+        assert!(should_skip_workspace_copy(
+            &RepoRelativePath::new(".mercury/cargo-target/debug/deps/libfoo.rlib").unwrap()
+        ));
+        assert!(!should_skip_workspace_copy(
+            &RepoRelativePath::new(".mercury/config.toml").unwrap()
+        ));
+
+        let src = tempfile::tempdir().expect("src tempdir");
+        let dst = tempfile::tempdir().expect("dst tempdir");
+        fs::create_dir_all(src.path().join(".mercury/cargo-target/debug")).expect("mkdir target");
+        fs::write(
+            src.path().join(".mercury/cargo-target/debug/artifact.bin"),
+            "cached",
+        )
+        .expect("write artifact");
+        fs::write(src.path().join(".mercury/config.toml"), "ok = true\n").expect("write config");
+        fs::write(src.path().join("lib.rs"), "pub fn ok() {}\n").expect("write lib");
+
+        copy_filtered_repo_tree(src.path(), dst.path()).expect("copy filtered tree");
+
+        assert!(dst.path().join("lib.rs").exists());
+        assert!(dst.path().join(".mercury/config.toml").exists());
+        assert!(
+            !dst.path().join(".mercury/cargo-target").exists(),
+            "copy_filtered_repo_tree should skip .mercury/cargo-target"
+        );
+    }
+
+    #[test]
+    fn test_repair_workspace_guard_cleans_up_worktree_on_drop_and_unwind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        let normal_ws = dir.path().join(".mercury/worktrees/normal-drop");
+        {
+            let guard = RepairWorkspaceGuard::new(dir.path(), &normal_ws);
+            prepare_repair_workspace(dir.path(), &normal_ws, &HashMap::new())
+                .expect("prepare normal worktree");
+            assert_eq!(guard.workspace_root(), normal_ws.as_path());
+            assert!(normal_ws.exists());
+            assert!(dir.path().join(".git/worktrees").exists());
+        }
+        assert!(
+            !normal_ws.exists(),
+            "normal drop should remove worktree directory"
+        );
+        let worktrees_dir = dir.path().join(".git/worktrees");
+        if worktrees_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&worktrees_dir).unwrap().count(),
+                0,
+                "normal drop should prune .git/worktrees"
+            );
+        }
+
+        let unwind_ws = dir.path().join(".mercury/worktrees/unwind-drop");
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RepairWorkspaceGuard::new(dir.path(), &unwind_ws);
+            prepare_repair_workspace(dir.path(), &unwind_ws, &HashMap::new())
+                .expect("prepare unwind worktree");
+            assert!(unwind_ws.exists());
+            panic!("simulated failure during verification");
+        }));
+        assert!(panic_result.is_err());
+        assert!(
+            !unwind_ws.exists(),
+            "stack unwind drop should remove worktree directory"
+        );
+        if worktrees_dir.exists() {
+            assert_eq!(
+                fs::read_dir(&worktrees_dir).unwrap().count(),
+                0,
+                "stack unwind drop should prune .git/worktrees"
+            );
+        }
     }
 
     fn init_git_repo(path: &Path) {

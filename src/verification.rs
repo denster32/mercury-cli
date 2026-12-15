@@ -317,7 +317,30 @@ fn parse_allowlisted_verifier_invocation(parts: &[String]) -> Result<VerifierInv
     })
 }
 
-fn injected_verifier_env(invocation: &VerifierInvocation) -> Vec<(String, String)> {
+pub fn shared_cargo_target_dir(project_root: &Path) -> PathBuf {
+    let root = if project_root.is_absolute() {
+        project_root.to_path_buf()
+    } else {
+        fs::canonicalize(project_root)
+            .or_else(|_| env::current_dir().map(|cwd| cwd.join(project_root)))
+            .unwrap_or_else(|_| project_root.to_path_buf())
+    };
+    root.join(".mercury").join("cargo-target")
+}
+
+fn is_cargo_invocation(command_kind: &VerifierCommandKind) -> bool {
+    matches!(
+        command_kind,
+        VerifierCommandKind::CargoTest
+            | VerifierCommandKind::CargoClippy
+            | VerifierCommandKind::CargoCheck
+    )
+}
+
+fn injected_verifier_env(
+    invocation: &VerifierInvocation,
+    cargo_target_dir: Option<&Path>,
+) -> Vec<(String, String)> {
     let runtime_mode = verifier_runtime_mode();
     let explicit_keys = invocation
         .env_set
@@ -345,6 +368,11 @@ fn injected_verifier_env(invocation: &VerifierInvocation) -> Vec<(String, String
     if runtime_mode.noninteractive {
         for (key, value) in NONINTERACTIVE_VERIFIER_ENV {
             maybe_push(key, value);
+        }
+    }
+    if is_cargo_invocation(&invocation.command_kind) {
+        if let Some(target_dir) = cargo_target_dir {
+            maybe_push("CARGO_TARGET_DIR", &target_dir.to_string_lossy());
         }
     }
 
@@ -491,9 +519,10 @@ fn build_tool_error_output(
     } else {
         parse_allowlisted_verifier_invocation(&command_parts).ok()
     };
+    let cargo_target_dir = shared_cargo_target_dir(project_root);
     let injected_env = invocation
         .as_ref()
-        .map(injected_verifier_env)
+        .map(|invocation| injected_verifier_env(invocation, Some(&cargo_target_dir)))
         .unwrap_or_default()
         .into_iter()
         .map(|(key, _)| key)
@@ -872,12 +901,17 @@ impl RepoToolExecutor {
         let parts = parse_allowlisted_verifier_parts(command)?;
         let invocation = parse_allowlisted_verifier_invocation(&parts)?;
         let command_kind = invocation.command_kind.clone();
-        let injected_env = injected_verifier_env(&invocation)
+        let cargo_target_dir = shared_cargo_target_dir(&self.project_root);
+        let injected_env = injected_verifier_env(&invocation, Some(&cargo_target_dir))
             .into_iter()
             .map(|(key, _)| key)
             .collect::<Vec<_>>();
 
-        let mut process = build_allowlisted_verifier_command(&parts, &self.workspace_root)?;
+        let mut process = build_allowlisted_verifier_command_with_target_dir(
+            &parts,
+            &self.workspace_root,
+            Some(&cargo_target_dir),
+        )?;
         let output = process.output().map_err(|err| err.to_string())?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1253,6 +1287,14 @@ pub fn build_allowlisted_verifier_command(
     parts: &[String],
     workspace_root: &Path,
 ) -> Result<Command, String> {
+    build_allowlisted_verifier_command_with_target_dir(parts, workspace_root, None)
+}
+
+pub fn build_allowlisted_verifier_command_with_target_dir(
+    parts: &[String],
+    workspace_root: &Path,
+    cargo_target_dir: Option<&Path>,
+) -> Result<Command, String> {
     let invocation = parse_allowlisted_verifier_invocation(parts)?;
     let mut command = Command::new(&invocation.program);
     command.current_dir(workspace_root);
@@ -1265,7 +1307,7 @@ pub fn build_allowlisted_verifier_command(
     for (key, value) in &invocation.env_set {
         command.env(key, value);
     }
-    for (key, value) in injected_verifier_env(&invocation) {
+    for (key, value) in injected_verifier_env(&invocation, cargo_target_dir) {
         command.env(key, value);
     }
     command.args(&invocation.args);
@@ -1780,5 +1822,183 @@ fn leaks_secret() {
         assert_eq!(context.rounds[0].tool_calls[0].name, READ_FILE_TOOL);
         assert!(context.rounds[0].tool_calls[0].result.success);
         assert!(context.summary.contains("Repair failing tests"));
+    }
+
+    fn command_envs_map(command: &Command) -> BTreeMap<String, Option<String>> {
+        command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_allowlisted_verifier_command_injects_cargo_target_dir_for_cargo_only() {
+        let temp = tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let expected_target = shared_cargo_target_dir(&project_root);
+        assert_eq!(
+            expected_target,
+            project_root.join(".mercury").join("cargo-target")
+        );
+
+        for raw in ["cargo test", "cargo clippy --all-targets", "cargo check"] {
+            let parts = parse_allowlisted_verifier_parts(raw).unwrap();
+            let command = build_allowlisted_verifier_command_with_target_dir(
+                &parts,
+                &workspace,
+                Some(&expected_target),
+            )
+            .unwrap();
+            let envs = command_envs_map(&command);
+            assert_eq!(
+                envs.get("CARGO_TARGET_DIR"),
+                Some(&Some(expected_target.to_string_lossy().to_string())),
+                "expected CARGO_TARGET_DIR for {raw}"
+            );
+
+            let watch_command = build_allowlisted_verifier_command(&parts, &workspace).unwrap();
+            let watch_envs = command_envs_map(&watch_command);
+            assert!(
+                !watch_envs.contains_key("CARGO_TARGET_DIR"),
+                "default builder without target_dir should not inject CARGO_TARGET_DIR for {raw}"
+            );
+        }
+
+        for raw in ["npm run test", "pnpm exec tsc --noEmit", "npx eslint src"] {
+            let parts = parse_allowlisted_verifier_parts(raw).unwrap();
+            let command = build_allowlisted_verifier_command_with_target_dir(
+                &parts,
+                &workspace,
+                Some(&expected_target),
+            )
+            .unwrap();
+            let envs = command_envs_map(&command);
+            assert!(
+                !envs.contains_key("CARGO_TARGET_DIR"),
+                "non-Cargo command should not receive CARGO_TARGET_DIR: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_allowlisted_verifier_command_respects_explicit_cargo_target_dir_override_and_unset() {
+        let temp = tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let shared_target = shared_cargo_target_dir(&project_root);
+
+        for raw in [
+            "CARGO_TARGET_DIR=/custom/target cargo test",
+            "env CARGO_TARGET_DIR=/custom/target cargo test",
+        ] {
+            let parts = parse_allowlisted_verifier_parts(raw).unwrap();
+            let command = build_allowlisted_verifier_command_with_target_dir(
+                &parts,
+                &workspace,
+                Some(&shared_target),
+            )
+            .unwrap();
+            let envs = command_envs_map(&command);
+            assert_eq!(
+                envs.get("CARGO_TARGET_DIR"),
+                Some(&Some("/custom/target".to_string())),
+                "explicit CARGO_TARGET_DIR must win for {raw}"
+            );
+        }
+
+        for raw in [
+            "env -u CARGO_TARGET_DIR cargo test",
+            "env --unset=CARGO_TARGET_DIR cargo test",
+        ] {
+            let parts = parse_allowlisted_verifier_parts(raw).unwrap();
+            let command = build_allowlisted_verifier_command_with_target_dir(
+                &parts,
+                &workspace,
+                Some(&shared_target),
+            )
+            .unwrap();
+            let envs = command_envs_map(&command);
+            assert_eq!(
+                envs.get("CARGO_TARGET_DIR"),
+                Some(&None),
+                "explicit unset of CARGO_TARGET_DIR must be preserved for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_tests_records_cargo_target_dir_in_injected_env_telemetry() {
+        let temp = tempdir().unwrap();
+        let project_root = temp.path().join("project");
+        let workspace_root = temp.path().join("workspace");
+        fs::create_dir_all(project_root.join("src")).unwrap();
+        fs::write(
+            project_root.join("Cargo.toml"),
+            "[package]\nname = \"telemetry_sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            project_root.join("src/lib.rs"),
+            "#[test]\nfn passes() { assert_eq!(2 + 2, 4); }\n",
+        )
+        .unwrap();
+        repo::copy_filtered_repo_tree(&project_root, &workspace_root).unwrap();
+
+        let executor = RepoToolExecutor::new(&project_root, &workspace_root);
+        let result = executor.execute_named(
+            None,
+            RUN_TESTS_TOOL,
+            json!({"command": "cargo test --quiet"}),
+        );
+        assert!(result.success);
+        assert_eq!(result.output["success"], Value::Bool(true));
+
+        let injected = result.output["policy"]["injected_env"]
+            .as_array()
+            .expect("injected_env should be an array");
+        assert!(
+            injected
+                .iter()
+                .any(|entry| entry.as_str() == Some("CARGO_TARGET_DIR")),
+            "CARGO_TARGET_DIR should be recorded in injected_env telemetry: {injected:?}"
+        );
+        assert!(
+            shared_cargo_target_dir(&project_root).exists(),
+            "Cargo should populate shared .mercury/cargo-target directory"
+        );
+        assert!(
+            !workspace_root.join("target").exists(),
+            "workspace should not create its own target/ directory when CARGO_TARGET_DIR is shared"
+        );
+
+        let custom_target = temp.path().join("custom-target");
+        let override_cmd = format!(
+            "env CARGO_TARGET_DIR={} cargo test --quiet",
+            custom_target.display()
+        );
+        let override_result =
+            executor.execute_named(None, RUN_TESTS_TOOL, json!({"command": override_cmd}));
+        assert!(override_result.success);
+        assert_eq!(override_result.output["success"], Value::Bool(true));
+        let override_injected = override_result.output["policy"]["injected_env"]
+            .as_array()
+            .expect("injected_env should be an array");
+        assert!(
+            !override_injected
+                .iter()
+                .any(|entry| entry.as_str() == Some("CARGO_TARGET_DIR")),
+            "explicit CARGO_TARGET_DIR override should not be reported as injected: {override_injected:?}"
+        );
+        assert!(custom_target.exists());
     }
 }

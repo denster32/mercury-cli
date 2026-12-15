@@ -4168,6 +4168,7 @@ async fn verify_and_accept_patch(
     project_root: &Path,
 ) -> Result<()> {
     let sandbox_root = create_cli_worktree_root(project_root)?;
+    let _sandbox_guard = repo::RepairWorkspaceGuard::new(project_root, &sandbox_root);
     let accepted_states = HashMap::new();
     repo::prepare_repair_workspace(project_root, &sandbox_root, &accepted_states)?;
     let sandbox_file = relative_path.resolve_under(&sandbox_root)?;
@@ -4177,16 +4178,20 @@ async fn verify_and_accept_patch(
     }
     std::fs::write(&sandbox_file, patched_content)?;
 
+    let cargo_target_dir = verification::shared_cargo_target_dir(project_root);
     let verification = verifier
-        .verify(&sandbox_file, patched_content, &sandbox_root)
+        .verify_with_target_dir(
+            &sandbox_file,
+            patched_content,
+            &sandbox_root,
+            Some(&cargo_target_dir),
+        )
         .await?;
     if verification.is_ok() {
         let project_file = relative_path.resolve_under(project_root)?;
         atomic_write_string(&project_file, patched_content)?;
-        let _ = repo::cleanup_repair_workspace(project_root, &sandbox_root);
         return Ok(());
     }
-    let _ = repo::cleanup_repair_workspace(project_root, &sandbox_root);
 
     let structured = serde_json::json!({
         "parse": verification.parse_ok,

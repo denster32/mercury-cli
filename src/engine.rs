@@ -31,10 +31,12 @@ use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
 };
-use crate::repo::{prepare_repair_workspace, RepoError, RepoRelativePath};
+use crate::repo::{prepare_repair_workspace, RepairWorkspaceGuard, RepoError, RepoRelativePath};
 use crate::swarm::DensityController;
 use crate::thermal::{self, ThermalError};
-use crate::verification::build_allowlisted_verifier_command;
+use crate::verification::{
+    build_allowlisted_verifier_command_with_target_dir, shared_cargo_target_dir,
+};
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -343,8 +345,26 @@ impl<A: Mercury2Api> Verifier<A> {
         patched_content: &str,
         project_root: &Path,
     ) -> Result<VerifyResult, EngineError> {
-        self.verify_internal(file_path, patched_content, project_root, true)
+        self.verify_internal(file_path, patched_content, project_root, true, None)
             .await
+    }
+
+    /// Run the full verification pipeline on a patched file with an optional shared Cargo target dir.
+    pub async fn verify_with_target_dir(
+        &self,
+        file_path: &Path,
+        patched_content: &str,
+        workspace_root: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<VerifyResult, EngineError> {
+        self.verify_internal(
+            file_path,
+            patched_content,
+            workspace_root,
+            true,
+            cargo_target_dir,
+        )
+        .await
     }
 
     async fn verify_internal(
@@ -353,6 +373,7 @@ impl<A: Mercury2Api> Verifier<A> {
         patched_content: &str,
         project_root: &Path,
         allow_critique: bool,
+        cargo_target_dir: Option<&Path>,
     ) -> Result<VerifyResult, EngineError> {
         let mut result = VerifyResult {
             parse_ok: true,
@@ -389,7 +410,7 @@ impl<A: Mercury2Api> Verifier<A> {
 
         // Step 2: run tests
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, project_root) {
+            match self.run_command(&self.config.test_command, project_root, cargo_target_dir) {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -412,7 +433,7 @@ impl<A: Mercury2Api> Verifier<A> {
 
         // Step 3: run linter
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, project_root) {
+            match self.run_command(&self.config.lint_command, project_root, cargo_target_dir) {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -453,6 +474,17 @@ impl<A: Mercury2Api> Verifier<A> {
         accepted_states: &HashMap<RepoRelativePath, String>,
         workspace_root: &Path,
     ) -> Result<VerifyResult, EngineError> {
+        self.verify_workspace_with_target_dir(accepted_states, workspace_root, None)
+            .await
+    }
+
+    /// Run verification against an isolated workspace with an optional shared Cargo target dir.
+    pub async fn verify_workspace_with_target_dir(
+        &self,
+        accepted_states: &HashMap<RepoRelativePath, String>,
+        workspace_root: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<VerifyResult, EngineError> {
         let mut result = VerifyResult {
             parse_ok: true,
             test_ok: true,
@@ -484,7 +516,7 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, workspace_root) {
+            match self.run_command(&self.config.test_command, workspace_root, cargo_target_dir) {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -508,7 +540,7 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, workspace_root) {
+            match self.run_command(&self.config.lint_command, workspace_root, cargo_target_dir) {
                 Ok(output) => {
                     let failed = !output.success;
                     let failure_summary = output.failure_summary();
@@ -561,7 +593,12 @@ impl<A: Mercury2Api> Verifier<A> {
         }
     }
 
-    fn run_command(&self, cmd: &str, working_dir: &Path) -> Result<CommandOutput, EngineError> {
+    fn run_command(
+        &self,
+        cmd: &str,
+        working_dir: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<CommandOutput, EngineError> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return Err(EngineError::VerificationFailed {
@@ -575,8 +612,12 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         let command_parts = parse_command_parts(trimmed);
-        let mut command = build_allowlisted_verifier_command(&command_parts, working_dir)
-            .map_err(|reason| EngineError::VerificationFailed { reason })?;
+        let mut command = build_allowlisted_verifier_command_with_target_dir(
+            &command_parts,
+            working_dir,
+            cargo_target_dir,
+        )
+        .map_err(|reason| EngineError::VerificationFailed { reason })?;
         let output = command.output()?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -1071,17 +1112,24 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         return Ok(summary);
     }
 
+    let cargo_target_dir = shared_cargo_target_dir(project_root);
     let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+    let final_guard = prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
     let final_verify = verifier
-        .verify_workspace(&accepted_snapshot, &final_workspace)
+        .verify_workspace_with_target_dir(
+            &accepted_snapshot,
+            &final_workspace,
+            Some(&cargo_target_dir),
+        )
         .await?;
     summary.final_bundle_verified = final_verify.is_ok();
     summary.final_verification = Some(final_verify.clone());
 
     let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
+    let original_guard = prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
     write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
+    drop(original_guard);
+    drop(final_guard);
 
     if final_verify.is_ok() {
         summary.time_to_verified_repair_ms = Some(started.elapsed().as_millis() as u64);
@@ -1741,15 +1789,23 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             });
         }
 
+        let cargo_target_dir = shared_cargo_target_dir(project_root);
         let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
+        let attempt_one_guard =
+            prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
         let attempt_one_file = indexed_step
             .step
             .file_path
             .resolve_under(&attempt_one_root)?;
         let verify = verifier
-            .verify(&attempt_one_file, &candidate, &attempt_one_root)
+            .verify_with_target_dir(
+                &attempt_one_file,
+                &candidate,
+                &attempt_one_root,
+                Some(&cargo_target_dir),
+            )
             .await?;
+        drop(attempt_one_guard);
 
         if verify.is_ok() {
             return Ok(verification_candidate_outcome(
@@ -1853,7 +1909,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         }
 
                         let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
+                        let _attempt_two_guard =
+                            prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
                         let attempt_two_file = indexed_step
                             .step
                             .file_path
@@ -1864,6 +1921,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                                 &retry_candidate,
                                 &attempt_two_root,
                                 false,
+                                Some(&cargo_target_dir),
                             )
                             .await?;
 
@@ -1954,9 +2012,10 @@ fn prepare_workspace(
     project_root: &Path,
     workspace_root: &Path,
     accepted_states: &HashMap<RepoRelativePath, String>,
-) -> Result<(), EngineError> {
+) -> Result<RepairWorkspaceGuard, EngineError> {
+    let guard = RepairWorkspaceGuard::new(project_root, workspace_root);
     prepare_repair_workspace(project_root, workspace_root, accepted_states)?;
-    Ok(())
+    Ok(guard)
 }
 
 fn write_bundle_diff(
@@ -2980,7 +3039,7 @@ mod tests {
         );
         let temp = tempfile::tempdir().unwrap();
 
-        let err = match verifier.run_command("printf '%s' 'hello shell' | cat", temp.path()) {
+        let err = match verifier.run_command("printf '%s' 'hello shell' | cat", temp.path(), None) {
             Ok(output) => panic!(
                 "expected shell-composition rejection, got success={} command={}",
                 output.success, output.command
@@ -3286,5 +3345,368 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    struct ScriptedTestEditApi {
+        initial: String,
+        retry: String,
+    }
+
+    impl MercuryEditApi for ScriptedTestEditApi {
+        async fn apply(
+            &self,
+            _payload: &crate::api::EditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.initial.clone(),
+                ApiUsage {
+                    tokens_used: 10,
+                    cost_usd: 0.001,
+                },
+            ))
+        }
+
+        async fn complete(
+            &self,
+            _payload: &crate::api::CompletePayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            unreachable!()
+        }
+
+        async fn next_edit(
+            &self,
+            _payload: &crate::api::NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.retry.clone(),
+                ApiUsage {
+                    tokens_used: 10,
+                    cost_usd: 0.001,
+                },
+            ))
+        }
+
+        async fn next_edit_with_path(
+            &self,
+            _current_file_path: &str,
+            _payload: &crate::api::NextEditPayload,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                self.retry.clone(),
+                ApiUsage {
+                    tokens_used: 10,
+                    cost_usd: 0.001,
+                },
+            ))
+        }
+    }
+
+    struct CritiqueStubApi;
+
+    impl Mercury2Api for CritiqueStubApi {
+        async fn chat(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> Result<(String, ApiUsage), ApiError> {
+            Ok((
+                "Fix the return value".to_string(),
+                ApiUsage {
+                    tokens_used: 5,
+                    cost_usd: 0.0005,
+                },
+            ))
+        }
+
+        async fn chat_json(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+        ) -> Result<(crate::api::ThermalAssessment, ApiUsage), ApiError> {
+            unreachable!()
+        }
+
+        async fn chat_json_schema_value(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+            _schema_name: &str,
+            _schema: Value,
+        ) -> Result<(Value, ApiUsage), ApiError> {
+            unreachable!()
+        }
+    }
+
+    fn init_test_git_repo(path: &Path) {
+        let run = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Mercury Tests")
+                .env("GIT_AUTHOR_EMAIL", "mercury@example.com")
+                .env("GIT_COMMITTER_NAME", "Mercury Tests")
+                .env("GIT_COMMITTER_EMAIL", "mercury@example.com")
+                .output()
+                .expect("git command should run");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "mercury@example.com"]);
+        run(&["config", "user.name", "Mercury Tests"]);
+        fs::create_dir_all(path.join("src")).unwrap();
+        fs::write(
+            path.join("src/lib.rs"),
+            "pub fn answer() -> i32 {\n    0\n}\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+    }
+
+    fn git_worktree_entry_count(project_root: &Path) -> usize {
+        let dir = project_root.join(".git").join("worktrees");
+        if !dir.exists() {
+            return 0;
+        }
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_steps_cleans_up_all_worktrees_and_preserves_accepted_patch() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path();
+        init_test_git_repo(project_root);
+
+        let plan = ExecutionPlan {
+            steps: vec![PlanStep {
+                file_path: RepoRelativePath::new("src/lib.rs").unwrap(),
+                instruction: "return 42".to_string(),
+                priority: 1.0,
+                estimated_tokens: 64,
+            }],
+            constitutional_prompt: String::new(),
+            estimated_cost: 0.0,
+            estimated_tokens: None,
+        };
+
+        let db = ThermalDb::in_memory().unwrap();
+        let scheduler = Scheduler::new(SchedulerConfig {
+            max_concurrency: 1,
+            max_cost_per_command: 1.0,
+            ..Default::default()
+        });
+        let patcher = Patcher::new(ScriptedTestEditApi {
+            initial: "pub fn answer() -> i32 {\n    broken(\n".to_string(),
+            retry: "pub fn answer() -> i32 {\n    42\n}\n".to_string(),
+        });
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: true,
+                test_after_write: false,
+                lint_after_write: false,
+                mercury2_critique_on_failure: true,
+                test_command: "cargo test".to_string(),
+                lint_command: "cargo clippy".to_string(),
+            },
+            Some(CritiqueStubApi),
+        );
+
+        let summary = execute_plan_steps(
+            &plan,
+            &patcher,
+            &verifier,
+            &scheduler,
+            &db,
+            project_root,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(summary.applied);
+        assert!(summary.final_bundle_verified);
+        let run_root = summary.run_root.expect("run_root should be populated");
+        let patch_path = run_root.join("accepted.patch");
+        assert!(patch_path.exists(), "accepted.patch must remain readable");
+        let patch_content = fs::read_to_string(&patch_path).unwrap();
+        assert!(
+            patch_content.contains("42"),
+            "accepted.patch should contain the accepted diff: {patch_content}"
+        );
+
+        assert!(!run_root.join("final-bundle").exists());
+        assert!(!run_root.join("original-bundle").exists());
+        assert!(!run_root.join("step-01/candidate-01/attempt-1").exists());
+        assert!(!run_root.join("step-01/candidate-01/attempt-2").exists());
+        assert_eq!(
+            git_worktree_entry_count(project_root),
+            0,
+            "all git worktrees should be cleaned up and pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_plan_steps_cleans_up_worktrees_on_failure_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path();
+        init_test_git_repo(project_root);
+
+        let plan = ExecutionPlan {
+            steps: vec![PlanStep {
+                file_path: RepoRelativePath::new("src/lib.rs").unwrap(),
+                instruction: "introduce invalid syntax".to_string(),
+                priority: 1.0,
+                estimated_tokens: 64,
+            }],
+            constitutional_prompt: String::new(),
+            estimated_cost: 0.0,
+            estimated_tokens: None,
+        };
+
+        let db = ThermalDb::in_memory().unwrap();
+        let scheduler = Scheduler::new(SchedulerConfig {
+            max_concurrency: 1,
+            max_cost_per_command: 1.0,
+            ..Default::default()
+        });
+        let patcher = Patcher::new(ScriptedTestEditApi {
+            initial: "pub fn broken( {\n".to_string(),
+            retry: "pub fn still_broken( {\n".to_string(),
+        });
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: true,
+                test_after_write: false,
+                lint_after_write: false,
+                mercury2_critique_on_failure: true,
+                test_command: "cargo test".to_string(),
+                lint_command: "cargo clippy".to_string(),
+            },
+            Some(CritiqueStubApi),
+        );
+
+        let summary = execute_plan_steps(
+            &plan,
+            &patcher,
+            &verifier,
+            &scheduler,
+            &db,
+            project_root,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!summary.applied);
+        assert_eq!(summary.accepted, 0);
+        let run_root = summary.run_root.expect("run_root should be populated");
+        assert!(!run_root.join("step-01/candidate-01/attempt-1").exists());
+        assert!(!run_root.join("step-01/candidate-01/attempt-2").exists());
+        assert_eq!(
+            git_worktree_entry_count(project_root),
+            0,
+            "failed plan runs should leave zero active git worktrees"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_plan_steps_injects_shared_cargo_target_dir_across_attempts_and_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("repo");
+        fs::create_dir_all(&project_root).unwrap();
+        init_test_git_repo(&project_root);
+
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let env_log = temp.path().join("cargo_target_dirs.log");
+        let cargo_script = bin_dir.join("cargo");
+        fs::write(
+            &cargo_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$CARGO_TARGET_DIR\" >> \"{}\"\nexit 0\n",
+                env_log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&cargo_script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&cargo_script, permissions).unwrap();
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let test_command = format!("PATH={}:{existing_path} cargo test", bin_dir.display());
+        let plan = ExecutionPlan {
+            steps: vec![PlanStep {
+                file_path: RepoRelativePath::new("src/lib.rs").unwrap(),
+                instruction: "return 42".to_string(),
+                priority: 1.0,
+                estimated_tokens: 64,
+            }],
+            constitutional_prompt: String::new(),
+            estimated_cost: 0.0,
+            estimated_tokens: None,
+        };
+
+        let db = ThermalDb::in_memory().unwrap();
+        let scheduler = Scheduler::new(SchedulerConfig {
+            max_concurrency: 1,
+            max_cost_per_command: 1.0,
+            ..Default::default()
+        });
+        let patcher = Patcher::new(ScriptedTestEditApi {
+            initial: "pub fn answer() -> i32 {\n    42\n}\n".to_string(),
+            retry: "pub fn answer() -> i32 {\n    42\n}\n".to_string(),
+        });
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: true,
+                test_after_write: true,
+                lint_after_write: false,
+                mercury2_critique_on_failure: false,
+                test_command,
+                lint_command: "cargo clippy".to_string(),
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let summary = execute_plan_steps(
+            &plan,
+            &patcher,
+            &verifier,
+            &scheduler,
+            &db,
+            &project_root,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(summary.applied);
+        assert!(summary.final_bundle_verified);
+        let expected_target = shared_cargo_target_dir(&project_root)
+            .to_string_lossy()
+            .to_string();
+        let logged = fs::read_to_string(&env_log).unwrap();
+        let lines = logged.lines().collect::<Vec<_>>();
+        assert!(
+            lines.len() >= 2,
+            "expected at least candidate and final-bundle cargo invocations, got: {lines:?}"
+        );
+        for line in lines {
+            assert_eq!(
+                line, expected_target,
+                "every cargo verifier invocation should receive shared CARGO_TARGET_DIR"
+            );
+        }
+        assert_eq!(git_worktree_entry_count(&project_root), 0);
     }
 }
