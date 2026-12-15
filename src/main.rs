@@ -516,41 +516,53 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    let mut any_ok = false;
-    for (name, p) in &ctx.cfg.providers {
-        let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
-        if !p.is_ready() {
-            row["status"] = json!("missing_key");
-            row["detail"] = json!(format!("set ${}", p.api_key_env.as_deref().unwrap_or("")));
-        } else {
-            let mut provider = p.clone();
-            provider.timeout_secs = Some(20);
-            let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-            client.max_retries = 0;
-            let opts = ChatOptions {
-                max_tokens: Some(8),
-                temperature: Some(0.0),
-                ..Default::default()
+    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    client.max_retries = 0;
+    let client = &client;
+    let opts = ChatOptions {
+        max_tokens: Some(8),
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    let probe_messages = [Message::user("Reply with the single word: ok")];
+    let results = futures::future::join_all(ctx.cfg.providers.iter().map(|(name, p)| {
+        let auto = &auto;
+        let opts = &opts;
+        let probe_messages = &probe_messages;
+        async move {
+            let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
+            let ok = if !p.is_ready() {
+                row["status"] = json!("missing_key");
+                row["detail"] = json!(format!("set ${}", p.api_key_env.as_deref().unwrap_or("")));
+                false
+            } else {
+                let mut provider = p.clone();
+                provider.timeout_secs = Some(20);
+                match client.chat_one(name, &provider, probe_messages, opts).await {
+                    Ok(c) => {
+                        row["status"] = json!("ok");
+                        row["latency_ms"] = json!(c.latency_ms);
+                        row["reply"] = json!(c.text.trim());
+                        true
+                    }
+                    Err(e) => {
+                        row["status"] = json!("error");
+                        row["detail"] = json!(e.to_string());
+                        false
+                    }
+                }
             };
-            match client
-                .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                .await
-            {
-                Ok(c) => {
-                    any_ok = true;
-                    row["status"] = json!("ok");
-                    row["latency_ms"] = json!(c.latency_ms);
-                    row["reply"] = json!(c.text.trim());
-                }
-                Err(e) => {
-                    row["status"] = json!("error");
-                    row["detail"] = json!(e.to_string());
-                }
-            }
+            row["in_auto"] = json!(auto
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+            (name, row, ok)
         }
-        row["in_auto"] = json!(auto
-            .as_ref()
-            .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+    }))
+    .await;
+
+    let mut any_ok = false;
+    for (name, row, ok) in results {
+        any_ok |= ok;
         if !ctx.g.json {
             println!(
                 "{:<12} {:<12} {}{}",

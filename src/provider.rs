@@ -302,7 +302,8 @@ impl Client {
         body
     }
 
-    async fn chat_one(
+    /// Send one chat request to a specific provider using this client's HTTP pool.
+    pub async fn chat_one(
         &self,
         name: &str,
         provider: &Provider,
