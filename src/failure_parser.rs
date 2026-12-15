@@ -1,6 +1,7 @@
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum CargoCommandKind {
     Test,
     Clippy,
@@ -8,7 +9,7 @@ pub enum CargoCommandKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum VerifierCommandKind {
     CargoTest,
     CargoClippy,
@@ -19,7 +20,7 @@ pub enum VerifierCommandKind {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FailureStage {
     Parse,
     Compile,
@@ -28,7 +29,7 @@ pub enum FailureStage {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
 pub struct FailureTarget {
     pub file_path: Option<String>,
     pub line: Option<u32>,
@@ -36,14 +37,14 @@ pub struct FailureTarget {
     pub symbol: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ParsedFailure {
     pub error_class: String,
     pub message: String,
     pub target: FailureTarget,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ParsedFailureReport {
     pub command: CargoCommandKind,
     pub stage: FailureStage,

@@ -6,6 +6,7 @@
 
 use chrono::Utc;
 use rusqlite::{params, Connection, Result as SqlResult};
+use schemars::JsonSchema;
 use serde::Serialize;
 use std::path::Path;
 use thiserror::Error;
@@ -32,7 +33,7 @@ pub enum DbError {
 // ---------------------------------------------------------------------------
 
 /// A single thermal score entry for a code region.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ThermalScore {
     pub id: i64,
     pub file_path: String,
@@ -47,7 +48,7 @@ pub struct ThermalScore {
 }
 
 /// Aggregated project-level thermal view per file.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ThermalAggregate {
     pub file_path: String,
     pub composite_score: f64,
@@ -58,7 +59,7 @@ pub struct ThermalAggregate {
 }
 
 /// A single agent execution log entry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AgentLogEntry {
     pub id: i64,
     pub agent_id: String,
@@ -73,7 +74,7 @@ pub struct AgentLogEntry {
 }
 
 /// Global swarm state snapshot.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SwarmState {
     pub id: i64,
     pub total_agents_spawned: i64,
@@ -86,7 +87,7 @@ pub struct SwarmState {
 }
 
 /// A cool-zone lock record.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CoolLock {
     pub file_path: String,
     pub line_start: u32,

@@ -1,0 +1,699 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "exit_code_specs": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "command": "watch",
+  "cli_path": [
+    "watch"
+  ],
+  "description": "Watch an allowlisted direct verifier command and optionally auto-repair failures.",
+  "mutates_workspace": true,
+  "requires_project": true,
+  "requires_api_key": false,
+  "supports_noninteractive": true,
+  "supports_dry_run": false,
+  "exit_codes": [
+    0,
+    1,
+    2,
+    130
+  ],
+  "input_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "description": "Input arguments for `mercury watch`.",
+    "properties": {
+      "command": {
+        "description": "Direct allowlisted verifier command to watch (e.g. `\"cargo test\"`).",
+        "type": "string"
+      },
+      "noninteractive": {
+        "default": false,
+        "description": "Run a single CI-safe watch cycle with compact runtime events.",
+        "type": "boolean"
+      },
+      "repair": {
+        "default": false,
+        "description": "Auto-repair failures for supported direct Rust verifier commands.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "command"
+    ],
+    "title": "WatchInput",
+    "type": "object"
+  },
+  "data_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "CargoCommandKind": {
+        "enum": [
+          "Test",
+          "Clippy",
+          "Check",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureStage": {
+        "enum": [
+          "Parse",
+          "Compile",
+          "Test",
+          "Lint",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureTarget": {
+        "properties": {
+          "column": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ParsedFailure": {
+        "properties": {
+          "error_class": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/definitions/FailureTarget"
+          }
+        },
+        "required": [
+          "error_class",
+          "message",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ParsedFailureReport": {
+        "properties": {
+          "command": {
+            "$ref": "#/definitions/CargoCommandKind"
+          },
+          "failures": {
+            "items": {
+              "$ref": "#/definitions/ParsedFailure"
+            },
+            "type": "array"
+          },
+          "stage": {
+            "$ref": "#/definitions/FailureStage"
+          }
+        },
+        "required": [
+          "command",
+          "failures",
+          "stage"
+        ],
+        "type": "object"
+      },
+      "VerifierCommandResult": {
+        "description": "Result of a verification run.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parsed_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ParsedFailureReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command",
+          "stderr",
+          "stdout",
+          "success"
+        ],
+        "type": "object"
+      },
+      "WatchRepairOutput": {
+        "description": "Nested repair outcome inside [`WatchOutput`].",
+        "properties": {
+          "accepted_steps": {
+            "description": "Number of accepted repair steps.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "applied": {
+            "description": "Whether verified changes were applied back to the workspace.",
+            "type": "boolean"
+          },
+          "error": {
+            "description": "Error message if repair encountered a runtime failure.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "final_bundle_verified": {
+            "description": "Whether the final accepted bundle passed verification.",
+            "type": "boolean"
+          },
+          "fix_artifact_root": {
+            "description": "Path to the nested `fix` artifact bundle, if repair ran.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rejected_steps": {
+            "description": "Number of rejected repair steps.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "sandbox_run_root": {
+            "description": "Path to the isolated candidate sandbox root, if created.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supported": {
+            "description": "Whether the watched command was eligible for auto-repair.",
+            "type": "boolean"
+          },
+          "verification_failures": {
+            "description": "Number of verification failures observed during repair.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "verifier_command": {
+            "description": "Resolved verifier command used for repair, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "accepted_steps",
+          "applied",
+          "final_bundle_verified",
+          "rejected_steps",
+          "supported",
+          "verification_failures"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Structured output for a `mercury watch` cycle.",
+    "properties": {
+      "artifact_root": {
+        "description": "Path to the persisted `.mercury/runs/<watch-id>` artifact bundle.",
+        "type": "string"
+      },
+      "command": {
+        "description": "Watched verifier command.",
+        "type": "string"
+      },
+      "confirmation_run": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/VerifierCommandResult"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Post-repair confirmation verifier result, if repair was applied."
+      },
+      "decision": {
+        "description": "Final watch cycle decision (e.g. `\"green\"`, `\"repaired\"`, `\"repair_failed\"`, `\"report_only\"`).",
+        "type": "string"
+      },
+      "duration_ms": {
+        "description": "Total watch cycle duration in milliseconds.",
+        "format": "uint64",
+        "minimum": 0.0,
+        "type": "integer"
+      },
+      "initial_run": {
+        "allOf": [
+          {
+            "$ref": "#/definitions/VerifierCommandResult"
+          }
+        ],
+        "description": "Initial verifier execution result."
+      },
+      "repair": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/WatchRepairOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Nested repair summary, if repair was attempted."
+      },
+      "repair_requested": {
+        "description": "Whether `--repair` was enabled.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "artifact_root",
+      "command",
+      "decision",
+      "duration_ms",
+      "initial_run",
+      "repair_requested"
+    ],
+    "title": "WatchOutput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "CargoCommandKind": {
+        "enum": [
+          "Test",
+          "Clippy",
+          "Check",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureStage": {
+        "enum": [
+          "Parse",
+          "Compile",
+          "Test",
+          "Lint",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureTarget": {
+        "properties": {
+          "column": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "ParsedFailure": {
+        "properties": {
+          "error_class": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/definitions/FailureTarget"
+          }
+        },
+        "required": [
+          "error_class",
+          "message",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ParsedFailureReport": {
+        "properties": {
+          "command": {
+            "$ref": "#/definitions/CargoCommandKind"
+          },
+          "failures": {
+            "items": {
+              "$ref": "#/definitions/ParsedFailure"
+            },
+            "type": "array"
+          },
+          "stage": {
+            "$ref": "#/definitions/FailureStage"
+          }
+        },
+        "required": [
+          "command",
+          "failures",
+          "stage"
+        ],
+        "type": "object"
+      },
+      "VerifierCommandResult": {
+        "description": "Result of a verification run.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parsed_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ParsedFailureReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command",
+          "stderr",
+          "stdout",
+          "success"
+        ],
+        "type": "object"
+      },
+      "WatchOutput": {
+        "description": "Structured output for a `mercury watch` cycle.",
+        "properties": {
+          "artifact_root": {
+            "description": "Path to the persisted `.mercury/runs/<watch-id>` artifact bundle.",
+            "type": "string"
+          },
+          "command": {
+            "description": "Watched verifier command.",
+            "type": "string"
+          },
+          "confirmation_run": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/VerifierCommandResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Post-repair confirmation verifier result, if repair was applied."
+          },
+          "decision": {
+            "description": "Final watch cycle decision (e.g. `\"green\"`, `\"repaired\"`, `\"repair_failed\"`, `\"report_only\"`).",
+            "type": "string"
+          },
+          "duration_ms": {
+            "description": "Total watch cycle duration in milliseconds.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "initial_run": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/VerifierCommandResult"
+              }
+            ],
+            "description": "Initial verifier execution result."
+          },
+          "repair": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WatchRepairOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Nested repair summary, if repair was attempted."
+          },
+          "repair_requested": {
+            "description": "Whether `--repair` was enabled.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "artifact_root",
+          "command",
+          "decision",
+          "duration_ms",
+          "initial_run",
+          "repair_requested"
+        ],
+        "type": "object"
+      },
+      "WatchRepairOutput": {
+        "description": "Nested repair outcome inside [`WatchOutput`].",
+        "properties": {
+          "accepted_steps": {
+            "description": "Number of accepted repair steps.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "applied": {
+            "description": "Whether verified changes were applied back to the workspace.",
+            "type": "boolean"
+          },
+          "error": {
+            "description": "Error message if repair encountered a runtime failure.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "final_bundle_verified": {
+            "description": "Whether the final accepted bundle passed verification.",
+            "type": "boolean"
+          },
+          "fix_artifact_root": {
+            "description": "Path to the nested `fix` artifact bundle, if repair ran.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rejected_steps": {
+            "description": "Number of rejected repair steps.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "sandbox_run_root": {
+            "description": "Path to the isolated candidate sandbox root, if created.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supported": {
+            "description": "Whether the watched command was eligible for auto-repair.",
+            "type": "boolean"
+          },
+          "verification_failures": {
+            "description": "Number of verification failures observed during repair.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "verifier_command": {
+            "description": "Resolved verifier command used for repair, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "accepted_steps",
+          "applied",
+          "final_bundle_verified",
+          "rejected_steps",
+          "supported",
+          "verification_failures"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/WatchOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_WatchOutput",
+    "type": "object"
+  }
+}

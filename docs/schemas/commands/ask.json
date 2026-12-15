@@ -1,0 +1,251 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "exit_code_specs": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "command": "ask",
+  "cli_path": [
+    "ask"
+  ],
+  "description": "Ask Mercury 2 a question about the codebase.",
+  "mutates_workspace": false,
+  "requires_project": true,
+  "requires_api_key": true,
+  "supports_noninteractive": true,
+  "supports_dry_run": false,
+  "exit_codes": [
+    0,
+    1,
+    2
+  ],
+  "input_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "ReasoningEffortInput": {
+        "description": "Reasoning effort levels supported by `mercury ask --reasoning-effort`.",
+        "enum": [
+          "instant",
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      }
+    },
+    "description": "Input arguments for `mercury ask`.",
+    "properties": {
+      "query": {
+        "description": "The question to ask Mercury 2 about the codebase.",
+        "type": "string"
+      },
+      "reasoning_effort": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/ReasoningEffortInput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Optional reasoning effort: `instant`, `low`, `medium`, or `high`."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "title": "AskInput",
+    "type": "object"
+  },
+  "data_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "ApiUsage": {
+        "description": "Cumulative token and cost counters returned alongside every API response.",
+        "properties": {
+          "cost_usd": {
+            "description": "Estimated cost in USD.",
+            "format": "double",
+            "type": "number"
+          },
+          "tokens_used": {
+            "description": "Total tokens consumed by the request (prompt + completion).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cost_usd",
+          "tokens_used"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Structured output for `mercury ask`.",
+    "properties": {
+      "answer": {
+        "description": "Markdown/text answer returned by Mercury 2.",
+        "type": "string"
+      },
+      "usage": {
+        "allOf": [
+          {
+            "$ref": "#/definitions/ApiUsage"
+          }
+        ],
+        "description": "Token and USD cost usage for the request."
+      }
+    },
+    "required": [
+      "answer",
+      "usage"
+    ],
+    "title": "AskOutput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "ApiUsage": {
+        "description": "Cumulative token and cost counters returned alongside every API response.",
+        "properties": {
+          "cost_usd": {
+            "description": "Estimated cost in USD.",
+            "format": "double",
+            "type": "number"
+          },
+          "tokens_used": {
+            "description": "Total tokens consumed by the request (prompt + completion).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cost_usd",
+          "tokens_used"
+        ],
+        "type": "object"
+      },
+      "AskOutput": {
+        "description": "Structured output for `mercury ask`.",
+        "properties": {
+          "answer": {
+            "description": "Markdown/text answer returned by Mercury 2.",
+            "type": "string"
+          },
+          "usage": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ApiUsage"
+              }
+            ],
+            "description": "Token and USD cost usage for the request."
+          }
+        },
+        "required": [
+          "answer",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/AskOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_AskOutput",
+    "type": "object"
+  }
+}

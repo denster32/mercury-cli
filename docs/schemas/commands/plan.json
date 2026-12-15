@@ -1,0 +1,431 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "exit_code_specs": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "command": "plan",
+  "cli_path": [
+    "plan"
+  ],
+  "description": "Generate a thermal heat map and structured execution plan with Mercury 2.",
+  "mutates_workspace": false,
+  "requires_project": true,
+  "requires_api_key": true,
+  "supports_noninteractive": true,
+  "supports_dry_run": false,
+  "exit_codes": [
+    0,
+    1,
+    2
+  ],
+  "input_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "description": "Input arguments for `mercury plan`.",
+    "properties": {
+      "goal": {
+        "description": "The goal or description of what to accomplish.",
+        "type": "string"
+      },
+      "output": {
+        "description": "Optional file path to write the serialized execution plan JSON.",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "goal"
+    ],
+    "title": "PlanInput",
+    "type": "object"
+  },
+  "data_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "ExecutionPlan": {
+        "description": "An execution plan produced by the Planner from Mercury 2 analysis.",
+        "properties": {
+          "constitutional_prompt": {
+            "description": "Constitutional prompt to inject into every agent.",
+            "type": "string"
+          },
+          "estimated_cost": {
+            "description": "Total estimated cost.",
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_tokens": {
+            "description": "Total estimated tokens consumed while generating this plan.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "steps": {
+            "description": "Ordered list of steps to execute.",
+            "items": {
+              "$ref": "#/definitions/PlanStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "constitutional_prompt",
+          "estimated_cost",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "PlanStep": {
+        "description": "A single step in an execution plan.",
+        "properties": {
+          "estimated_tokens": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "file_path": {
+            "$ref": "#/definitions/RepoRelativePath"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "priority": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "estimated_tokens",
+          "file_path",
+          "instruction",
+          "priority"
+        ],
+        "type": "object"
+      },
+      "RepoRelativePath": {
+        "description": "Validated file path relative to the repository root.",
+        "type": "string"
+      },
+      "ThermalAssessment": {
+        "description": "A thermal assessment parsed from a Mercury 2 structured-JSON response.",
+        "properties": {
+          "churn_score": {
+            "description": "Rate of recent changes normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "complexity_score": {
+            "description": "Cyclomatic complexity normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "dependency_score": {
+            "description": "Coupling / dependency density normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "reasoning": {
+            "description": "Free-text explanation of the assessment.",
+            "type": "string"
+          },
+          "risk_score": {
+            "description": "Likelihood of bugs or regressions normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "suggested_action": {
+            "description": "Recommended action: one of `lock`, `refactor`, `test`, `monitor`, `ignore`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "churn_score",
+          "complexity_score",
+          "dependency_score",
+          "reasoning",
+          "risk_score",
+          "suggested_action"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Structured output for `mercury plan`.",
+    "properties": {
+      "assessments": {
+        "description": "Per-step thermal assessments produced alongside the plan.",
+        "items": {
+          "$ref": "#/definitions/ThermalAssessment"
+        },
+        "type": "array"
+      },
+      "output_path": {
+        "description": "File path where the plan JSON was written, if `--output` was provided.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "plan": {
+        "allOf": [
+          {
+            "$ref": "#/definitions/ExecutionPlan"
+          }
+        ],
+        "description": "Generated execution plan from Mercury 2."
+      }
+    },
+    "required": [
+      "assessments",
+      "plan"
+    ],
+    "title": "PlanOutput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "ExecutionPlan": {
+        "description": "An execution plan produced by the Planner from Mercury 2 analysis.",
+        "properties": {
+          "constitutional_prompt": {
+            "description": "Constitutional prompt to inject into every agent.",
+            "type": "string"
+          },
+          "estimated_cost": {
+            "description": "Total estimated cost.",
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_tokens": {
+            "description": "Total estimated tokens consumed while generating this plan.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "steps": {
+            "description": "Ordered list of steps to execute.",
+            "items": {
+              "$ref": "#/definitions/PlanStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "constitutional_prompt",
+          "estimated_cost",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "PlanOutput": {
+        "description": "Structured output for `mercury plan`.",
+        "properties": {
+          "assessments": {
+            "description": "Per-step thermal assessments produced alongside the plan.",
+            "items": {
+              "$ref": "#/definitions/ThermalAssessment"
+            },
+            "type": "array"
+          },
+          "output_path": {
+            "description": "File path where the plan JSON was written, if `--output` was provided.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plan": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ExecutionPlan"
+              }
+            ],
+            "description": "Generated execution plan from Mercury 2."
+          }
+        },
+        "required": [
+          "assessments",
+          "plan"
+        ],
+        "type": "object"
+      },
+      "PlanStep": {
+        "description": "A single step in an execution plan.",
+        "properties": {
+          "estimated_tokens": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "file_path": {
+            "$ref": "#/definitions/RepoRelativePath"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "priority": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "estimated_tokens",
+          "file_path",
+          "instruction",
+          "priority"
+        ],
+        "type": "object"
+      },
+      "RepoRelativePath": {
+        "description": "Validated file path relative to the repository root.",
+        "type": "string"
+      },
+      "ThermalAssessment": {
+        "description": "A thermal assessment parsed from a Mercury 2 structured-JSON response.",
+        "properties": {
+          "churn_score": {
+            "description": "Rate of recent changes normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "complexity_score": {
+            "description": "Cyclomatic complexity normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "dependency_score": {
+            "description": "Coupling / dependency density normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "reasoning": {
+            "description": "Free-text explanation of the assessment.",
+            "type": "string"
+          },
+          "risk_score": {
+            "description": "Likelihood of bugs or regressions normalised to [0, 1].",
+            "format": "double",
+            "type": "number"
+          },
+          "suggested_action": {
+            "description": "Recommended action: one of `lock`, `refactor`, `test`, `monitor`, `ignore`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "churn_score",
+          "complexity_score",
+          "dependency_score",
+          "reasoning",
+          "risk_score",
+          "suggested_action"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/PlanOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_PlanOutput",
+    "type": "object"
+  }
+}

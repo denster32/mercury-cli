@@ -28,6 +28,7 @@ use mercury_cli::engine::{
 };
 use mercury_cli::failure_parser::{self, CargoCommandKind};
 use mercury_cli::repo::{self, RepoRelativePath};
+use mercury_cli::schema;
 use mercury_cli::swarm;
 use mercury_cli::thermal::{self, render_heatmap_to_string};
 use mercury_cli::verification;
@@ -314,6 +315,15 @@ enum Commands {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+
+    /// Emit machine-readable JSON Schemas or agent tool manifests for CLI commands.
+    Schema {
+        /// Optional command path (e.g. "fix", "edit.apply", "config.get", or "envelope").
+        command: Option<String>,
+        /// Output format: json-schema or tool-manifest.
+        #[arg(long, value_enum, default_value_t = schema::SchemaFormat::JsonSchema)]
+        format: schema::SchemaFormat,
     },
 }
 
@@ -3829,6 +3839,11 @@ async fn main() -> Result<()> {
                 }
             }
         },
+
+        Commands::Schema { command, format } => {
+            let rendered = schema::render_schema_output(command.as_deref(), format)?;
+            print!("{rendered}");
+        }
     }
 
     Ok(())
@@ -4881,6 +4896,43 @@ mod tests {
         assert_eq!(
             details["items"][0],
             Value::String("normal=value".to_string())
+        );
+    }
+
+    #[test]
+    fn clap_leaf_commands_match_schema_registry() {
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+
+        fn collect_leaf_commands(cmd: &clap::Command, prefix: &[&str], out: &mut BTreeSet<String>) {
+            let subcommands: Vec<&clap::Command> = cmd
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+                .collect();
+            if subcommands.is_empty() {
+                if !prefix.is_empty() {
+                    out.insert(prefix.join("."));
+                }
+                return;
+            }
+            for sub in subcommands {
+                let mut next_prefix = prefix.to_vec();
+                next_prefix.push(sub.get_name());
+                collect_leaf_commands(sub, &next_prefix, out);
+            }
+        }
+
+        let root = Cli::command();
+        let mut discovered = BTreeSet::new();
+        collect_leaf_commands(&root, &[], &mut discovered);
+
+        let expected: BTreeSet<String> = schema::LEAF_COMMANDS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            discovered, expected,
+            "every leaf CLI subcommand in clap must be registered in schema::LEAF_COMMANDS"
         );
     }
 }

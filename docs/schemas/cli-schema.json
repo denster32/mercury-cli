@@ -1,0 +1,4257 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "envelope_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_AnyValue",
+    "type": "object"
+  },
+  "exit_codes": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "commands": {
+    "ask": {
+      "command": "ask",
+      "cli_path": [
+        "ask"
+      ],
+      "description": "Ask Mercury 2 a question about the codebase.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": true,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ReasoningEffortInput": {
+            "description": "Reasoning effort levels supported by `mercury ask --reasoning-effort`.",
+            "enum": [
+              "instant",
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          }
+        },
+        "description": "Input arguments for `mercury ask`.",
+        "properties": {
+          "query": {
+            "description": "The question to ask Mercury 2 about the codebase.",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ReasoningEffortInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional reasoning effort: `instant`, `low`, `medium`, or `high`."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "AskInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury ask`.",
+        "properties": {
+          "answer": {
+            "description": "Markdown/text answer returned by Mercury 2.",
+            "type": "string"
+          },
+          "usage": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ApiUsage"
+              }
+            ],
+            "description": "Token and USD cost usage for the request."
+          }
+        },
+        "required": [
+          "answer",
+          "usage"
+        ],
+        "title": "AskOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          },
+          "AskOutput": {
+            "description": "Structured output for `mercury ask`.",
+            "properties": {
+              "answer": {
+                "description": "Markdown/text answer returned by Mercury 2.",
+                "type": "string"
+              },
+              "usage": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ApiUsage"
+                  }
+                ],
+                "description": "Token and USD cost usage for the request."
+              }
+            },
+            "required": [
+              "answer",
+              "usage"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/AskOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_AskOutput",
+        "type": "object"
+      }
+    },
+    "config.get": {
+      "command": "config.get",
+      "cli_path": [
+        "config",
+        "get"
+      ],
+      "description": "Get a configuration value from .mercury/config.toml.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury config get`.",
+        "properties": {
+          "key": {
+            "description": "Dotted configuration key (e.g. `\"scheduler.max_concurrency\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "title": "ConfigGetInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Structured output for `mercury config get`.",
+        "properties": {
+          "found": {
+            "description": "Whether the key was found in `.mercury/config.toml`.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "Dotted configuration key requested.",
+            "type": "string"
+          },
+          "value": {
+            "description": "Resolved TOML value converted to JSON, if found."
+          }
+        },
+        "required": [
+          "found",
+          "key"
+        ],
+        "title": "ConfigGetOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ConfigGetOutput": {
+            "description": "Structured output for `mercury config get`.",
+            "properties": {
+              "found": {
+                "description": "Whether the key was found in `.mercury/config.toml`.",
+                "type": "boolean"
+              },
+              "key": {
+                "description": "Dotted configuration key requested.",
+                "type": "string"
+              },
+              "value": {
+                "description": "Resolved TOML value converted to JSON, if found."
+              }
+            },
+            "required": [
+              "found",
+              "key"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ConfigGetOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_ConfigGetOutput",
+        "type": "object"
+      }
+    },
+    "config.set": {
+      "command": "config.set",
+      "cli_path": [
+        "config",
+        "set"
+      ],
+      "description": "Safely validate and set a documented scalar configuration key in .mercury/config.toml.",
+      "mutates_workspace": true,
+      "requires_project": true,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury config set`.",
+        "properties": {
+          "key": {
+            "description": "Supported dotted scalar configuration key.",
+            "type": "string"
+          },
+          "value": {
+            "description": "New string-encoded value to validate and persist.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value"
+        ],
+        "title": "ConfigSetInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Structured output for `mercury config set`.",
+        "properties": {
+          "config_path": {
+            "description": "Path to the updated `.mercury/config.toml`.",
+            "type": "string"
+          },
+          "key": {
+            "description": "Dotted configuration key that was updated.",
+            "type": "string"
+          },
+          "value": {
+            "description": "Persisted value.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "config_path",
+          "key",
+          "value"
+        ],
+        "title": "ConfigSetOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ConfigSetOutput": {
+            "description": "Structured output for `mercury config set`.",
+            "properties": {
+              "config_path": {
+                "description": "Path to the updated `.mercury/config.toml`.",
+                "type": "string"
+              },
+              "key": {
+                "description": "Dotted configuration key that was updated.",
+                "type": "string"
+              },
+              "value": {
+                "description": "Persisted value.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "config_path",
+              "key",
+              "value"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ConfigSetOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_ConfigSetOutput",
+        "type": "object"
+      }
+    },
+    "config.validate": {
+      "command": "config.validate",
+      "cli_path": [
+        "config",
+        "validate"
+      ],
+      "description": "Validate .mercury/config.toml against the Mercury configuration schema.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury config validate`.",
+        "title": "ConfigValidateInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Structured output for `mercury config validate`.",
+        "properties": {
+          "config_path": {
+            "description": "Path to `.mercury/config.toml`.",
+            "type": "string"
+          },
+          "error": {
+            "description": "Validation error message when `valid` is `false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid": {
+            "description": "Whether the configuration parsed and validated cleanly.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "config_path",
+          "valid"
+        ],
+        "title": "ConfigValidateOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ConfigValidateOutput": {
+            "description": "Structured output for `mercury config validate`.",
+            "properties": {
+              "config_path": {
+                "description": "Path to `.mercury/config.toml`.",
+                "type": "string"
+              },
+              "error": {
+                "description": "Validation error message when `valid` is `false`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "valid": {
+                "description": "Whether the configuration parsed and validated cleanly.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "config_path",
+              "valid"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ConfigValidateOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_ConfigValidateOutput",
+        "type": "object"
+      }
+    },
+    "edit.apply": {
+      "command": "edit.apply",
+      "cli_path": [
+        "edit",
+        "apply"
+      ],
+      "description": "Apply a concrete replacement snippet or patch to a file using Mercury Edit.",
+      "mutates_workspace": true,
+      "requires_project": true,
+      "requires_api_key": true,
+      "supports_noninteractive": true,
+      "supports_dry_run": true,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury edit apply`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Dry run — show unified diff without writing to disk.",
+            "type": "boolean"
+          },
+          "file": {
+            "description": "Repository-relative path to the file to edit.",
+            "type": "string"
+          },
+          "force": {
+            "default": false,
+            "description": "Bypass verification checks and force-write the patch.",
+            "type": "boolean"
+          },
+          "update_snippet": {
+            "description": "Concrete replacement code or patch snippet for Mercury Edit apply.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "update_snippet"
+        ],
+        "title": "EditApplyInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury edit apply`.",
+        "properties": {
+          "applied": {
+            "description": "Whether the patch was written to disk.",
+            "type": "boolean"
+          },
+          "diff": {
+            "description": "Unified diff when `dry_run` is true.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "description": "Whether this invocation was a dry run.",
+            "type": "boolean"
+          },
+          "file": {
+            "description": "Repository-relative path to the target file.",
+            "type": "string"
+          },
+          "usage": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ApiUsage"
+              }
+            ],
+            "description": "Token and USD cost usage for the request."
+          },
+          "verification_bypassed": {
+            "description": "Whether verification was bypassed via `--force`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "applied",
+          "dry_run",
+          "file",
+          "usage",
+          "verification_bypassed"
+        ],
+        "title": "EditApplyOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          },
+          "EditApplyOutput": {
+            "description": "Structured output for `mercury edit apply`.",
+            "properties": {
+              "applied": {
+                "description": "Whether the patch was written to disk.",
+                "type": "boolean"
+              },
+              "diff": {
+                "description": "Unified diff when `dry_run` is true.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "dry_run": {
+                "description": "Whether this invocation was a dry run.",
+                "type": "boolean"
+              },
+              "file": {
+                "description": "Repository-relative path to the target file.",
+                "type": "string"
+              },
+              "usage": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ApiUsage"
+                  }
+                ],
+                "description": "Token and USD cost usage for the request."
+              },
+              "verification_bypassed": {
+                "description": "Whether verification was bypassed via `--force`.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "applied",
+              "dry_run",
+              "file",
+              "usage",
+              "verification_bypassed"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EditApplyOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_EditApplyOutput",
+        "type": "object"
+      }
+    },
+    "edit.complete": {
+      "command": "edit.complete",
+      "cli_path": [
+        "edit",
+        "complete"
+      ],
+      "description": "Autocomplete code at a file cursor position using Mercury Edit FIM.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": true,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury edit complete`.",
+        "properties": {
+          "file": {
+            "description": "Repository-relative file path with optional `:line` suffix (e.g. `src/lib.rs:42`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "EditCompleteInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury edit complete`.",
+        "properties": {
+          "completion": {
+            "description": "Completion text generated by Mercury Edit FIM.",
+            "type": "string"
+          },
+          "file": {
+            "description": "Repository-relative file path.",
+            "type": "string"
+          },
+          "usage": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ApiUsage"
+              }
+            ],
+            "description": "Token and USD cost usage for the request."
+          }
+        },
+        "required": [
+          "completion",
+          "file",
+          "usage"
+        ],
+        "title": "EditCompleteOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          },
+          "EditCompleteOutput": {
+            "description": "Structured output for `mercury edit complete`.",
+            "properties": {
+              "completion": {
+                "description": "Completion text generated by Mercury Edit FIM.",
+                "type": "string"
+              },
+              "file": {
+                "description": "Repository-relative file path.",
+                "type": "string"
+              },
+              "usage": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ApiUsage"
+                  }
+                ],
+                "description": "Token and USD cost usage for the request."
+              }
+            },
+            "required": [
+              "completion",
+              "file",
+              "usage"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EditCompleteOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_EditCompleteOutput",
+        "type": "object"
+      }
+    },
+    "edit.next": {
+      "command": "edit.next",
+      "cli_path": [
+        "edit",
+        "next"
+      ],
+      "description": "Predict the next edit based on current file content and cursor context.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": true,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury edit next`.",
+        "properties": {
+          "file": {
+            "description": "Repository-relative file path with optional `:line` suffix (e.g. `src/lib.rs:42`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "EditNextInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury edit next`.",
+        "properties": {
+          "file": {
+            "description": "Repository-relative file path.",
+            "type": "string"
+          },
+          "prediction": {
+            "description": "Predicted next edit returned by Mercury Edit.",
+            "type": "string"
+          },
+          "usage": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ApiUsage"
+              }
+            ],
+            "description": "Token and USD cost usage for the request."
+          }
+        },
+        "required": [
+          "file",
+          "prediction",
+          "usage"
+        ],
+        "title": "EditNextOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ApiUsage": {
+            "description": "Cumulative token and cost counters returned alongside every API response.",
+            "properties": {
+              "cost_usd": {
+                "description": "Estimated cost in USD.",
+                "format": "double",
+                "type": "number"
+              },
+              "tokens_used": {
+                "description": "Total tokens consumed by the request (prompt + completion).",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "cost_usd",
+              "tokens_used"
+            ],
+            "type": "object"
+          },
+          "EditNextOutput": {
+            "description": "Structured output for `mercury edit next`.",
+            "properties": {
+              "file": {
+                "description": "Repository-relative file path.",
+                "type": "string"
+              },
+              "prediction": {
+                "description": "Predicted next edit returned by Mercury Edit.",
+                "type": "string"
+              },
+              "usage": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ApiUsage"
+                  }
+                ],
+                "description": "Token and USD cost usage for the request."
+              }
+            },
+            "required": [
+              "file",
+              "prediction",
+              "usage"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/EditNextOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_EditNextOutput",
+        "type": "object"
+      }
+    },
+    "fix": {
+      "command": "fix",
+      "cli_path": [
+        "fix"
+      ],
+      "description": "Plan, generate, isolate-verify, and apply bounded repairs for a described issue.",
+      "mutates_workspace": true,
+      "requires_project": true,
+      "requires_api_key": true,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2,
+        130
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury fix`.",
+        "properties": {
+          "description": {
+            "description": "Issue or description of what to fix.",
+            "type": "string"
+          },
+          "max_agents": {
+            "default": 20,
+            "description": "Maximum number of agents to spawn.",
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "max_cost": {
+            "default": 0.5,
+            "description": "Maximum cost budget in USD.",
+            "format": "double",
+            "type": "number"
+          },
+          "noninteractive": {
+            "default": false,
+            "description": "Emit compact CI-safe runtime events instead of interactive progress output.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "description"
+        ],
+        "title": "FixInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "CargoCommandKind": {
+            "enum": [
+              "Test",
+              "Clippy",
+              "Check",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureStage": {
+            "enum": [
+              "Parse",
+              "Compile",
+              "Test",
+              "Lint",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureTarget": {
+            "properties": {
+              "column": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "file_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "symbol": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "ParsedFailure": {
+            "properties": {
+              "error_class": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/definitions/FailureTarget"
+              }
+            },
+            "required": [
+              "error_class",
+              "message",
+              "target"
+            ],
+            "type": "object"
+          },
+          "ParsedFailureReport": {
+            "properties": {
+              "command": {
+                "$ref": "#/definitions/CargoCommandKind"
+              },
+              "failures": {
+                "items": {
+                  "$ref": "#/definitions/ParsedFailure"
+                },
+                "type": "array"
+              },
+              "stage": {
+                "$ref": "#/definitions/FailureStage"
+              }
+            },
+            "required": [
+              "command",
+              "failures",
+              "stage"
+            ],
+            "type": "object"
+          },
+          "StepExecutionSummary": {
+            "description": "Aggregate execution results for `fix` step orchestration.",
+            "properties": {
+              "accepted": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "apply_edit_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "apply_edit_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "candidate_verification_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "critique_retry_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "critique_retry_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "exploratory_next_edit_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "exploratory_next_edit_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "final_bundle_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "final_bundle_verified": {
+                "type": "boolean"
+              },
+              "final_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/VerifyResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "generation_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "grounded_next_edit_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "grounded_next_edit_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "rejected": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "retry_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "run_root": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safety_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "time_to_first_candidate_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "time_to_verified_repair_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "verification_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "accepted",
+              "applied",
+              "apply_edit_accepted_steps",
+              "apply_edit_attempts",
+              "candidate_verification_failures",
+              "critique_retry_accepted_steps",
+              "critique_retry_attempts",
+              "exploratory_next_edit_accepted_steps",
+              "exploratory_next_edit_attempts",
+              "final_bundle_failures",
+              "final_bundle_verified",
+              "generation_failures",
+              "grounded_next_edit_accepted_steps",
+              "grounded_next_edit_attempts",
+              "rejected",
+              "retry_attempts",
+              "safety_failures",
+              "verification_failures"
+            ],
+            "type": "object"
+          },
+          "VerifierCommandResult": {
+            "description": "Result of a verification run.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "parsed_failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ParsedFailureReport"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "command",
+              "stderr",
+              "stdout",
+              "success"
+            ],
+            "type": "object"
+          },
+          "VerifyResult": {
+            "description": "Result of a verification run.",
+            "properties": {
+              "command_results": {
+                "items": {
+                  "$ref": "#/definitions/VerifierCommandResult"
+                },
+                "type": "array"
+              },
+              "critique": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "errors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "lint_ok": {
+                "type": "boolean"
+              },
+              "parse_ok": {
+                "type": "boolean"
+              },
+              "test_ok": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "command_results",
+              "errors",
+              "lint_ok",
+              "parse_ok",
+              "test_ok"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury fix`.",
+        "properties": {
+          "artifact_root": {
+            "description": "Path to the persisted `.mercury/runs/<run-id>` artifact bundle.",
+            "type": "string"
+          },
+          "budget_remaining_usd": {
+            "description": "Remaining USD budget after the fix run.",
+            "format": "double",
+            "type": "number"
+          },
+          "execution_summary": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/StepExecutionSummary"
+              }
+            ],
+            "description": "Aggregate step execution and verification summary."
+          },
+          "total_cost_usd": {
+            "description": "Total USD cost consumed during the fix run.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "artifact_root",
+          "budget_remaining_usd",
+          "execution_summary",
+          "total_cost_usd"
+        ],
+        "title": "FixOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "CargoCommandKind": {
+            "enum": [
+              "Test",
+              "Clippy",
+              "Check",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureStage": {
+            "enum": [
+              "Parse",
+              "Compile",
+              "Test",
+              "Lint",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureTarget": {
+            "properties": {
+              "column": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "file_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "symbol": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "FixOutput": {
+            "description": "Structured output for `mercury fix`.",
+            "properties": {
+              "artifact_root": {
+                "description": "Path to the persisted `.mercury/runs/<run-id>` artifact bundle.",
+                "type": "string"
+              },
+              "budget_remaining_usd": {
+                "description": "Remaining USD budget after the fix run.",
+                "format": "double",
+                "type": "number"
+              },
+              "execution_summary": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/StepExecutionSummary"
+                  }
+                ],
+                "description": "Aggregate step execution and verification summary."
+              },
+              "total_cost_usd": {
+                "description": "Total USD cost consumed during the fix run.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "artifact_root",
+              "budget_remaining_usd",
+              "execution_summary",
+              "total_cost_usd"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          "ParsedFailure": {
+            "properties": {
+              "error_class": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/definitions/FailureTarget"
+              }
+            },
+            "required": [
+              "error_class",
+              "message",
+              "target"
+            ],
+            "type": "object"
+          },
+          "ParsedFailureReport": {
+            "properties": {
+              "command": {
+                "$ref": "#/definitions/CargoCommandKind"
+              },
+              "failures": {
+                "items": {
+                  "$ref": "#/definitions/ParsedFailure"
+                },
+                "type": "array"
+              },
+              "stage": {
+                "$ref": "#/definitions/FailureStage"
+              }
+            },
+            "required": [
+              "command",
+              "failures",
+              "stage"
+            ],
+            "type": "object"
+          },
+          "StepExecutionSummary": {
+            "description": "Aggregate execution results for `fix` step orchestration.",
+            "properties": {
+              "accepted": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "apply_edit_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "apply_edit_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "candidate_verification_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "critique_retry_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "critique_retry_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "exploratory_next_edit_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "exploratory_next_edit_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "final_bundle_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "final_bundle_verified": {
+                "type": "boolean"
+              },
+              "final_verification": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/VerifyResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "generation_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "grounded_next_edit_accepted_steps": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "grounded_next_edit_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "rejected": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "retry_attempts": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "run_root": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "safety_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "time_to_first_candidate_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "time_to_verified_repair_ms": {
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "verification_failures": {
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "accepted",
+              "applied",
+              "apply_edit_accepted_steps",
+              "apply_edit_attempts",
+              "candidate_verification_failures",
+              "critique_retry_accepted_steps",
+              "critique_retry_attempts",
+              "exploratory_next_edit_accepted_steps",
+              "exploratory_next_edit_attempts",
+              "final_bundle_failures",
+              "final_bundle_verified",
+              "generation_failures",
+              "grounded_next_edit_accepted_steps",
+              "grounded_next_edit_attempts",
+              "rejected",
+              "retry_attempts",
+              "safety_failures",
+              "verification_failures"
+            ],
+            "type": "object"
+          },
+          "VerifierCommandResult": {
+            "description": "Result of a verification run.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "parsed_failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ParsedFailureReport"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "command",
+              "stderr",
+              "stdout",
+              "success"
+            ],
+            "type": "object"
+          },
+          "VerifyResult": {
+            "description": "Result of a verification run.",
+            "properties": {
+              "command_results": {
+                "items": {
+                  "$ref": "#/definitions/VerifierCommandResult"
+                },
+                "type": "array"
+              },
+              "critique": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "errors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "lint_ok": {
+                "type": "boolean"
+              },
+              "parse_ok": {
+                "type": "boolean"
+              },
+              "test_ok": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "command_results",
+              "errors",
+              "lint_ok",
+              "parse_ok",
+              "test_ok"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/FixOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_FixOutput",
+        "type": "object"
+      }
+    },
+    "init": {
+      "command": "init",
+      "cli_path": [
+        "init"
+      ],
+      "description": "Initialize .mercury/ configuration and thermal database in the current repository.",
+      "mutates_workspace": true,
+      "requires_project": false,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury init`.",
+        "title": "InitInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Structured output for `mercury init`.",
+        "properties": {
+          "already_initialized": {
+            "description": "Whether `.mercury/` already existed prior to this invocation.",
+            "type": "boolean"
+          },
+          "config_path": {
+            "description": "Path to `.mercury/config.toml`.",
+            "type": "string"
+          },
+          "database_path": {
+            "description": "Path to `.mercury/thermal.db`.",
+            "type": "string"
+          },
+          "mercury_dir": {
+            "description": "Path to the `.mercury` directory.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "already_initialized",
+          "config_path",
+          "database_path",
+          "mercury_dir"
+        ],
+        "title": "InitOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "InitOutput": {
+            "description": "Structured output for `mercury init`.",
+            "properties": {
+              "already_initialized": {
+                "description": "Whether `.mercury/` already existed prior to this invocation.",
+                "type": "boolean"
+              },
+              "config_path": {
+                "description": "Path to `.mercury/config.toml`.",
+                "type": "string"
+              },
+              "database_path": {
+                "description": "Path to `.mercury/thermal.db`.",
+                "type": "string"
+              },
+              "mercury_dir": {
+                "description": "Path to the `.mercury` directory.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "already_initialized",
+              "config_path",
+              "database_path",
+              "mercury_dir"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/InitOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_InitOutput",
+        "type": "object"
+      }
+    },
+    "plan": {
+      "command": "plan",
+      "cli_path": [
+        "plan"
+      ],
+      "description": "Generate a thermal heat map and structured execution plan with Mercury 2.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": true,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury plan`.",
+        "properties": {
+          "goal": {
+            "description": "The goal or description of what to accomplish.",
+            "type": "string"
+          },
+          "output": {
+            "description": "Optional file path to write the serialized execution plan JSON.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "goal"
+        ],
+        "title": "PlanInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ExecutionPlan": {
+            "description": "An execution plan produced by the Planner from Mercury 2 analysis.",
+            "properties": {
+              "constitutional_prompt": {
+                "description": "Constitutional prompt to inject into every agent.",
+                "type": "string"
+              },
+              "estimated_cost": {
+                "description": "Total estimated cost.",
+                "format": "double",
+                "type": "number"
+              },
+              "estimated_tokens": {
+                "description": "Total estimated tokens consumed while generating this plan.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "steps": {
+                "description": "Ordered list of steps to execute.",
+                "items": {
+                  "$ref": "#/definitions/PlanStep"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "constitutional_prompt",
+              "estimated_cost",
+              "steps"
+            ],
+            "type": "object"
+          },
+          "PlanStep": {
+            "description": "A single step in an execution plan.",
+            "properties": {
+              "estimated_tokens": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "file_path": {
+                "$ref": "#/definitions/RepoRelativePath"
+              },
+              "instruction": {
+                "type": "string"
+              },
+              "priority": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "estimated_tokens",
+              "file_path",
+              "instruction",
+              "priority"
+            ],
+            "type": "object"
+          },
+          "RepoRelativePath": {
+            "description": "Validated file path relative to the repository root.",
+            "type": "string"
+          },
+          "ThermalAssessment": {
+            "description": "A thermal assessment parsed from a Mercury 2 structured-JSON response.",
+            "properties": {
+              "churn_score": {
+                "description": "Rate of recent changes normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "complexity_score": {
+                "description": "Cyclomatic complexity normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "dependency_score": {
+                "description": "Coupling / dependency density normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "reasoning": {
+                "description": "Free-text explanation of the assessment.",
+                "type": "string"
+              },
+              "risk_score": {
+                "description": "Likelihood of bugs or regressions normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "suggested_action": {
+                "description": "Recommended action: one of `lock`, `refactor`, `test`, `monitor`, `ignore`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "churn_score",
+              "complexity_score",
+              "dependency_score",
+              "reasoning",
+              "risk_score",
+              "suggested_action"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury plan`.",
+        "properties": {
+          "assessments": {
+            "description": "Per-step thermal assessments produced alongside the plan.",
+            "items": {
+              "$ref": "#/definitions/ThermalAssessment"
+            },
+            "type": "array"
+          },
+          "output_path": {
+            "description": "File path where the plan JSON was written, if `--output` was provided.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plan": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/ExecutionPlan"
+              }
+            ],
+            "description": "Generated execution plan from Mercury 2."
+          }
+        },
+        "required": [
+          "assessments",
+          "plan"
+        ],
+        "title": "PlanOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "ExecutionPlan": {
+            "description": "An execution plan produced by the Planner from Mercury 2 analysis.",
+            "properties": {
+              "constitutional_prompt": {
+                "description": "Constitutional prompt to inject into every agent.",
+                "type": "string"
+              },
+              "estimated_cost": {
+                "description": "Total estimated cost.",
+                "format": "double",
+                "type": "number"
+              },
+              "estimated_tokens": {
+                "description": "Total estimated tokens consumed while generating this plan.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "steps": {
+                "description": "Ordered list of steps to execute.",
+                "items": {
+                  "$ref": "#/definitions/PlanStep"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "constitutional_prompt",
+              "estimated_cost",
+              "steps"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          "PlanOutput": {
+            "description": "Structured output for `mercury plan`.",
+            "properties": {
+              "assessments": {
+                "description": "Per-step thermal assessments produced alongside the plan.",
+                "items": {
+                  "$ref": "#/definitions/ThermalAssessment"
+                },
+                "type": "array"
+              },
+              "output_path": {
+                "description": "File path where the plan JSON was written, if `--output` was provided.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "plan": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/ExecutionPlan"
+                  }
+                ],
+                "description": "Generated execution plan from Mercury 2."
+              }
+            },
+            "required": [
+              "assessments",
+              "plan"
+            ],
+            "type": "object"
+          },
+          "PlanStep": {
+            "description": "A single step in an execution plan.",
+            "properties": {
+              "estimated_tokens": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "file_path": {
+                "$ref": "#/definitions/RepoRelativePath"
+              },
+              "instruction": {
+                "type": "string"
+              },
+              "priority": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "estimated_tokens",
+              "file_path",
+              "instruction",
+              "priority"
+            ],
+            "type": "object"
+          },
+          "RepoRelativePath": {
+            "description": "Validated file path relative to the repository root.",
+            "type": "string"
+          },
+          "ThermalAssessment": {
+            "description": "A thermal assessment parsed from a Mercury 2 structured-JSON response.",
+            "properties": {
+              "churn_score": {
+                "description": "Rate of recent changes normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "complexity_score": {
+                "description": "Cyclomatic complexity normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "dependency_score": {
+                "description": "Coupling / dependency density normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "reasoning": {
+                "description": "Free-text explanation of the assessment.",
+                "type": "string"
+              },
+              "risk_score": {
+                "description": "Likelihood of bugs or regressions normalised to [0, 1].",
+                "format": "double",
+                "type": "number"
+              },
+              "suggested_action": {
+                "description": "Recommended action: one of `lock`, `refactor`, `test`, `monitor`, `ignore`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "churn_score",
+              "complexity_score",
+              "dependency_score",
+              "reasoning",
+              "risk_score",
+              "suggested_action"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/PlanOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_PlanOutput",
+        "type": "object"
+      }
+    },
+    "schema": {
+      "command": "schema",
+      "cli_path": [
+        "schema"
+      ],
+      "description": "Emit machine-readable JSON Schemas or agent tool manifests for Mercury CLI commands.",
+      "mutates_workspace": false,
+      "requires_project": false,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "SchemaFormat": {
+            "description": "Output format for `mercury schema`.",
+            "oneOf": [
+              {
+                "description": "Emit JSON Schema documents describing inputs, outputs, and the JSON envelope.",
+                "enum": [
+                  "json-schema"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "Emit an agent tool-calling manifest describing all leaf CLI subcommands.",
+                "enum": [
+                  "tool-manifest"
+                ],
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "description": "Input arguments for `mercury schema`.",
+        "properties": {
+          "command": {
+            "description": "Optional command name or path (e.g. `\"fix\"`, `\"edit.apply\"`, `\"envelope\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/SchemaFormat"
+              }
+            ],
+            "default": "json-schema",
+            "description": "Output format (`json-schema` or `tool-manifest`)."
+          }
+        },
+        "title": "SchemaInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "SchemaFormat": {
+            "description": "Output format for `mercury schema`.",
+            "oneOf": [
+              {
+                "description": "Emit JSON Schema documents describing inputs, outputs, and the JSON envelope.",
+                "enum": [
+                  "json-schema"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "Emit an agent tool-calling manifest describing all leaf CLI subcommands.",
+                "enum": [
+                  "tool-manifest"
+                ],
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "description": "Structured output for `mercury schema`.",
+        "properties": {
+          "command": {
+            "description": "Requested command filter, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/SchemaFormat"
+              }
+            ],
+            "description": "Selected schema output format."
+          },
+          "payload": {
+            "description": "Emitted JSON Schema or tool manifest payload."
+          }
+        },
+        "required": [
+          "format",
+          "payload"
+        ],
+        "title": "SchemaOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          "SchemaFormat": {
+            "description": "Output format for `mercury schema`.",
+            "oneOf": [
+              {
+                "description": "Emit JSON Schema documents describing inputs, outputs, and the JSON envelope.",
+                "enum": [
+                  "json-schema"
+                ],
+                "type": "string"
+              },
+              {
+                "description": "Emit an agent tool-calling manifest describing all leaf CLI subcommands.",
+                "enum": [
+                  "tool-manifest"
+                ],
+                "type": "string"
+              }
+            ]
+          },
+          "SchemaOutput": {
+            "description": "Structured output for `mercury schema`.",
+            "properties": {
+              "command": {
+                "description": "Requested command filter, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "format": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/SchemaFormat"
+                  }
+                ],
+                "description": "Selected schema output format."
+              },
+              "payload": {
+                "description": "Emitted JSON Schema or tool manifest payload."
+              }
+            },
+            "required": [
+              "format",
+              "payload"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SchemaOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_SchemaOutput",
+        "type": "object"
+      }
+    },
+    "status": {
+      "command": "status",
+      "cli_path": [
+        "status"
+      ],
+      "description": "Show thermal state, active agents, budget consumption, or live status stream.",
+      "mutates_workspace": false,
+      "requires_project": true,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2,
+        130
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury status`.",
+        "properties": {
+          "agents": {
+            "default": false,
+            "description": "Show active agents.",
+            "type": "boolean"
+          },
+          "budget": {
+            "default": false,
+            "description": "Show budget consumption.",
+            "type": "boolean"
+          },
+          "heatmap": {
+            "default": false,
+            "description": "Render the thermal heatmap.",
+            "type": "boolean"
+          },
+          "interval_ms": {
+            "default": 1500,
+            "description": "Live refresh interval in milliseconds (minimum 250 when `live` is true).",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "live": {
+            "default": false,
+            "description": "Stream live status in a TTY dashboard or JSONL event feed until Ctrl-C.",
+            "type": "boolean"
+          }
+        },
+        "title": "StatusInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "AgentLogEntry": {
+            "description": "A single agent execution log entry.",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "completed_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cost_usd": {
+                "format": "double",
+                "type": "number"
+              },
+              "file_path": {
+                "type": "string"
+              },
+              "id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "micro_heatmap": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "started_at": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "tokens_used": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "agent_id",
+              "command",
+              "cost_usd",
+              "file_path",
+              "id",
+              "started_at",
+              "status",
+              "tokens_used"
+            ],
+            "type": "object"
+          },
+          "SwarmState": {
+            "description": "Global swarm state snapshot.",
+            "properties": {
+              "active_agents": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "global_temperature": {
+                "format": "double",
+                "type": "number"
+              },
+              "id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "iteration_count": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "started_at": {
+                "type": "string"
+              },
+              "total_agents_spawned": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "total_cost_usd": {
+                "format": "double",
+                "type": "number"
+              },
+              "total_tokens_used": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active_agents",
+              "global_temperature",
+              "id",
+              "iteration_count",
+              "started_at",
+              "total_agents_spawned",
+              "total_cost_usd",
+              "total_tokens_used"
+            ],
+            "type": "object"
+          },
+          "ThermalAggregate": {
+            "description": "Aggregated project-level thermal view per file.",
+            "properties": {
+              "agent_density": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "composite_score": {
+                "format": "double",
+                "type": "number"
+              },
+              "file_path": {
+                "type": "string"
+              },
+              "is_locked": {
+                "type": "boolean"
+              },
+              "last_updated": {
+                "type": "string"
+              },
+              "max_score": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "agent_density",
+              "composite_score",
+              "file_path",
+              "is_locked",
+              "last_updated",
+              "max_score"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for `mercury status`.",
+        "properties": {
+          "active_agents": {
+            "description": "Currently active agent execution log entries.",
+            "items": {
+              "$ref": "#/definitions/AgentLogEntry"
+            },
+            "type": "array"
+          },
+          "aggregates": {
+            "description": "Per-file thermal aggregate rows.",
+            "items": {
+              "$ref": "#/definitions/ThermalAggregate"
+            },
+            "type": "array"
+          },
+          "swarm_state": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SwarmState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Global swarm state snapshot, if initialized."
+          }
+        },
+        "required": [
+          "active_agents",
+          "aggregates"
+        ],
+        "title": "StatusOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "AgentLogEntry": {
+            "description": "A single agent execution log entry.",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "completed_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "cost_usd": {
+                "format": "double",
+                "type": "number"
+              },
+              "file_path": {
+                "type": "string"
+              },
+              "id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "micro_heatmap": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "started_at": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "tokens_used": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "agent_id",
+              "command",
+              "cost_usd",
+              "file_path",
+              "id",
+              "started_at",
+              "status",
+              "tokens_used"
+            ],
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          "StatusOutput": {
+            "description": "Structured output for `mercury status`.",
+            "properties": {
+              "active_agents": {
+                "description": "Currently active agent execution log entries.",
+                "items": {
+                  "$ref": "#/definitions/AgentLogEntry"
+                },
+                "type": "array"
+              },
+              "aggregates": {
+                "description": "Per-file thermal aggregate rows.",
+                "items": {
+                  "$ref": "#/definitions/ThermalAggregate"
+                },
+                "type": "array"
+              },
+              "swarm_state": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/SwarmState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Global swarm state snapshot, if initialized."
+              }
+            },
+            "required": [
+              "active_agents",
+              "aggregates"
+            ],
+            "type": "object"
+          },
+          "SwarmState": {
+            "description": "Global swarm state snapshot.",
+            "properties": {
+              "active_agents": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "global_temperature": {
+                "format": "double",
+                "type": "number"
+              },
+              "id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "iteration_count": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "started_at": {
+                "type": "string"
+              },
+              "total_agents_spawned": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "total_cost_usd": {
+                "format": "double",
+                "type": "number"
+              },
+              "total_tokens_used": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "active_agents",
+              "global_temperature",
+              "id",
+              "iteration_count",
+              "started_at",
+              "total_agents_spawned",
+              "total_cost_usd",
+              "total_tokens_used"
+            ],
+            "type": "object"
+          },
+          "ThermalAggregate": {
+            "description": "Aggregated project-level thermal view per file.",
+            "properties": {
+              "agent_density": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "composite_score": {
+                "format": "double",
+                "type": "number"
+              },
+              "file_path": {
+                "type": "string"
+              },
+              "is_locked": {
+                "type": "boolean"
+              },
+              "last_updated": {
+                "type": "string"
+              },
+              "max_score": {
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "agent_density",
+              "composite_score",
+              "file_path",
+              "is_locked",
+              "last_updated",
+              "max_score"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/StatusOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_StatusOutput",
+        "type": "object"
+      }
+    },
+    "watch": {
+      "command": "watch",
+      "cli_path": [
+        "watch"
+      ],
+      "description": "Watch an allowlisted direct verifier command and optionally auto-repair failures.",
+      "mutates_workspace": true,
+      "requires_project": true,
+      "requires_api_key": false,
+      "supports_noninteractive": true,
+      "supports_dry_run": false,
+      "exit_codes": [
+        0,
+        1,
+        2,
+        130
+      ],
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Input arguments for `mercury watch`.",
+        "properties": {
+          "command": {
+            "description": "Direct allowlisted verifier command to watch (e.g. `\"cargo test\"`).",
+            "type": "string"
+          },
+          "noninteractive": {
+            "default": false,
+            "description": "Run a single CI-safe watch cycle with compact runtime events.",
+            "type": "boolean"
+          },
+          "repair": {
+            "default": false,
+            "description": "Auto-repair failures for supported direct Rust verifier commands.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "WatchInput",
+        "type": "object"
+      },
+      "data_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "CargoCommandKind": {
+            "enum": [
+              "Test",
+              "Clippy",
+              "Check",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureStage": {
+            "enum": [
+              "Parse",
+              "Compile",
+              "Test",
+              "Lint",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureTarget": {
+            "properties": {
+              "column": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "file_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "symbol": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "ParsedFailure": {
+            "properties": {
+              "error_class": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/definitions/FailureTarget"
+              }
+            },
+            "required": [
+              "error_class",
+              "message",
+              "target"
+            ],
+            "type": "object"
+          },
+          "ParsedFailureReport": {
+            "properties": {
+              "command": {
+                "$ref": "#/definitions/CargoCommandKind"
+              },
+              "failures": {
+                "items": {
+                  "$ref": "#/definitions/ParsedFailure"
+                },
+                "type": "array"
+              },
+              "stage": {
+                "$ref": "#/definitions/FailureStage"
+              }
+            },
+            "required": [
+              "command",
+              "failures",
+              "stage"
+            ],
+            "type": "object"
+          },
+          "VerifierCommandResult": {
+            "description": "Result of a verification run.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "parsed_failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ParsedFailureReport"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "command",
+              "stderr",
+              "stdout",
+              "success"
+            ],
+            "type": "object"
+          },
+          "WatchRepairOutput": {
+            "description": "Nested repair outcome inside [`WatchOutput`].",
+            "properties": {
+              "accepted_steps": {
+                "description": "Number of accepted repair steps.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "applied": {
+                "description": "Whether verified changes were applied back to the workspace.",
+                "type": "boolean"
+              },
+              "error": {
+                "description": "Error message if repair encountered a runtime failure.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "final_bundle_verified": {
+                "description": "Whether the final accepted bundle passed verification.",
+                "type": "boolean"
+              },
+              "fix_artifact_root": {
+                "description": "Path to the nested `fix` artifact bundle, if repair ran.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rejected_steps": {
+                "description": "Number of rejected repair steps.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "sandbox_run_root": {
+                "description": "Path to the isolated candidate sandbox root, if created.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "supported": {
+                "description": "Whether the watched command was eligible for auto-repair.",
+                "type": "boolean"
+              },
+              "verification_failures": {
+                "description": "Number of verification failures observed during repair.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "verifier_command": {
+                "description": "Resolved verifier command used for repair, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "accepted_steps",
+              "applied",
+              "final_bundle_verified",
+              "rejected_steps",
+              "supported",
+              "verification_failures"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Structured output for a `mercury watch` cycle.",
+        "properties": {
+          "artifact_root": {
+            "description": "Path to the persisted `.mercury/runs/<watch-id>` artifact bundle.",
+            "type": "string"
+          },
+          "command": {
+            "description": "Watched verifier command.",
+            "type": "string"
+          },
+          "confirmation_run": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/VerifierCommandResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Post-repair confirmation verifier result, if repair was applied."
+          },
+          "decision": {
+            "description": "Final watch cycle decision (e.g. `\"green\"`, `\"repaired\"`, `\"repair_failed\"`, `\"report_only\"`).",
+            "type": "string"
+          },
+          "duration_ms": {
+            "description": "Total watch cycle duration in milliseconds.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "initial_run": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/VerifierCommandResult"
+              }
+            ],
+            "description": "Initial verifier execution result."
+          },
+          "repair": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WatchRepairOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Nested repair summary, if repair was attempted."
+          },
+          "repair_requested": {
+            "description": "Whether `--repair` was enabled.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "artifact_root",
+          "command",
+          "decision",
+          "duration_ms",
+          "initial_run",
+          "repair_requested"
+        ],
+        "title": "WatchOutput",
+        "type": "object"
+      },
+      "output_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "definitions": {
+          "CargoCommandKind": {
+            "enum": [
+              "Test",
+              "Clippy",
+              "Check",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureStage": {
+            "enum": [
+              "Parse",
+              "Compile",
+              "Test",
+              "Lint",
+              "Unknown"
+            ],
+            "type": "string"
+          },
+          "FailureTarget": {
+            "properties": {
+              "column": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "file_path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "symbol": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "JsonEnvelopeError": {
+            "description": "Structured error object inside [`JsonEnvelope`].",
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+                "type": "string"
+              },
+              "message": {
+                "description": "Human-readable diagnostic message.",
+                "type": "string"
+              },
+              "retryable": {
+                "description": "Whether an automated caller may safely retry the invocation with backoff.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "type": "object"
+          },
+          "ParsedFailure": {
+            "properties": {
+              "error_class": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "target": {
+                "$ref": "#/definitions/FailureTarget"
+              }
+            },
+            "required": [
+              "error_class",
+              "message",
+              "target"
+            ],
+            "type": "object"
+          },
+          "ParsedFailureReport": {
+            "properties": {
+              "command": {
+                "$ref": "#/definitions/CargoCommandKind"
+              },
+              "failures": {
+                "items": {
+                  "$ref": "#/definitions/ParsedFailure"
+                },
+                "type": "array"
+              },
+              "stage": {
+                "$ref": "#/definitions/FailureStage"
+              }
+            },
+            "required": [
+              "command",
+              "failures",
+              "stage"
+            ],
+            "type": "object"
+          },
+          "VerifierCommandResult": {
+            "description": "Result of a verification run.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "exit_code": {
+                "format": "int32",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "parsed_failure": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/ParsedFailureReport"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "stderr": {
+                "type": "string"
+              },
+              "stdout": {
+                "type": "string"
+              },
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "command",
+              "stderr",
+              "stdout",
+              "success"
+            ],
+            "type": "object"
+          },
+          "WatchOutput": {
+            "description": "Structured output for a `mercury watch` cycle.",
+            "properties": {
+              "artifact_root": {
+                "description": "Path to the persisted `.mercury/runs/<watch-id>` artifact bundle.",
+                "type": "string"
+              },
+              "command": {
+                "description": "Watched verifier command.",
+                "type": "string"
+              },
+              "confirmation_run": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/VerifierCommandResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Post-repair confirmation verifier result, if repair was applied."
+              },
+              "decision": {
+                "description": "Final watch cycle decision (e.g. `\"green\"`, `\"repaired\"`, `\"repair_failed\"`, `\"report_only\"`).",
+                "type": "string"
+              },
+              "duration_ms": {
+                "description": "Total watch cycle duration in milliseconds.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "initial_run": {
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/VerifierCommandResult"
+                  }
+                ],
+                "description": "Initial verifier execution result."
+              },
+              "repair": {
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/WatchRepairOutput"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Nested repair summary, if repair was attempted."
+              },
+              "repair_requested": {
+                "description": "Whether `--repair` was enabled.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "artifact_root",
+              "command",
+              "decision",
+              "duration_ms",
+              "initial_run",
+              "repair_requested"
+            ],
+            "type": "object"
+          },
+          "WatchRepairOutput": {
+            "description": "Nested repair outcome inside [`WatchOutput`].",
+            "properties": {
+              "accepted_steps": {
+                "description": "Number of accepted repair steps.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "applied": {
+                "description": "Whether verified changes were applied back to the workspace.",
+                "type": "boolean"
+              },
+              "error": {
+                "description": "Error message if repair encountered a runtime failure.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "final_bundle_verified": {
+                "description": "Whether the final accepted bundle passed verification.",
+                "type": "boolean"
+              },
+              "fix_artifact_root": {
+                "description": "Path to the nested `fix` artifact bundle, if repair ran.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rejected_steps": {
+                "description": "Number of rejected repair steps.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "sandbox_run_root": {
+                "description": "Path to the isolated candidate sandbox root, if created.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "supported": {
+                "description": "Whether the watched command was eligible for auto-repair.",
+                "type": "boolean"
+              },
+              "verification_failures": {
+                "description": "Number of verification failures observed during repair.",
+                "format": "uint",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              "verifier_command": {
+                "description": "Resolved verifier command used for repair, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "accepted_steps",
+              "applied",
+              "final_bundle_verified",
+              "rejected_steps",
+              "supported",
+              "verification_failures"
+            ],
+            "type": "object"
+          }
+        },
+        "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+        "properties": {
+          "command": {
+            "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WatchOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured command payload when available."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/JsonEnvelopeError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Structured error details when `ok` is `false`."
+          },
+          "exit_code": {
+            "description": "Process exit code associated with this outcome.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "Whether the command completed successfully.",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "description": "Envelope schema version (currently `\"1\"`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "exit_code",
+          "ok",
+          "schema_version"
+        ],
+        "title": "JsonEnvelope_for_WatchOutput",
+        "type": "object"
+      }
+    }
+  }
+}

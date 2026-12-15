@@ -3,6 +3,7 @@ pub mod db;
 pub mod engine;
 pub mod failure_parser;
 pub mod repo;
+pub mod schema;
 pub mod swarm;
 pub mod thermal;
 pub mod verification;

@@ -1,0 +1,268 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "exit_code_specs": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "command": "schema",
+  "cli_path": [
+    "schema"
+  ],
+  "description": "Emit machine-readable JSON Schemas or agent tool manifests for Mercury CLI commands.",
+  "mutates_workspace": false,
+  "requires_project": false,
+  "requires_api_key": false,
+  "supports_noninteractive": true,
+  "supports_dry_run": false,
+  "exit_codes": [
+    0,
+    1,
+    2
+  ],
+  "input_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "SchemaFormat": {
+        "description": "Output format for `mercury schema`.",
+        "oneOf": [
+          {
+            "description": "Emit JSON Schema documents describing inputs, outputs, and the JSON envelope.",
+            "enum": [
+              "json-schema"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Emit an agent tool-calling manifest describing all leaf CLI subcommands.",
+            "enum": [
+              "tool-manifest"
+            ],
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "description": "Input arguments for `mercury schema`.",
+    "properties": {
+      "command": {
+        "description": "Optional command name or path (e.g. `\"fix\"`, `\"edit.apply\"`, `\"envelope\"`).",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "format": {
+        "allOf": [
+          {
+            "$ref": "#/definitions/SchemaFormat"
+          }
+        ],
+        "default": "json-schema",
+        "description": "Output format (`json-schema` or `tool-manifest`)."
+      }
+    },
+    "title": "SchemaInput",
+    "type": "object"
+  },
+  "data_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "SchemaFormat": {
+        "description": "Output format for `mercury schema`.",
+        "oneOf": [
+          {
+            "description": "Emit JSON Schema documents describing inputs, outputs, and the JSON envelope.",
+            "enum": [
+              "json-schema"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Emit an agent tool-calling manifest describing all leaf CLI subcommands.",
+            "enum": [
+              "tool-manifest"
+            ],
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "description": "Structured output for `mercury schema`.",
+    "properties": {
+      "command": {
+        "description": "Requested command filter, if any.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "format": {
+        "allOf": [
+          {
+            "$ref": "#/definitions/SchemaFormat"
+          }
+        ],
+        "description": "Selected schema output format."
+      },
+      "payload": {
+        "description": "Emitted JSON Schema or tool manifest payload."
+      }
+    },
+    "required": [
+      "format",
+      "payload"
+    ],
+    "title": "SchemaOutput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "SchemaFormat": {
+        "description": "Output format for `mercury schema`.",
+        "oneOf": [
+          {
+            "description": "Emit JSON Schema documents describing inputs, outputs, and the JSON envelope.",
+            "enum": [
+              "json-schema"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "Emit an agent tool-calling manifest describing all leaf CLI subcommands.",
+            "enum": [
+              "tool-manifest"
+            ],
+            "type": "string"
+          }
+        ]
+      },
+      "SchemaOutput": {
+        "description": "Structured output for `mercury schema`.",
+        "properties": {
+          "command": {
+            "description": "Requested command filter, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/SchemaFormat"
+              }
+            ],
+            "description": "Selected schema output format."
+          },
+          "payload": {
+            "description": "Emitted JSON Schema or tool manifest payload."
+          }
+        },
+        "required": [
+          "format",
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/SchemaOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_SchemaOutput",
+    "type": "object"
+  }
+}

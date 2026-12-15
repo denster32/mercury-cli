@@ -1,0 +1,867 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "exit_code_specs": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "command": "fix",
+  "cli_path": [
+    "fix"
+  ],
+  "description": "Plan, generate, isolate-verify, and apply bounded repairs for a described issue.",
+  "mutates_workspace": true,
+  "requires_project": true,
+  "requires_api_key": true,
+  "supports_noninteractive": true,
+  "supports_dry_run": false,
+  "exit_codes": [
+    0,
+    1,
+    2,
+    130
+  ],
+  "input_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "description": "Input arguments for `mercury fix`.",
+    "properties": {
+      "description": {
+        "description": "Issue or description of what to fix.",
+        "type": "string"
+      },
+      "max_agents": {
+        "default": 20,
+        "description": "Maximum number of agents to spawn.",
+        "format": "uint",
+        "minimum": 0.0,
+        "type": "integer"
+      },
+      "max_cost": {
+        "default": 0.5,
+        "description": "Maximum cost budget in USD.",
+        "format": "double",
+        "type": "number"
+      },
+      "noninteractive": {
+        "default": false,
+        "description": "Emit compact CI-safe runtime events instead of interactive progress output.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "description"
+    ],
+    "title": "FixInput",
+    "type": "object"
+  },
+  "data_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "CargoCommandKind": {
+        "enum": [
+          "Test",
+          "Clippy",
+          "Check",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureStage": {
+        "enum": [
+          "Parse",
+          "Compile",
+          "Test",
+          "Lint",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureTarget": {
+        "properties": {
+          "column": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ParsedFailure": {
+        "properties": {
+          "error_class": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/definitions/FailureTarget"
+          }
+        },
+        "required": [
+          "error_class",
+          "message",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ParsedFailureReport": {
+        "properties": {
+          "command": {
+            "$ref": "#/definitions/CargoCommandKind"
+          },
+          "failures": {
+            "items": {
+              "$ref": "#/definitions/ParsedFailure"
+            },
+            "type": "array"
+          },
+          "stage": {
+            "$ref": "#/definitions/FailureStage"
+          }
+        },
+        "required": [
+          "command",
+          "failures",
+          "stage"
+        ],
+        "type": "object"
+      },
+      "StepExecutionSummary": {
+        "description": "Aggregate execution results for `fix` step orchestration.",
+        "properties": {
+          "accepted": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "apply_edit_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "apply_edit_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "candidate_verification_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "critique_retry_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "critique_retry_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "exploratory_next_edit_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "exploratory_next_edit_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "final_bundle_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "final_bundle_verified": {
+            "type": "boolean"
+          },
+          "final_verification": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/VerifyResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generation_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "grounded_next_edit_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "grounded_next_edit_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "rejected": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "retry_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "run_root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "safety_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "time_to_first_candidate_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "time_to_verified_repair_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "verification_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accepted",
+          "applied",
+          "apply_edit_accepted_steps",
+          "apply_edit_attempts",
+          "candidate_verification_failures",
+          "critique_retry_accepted_steps",
+          "critique_retry_attempts",
+          "exploratory_next_edit_accepted_steps",
+          "exploratory_next_edit_attempts",
+          "final_bundle_failures",
+          "final_bundle_verified",
+          "generation_failures",
+          "grounded_next_edit_accepted_steps",
+          "grounded_next_edit_attempts",
+          "rejected",
+          "retry_attempts",
+          "safety_failures",
+          "verification_failures"
+        ],
+        "type": "object"
+      },
+      "VerifierCommandResult": {
+        "description": "Result of a verification run.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parsed_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ParsedFailureReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command",
+          "stderr",
+          "stdout",
+          "success"
+        ],
+        "type": "object"
+      },
+      "VerifyResult": {
+        "description": "Result of a verification run.",
+        "properties": {
+          "command_results": {
+            "items": {
+              "$ref": "#/definitions/VerifierCommandResult"
+            },
+            "type": "array"
+          },
+          "critique": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lint_ok": {
+            "type": "boolean"
+          },
+          "parse_ok": {
+            "type": "boolean"
+          },
+          "test_ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command_results",
+          "errors",
+          "lint_ok",
+          "parse_ok",
+          "test_ok"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Structured output for `mercury fix`.",
+    "properties": {
+      "artifact_root": {
+        "description": "Path to the persisted `.mercury/runs/<run-id>` artifact bundle.",
+        "type": "string"
+      },
+      "budget_remaining_usd": {
+        "description": "Remaining USD budget after the fix run.",
+        "format": "double",
+        "type": "number"
+      },
+      "execution_summary": {
+        "allOf": [
+          {
+            "$ref": "#/definitions/StepExecutionSummary"
+          }
+        ],
+        "description": "Aggregate step execution and verification summary."
+      },
+      "total_cost_usd": {
+        "description": "Total USD cost consumed during the fix run.",
+        "format": "double",
+        "type": "number"
+      }
+    },
+    "required": [
+      "artifact_root",
+      "budget_remaining_usd",
+      "execution_summary",
+      "total_cost_usd"
+    ],
+    "title": "FixOutput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "CargoCommandKind": {
+        "enum": [
+          "Test",
+          "Clippy",
+          "Check",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureStage": {
+        "enum": [
+          "Parse",
+          "Compile",
+          "Test",
+          "Lint",
+          "Unknown"
+        ],
+        "type": "string"
+      },
+      "FailureTarget": {
+        "properties": {
+          "column": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "symbol": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "FixOutput": {
+        "description": "Structured output for `mercury fix`.",
+        "properties": {
+          "artifact_root": {
+            "description": "Path to the persisted `.mercury/runs/<run-id>` artifact bundle.",
+            "type": "string"
+          },
+          "budget_remaining_usd": {
+            "description": "Remaining USD budget after the fix run.",
+            "format": "double",
+            "type": "number"
+          },
+          "execution_summary": {
+            "allOf": [
+              {
+                "$ref": "#/definitions/StepExecutionSummary"
+              }
+            ],
+            "description": "Aggregate step execution and verification summary."
+          },
+          "total_cost_usd": {
+            "description": "Total USD cost consumed during the fix run.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "artifact_root",
+          "budget_remaining_usd",
+          "execution_summary",
+          "total_cost_usd"
+        ],
+        "type": "object"
+      },
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "ParsedFailure": {
+        "properties": {
+          "error_class": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/definitions/FailureTarget"
+          }
+        },
+        "required": [
+          "error_class",
+          "message",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ParsedFailureReport": {
+        "properties": {
+          "command": {
+            "$ref": "#/definitions/CargoCommandKind"
+          },
+          "failures": {
+            "items": {
+              "$ref": "#/definitions/ParsedFailure"
+            },
+            "type": "array"
+          },
+          "stage": {
+            "$ref": "#/definitions/FailureStage"
+          }
+        },
+        "required": [
+          "command",
+          "failures",
+          "stage"
+        ],
+        "type": "object"
+      },
+      "StepExecutionSummary": {
+        "description": "Aggregate execution results for `fix` step orchestration.",
+        "properties": {
+          "accepted": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "applied": {
+            "type": "boolean"
+          },
+          "apply_edit_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "apply_edit_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "candidate_verification_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "critique_retry_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "critique_retry_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "exploratory_next_edit_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "exploratory_next_edit_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "final_bundle_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "final_bundle_verified": {
+            "type": "boolean"
+          },
+          "final_verification": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/VerifyResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generation_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "grounded_next_edit_accepted_steps": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "grounded_next_edit_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "rejected": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "retry_attempts": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "run_root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "safety_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "time_to_first_candidate_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "time_to_verified_repair_ms": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "verification_failures": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accepted",
+          "applied",
+          "apply_edit_accepted_steps",
+          "apply_edit_attempts",
+          "candidate_verification_failures",
+          "critique_retry_accepted_steps",
+          "critique_retry_attempts",
+          "exploratory_next_edit_accepted_steps",
+          "exploratory_next_edit_attempts",
+          "final_bundle_failures",
+          "final_bundle_verified",
+          "generation_failures",
+          "grounded_next_edit_accepted_steps",
+          "grounded_next_edit_attempts",
+          "rejected",
+          "retry_attempts",
+          "safety_failures",
+          "verification_failures"
+        ],
+        "type": "object"
+      },
+      "VerifierCommandResult": {
+        "description": "Result of a verification run.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parsed_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ParsedFailureReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command",
+          "stderr",
+          "stdout",
+          "success"
+        ],
+        "type": "object"
+      },
+      "VerifyResult": {
+        "description": "Result of a verification run.",
+        "properties": {
+          "command_results": {
+            "items": {
+              "$ref": "#/definitions/VerifierCommandResult"
+            },
+            "type": "array"
+          },
+          "critique": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lint_ok": {
+            "type": "boolean"
+          },
+          "parse_ok": {
+            "type": "boolean"
+          },
+          "test_ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "command_results",
+          "errors",
+          "lint_ok",
+          "parse_ok",
+          "test_ok"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/FixOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_FixOutput",
+    "type": "object"
+  }
+}

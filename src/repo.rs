@@ -98,6 +98,19 @@ impl Serialize for RepoRelativePath {
     }
 }
 
+impl schemars::JsonSchema for RepoRelativePath {
+    fn schema_name() -> String {
+        "RepoRelativePath".to_string()
+    }
+
+    fn json_schema(gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        let mut schema = String::json_schema(gen).into_object();
+        schema.metadata().description =
+            Some("Validated file path relative to the repository root.".to_string());
+        schemars::schema::Schema::Object(schema)
+    }
+}
+
 impl<'de> Deserialize<'de> for RepoRelativePath {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where

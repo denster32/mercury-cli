@@ -139,7 +139,7 @@ pub enum ApiError {
 // ---------------------------------------------------------------------------
 
 /// Cumulative token and cost counters returned alongside every API response.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApiUsage {
     /// Total tokens consumed by the request (prompt + completion).
     pub tokens_used: i64,
@@ -148,7 +148,7 @@ pub struct ApiUsage {
 }
 
 /// A thermal assessment parsed from a Mercury 2 structured-JSON response.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ThermalAssessment {
     /// Cyclomatic complexity normalised to [0, 1].
     pub complexity_score: f64,

@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "JsonEnvelopeError": {
+      "description": "Structured error object inside [`JsonEnvelope`].",
+      "properties": {
+        "code": {
+          "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable diagnostic message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether an automated caller may safely retry the invocation with backoff.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+  "properties": {
+    "command": {
+      "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+      "type": "string"
+    },
+    "data": {
+      "description": "Structured command payload when available."
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/JsonEnvelopeError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Structured error details when `ok` is `false`."
+    },
+    "exit_code": {
+      "description": "Process exit code associated with this outcome.",
+      "format": "int32",
+      "type": "integer"
+    },
+    "ok": {
+      "description": "Whether the command completed successfully.",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "description": "Envelope schema version (currently `\"1\"`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "command",
+    "exit_code",
+    "ok",
+    "schema_version"
+  ],
+  "title": "JsonEnvelope_for_AnyValue",
+  "type": "object"
+}

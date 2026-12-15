@@ -79,7 +79,7 @@ pub enum EngineError {
 // ---------------------------------------------------------------------------
 
 /// An execution plan produced by the Planner from Mercury 2 analysis.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExecutionPlan {
     /// Ordered list of steps to execute.
     pub steps: Vec<PlanStep>,
@@ -93,7 +93,7 @@ pub struct ExecutionPlan {
 }
 
 /// A single step in an execution plan.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PlanStep {
     pub file_path: RepoRelativePath,
     pub instruction: String,
@@ -625,7 +625,7 @@ impl<A: Mercury2Api> Verifier<A> {
 }
 
 /// Result of a verification run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct VerifierCommandResult {
     pub command: String,
     pub success: bool,
@@ -649,7 +649,7 @@ impl From<&CommandOutput> for VerifierCommandResult {
 }
 
 /// Result of a verification run.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct VerifyResult {
     pub parse_ok: bool,
     pub test_ok: bool,
@@ -660,7 +660,7 @@ pub struct VerifyResult {
 }
 
 /// Aggregate execution results for `fix` step orchestration.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 pub struct StepExecutionSummary {
     pub accepted: usize,
     pub rejected: usize,

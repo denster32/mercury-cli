@@ -1,0 +1,509 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "schema_version": "1.0.0",
+  "cli_name": "mercury",
+  "cli_version": "1.0.0-beta.1",
+  "exit_code_specs": [
+    {
+      "code": 0,
+      "name": "success",
+      "description": "Command completed successfully.",
+      "retryable": false
+    },
+    {
+      "code": 1,
+      "name": "runtime_error",
+      "description": "Runtime, I/O, database, configuration, API, or verification failure.",
+      "retryable": true
+    },
+    {
+      "code": 2,
+      "name": "usage_error",
+      "description": "Invalid CLI arguments, unknown subcommand, or flag validation failure.",
+      "retryable": false
+    },
+    {
+      "code": 130,
+      "name": "interrupted",
+      "description": "Process interrupted by SIGINT (Ctrl-C), e.g. during watch or status --live.",
+      "retryable": true
+    }
+  ],
+  "command": "status",
+  "cli_path": [
+    "status"
+  ],
+  "description": "Show thermal state, active agents, budget consumption, or live status stream.",
+  "mutates_workspace": false,
+  "requires_project": true,
+  "requires_api_key": false,
+  "supports_noninteractive": true,
+  "supports_dry_run": false,
+  "exit_codes": [
+    0,
+    1,
+    2,
+    130
+  ],
+  "input_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "description": "Input arguments for `mercury status`.",
+    "properties": {
+      "agents": {
+        "default": false,
+        "description": "Show active agents.",
+        "type": "boolean"
+      },
+      "budget": {
+        "default": false,
+        "description": "Show budget consumption.",
+        "type": "boolean"
+      },
+      "heatmap": {
+        "default": false,
+        "description": "Render the thermal heatmap.",
+        "type": "boolean"
+      },
+      "interval_ms": {
+        "default": 1500,
+        "description": "Live refresh interval in milliseconds (minimum 250 when `live` is true).",
+        "format": "uint64",
+        "minimum": 0.0,
+        "type": "integer"
+      },
+      "live": {
+        "default": false,
+        "description": "Stream live status in a TTY dashboard or JSONL event feed until Ctrl-C.",
+        "type": "boolean"
+      }
+    },
+    "title": "StatusInput",
+    "type": "object"
+  },
+  "data_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "AgentLogEntry": {
+        "description": "A single agent execution log entry.",
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "micro_heatmap": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tokens_used": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "command",
+          "cost_usd",
+          "file_path",
+          "id",
+          "started_at",
+          "status",
+          "tokens_used"
+        ],
+        "type": "object"
+      },
+      "SwarmState": {
+        "description": "Global swarm state snapshot.",
+        "properties": {
+          "active_agents": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "global_temperature": {
+            "format": "double",
+            "type": "number"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "iteration_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "total_agents_spawned": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_tokens_used": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_agents",
+          "global_temperature",
+          "id",
+          "iteration_count",
+          "started_at",
+          "total_agents_spawned",
+          "total_cost_usd",
+          "total_tokens_used"
+        ],
+        "type": "object"
+      },
+      "ThermalAggregate": {
+        "description": "Aggregated project-level thermal view per file.",
+        "properties": {
+          "agent_density": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "composite_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "is_locked": {
+            "type": "boolean"
+          },
+          "last_updated": {
+            "type": "string"
+          },
+          "max_score": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "agent_density",
+          "composite_score",
+          "file_path",
+          "is_locked",
+          "last_updated",
+          "max_score"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Structured output for `mercury status`.",
+    "properties": {
+      "active_agents": {
+        "description": "Currently active agent execution log entries.",
+        "items": {
+          "$ref": "#/definitions/AgentLogEntry"
+        },
+        "type": "array"
+      },
+      "aggregates": {
+        "description": "Per-file thermal aggregate rows.",
+        "items": {
+          "$ref": "#/definitions/ThermalAggregate"
+        },
+        "type": "array"
+      },
+      "swarm_state": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/SwarmState"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Global swarm state snapshot, if initialized."
+      }
+    },
+    "required": [
+      "active_agents",
+      "aggregates"
+    ],
+    "title": "StatusOutput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "definitions": {
+      "AgentLogEntry": {
+        "description": "A single agent execution log entry.",
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "micro_heatmap": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tokens_used": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "command",
+          "cost_usd",
+          "file_path",
+          "id",
+          "started_at",
+          "status",
+          "tokens_used"
+        ],
+        "type": "object"
+      },
+      "JsonEnvelopeError": {
+        "description": "Structured error object inside [`JsonEnvelope`].",
+        "properties": {
+          "code": {
+            "description": "Stable machine-readable error code (e.g. `\"usage_error\"`, `\"missing_api_key\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Human-readable diagnostic message.",
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Whether an automated caller may safely retry the invocation with backoff.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "StatusOutput": {
+        "description": "Structured output for `mercury status`.",
+        "properties": {
+          "active_agents": {
+            "description": "Currently active agent execution log entries.",
+            "items": {
+              "$ref": "#/definitions/AgentLogEntry"
+            },
+            "type": "array"
+          },
+          "aggregates": {
+            "description": "Per-file thermal aggregate rows.",
+            "items": {
+              "$ref": "#/definitions/ThermalAggregate"
+            },
+            "type": "array"
+          },
+          "swarm_state": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/SwarmState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Global swarm state snapshot, if initialized."
+          }
+        },
+        "required": [
+          "active_agents",
+          "aggregates"
+        ],
+        "type": "object"
+      },
+      "SwarmState": {
+        "description": "Global swarm state snapshot.",
+        "properties": {
+          "active_agents": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "global_temperature": {
+            "format": "double",
+            "type": "number"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "iteration_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "total_agents_spawned": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_tokens_used": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active_agents",
+          "global_temperature",
+          "id",
+          "iteration_count",
+          "started_at",
+          "total_agents_spawned",
+          "total_cost_usd",
+          "total_tokens_used"
+        ],
+        "type": "object"
+      },
+      "ThermalAggregate": {
+        "description": "Aggregated project-level thermal view per file.",
+        "properties": {
+          "agent_density": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "composite_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "is_locked": {
+            "type": "boolean"
+          },
+          "last_updated": {
+            "type": "string"
+          },
+          "max_score": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "agent_density",
+          "composite_score",
+          "file_path",
+          "is_locked",
+          "last_updated",
+          "max_score"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Standard machine-readable JSON envelope contract for Mercury CLI responses.",
+    "properties": {
+      "command": {
+        "description": "Canonical dot-separated command identifier (e.g. `\"fix\"`, `\"edit.apply\"`).",
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/StatusOutput"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured command payload when available."
+      },
+      "error": {
+        "anyOf": [
+          {
+            "$ref": "#/definitions/JsonEnvelopeError"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Structured error details when `ok` is `false`."
+      },
+      "exit_code": {
+        "description": "Process exit code associated with this outcome.",
+        "format": "int32",
+        "type": "integer"
+      },
+      "ok": {
+        "description": "Whether the command completed successfully.",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "Envelope schema version (currently `\"1\"`).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command",
+      "exit_code",
+      "ok",
+      "schema_version"
+    ],
+    "title": "JsonEnvelope_for_StatusOutput",
+    "type": "object"
+  }
+}
