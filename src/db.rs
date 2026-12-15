@@ -5,7 +5,7 @@
 //! agent, engine, and visualization component reads and writes.
 
 use chrono::Utc;
-use rusqlite::{params, Connection, Result as SqlResult};
+use rusqlite::{params, params_from_iter, Connection, Result as SqlResult, Row};
 use serde::Serialize;
 use std::path::Path;
 use thiserror::Error;
@@ -47,7 +47,7 @@ pub struct ThermalScore {
 }
 
 /// Aggregated project-level thermal view per file.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThermalAggregate {
     pub file_path: String,
     pub composite_score: f64,
@@ -58,7 +58,7 @@ pub struct ThermalAggregate {
 }
 
 /// A single agent execution log entry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentLogEntry {
     pub id: i64,
     pub agent_id: String,
@@ -189,6 +189,7 @@ impl ThermalDb {
             CREATE INDEX IF NOT EXISTS idx_thermal_score ON thermal_map(score DESC);
             CREATE INDEX IF NOT EXISTS idx_thermal_file ON thermal_map(file_path);
             CREATE INDEX IF NOT EXISTS idx_aggregate_score ON thermal_aggregate(composite_score DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_log_status_started ON agent_log(status, started_at);
             ",
         )?;
         Ok(())
@@ -437,6 +438,29 @@ impl ThermalDb {
         Ok(())
     }
 
+    fn row_to_agent_log_entry(row: &Row<'_>) -> SqlResult<AgentLogEntry> {
+        Ok(AgentLogEntry {
+            id: row.get(0)?,
+            agent_id: row.get(1)?,
+            command: row.get(2)?,
+            file_path: row.get(3)?,
+            status: row.get(4)?,
+            micro_heatmap: row.get(5)?,
+            started_at: row.get(6)?,
+            completed_at: row.get(7)?,
+            tokens_used: row.get(8)?,
+            cost_usd: row.get(9)?,
+        })
+    }
+
+    /// Get the highest `agent_log.id` currently stored, or `None` if the table is empty.
+    pub fn get_max_agent_log_id(&self) -> Result<Option<i64>, DbError> {
+        let max_id: Option<i64> =
+            self.conn
+                .query_row("SELECT MAX(id) FROM agent_log", [], |row| row.get(0))?;
+        Ok(max_id)
+    }
+
     /// Get all agent log entries.
     pub fn get_agent_logs(&self) -> Result<Vec<AgentLogEntry>, DbError> {
         let mut stmt = self.conn.prepare(
@@ -444,20 +468,58 @@ impl ThermalDb {
                     started_at, completed_at, tokens_used, cost_usd
              FROM agent_log ORDER BY started_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(AgentLogEntry {
-                id: row.get(0)?,
-                agent_id: row.get(1)?,
-                command: row.get(2)?,
-                file_path: row.get(3)?,
-                status: row.get(4)?,
-                micro_heatmap: row.get(5)?,
-                started_at: row.get(6)?,
-                completed_at: row.get(7)?,
-                tokens_used: row.get(8)?,
-                cost_usd: row.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_agent_log_entry)?;
+        rows.collect::<SqlResult<Vec<_>>>().map_err(DbError::from)
+    }
+
+    /// Get incremental agent log entries: rows with `id > after_id`, rows currently active
+    /// (`spawned`, `running`, `retrying`), or rows whose `id` is in `tracked_active_ids`
+    /// (to observe transitions from active to `success`/`failed`).
+    pub fn get_agent_logs_delta(
+        &self,
+        after_id: i64,
+        tracked_active_ids: &[i64],
+    ) -> Result<Vec<AgentLogEntry>, DbError> {
+        let mut bind_params = Vec::with_capacity(1 + tracked_active_ids.len());
+        bind_params.push(after_id);
+
+        let sql = if tracked_active_ids.is_empty() {
+            "SELECT id, agent_id, command, file_path, status, micro_heatmap,
+                    started_at, completed_at, tokens_used, cost_usd
+             FROM agent_log
+             WHERE id IN (
+                 SELECT id FROM agent_log WHERE id > ?1
+                 UNION
+                 SELECT id FROM agent_log WHERE status IN ('spawned', 'running', 'retrying')
+             )
+             ORDER BY started_at ASC, id ASC"
+                .to_string()
+        } else {
+            let placeholders = (0..tracked_active_ids.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bind_params.extend_from_slice(tracked_active_ids);
+            format!(
+                "SELECT id, agent_id, command, file_path, status, micro_heatmap,
+                        started_at, completed_at, tokens_used, cost_usd
+                 FROM agent_log
+                 WHERE id IN (
+                     SELECT id FROM agent_log WHERE id > ?1
+                     UNION
+                     SELECT id FROM agent_log WHERE status IN ('spawned', 'running', 'retrying')
+                     UNION
+                     SELECT id FROM agent_log WHERE id IN ({placeholders})
+                 )
+                 ORDER BY started_at ASC, id ASC"
+            )
+        };
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(bind_params.iter()),
+            Self::row_to_agent_log_entry,
+        )?;
         rows.collect::<SqlResult<Vec<_>>>().map_err(DbError::from)
     }
 
@@ -468,20 +530,7 @@ impl ThermalDb {
                     started_at, completed_at, tokens_used, cost_usd
              FROM agent_log WHERE status IN ('spawned', 'running', 'retrying') ORDER BY started_at",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(AgentLogEntry {
-                id: row.get(0)?,
-                agent_id: row.get(1)?,
-                command: row.get(2)?,
-                file_path: row.get(3)?,
-                status: row.get(4)?,
-                micro_heatmap: row.get(5)?,
-                started_at: row.get(6)?,
-                completed_at: row.get(7)?,
-                tokens_used: row.get(8)?,
-                cost_usd: row.get(9)?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_agent_log_entry)?;
         rows.collect::<SqlResult<Vec<_>>>().map_err(DbError::from)
     }
 
@@ -826,6 +875,116 @@ mod tests {
 
         let density = db.agent_density_at("src/main.rs").unwrap();
         assert_eq!(density, 2);
+    }
+
+    #[test]
+    fn test_get_agent_logs_delta_returns_new_active_and_just_completed_rows() {
+        let db = ThermalDb::in_memory().unwrap();
+        assert_eq!(db.get_max_agent_log_id().unwrap(), None);
+
+        let old_done_1 = db
+            .log_agent_spawn("agent-old-1", "fix", "src/a.rs")
+            .unwrap();
+        db.update_agent_status(old_done_1, "success", 100, 0.01, None)
+            .unwrap();
+
+        let old_done_2 = db
+            .log_agent_spawn("agent-old-2", "fix", "src/b.rs")
+            .unwrap();
+        db.update_agent_status(old_done_2, "failed", 50, 0.005, None)
+            .unwrap();
+
+        let was_active_now_done = db
+            .log_agent_spawn("agent-transitioned", "fix", "src/c.rs")
+            .unwrap();
+        db.update_agent_status(was_active_now_done, "running", 10, 0.001, None)
+            .unwrap();
+
+        let still_active = db
+            .log_agent_spawn("agent-running", "fix", "src/d.rs")
+            .unwrap();
+        db.update_agent_status(still_active, "retrying", 20, 0.002, None)
+            .unwrap();
+
+        let after_id = db.get_max_agent_log_id().unwrap().unwrap();
+        assert_eq!(after_id, still_active);
+
+        // Transition previously active row to success and spawn a brand-new row.
+        db.update_agent_status(was_active_now_done, "success", 200, 0.02, None)
+            .unwrap();
+        let newly_spawned = db.log_agent_spawn("agent-new", "fix", "src/e.rs").unwrap();
+
+        let tracked_active_ids = vec![was_active_now_done, still_active];
+        let delta = db
+            .get_agent_logs_delta(after_id, &tracked_active_ids)
+            .unwrap();
+        let delta_ids: Vec<i64> = delta.iter().map(|entry| entry.id).collect();
+
+        assert_eq!(delta.len(), 3);
+        assert!(delta_ids.contains(&was_active_now_done));
+        assert!(delta_ids.contains(&still_active));
+        assert!(delta_ids.contains(&newly_spawned));
+        assert!(!delta_ids.contains(&old_done_1));
+        assert!(!delta_ids.contains(&old_done_2));
+
+        // On the next tick with updated cursor and only active IDs tracked,
+        // the transitioned row and old completed rows are skipped.
+        let next_after_id = db.get_max_agent_log_id().unwrap().unwrap();
+        let next_delta = db
+            .get_agent_logs_delta(next_after_id, &[still_active, newly_spawned])
+            .unwrap();
+        let next_ids: Vec<i64> = next_delta.iter().map(|entry| entry.id).collect();
+        assert_eq!(next_delta.len(), 2);
+        assert!(next_ids.contains(&still_active));
+        assert!(next_ids.contains(&newly_spawned));
+        assert!(!next_ids.contains(&was_active_now_done));
+
+        // With no active rows and cursor at max id, delta is empty.
+        db.update_agent_status(still_active, "success", 25, 0.003, None)
+            .unwrap();
+        db.update_agent_status(newly_spawned, "failed", 5, 0.001, None)
+            .unwrap();
+        let empty_delta = db.get_agent_logs_delta(next_after_id, &[]).unwrap();
+        assert!(empty_delta.is_empty());
+    }
+
+    #[test]
+    fn test_get_agent_logs_delta_uses_indexes() {
+        let db = ThermalDb::in_memory().unwrap();
+        let mut stmt = db
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id, agent_id, command, file_path, status, micro_heatmap,
+                        started_at, completed_at, tokens_used, cost_usd
+                 FROM agent_log
+                 WHERE id IN (
+                     SELECT id FROM agent_log WHERE id > ?1
+                     UNION
+                     SELECT id FROM agent_log WHERE status IN ('spawned', 'running', 'retrying')
+                     UNION
+                     SELECT id FROM agent_log WHERE id IN (?2)
+                 )
+                 ORDER BY started_at ASC, id ASC",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = stmt
+            .query_map(params![100_i64, 42_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<SqlResult<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan_lines
+                .iter()
+                .all(|line| !line.contains("SCAN agent_log")),
+            "delta query should not full-scan agent_log; plan was: {plan_lines:?}"
+        );
+        assert!(
+            plan_lines
+                .iter()
+                .any(|line| line.contains("idx_agent_log_status_started")),
+            "delta query should use idx_agent_log_status_started; plan was: {plan_lines:?}"
+        );
     }
 
     #[test]

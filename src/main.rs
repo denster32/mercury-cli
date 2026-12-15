@@ -4,7 +4,7 @@
 //! coordination primitive for multi-agent code editing.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
@@ -689,6 +689,7 @@ struct RuntimeOverview {
     locked_files: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct LiveStatusSnapshot {
     logs_by_id: BTreeMap<i64, CandidateLiveState>,
@@ -748,6 +749,7 @@ fn parse_candidate_runtime_metadata(entry: &db::AgentLogEntry) -> CandidateRunti
     metadata
 }
 
+#[cfg(test)]
 fn build_candidate_live_state(entry: &db::AgentLogEntry) -> CandidateLiveState {
     CandidateLiveState {
         log_id: entry.id,
@@ -763,10 +765,16 @@ fn build_candidate_live_state(entry: &db::AgentLogEntry) -> CandidateLiveState {
     }
 }
 
-fn build_runtime_overview(
+fn is_active_agent_status(status: &str) -> bool {
+    matches!(status, "spawned" | "running" | "retrying")
+}
+
+fn build_runtime_overview_from_totals(
     aggregates: &[db::ThermalAggregate],
-    active_agents: &[db::AgentLogEntry],
-    logs: &[db::AgentLogEntry],
+    active_agent_count: i64,
+    total_logs: i64,
+    fallback_tokens: i64,
+    fallback_cost: f64,
     state: Option<&db::SwarmState>,
 ) -> RuntimeOverview {
     let hottest = aggregates.iter().max_by(|left, right| {
@@ -774,20 +782,18 @@ fn build_runtime_overview(
             .partial_cmp(&right.composite_score)
             .unwrap_or(Ordering::Equal)
     });
-    let total_tokens_from_logs: i64 = logs.iter().map(|entry| entry.tokens_used).sum();
-    let total_cost_from_logs: f64 = logs.iter().map(|entry| entry.cost_usd).sum();
 
     RuntimeOverview {
-        active_agents: active_agents.len() as i64,
+        active_agents: active_agent_count,
         total_agents_spawned: state
             .map(|value| value.total_agents_spawned)
-            .unwrap_or(logs.len() as i64),
+            .unwrap_or(total_logs),
         total_tokens_used: state
             .map(|value| value.total_tokens_used)
-            .unwrap_or(total_tokens_from_logs),
+            .unwrap_or(fallback_tokens),
         total_cost_usd: state
             .map(|value| value.total_cost_usd)
-            .unwrap_or(total_cost_from_logs),
+            .unwrap_or(fallback_cost),
         global_temperature: state.map(|value| value.global_temperature).unwrap_or(0.0),
         iteration_count: state.map(|value| value.iteration_count).unwrap_or(0),
         hottest_file: hottest.map(|aggregate| aggregate.file_path.clone()),
@@ -804,6 +810,36 @@ fn build_runtime_overview(
     }
 }
 
+#[cfg(test)]
+fn build_runtime_overview(
+    aggregates: &[db::ThermalAggregate],
+    active_agents: &[db::AgentLogEntry],
+    logs: &[db::AgentLogEntry],
+    state: Option<&db::SwarmState>,
+) -> RuntimeOverview {
+    let (total_logs, fallback_tokens, fallback_cost) = if state.is_some() {
+        (0, 0, 0.0)
+    } else {
+        let mut tokens = 0i64;
+        let mut cost = 0.0f64;
+        for entry in logs {
+            tokens += entry.tokens_used;
+            cost += entry.cost_usd;
+        }
+        (logs.len() as i64, tokens, cost)
+    };
+
+    build_runtime_overview_from_totals(
+        aggregates,
+        active_agents.len() as i64,
+        total_logs,
+        fallback_tokens,
+        fallback_cost,
+        state,
+    )
+}
+
+#[cfg(test)]
 fn build_live_status_snapshot(
     aggregates: &[db::ThermalAggregate],
     active_agents: &[db::AgentLogEntry],
@@ -979,6 +1015,7 @@ fn runtime_state_event(runtime: &RuntimeOverview, backlog: bool) -> LiveStatusEv
     }
 }
 
+#[cfg(test)]
 fn initial_live_status_events(
     snapshot: &LiveStatusSnapshot,
     render_mode: LiveRenderMode,
@@ -1025,6 +1062,7 @@ fn initial_live_status_events(
     events
 }
 
+#[cfg(test)]
 fn diff_live_status_events(
     previous: &LiveStatusSnapshot,
     current: &LiveStatusSnapshot,
@@ -1074,6 +1112,436 @@ fn diff_live_status_events(
     }
 
     events
+}
+
+#[derive(Debug, Clone)]
+struct CachedCandidateMetadata {
+    command: String,
+    raw_micro_heatmap: Option<String>,
+    metadata: CandidateRuntimeMetadata,
+}
+
+struct LivePollTick {
+    aggregates: Vec<db::ThermalAggregate>,
+    active: Vec<db::AgentLogEntry>,
+    events: Vec<LiveStatusEvent>,
+    runtime: RuntimeOverview,
+    state_is_none: bool,
+    should_redraw_terminal: bool,
+    #[cfg(test)]
+    scanned_rows: usize,
+}
+
+#[derive(Debug, Default)]
+struct LiveStatusTracker {
+    initialized: bool,
+    max_seen_log_id: i64,
+    logs_by_id: HashMap<i64, CandidateLiveState>,
+    metadata_cache: HashMap<i64, CachedCandidateMetadata>,
+    phase_counts: BTreeMap<String, usize>,
+    active_phase_counts: BTreeMap<String, usize>,
+    active_entries: HashMap<i64, db::AgentLogEntry>,
+    total_logs: i64,
+    fallback_tokens_sum: i64,
+    fallback_cost_sum: f64,
+    runtime: Option<RuntimeOverview>,
+    has_rendered_terminal: bool,
+    last_rendered_aggregates: Vec<db::ThermalAggregate>,
+    last_rendered_active: Vec<db::AgentLogEntry>,
+    #[cfg(test)]
+    metadata_parse_count: usize,
+}
+
+impl LiveStatusTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn decrement_phase_count(map: &mut BTreeMap<String, usize>, phase: &str) {
+        if let Some(count) = map.get_mut(phase) {
+            if *count <= 1 {
+                map.remove(phase);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn parse_or_cached_metadata(&mut self, entry: &db::AgentLogEntry) -> CandidateRuntimeMetadata {
+        if let Some(cached) = self.metadata_cache.get(&entry.id) {
+            if cached.command == entry.command && cached.raw_micro_heatmap == entry.micro_heatmap {
+                let metadata = cached.metadata.clone();
+                if !is_active_agent_status(&entry.status) {
+                    self.metadata_cache.remove(&entry.id);
+                }
+                return metadata;
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.metadata_parse_count += 1;
+        }
+        let metadata = parse_candidate_runtime_metadata(entry);
+        if is_active_agent_status(&entry.status) {
+            self.metadata_cache.insert(
+                entry.id,
+                CachedCandidateMetadata {
+                    command: entry.command.clone(),
+                    raw_micro_heatmap: entry.micro_heatmap.clone(),
+                    metadata: metadata.clone(),
+                },
+            );
+        } else {
+            self.metadata_cache.remove(&entry.id);
+        }
+        metadata
+    }
+
+    fn apply_entry(
+        &mut self,
+        entry: &db::AgentLogEntry,
+        newly_started_phases: &mut BTreeSet<String>,
+    ) -> Option<&'static str> {
+        self.max_seen_log_id = self.max_seen_log_id.max(entry.id);
+        let metadata = self.parse_or_cached_metadata(entry);
+        let new_state = CandidateLiveState {
+            log_id: entry.id,
+            agent_id: entry.agent_id.clone(),
+            file_path: entry.file_path.clone(),
+            command: entry.command.clone(),
+            status: entry.status.clone(),
+            started_at: entry.started_at.clone(),
+            completed_at: entry.completed_at.clone(),
+            tokens_used: entry.tokens_used,
+            cost_usd: entry.cost_usd,
+            metadata,
+        };
+
+        let is_new_active = is_active_agent_status(&entry.status);
+        if is_new_active {
+            self.active_entries.insert(entry.id, entry.clone());
+        } else {
+            self.active_entries.remove(&entry.id);
+        }
+
+        match self.logs_by_id.get(&entry.id) {
+            None => {
+                self.total_logs += 1;
+                self.fallback_tokens_sum += new_state.tokens_used;
+                self.fallback_cost_sum += new_state.cost_usd;
+                if let Some(phase) = new_state.metadata.phase.as_ref() {
+                    if !self.phase_counts.contains_key(phase) {
+                        newly_started_phases.insert(phase.clone());
+                    }
+                    *self.phase_counts.entry(phase.clone()).or_default() += 1;
+                    if is_new_active {
+                        *self.active_phase_counts.entry(phase.clone()).or_default() += 1;
+                    }
+                }
+                self.logs_by_id.insert(entry.id, new_state);
+                Some("launched")
+            }
+            Some(previous) => {
+                let transition = if previous.status != new_state.status {
+                    Some("status_changed")
+                } else if *previous != new_state {
+                    Some("metadata_updated")
+                } else {
+                    None
+                };
+
+                if transition.is_some() {
+                    let prev_tokens = previous.tokens_used;
+                    let prev_cost = previous.cost_usd;
+                    let prev_active = is_active_agent_status(&previous.status);
+                    let prev_phase = previous.metadata.phase.clone();
+
+                    self.fallback_tokens_sum += new_state.tokens_used - prev_tokens;
+                    self.fallback_cost_sum += new_state.cost_usd - prev_cost;
+
+                    if prev_phase != new_state.metadata.phase {
+                        if let Some(old_phase) = prev_phase.as_deref() {
+                            Self::decrement_phase_count(&mut self.phase_counts, old_phase);
+                        }
+                        if let Some(new_phase) = new_state.metadata.phase.as_ref() {
+                            if !self.phase_counts.contains_key(new_phase) {
+                                newly_started_phases.insert(new_phase.clone());
+                            }
+                            *self.phase_counts.entry(new_phase.clone()).or_default() += 1;
+                        }
+                    }
+
+                    if prev_active {
+                        if let Some(old_phase) = prev_phase.as_deref() {
+                            Self::decrement_phase_count(&mut self.active_phase_counts, old_phase);
+                        }
+                    }
+                    if is_new_active {
+                        if let Some(new_phase) = new_state.metadata.phase.as_ref() {
+                            *self
+                                .active_phase_counts
+                                .entry(new_phase.clone())
+                                .or_default() += 1;
+                        }
+                    }
+
+                    self.logs_by_id.insert(entry.id, new_state);
+                }
+
+                transition
+            }
+        }
+    }
+
+    fn active_agents_sorted(&self) -> Vec<db::AgentLogEntry> {
+        let mut active: Vec<db::AgentLogEntry> = self.active_entries.values().cloned().collect();
+        active.sort_by(|left, right| {
+            left.started_at
+                .cmp(&right.started_at)
+                .then(left.id.cmp(&right.id))
+        });
+        active
+    }
+
+    fn clear_log_state(&mut self) {
+        self.max_seen_log_id = 0;
+        self.logs_by_id.clear();
+        self.metadata_cache.clear();
+        self.phase_counts.clear();
+        self.active_phase_counts.clear();
+        self.active_entries.clear();
+        self.total_logs = 0;
+        self.fallback_tokens_sum = 0;
+        self.fallback_cost_sum = 0.0;
+    }
+
+    fn update_terminal_redraw_flag(
+        &mut self,
+        render_mode: LiveRenderMode,
+        events: &[LiveStatusEvent],
+        aggregates: &[db::ThermalAggregate],
+        active: &[db::AgentLogEntry],
+    ) -> bool {
+        if render_mode != LiveRenderMode::Terminal {
+            return false;
+        }
+        let should_redraw = !self.has_rendered_terminal
+            || !events.is_empty()
+            || aggregates != self.last_rendered_aggregates.as_slice()
+            || active != self.last_rendered_active.as_slice();
+        if should_redraw {
+            self.has_rendered_terminal = true;
+            self.last_rendered_aggregates = aggregates.to_vec();
+            self.last_rendered_active = active.to_vec();
+        }
+        should_redraw
+    }
+
+    fn poll(
+        &mut self,
+        db: &ThermalDb,
+        render_mode: LiveRenderMode,
+        interval_ms: u64,
+    ) -> Result<LivePollTick> {
+        let aggregates = db.get_all_aggregates()?;
+        let state = db.get_swarm_state()?;
+
+        if !self.initialized {
+            let mut logs = db.get_agent_logs()?;
+            #[cfg(test)]
+            let scanned_rows = logs.len();
+            logs.sort_by(|left, right| {
+                left.started_at
+                    .cmp(&right.started_at)
+                    .then(left.id.cmp(&right.id))
+            });
+
+            let mut ignored_phases = BTreeSet::new();
+            for entry in &logs {
+                self.apply_entry(entry, &mut ignored_phases);
+            }
+
+            let active = self.active_agents_sorted();
+            let runtime = build_runtime_overview_from_totals(
+                &aggregates,
+                active.len() as i64,
+                self.total_logs,
+                self.fallback_tokens_sum,
+                self.fallback_cost_sum,
+                state.as_ref(),
+            );
+
+            let mut events = vec![LiveStatusEvent {
+                event: "live_attached",
+                details: serde_json::json!({
+                    "mode": render_mode.as_str(),
+                    "interval_ms": interval_ms,
+                }),
+            }];
+
+            for (phase, observed) in &self.phase_counts {
+                events.push(phase_started_event(
+                    phase,
+                    *observed,
+                    self.active_phase_counts
+                        .get(phase)
+                        .copied()
+                        .unwrap_or_default(),
+                    true,
+                ));
+            }
+
+            let backlog_start = logs.len().saturating_sub(LIVE_EVENT_BACKLOG_LIMIT);
+            for entry in &logs[backlog_start..] {
+                if let Some(candidate_state) = self.logs_by_id.get(&entry.id) {
+                    events.push(LiveStatusEvent {
+                        event: "candidate_event",
+                        details: candidate_event_details(candidate_state, "observed", true),
+                    });
+                }
+            }
+
+            events.push(runtime_state_event(&runtime, true));
+            self.runtime = Some(runtime.clone());
+            self.initialized = true;
+
+            let should_redraw_terminal =
+                self.update_terminal_redraw_flag(render_mode, &events, &aggregates, &active);
+
+            return Ok(LivePollTick {
+                aggregates,
+                active,
+                events,
+                runtime,
+                state_is_none: state.is_none(),
+                should_redraw_terminal,
+                #[cfg(test)]
+                scanned_rows,
+            });
+        }
+
+        let max_db_id = db.get_max_agent_log_id()?.unwrap_or(0);
+        let mut newly_started_phases = BTreeSet::new();
+        let mut candidate_transitions = Vec::new();
+
+        #[cfg(test)]
+        let scanned_rows;
+
+        if max_db_id < self.max_seen_log_id {
+            let previous_phases: HashSet<String> = self.phase_counts.keys().cloned().collect();
+            self.clear_log_state();
+
+            let mut logs = db.get_agent_logs()?;
+            #[cfg(test)]
+            {
+                scanned_rows = logs.len();
+            }
+            logs.sort_by(|left, right| {
+                left.started_at
+                    .cmp(&right.started_at)
+                    .then(left.id.cmp(&right.id))
+            });
+
+            let mut ignored_phases = BTreeSet::new();
+            for entry in &logs {
+                if let Some(transition) = self.apply_entry(entry, &mut ignored_phases) {
+                    candidate_transitions.push((entry.id, transition));
+                }
+            }
+            for phase in self.phase_counts.keys() {
+                if !previous_phases.contains(phase) {
+                    newly_started_phases.insert(phase.clone());
+                }
+            }
+        } else {
+            let tracked_active_ids: Vec<i64> = self.active_entries.keys().copied().collect();
+            let delta_logs = db.get_agent_logs_delta(self.max_seen_log_id, &tracked_active_ids)?;
+            #[cfg(test)]
+            {
+                scanned_rows = delta_logs.len();
+            }
+
+            let returned_ids: HashSet<i64> = if tracked_active_ids.is_empty() {
+                HashSet::new()
+            } else {
+                delta_logs.iter().map(|entry| entry.id).collect()
+            };
+
+            for entry in &delta_logs {
+                if let Some(transition) = self.apply_entry(entry, &mut newly_started_phases) {
+                    candidate_transitions.push((entry.id, transition));
+                }
+            }
+
+            // If a previously tracked active row disappeared from the DB without lowering max_id,
+            // evict it from active_entries so active counts remain accurate.
+            for tracked_id in tracked_active_ids {
+                if !returned_ids.contains(&tracked_id) {
+                    self.active_entries.remove(&tracked_id);
+                    self.metadata_cache.remove(&tracked_id);
+                    if let Some(previous) = self.logs_by_id.get(&tracked_id) {
+                        if let Some(phase) = previous.metadata.phase.as_deref() {
+                            Self::decrement_phase_count(&mut self.active_phase_counts, phase);
+                        }
+                    }
+                }
+            }
+        }
+
+        let active = self.active_agents_sorted();
+        let runtime = build_runtime_overview_from_totals(
+            &aggregates,
+            active.len() as i64,
+            self.total_logs,
+            self.fallback_tokens_sum,
+            self.fallback_cost_sum,
+            state.as_ref(),
+        );
+
+        let mut events = Vec::new();
+        for phase in newly_started_phases {
+            if let Some(&observed) = self.phase_counts.get(&phase) {
+                events.push(phase_started_event(
+                    &phase,
+                    observed,
+                    self.active_phase_counts
+                        .get(&phase)
+                        .copied()
+                        .unwrap_or_default(),
+                    false,
+                ));
+            }
+        }
+
+        for (log_id, transition) in candidate_transitions {
+            if let Some(candidate_state) = self.logs_by_id.get(&log_id) {
+                events.push(LiveStatusEvent {
+                    event: "candidate_event",
+                    details: candidate_event_details(candidate_state, transition, false),
+                });
+            }
+        }
+
+        if self.runtime.as_ref() != Some(&runtime) {
+            events.push(runtime_state_event(&runtime, false));
+            self.runtime = Some(runtime.clone());
+        }
+
+        let should_redraw_terminal =
+            self.update_terminal_redraw_flag(render_mode, &events, &aggregates, &active);
+
+        Ok(LivePollTick {
+            aggregates,
+            active,
+            events,
+            runtime,
+            state_is_none: state.is_none(),
+            should_redraw_terminal,
+            #[cfg(test)]
+            scanned_rows,
+        })
+    }
 }
 
 fn push_live_event_line(buffer: &mut VecDeque<String>, line: String) {
@@ -1314,24 +1782,14 @@ fn cmd_status_live(
         .context("failed to initialize runtime for live status")?;
 
     runtime.block_on(async {
-        let mut previous_snapshot: Option<LiveStatusSnapshot> = None;
+        let mut tracker = LiveStatusTracker::new();
         let mut event_buffer = VecDeque::new();
 
         loop {
-            let aggregates = db.get_all_aggregates()?;
-            let active = db.get_active_agents()?;
-            let agent_logs = db.get_agent_logs()?;
-            let state = db.get_swarm_state()?;
-            let snapshot =
-                build_live_status_snapshot(&aggregates, &active, &agent_logs, state.as_ref());
-            let events = match previous_snapshot.as_ref() {
-                Some(previous) => diff_live_status_events(previous, &snapshot),
-                None => initial_live_status_events(&snapshot, render_mode, interval_ms),
-            };
-            emit_live_status_events(&events, render_mode, &mut event_buffer);
-            previous_snapshot = Some(snapshot.clone());
+            let tick = tracker.poll(db, render_mode, interval_ms)?;
+            emit_live_status_events(&tick.events, render_mode, &mut event_buffer);
 
-            if render_mode == LiveRenderMode::Terminal {
+            if render_mode == LiveRenderMode::Terminal && tick.should_redraw_terminal {
                 print!("\x1B[2J\x1B[H");
                 println!(
                     "Mercury live status  |  {}  |  refresh={}ms  |  mode={}  |  ctrl-c to stop\n",
@@ -1341,38 +1799,38 @@ fn cmd_status_live(
                 );
 
                 if heatmap || (!agents && !budget) {
-                    println!("{}", render_heatmap_to_string(&aggregates, &active));
+                    println!(
+                        "{}",
+                        render_heatmap_to_string(&tick.aggregates, &tick.active)
+                    );
                 }
 
                 if agents {
-                    if active.is_empty() {
+                    if tick.active.is_empty() {
                         println!("\nActive Agents: 0");
                     } else {
-                        println!("\nActive Agents ({}):", active.len());
-                        for agent in active.iter().take(12) {
+                        println!("\nActive Agents ({}):", tick.active.len());
+                        for agent in tick.active.iter().take(12) {
                             println!(
                                 "  {} | {} | {} | {}",
                                 agent.agent_id, agent.file_path, agent.status, agent.started_at
                             );
                         }
-                        if active.len() > 12 {
-                            println!("  ... {} more", active.len() - 12);
+                        if tick.active.len() > 12 {
+                            println!("  ... {} more", tick.active.len() - 12);
                         }
                     }
                 }
 
                 if budget {
                     println!("\nBudget:");
-                    println!("  Total cost: ${:.4}", snapshot.runtime.total_cost_usd);
-                    println!("  Total tokens: {}", snapshot.runtime.total_tokens_used);
-                    println!(
-                        "  Agents spawned: {}",
-                        snapshot.runtime.total_agents_spawned
-                    );
-                    println!("  Active agents: {}", snapshot.runtime.active_agents);
-                    println!("  Temperature: {:.2}", snapshot.runtime.global_temperature);
-                    println!("  Iteration: {}", snapshot.runtime.iteration_count);
-                    if state.is_none() {
+                    println!("  Total cost: ${:.4}", tick.runtime.total_cost_usd);
+                    println!("  Total tokens: {}", tick.runtime.total_tokens_used);
+                    println!("  Agents spawned: {}", tick.runtime.total_agents_spawned);
+                    println!("  Active agents: {}", tick.runtime.active_agents);
+                    println!("  Temperature: {:.2}", tick.runtime.global_temperature);
+                    println!("  Iteration: {}", tick.runtime.iteration_count);
+                    if tick.state_is_none {
                         println!("  Source: derived from persisted agent logs");
                     }
                 }
@@ -4660,6 +5118,359 @@ mod tests {
                 && event.details["backlog"] == Value::Bool(false)
                 && event.details["total_tokens_used"] == 8192
         }));
+    }
+
+    #[test]
+    fn incremental_live_status_matches_full_snapshot_events() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_aggregate("src/a.rs", 0.45, 0.50, 1).unwrap();
+
+        let id1 = db
+            .log_agent_spawn("agent-01", "repair:plan", "src/a.rs")
+            .unwrap();
+        db.update_agent_status(
+            id1,
+            "success",
+            120,
+            0.01,
+            Some(r#"{"phase":"plan","candidate_source":"apply_edit","outcome":"accepted"}"#),
+        )
+        .unwrap();
+
+        let id2 = db
+            .log_agent_spawn("agent-02", "repair:apply", "src/a.rs")
+            .unwrap();
+        db.update_agent_status(
+            id2,
+            "running",
+            40,
+            0.004,
+            Some(r#"{"phase":"apply","candidate_source":"apply_edit","retry_attempts":0}"#),
+        )
+        .unwrap();
+
+        let mut tracker = LiveStatusTracker::new();
+        let mut prev_full: Option<LiveStatusSnapshot> = None;
+
+        let assert_tick_matches =
+            |tracker: &mut LiveStatusTracker, prev_full: &mut Option<LiveStatusSnapshot>| {
+                let tick = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+
+                let aggregates = db.get_all_aggregates().unwrap();
+                let active = db.get_active_agents().unwrap();
+                let logs = db.get_agent_logs().unwrap();
+                let state = db.get_swarm_state().unwrap();
+                let full_snapshot =
+                    build_live_status_snapshot(&aggregates, &active, &logs, state.as_ref());
+                let expected_events = match prev_full.as_ref() {
+                    Some(prev) => diff_live_status_events(prev, &full_snapshot),
+                    None => {
+                        initial_live_status_events(&full_snapshot, LiveRenderMode::JsonStream, 500)
+                    }
+                };
+                *prev_full = Some(full_snapshot);
+
+                let actual: Vec<(&str, Value)> = tick
+                    .events
+                    .iter()
+                    .map(|event| (event.event, event.details.clone()))
+                    .collect();
+                let expected: Vec<(&str, Value)> = expected_events
+                    .iter()
+                    .map(|event| (event.event, event.details.clone()))
+                    .collect();
+                assert_eq!(actual, expected);
+                assert_eq!(tick.active, active);
+            };
+
+        // Tick 1: initial attach (with state = None to exercise fallback totals).
+        assert_tick_matches(&mut tracker, &mut prev_full);
+
+        // Tick 2: idle tick produces no events.
+        assert_tick_matches(&mut tracker, &mut prev_full);
+
+        // Tick 3: metadata update on active row.
+        db.update_agent_status(
+            id2,
+            "running",
+            85,
+            0.008,
+            Some(r#"{"phase":"apply","candidate_source":"apply_edit","retry_attempts":1}"#),
+        )
+        .unwrap();
+        assert_tick_matches(&mut tracker, &mut prev_full);
+
+        // Tick 4: active row finishes, new phase/row spawns, aggregate & swarm state updated.
+        db.update_agent_status(
+            id2,
+            "success",
+            210,
+            0.02,
+            Some(r#"{"phase":"apply","candidate_source":"apply_edit","outcome":"accepted"}"#),
+        )
+        .unwrap();
+        let id3 = db
+            .log_agent_spawn("agent-03", "repair:verify", "src/b.rs")
+            .unwrap();
+        db.update_agent_status(
+            id3,
+            "retrying",
+            50,
+            0.005,
+            Some(r#"{"phase":"verify","candidate_source":"critique_retry","retry_attempts":2}"#),
+        )
+        .unwrap();
+        db.upsert_aggregate("src/b.rs", 0.88, 0.92, 2).unwrap();
+        let swarm_id = db.init_swarm().unwrap();
+        db.add_cost(swarm_id, 500, 0.05).unwrap();
+        assert_tick_matches(&mut tracker, &mut prev_full);
+
+        // Tick 5: idle tick after swarm state exists.
+        assert_tick_matches(&mut tracker, &mut prev_full);
+    }
+
+    #[test]
+    fn incremental_live_status_caches_candidate_metadata() {
+        let db = ThermalDb::in_memory().unwrap();
+        let done_id = db
+            .log_agent_spawn("agent-done", "repair:plan", "src/a.rs")
+            .unwrap();
+        db.update_agent_status(
+            done_id,
+            "success",
+            100,
+            0.01,
+            Some(r#"{"phase":"plan","outcome":"accepted"}"#),
+        )
+        .unwrap();
+        let active_id = db
+            .log_agent_spawn("agent-active", "repair:apply", "src/b.rs")
+            .unwrap();
+        db.update_agent_status(
+            active_id,
+            "running",
+            20,
+            0.002,
+            Some(r#"{"phase":"apply","candidate_source":"apply_edit"}"#),
+        )
+        .unwrap();
+
+        let mut tracker = LiveStatusTracker::new();
+
+        // Initial attach parses both rows once.
+        let tick1 = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+        assert_eq!(tick1.scanned_rows, 2);
+        assert_eq!(tracker.metadata_parse_count, 2);
+
+        // Subsequent unchanged ticks scan only the active row and hit the metadata cache.
+        let tick2 = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+        assert_eq!(tick2.scanned_rows, 1);
+        assert!(tick2.events.is_empty());
+        assert_eq!(tracker.metadata_parse_count, 2);
+
+        let tick3 = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+        assert_eq!(tick3.scanned_rows, 1);
+        assert!(tick3.events.is_empty());
+        assert_eq!(tracker.metadata_parse_count, 2);
+
+        // Changing micro_heatmap invalidates cache for that row and parses exactly once.
+        db.update_agent_status(
+            active_id,
+            "running",
+            45,
+            0.005,
+            Some(r#"{"phase":"apply","candidate_source":"critique_retry","retry_attempts":1}"#),
+        )
+        .unwrap();
+        let tick4 = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+        assert_eq!(tick4.scanned_rows, 1);
+        assert_eq!(tracker.metadata_parse_count, 3);
+        assert!(tick4.events.iter().any(|event| {
+            event.event == "candidate_event"
+                && event.details["transition"] == "metadata_updated"
+                && event.details["retry_count"] == 1
+        }));
+    }
+
+    #[test]
+    fn incremental_live_status_skips_idle_terminal_redraws() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_aggregate("src/a.rs", 0.40, 0.50, 1).unwrap();
+        let active_id = db
+            .log_agent_spawn("agent-1", "repair:apply", "src/a.rs")
+            .unwrap();
+        db.update_agent_status(active_id, "running", 10, 0.001, None)
+            .unwrap();
+
+        let mut tracker = LiveStatusTracker::new();
+
+        // First render always draws.
+        let tick1 = tracker.poll(&db, LiveRenderMode::Terminal, 500).unwrap();
+        assert!(tick1.should_redraw_terminal);
+
+        // Idle tick with unchanged events, aggregates, and active list skips redraw.
+        let tick2 = tracker.poll(&db, LiveRenderMode::Terminal, 500).unwrap();
+        assert!(tick2.events.is_empty());
+        assert!(!tick2.should_redraw_terminal);
+
+        // Changing an aggregate triggers a redraw even without candidate events.
+        db.upsert_aggregate("src/a.rs", 0.75, 0.80, 2).unwrap();
+        let tick3 = tracker.poll(&db, LiveRenderMode::Terminal, 500).unwrap();
+        assert!(tick3.should_redraw_terminal);
+
+        // Next idle tick skips redraw again.
+        let tick4 = tracker.poll(&db, LiveRenderMode::Terminal, 500).unwrap();
+        assert!(tick4.events.is_empty());
+        assert!(!tick4.should_redraw_terminal);
+
+        // Completing the active agent produces an event + active list change and redraws.
+        db.update_agent_status(active_id, "success", 50, 0.01, None)
+            .unwrap();
+        let tick5 = tracker.poll(&db, LiveRenderMode::Terminal, 500).unwrap();
+        assert!(!tick5.events.is_empty());
+        assert!(tick5.should_redraw_terminal);
+        assert!(tick5.active.is_empty());
+
+        // Subsequent idle tick with no active agents skips redraw.
+        let tick6 = tracker.poll(&db, LiveRenderMode::Terminal, 500).unwrap();
+        assert!(tick6.events.is_empty());
+        assert!(!tick6.should_redraw_terminal);
+    }
+
+    #[test]
+    fn incremental_live_status_resets_when_database_truncated() {
+        let temp = tempdir().unwrap();
+        let db_path = temp.path().join("thermal.db");
+
+        let db = ThermalDb::open(&db_path).unwrap();
+        let id1 = db
+            .log_agent_spawn("agent-old-1", "repair:plan", "src/a.rs")
+            .unwrap();
+        db.update_agent_status(id1, "success", 100, 0.01, None)
+            .unwrap();
+        let id2 = db
+            .log_agent_spawn("agent-old-2", "repair:apply", "src/b.rs")
+            .unwrap();
+        db.update_agent_status(id2, "running", 20, 0.002, None)
+            .unwrap();
+
+        let mut tracker = LiveStatusTracker::new();
+        let tick1 = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+        assert_eq!(tick1.active.len(), 1);
+        assert_eq!(tracker.max_seen_log_id, id2);
+        drop(db);
+
+        // Recreate the database file with only 1 lower-ID row.
+        std::fs::remove_file(&db_path).unwrap();
+        let recreated_db = ThermalDb::open(&db_path).unwrap();
+        let fresh_id = recreated_db
+            .log_agent_spawn("agent-fresh", "repair:verify", "src/c.rs")
+            .unwrap();
+        assert!(fresh_id < id2);
+
+        let tick2 = tracker
+            .poll(&recreated_db, LiveRenderMode::JsonStream, 500)
+            .unwrap();
+        assert_eq!(tracker.max_seen_log_id, fresh_id);
+        assert_eq!(tick2.active.len(), 1);
+        assert_eq!(tick2.active[0].agent_id, "agent-fresh");
+        assert!(tick2.events.iter().any(|event| {
+            event.event == "candidate_event"
+                && event.details["agent_id"] == "agent-fresh"
+                && event.details["transition"] == "launched"
+        }));
+    }
+
+    #[test]
+    fn benchmark_incremental_live_status_with_5000_completed_rows() {
+        let db = ThermalDb::in_memory().unwrap();
+        db.upsert_aggregate("src/hot.rs", 0.85, 0.90, 2).unwrap();
+        let swarm_id = db.init_swarm().unwrap();
+        db.add_cost(swarm_id, 500_000, 12.5).unwrap();
+
+        let payload = r#"{"phase":"verify","candidate_source":"apply_edit","outcome":"accepted","touched_lines":14,"byte_delta":42}"#;
+        for idx in 0..5_000 {
+            let log_id = db
+                .log_agent_spawn(
+                    &format!("agent-done-{idx:04}"),
+                    "repair:verify",
+                    "src/hot.rs",
+                )
+                .unwrap();
+            db.update_agent_status(log_id, "success", 100, 0.0025, Some(payload))
+                .unwrap();
+        }
+        for idx in 0..2 {
+            let active_id = db
+                .log_agent_spawn(&format!("agent-live-{idx}"), "repair:apply", "src/hot.rs")
+                .unwrap();
+            db.update_agent_status(
+                active_id,
+                "running",
+                25,
+                0.001,
+                Some(r#"{"phase":"apply","candidate_source":"apply_edit"}"#),
+            )
+            .unwrap();
+        }
+
+        const TICKS: usize = 20;
+
+        // Baseline ("before"): full get_active_agents + get_agent_logs + build_live_status_snapshot + diff + clone.
+        let mut baseline_scanned_rows = 0usize;
+        // Warmup attach tick
+        let mut prev_full = {
+            let aggregates = db.get_all_aggregates().unwrap();
+            let active = db.get_active_agents().unwrap();
+            let logs = db.get_agent_logs().unwrap();
+            let state = db.get_swarm_state().unwrap();
+            let snapshot = build_live_status_snapshot(&aggregates, &active, &logs, state.as_ref());
+            let _ = initial_live_status_events(&snapshot, LiveRenderMode::JsonStream, 500);
+            snapshot
+        };
+        let baseline_start = Instant::now();
+        for _ in 0..TICKS {
+            let aggregates = db.get_all_aggregates().unwrap();
+            let active = db.get_active_agents().unwrap();
+            let logs = db.get_agent_logs().unwrap();
+            baseline_scanned_rows += logs.len() + active.len();
+            let state = db.get_swarm_state().unwrap();
+            let snapshot = build_live_status_snapshot(&aggregates, &active, &logs, state.as_ref());
+            let _ = diff_live_status_events(&prev_full, &snapshot);
+            prev_full = snapshot.clone();
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        let baseline_per_tick = baseline_elapsed / TICKS as u32;
+        let baseline_rows_per_tick = baseline_scanned_rows / TICKS;
+
+        // Incremental ("after"): LiveStatusTracker::poll.
+        let mut tracker = LiveStatusTracker::new();
+        let attach_tick = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+        assert_eq!(attach_tick.scanned_rows, 5_002);
+        let parses_after_attach = tracker.metadata_parse_count;
+
+        let mut incremental_scanned_rows = 0usize;
+        let incremental_start = Instant::now();
+        for _ in 0..TICKS {
+            let tick = tracker.poll(&db, LiveRenderMode::JsonStream, 500).unwrap();
+            incremental_scanned_rows += tick.scanned_rows;
+            assert!(tick.events.is_empty());
+        }
+        let incremental_elapsed = incremental_start.elapsed();
+        let incremental_per_tick = incremental_elapsed / TICKS as u32;
+        let incremental_rows_per_tick = incremental_scanned_rows / TICKS;
+
+        println!(
+            "live status 5000-row benchmark ({TICKS} ticks): baseline={baseline_per_tick:?}/tick ({baseline_rows_per_tick} rows/tick) vs incremental={incremental_per_tick:?}/tick ({incremental_rows_per_tick} rows/tick)"
+        );
+
+        assert_eq!(baseline_rows_per_tick, 5_004);
+        assert_eq!(incremental_rows_per_tick, 2);
+        assert_eq!(tracker.metadata_parse_count, parses_after_attach);
+        assert!(
+            incremental_elapsed < baseline_elapsed,
+            "incremental polling ({incremental_elapsed:?}) should be faster than baseline ({baseline_elapsed:?})"
+        );
     }
 
     #[test]
