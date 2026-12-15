@@ -161,76 +161,78 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::Gen { .. } => None,
         })
         .collect();
-    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = stream::iter(jobs.into_iter().zip(dups))
-        .map(|(job, dup)| {
-            let mut per_job = base_per_job.clone();
-            async move {
-                match job {
-                    Job::File { id, .. } if dup.is_some() => (
-                        json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
-                        None,
-                    ),
-                    Job::File {
-                        id,
-                        job,
-                        context,
-                        max_tokens,
-                        temperature,
-                    } => {
-                        if !context.is_empty() {
-                            match ops::read_context(&context) {
-                                Ok(ctx) => per_job.context.extend(ctx),
-                                Err(e) => {
-                                    return (
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                        None,
-                                    );
-                                }
+    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = stream::iter(
+        jobs.into_iter().zip(dups),
+    )
+    .map(|(job, dup)| {
+        let mut per_job = base_per_job.clone();
+        async move {
+            match job {
+                Job::File { id, .. } if dup.is_some() => (
+                    json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
+                    None,
+                ),
+                Job::File {
+                    id,
+                    job,
+                    context,
+                    max_tokens,
+                    temperature,
+                } => {
+                    if !context.is_empty() {
+                        match ops::read_context(&context) {
+                            Ok(ctx) => per_job.context.extend(ctx),
+                            Err(e) => {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                    None,
+                                );
                             }
                         }
-                        if max_tokens.is_some() {
-                            per_job.max_tokens = max_tokens;
-                        }
-                        if temperature.is_some() {
-                            per_job.temperature = temperature;
-                        }
-                        let path = job.path.clone();
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        let written_original = if file.written {
-                            file.original().map(|o| (path, o.to_string()))
-                        } else {
-                            None
-                        };
-                        let mut v = serde_json::to_value(&file).unwrap_or_default();
-                        v["id"] = id;
-                        (v, written_original)
                     }
-                    Job::Gen { id, mut req } => {
-                        if !opts.context.is_empty() {
-                            req.context.extend(opts.context.iter().cloned());
-                        }
-                        if req.temperature.is_none() {
-                            req.temperature = opts.temperature;
-                        }
-                        if req.max_tokens.is_none() {
-                            req.max_tokens = opts.max_tokens;
-                        }
-                        let v = match tasks::generate(client, &req).await {
-                            Ok(r) => json!({
-                                "id": id, "ok": !r.truncated, "output": r.output,
-                                "truncated": r.truncated, "meta": r.meta
-                            }),
-                            Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                        };
-                        (v, None)
+                    if max_tokens.is_some() {
+                        per_job.max_tokens = max_tokens;
                     }
+                    if temperature.is_some() {
+                        per_job.temperature = temperature;
+                    }
+                    let path = job.path.clone();
+                    let mut report = ops::run_jobs(client, &[job], &per_job).await;
+                    let file = report.files.remove(0);
+                    let written_original = if file.written {
+                        file.original().map(|o| (path, o.to_string()))
+                    } else {
+                        None
+                    };
+                    let mut v = serde_json::to_value(&file).unwrap_or_default();
+                    v["id"] = id;
+                    (v, written_original)
+                }
+                Job::Gen { id, mut req } => {
+                    if !opts.context.is_empty() {
+                        req.context.extend(opts.context.iter().cloned());
+                    }
+                    if req.temperature.is_none() {
+                        req.temperature = opts.temperature;
+                    }
+                    if req.max_tokens.is_none() {
+                        req.max_tokens = opts.max_tokens;
+                    }
+                    let v = match tasks::generate(client, &req).await {
+                        Ok(r) => json!({
+                            "id": id, "ok": !r.truncated, "output": r.output,
+                            "truncated": r.truncated, "meta": r.meta
+                        }),
+                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                    };
+                    (v, None)
                 }
             }
-        })
-        .buffered(opts.concurrency.max(1))
-        .collect()
-        .await;
+        }
+    })
+    .buffered(opts.concurrency.max(1))
+    .collect()
+    .await;
 
     let mut results = Vec::with_capacity(outcomes.len());
     let mut originals: HashMap<PathBuf, String> = HashMap::new();

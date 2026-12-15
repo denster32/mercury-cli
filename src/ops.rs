@@ -78,7 +78,6 @@ fn normalize_target_path(path: &Path) -> PathBuf {
     normalized
 }
 
-
 /// For each path, the duplicate-target error if an earlier path in the list
 /// resolves to the same file (relative aliases, `..`, symlinks). Two jobs
 /// writing one file would race and the later write would silently win.
@@ -365,7 +364,6 @@ pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     guard.disarm();
     Ok(())
 }
-
 
 #[cfg(unix)]
 const VERIFY_TERM_GRACE: Duration = Duration::from_secs(2);

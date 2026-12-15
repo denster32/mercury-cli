@@ -437,6 +437,50 @@ model = "y"
 }
 
 #[test]
+fn multi_job_failover_skips_cooled_down_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..3 {
+        std::fs::write(dir.path().join(format!("f{n}.txt")), "old\n").unwrap();
+    }
+    let primary = Stub::start(|_, _| (503, json!({"error": "unavailable"})));
+    let secondary = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "secondary"]
+[providers.primary]
+base_url = "{}"
+model = "p"
+[providers.secondary]
+base_url = "{}"
+model = "s"
+"#,
+            primary.url, secondary.url
+        ),
+    );
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "-j", "1", "--json", "edit", "f0.txt", "f1.txt", "f2.txt", "-i", "update", "--write",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    for f in files {
+        assert_eq!(f["meta"]["provider"], "secondary");
+        assert_eq!(f["meta"]["fell_back_from"], json!(["primary"]));
+    }
+    // Only job 0 hits primary (1 initial + 2 retries); jobs 1 and 2 skip it during cooldown.
+    assert_eq!(primary.count(), 3);
+    assert_eq!(secondary.count(), 3);
+}
+
+#[test]
 fn retries_server_errors_but_not_bad_requests() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, n| {
