@@ -1,24 +1,13 @@
 //! Thermal engine -- Log-Sum-Exp merge, exponential pheromone decay,
-//! gradient navigation across execution phases, and terminal heatmap
+//! gradient navigation across execution phases, and ASCII heatmap
 //! visualization.
 //!
 //! This module sits on top of [`crate::db`] and provides the mathematical
 //! primitives that drive Mercury's swarm-intelligence scheduler.  Every
-//! public function is pure (no interior I/O) except the ratatui rendering
-//! helpers, which write to a terminal backend.
+//! public function is pure (no interior I/O).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io;
-
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::ExecutableCommand;
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Bar, BarChart, BarGroup, Block, Borders, Paragraph};
-use ratatui::Terminal;
 
 use crate::db::{AgentLogEntry, CoolLock, DbError, ThermalAggregate};
 
@@ -40,10 +29,6 @@ pub enum ThermalError {
     /// Temperature parameter must be strictly positive.
     #[error("invalid temperature {0}: must be positive")]
     InvalidTemperature(f64),
-
-    /// An I/O error from the terminal backend.
-    #[error("terminal I/O error: {0}")]
-    Io(#[from] io::Error),
 }
 
 // ---------------------------------------------------------------------------
@@ -453,126 +438,14 @@ pub fn phase_from_progress(current_iteration: i64, expected_iterations: i64) -> 
 }
 
 // ---------------------------------------------------------------------------
-// Terminal heatmap visualization (ratatui 0.29 + crossterm 0.28)
+// ASCII heatmap visualization
 // ---------------------------------------------------------------------------
-
-/// Map a thermal score in `[0.0, 1.0]` to a blue-to-red color gradient.
-///
-/// The mapping is:
-/// - `[0.0, 0.25)` -- blue
-/// - `[0.25, 0.50)` -- cyan
-/// - `[0.50, 0.75)` -- yellow
-/// - `[0.75, 1.00]` -- red
-fn score_to_color(score: f64) -> Color {
-    if score < 0.25 {
-        Color::Blue
-    } else if score < 0.50 {
-        Color::Cyan
-    } else if score < 0.75 {
-        Color::Yellow
-    } else {
-        Color::Red
-    }
-}
 
 /// Generate a 10-character ASCII bar representing the score magnitude.
 fn score_bar(score: f64) -> String {
     let filled = (score.clamp(0.0, 1.0) * 10.0).round() as usize;
     let empty = 10 - filled;
     format!("[{}{}]", "#".repeat(filled), " ".repeat(empty))
-}
-
-/// Render a full-screen heatmap in the alternate terminal screen.
-///
-/// This function enters the alternate screen, draws a single frame, and
-/// then immediately returns (leaving the alternate screen).  It is
-/// intended for one-shot "snapshot" rendering -- callers that want a live
-/// TUI should build their own event loop around the primitives in this
-/// module.
-///
-/// # Errors
-///
-/// Returns [`ThermalError::Io`] on terminal failures.
-pub fn render_heatmap(aggregates: &[ThermalAggregate]) -> Result<(), ThermalError> {
-    let mut stdout = io::stdout();
-    stdout.execute(EnterAlternateScreen)?;
-    terminal::enable_raw_mode()?;
-
-    let backend = CrosstermBackend::new(stdout);
-    let mut term = Terminal::new(backend)?;
-
-    let draw_result = term.draw(|frame| {
-        let size = frame.area();
-
-        // Split into header + body.
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(0)])
-            .split(size);
-
-        // Header.
-        let header = Paragraph::new(Line::from(vec![
-            Span::styled(
-                " Mercury Thermal Heatmap ",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!("  ({} files)", aggregates.len())),
-        ]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Thermal Field"),
-        );
-        frame.render_widget(header, chunks[0]);
-
-        // Build bar chart data.
-        let bars: Vec<Bar> = aggregates
-            .iter()
-            .map(|agg| {
-                let label = truncate_path(&agg.file_path, 24);
-                let value = (agg.composite_score * 100.0).round() as u64;
-                let color = score_to_color(agg.composite_score);
-                Bar::default()
-                    .label(Line::from(label))
-                    .value(value)
-                    .style(Style::default().fg(color))
-                    .value_style(
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    )
-            })
-            .collect();
-
-        let bar_chart = BarChart::default()
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Composite Scores (0-100)"),
-            )
-            .data(BarGroup::default().bars(&bars))
-            .bar_width(3)
-            .bar_gap(1)
-            .direction(Direction::Horizontal);
-
-        frame.render_widget(bar_chart, chunks[1]);
-    });
-
-    // Consume the draw result before borrowing term again for cleanup.
-    let draw_ok = draw_result.is_ok();
-
-    // Always clean up the terminal, even if drawing failed.
-    terminal::disable_raw_mode()?;
-    term.backend_mut().execute(LeaveAlternateScreen)?;
-
-    if !draw_ok {
-        return Err(ThermalError::Io(io::Error::other(
-            "failed to draw heatmap frame",
-        )));
-    }
-    Ok(())
 }
 
 /// Render the heatmap as a plain ASCII string for non-TUI contexts
@@ -1002,16 +875,6 @@ mod tests {
     fn score_bar_clamps() {
         assert_eq!(score_bar(-0.5), "[          ]");
         assert_eq!(score_bar(1.5), "[##########]");
-    }
-
-    #[test]
-    fn score_to_color_ranges() {
-        assert_eq!(score_to_color(0.0), Color::Blue);
-        assert_eq!(score_to_color(0.24), Color::Blue);
-        assert_eq!(score_to_color(0.25), Color::Cyan);
-        assert_eq!(score_to_color(0.50), Color::Yellow);
-        assert_eq!(score_to_color(0.75), Color::Red);
-        assert_eq!(score_to_color(1.0), Color::Red);
     }
 
     #[test]

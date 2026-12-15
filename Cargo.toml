@@ -28,10 +28,6 @@ toml_edit = "0.22"
 # Database
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-# Terminal UI
-crossterm = "0.28"
-ratatui = "0.29"
-
 # Tree-sitter for code parsing
 tree-sitter = "0.24"
 tree-sitter-rust = "0.23"
