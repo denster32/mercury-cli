@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use mercury_cli::api::{ApiError, ApiUsage, CompletePayload, EditPayload, NextEditPayload};
 use mercury_cli::engine::{
-    execute_plan_steps, ExecutionPlan, Patcher, PlanStep, Scheduler, SchedulerConfig, Verifier,
-    VerifyConfig,
+    execute_plan_steps, EngineError, ExecutionPlan, Patcher, PlanStep, Scheduler, SchedulerConfig,
+    Verifier, VerifyConfig,
 };
 use mercury_cli::failure_parser::{
     CargoCommandKind, FailureStage, FailureTarget, ParsedFailure, ParsedFailureReport,
@@ -721,4 +721,278 @@ async fn first_candidate_uses_grounded_next_edit_context_for_non_patch_instructi
         .payload
         .edit_history
         .contains("\"file_path\": \"sample.rs\""));
+}
+
+struct MultiCandidateEditApi {
+    retry_candidate: String,
+    exploratory_candidate: String,
+    retry_calls: Arc<AtomicUsize>,
+    exploratory_calls: Arc<AtomicUsize>,
+}
+
+impl MercuryEditApi for MultiCandidateEditApi {
+    async fn apply(&self, payload: &EditPayload) -> Result<(String, ApiUsage), ApiError> {
+        ScriptedEditApi.apply(payload).await
+    }
+
+    async fn complete(&self, payload: &CompletePayload) -> Result<(String, ApiUsage), ApiError> {
+        ScriptedEditApi.complete(payload).await
+    }
+
+    async fn next_edit(&self, payload: &NextEditPayload) -> Result<(String, ApiUsage), ApiError> {
+        self.next_edit_with_path("", payload).await
+    }
+
+    async fn next_edit_with_path(
+        &self,
+        _current_file_path: &str,
+        payload: &NextEditPayload,
+    ) -> Result<(String, ApiUsage), ApiError> {
+        let candidate = if payload.edit_history.contains("critique:") {
+            self.retry_calls.fetch_add(1, Ordering::Relaxed);
+            self.retry_candidate.clone()
+        } else {
+            self.exploratory_calls.fetch_add(1, Ordering::Relaxed);
+            self.exploratory_candidate.clone()
+        };
+        Ok((
+            candidate,
+            ApiUsage {
+                tokens_used: 32,
+                cost_usd: 0.0005,
+            },
+        ))
+    }
+}
+
+#[tokio::test]
+async fn exploratory_candidates_skip_critique_and_primary_tracks_critique_usage() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path();
+    let target_file = write_sample_file(project_root, "fn hello() {}\n");
+
+    let plan = ExecutionPlan {
+        steps: vec![PlanStep {
+            file_path: RepoRelativePath::new("sample.rs").unwrap(),
+            instruction: "REPLACE:fn broken( {\n".to_string(),
+            priority: 1.0,
+            estimated_tokens: 64,
+        }],
+        constitutional_prompt: String::new(),
+        estimated_cost: 0.0,
+        estimated_tokens: None,
+    };
+
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+    let exploratory_calls = Arc::new(AtomicUsize::new(0));
+    let critique_calls = Arc::new(AtomicUsize::new(0));
+
+    let patcher = Patcher::new(MultiCandidateEditApi {
+        retry_candidate: "fn repaired() {}\n".to_string(),
+        exploratory_candidate: "fn exploratory_broken( {\n".to_string(),
+        retry_calls: retry_calls.clone(),
+        exploratory_calls: exploratory_calls.clone(),
+    });
+    let verifier = make_retry_verifier(CritiqueMercury2 {
+        critique: "Fix the syntax error in the function signature.".to_string(),
+        calls: critique_calls.clone(),
+    });
+    let scheduler = Scheduler::new(SchedulerConfig {
+        max_concurrency: 3,
+        max_cost_per_command: 1.0,
+        ..Default::default()
+    });
+    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
+
+    let summary = execute_plan_steps(
+        &plan,
+        &patcher,
+        &verifier,
+        &scheduler,
+        &db,
+        project_root,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let exploratory_count = exploratory_calls.load(Ordering::Relaxed);
+    assert!(
+        exploratory_count >= 1,
+        "expected at least one exploratory candidate to run"
+    );
+    assert_eq!(summary.exploratory_next_edit_attempts, exploratory_count);
+    assert_eq!(summary.accepted, 1);
+    assert_eq!(summary.retry_attempts, 1);
+    assert_eq!(summary.critique_retry_attempts, 1);
+    assert!(summary.final_bundle_verified);
+    assert!(summary.applied);
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "fn repaired() {}\n"
+    );
+    assert_eq!(retry_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        critique_calls.load(Ordering::Relaxed),
+        1,
+        "only candidate_index == 0 should invoke critique"
+    );
+
+    let expected_tokens = 64 + 48 + 32 + (exploratory_count as i64) * 32;
+    let expected_cost = 0.001 + 0.0007 + 0.0005 + (exploratory_count as f64) * 0.0005;
+
+    assert!(
+        (scheduler.current_cost() - expected_cost).abs() < 1e-6,
+        "expected scheduler cost {expected_cost}, got {}",
+        scheduler.current_cost()
+    );
+
+    let swarm = db
+        .get_swarm_state()
+        .unwrap()
+        .expect("swarm state should be recorded");
+    assert_eq!(swarm.total_tokens_used, expected_tokens);
+    assert!(
+        (swarm.total_cost_usd - expected_cost).abs() < 1e-6,
+        "expected telemetry cost {expected_cost}, got {}",
+        swarm.total_cost_usd
+    );
+
+    let logs = db.get_agent_logs().unwrap();
+    let primary_log = logs
+        .iter()
+        .find(|log| log.agent_id.ends_with("candidate-01"))
+        .expect("primary candidate log should exist");
+    assert_eq!(primary_log.tokens_used, 64 + 48 + 32);
+    assert!((primary_log.cost_usd - (0.001 + 0.0007 + 0.0005)).abs() < 1e-6);
+
+    let exploratory_logs: Vec<_> = logs
+        .iter()
+        .filter(|log| !log.agent_id.ends_with("candidate-01"))
+        .collect();
+    assert_eq!(exploratory_logs.len(), exploratory_count);
+    for log in exploratory_logs {
+        assert_eq!(log.tokens_used, 32);
+        assert!((log.cost_usd - 0.0005).abs() < 1e-6);
+    }
+}
+
+#[tokio::test]
+async fn critique_cost_exceeding_budget_stops_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path();
+    let _target_file = write_sample_file(project_root, "fn hello() {}\n");
+
+    let plan = ExecutionPlan {
+        steps: vec![PlanStep {
+            file_path: RepoRelativePath::new("sample.rs").unwrap(),
+            instruction: "REPLACE:fn broken( {\n".to_string(),
+            priority: 1.0,
+            estimated_tokens: 64,
+        }],
+        constitutional_prompt: String::new(),
+        estimated_cost: 0.0,
+        estimated_tokens: None,
+    };
+
+    let retry_calls = Arc::new(AtomicUsize::new(0));
+    let critique_calls = Arc::new(AtomicUsize::new(0));
+
+    let patcher = Patcher::new(RetryingEditApi {
+        retry_candidate: "fn repaired() {}\n".to_string(),
+        retry_calls: retry_calls.clone(),
+        retry_histories: Arc::new(Mutex::new(Vec::new())),
+    });
+    let verifier = make_retry_verifier(CritiqueMercury2 {
+        critique: "Fix syntax error.".to_string(),
+        calls: critique_calls.clone(),
+    });
+    let scheduler = Scheduler::new(SchedulerConfig {
+        max_concurrency: 1,
+        max_cost_per_command: 0.0015,
+        ..Default::default()
+    });
+    let db = mercury_cli::db::ThermalDb::in_memory().unwrap();
+
+    let err = execute_plan_steps(
+        &plan,
+        &patcher,
+        &verifier,
+        &scheduler,
+        &db,
+        project_root,
+        None,
+    )
+    .await
+    .expect_err("budget exceeded after critique should fail execution");
+
+    assert!(matches!(err, EngineError::BudgetExceeded { .. }));
+    assert_eq!(critique_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(retry_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn verify_options_workspace_and_critique_error_handling() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path();
+    let broken_file = write_sample_file(project_root, "fn broken( {\n");
+
+    let critique_calls = Arc::new(AtomicUsize::new(0));
+    let verifier = make_retry_verifier(CritiqueMercury2 {
+        critique: "Fix the missing closing paren.".to_string(),
+        calls: critique_calls.clone(),
+    });
+
+    // verify_with_options(..., false) skips critique
+    let no_critique = verifier
+        .verify_with_options(&broken_file, "fn broken( {\n", project_root, false)
+        .await
+        .unwrap();
+    assert!(!no_critique.is_ok());
+    assert!(no_critique.critique.is_none());
+    assert!(no_critique.critique_usage.is_none());
+    assert_eq!(critique_calls.load(Ordering::Relaxed), 0);
+
+    // verify_workspace surfaces critique and critique_usage on failure
+    let mut states = std::collections::HashMap::new();
+    states.insert(
+        RepoRelativePath::new("sample.rs").unwrap(),
+        "fn broken( {\n".to_string(),
+    );
+    let ws_result = verifier
+        .verify_workspace(&states, project_root)
+        .await
+        .unwrap();
+    assert!(!ws_result.is_ok());
+    assert_eq!(
+        ws_result.critique.as_deref(),
+        Some("Fix the missing closing paren.")
+    );
+    let usage = ws_result
+        .critique_usage
+        .expect("verify_workspace should populate critique_usage");
+    assert_eq!(usage.tokens_used, 48);
+    assert!((usage.cost_usd - 0.0007).abs() < 1e-6);
+    assert_eq!(critique_calls.load(Ordering::Relaxed), 1);
+
+    // When critique API errors, critique and critique_usage stay None while local errors remain
+    let failing_critique_verifier = Verifier::new(
+        VerifyConfig {
+            parse_before_write: true,
+            test_after_write: false,
+            lint_after_write: false,
+            mercury2_critique_on_failure: true,
+            test_command: "true".into(),
+            lint_command: "true".into(),
+        },
+        Some(NoopMercury2),
+    );
+    let err_result = failing_critique_verifier
+        .verify(&broken_file, "fn broken( {\n", project_root)
+        .await
+        .unwrap();
+    assert!(!err_result.is_ok());
+    assert!(!err_result.errors.is_empty());
+    assert!(err_result.critique.is_none());
+    assert!(err_result.critique_usage.is_none());
 }

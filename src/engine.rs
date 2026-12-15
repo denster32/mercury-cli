@@ -343,7 +343,19 @@ impl<A: Mercury2Api> Verifier<A> {
         patched_content: &str,
         project_root: &Path,
     ) -> Result<VerifyResult, EngineError> {
-        self.verify_internal(file_path, patched_content, project_root, true)
+        self.verify_with_options(file_path, patched_content, project_root, true)
+            .await
+    }
+
+    /// Run the verification pipeline on a patched file with configurable critique execution.
+    pub async fn verify_with_options(
+        &self,
+        file_path: &Path,
+        patched_content: &str,
+        project_root: &Path,
+        allow_critique: bool,
+    ) -> Result<VerifyResult, EngineError> {
+        self.verify_internal(file_path, patched_content, project_root, allow_critique)
             .await
     }
 
@@ -359,6 +371,7 @@ impl<A: Mercury2Api> Verifier<A> {
             test_ok: true,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: Vec::new(),
             errors: Vec::new(),
         };
@@ -436,10 +449,13 @@ impl<A: Mercury2Api> Verifier<A> {
         // Step 4: Mercury 2 critique on failure
         if allow_critique && !result.is_ok() && self.config.mercury2_critique_on_failure {
             if let Some(ref api) = self.critique_api {
-                let critique = self
+                if let Ok((critique, usage)) = self
                     .get_critique(api, patched_content, &result.errors)
-                    .await;
-                result.critique = critique.ok();
+                    .await
+                {
+                    result.critique = Some(critique);
+                    result.critique_usage = Some(usage);
+                }
             }
         }
 
@@ -458,6 +474,7 @@ impl<A: Mercury2Api> Verifier<A> {
             test_ok: true,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: Vec::new(),
             errors: Vec::new(),
         };
@@ -538,8 +555,12 @@ impl<A: Mercury2Api> Verifier<A> {
                     .map(|(relative_path, content)| format!("// {}\n{}", relative_path, content))
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                let critique = self.get_critique(api, &changed_code, &result.errors).await;
-                result.critique = critique.ok();
+                if let Ok((critique, usage)) =
+                    self.get_critique(api, &changed_code, &result.errors).await
+                {
+                    result.critique = Some(critique);
+                    result.critique_usage = Some(usage);
+                }
             }
         }
 
@@ -612,15 +633,15 @@ impl<A: Mercury2Api> Verifier<A> {
         api: &A,
         code: &str,
         errors: &[String],
-    ) -> Result<String, EngineError> {
+    ) -> Result<(String, ApiUsage), EngineError> {
         let system = "You are a code review agent. Analyze the following code that failed verification and suggest fixes. Respond with a brief critique.";
         let user_msg = format!(
             "Code:\n```\n{}\n```\n\nErrors:\n{}",
             code,
             errors.join("\n")
         );
-        let (response, _) = api.chat(system, &user_msg, 2048).await?;
-        Ok(response)
+        let (response, usage) = api.chat(system, &user_msg, 2048).await?;
+        Ok((response, usage))
     }
 }
 
@@ -655,6 +676,8 @@ pub struct VerifyResult {
     pub test_ok: bool,
     pub lint_ok: bool,
     pub critique: Option<String>,
+    #[serde(skip)]
+    pub critique_usage: Option<ApiUsage>,
     pub command_results: Vec<VerifierCommandResult>,
     pub errors: Vec<String>,
 }
@@ -1076,6 +1099,12 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     let final_verify = verifier
         .verify_workspace(&accepted_snapshot, &final_workspace)
         .await?;
+    if let Some(critique_usage) = &final_verify.critique_usage {
+        telemetry.record_usage(critique_usage.tokens_used);
+        let budget_result = scheduler.record_cost(critique_usage.cost_usd);
+        telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
+        budget_result?;
+    }
     summary.final_bundle_verified = final_verify.is_ok();
     summary.final_verification = Some(final_verify.clone());
 
@@ -1748,8 +1777,25 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             .file_path
             .resolve_under(&attempt_one_root)?;
         let verify = verifier
-            .verify(&attempt_one_file, &candidate, &attempt_one_root)
+            .verify_with_options(
+                &attempt_one_file,
+                &candidate,
+                &attempt_one_root,
+                candidate_index == 0,
+            )
             .await?;
+        if let Some(critique_usage) = &verify.critique_usage {
+            total_tokens += critique_usage.tokens_used;
+            total_cost += critique_usage.cost_usd;
+            telemetry.record_usage(critique_usage.tokens_used);
+            scheduler.record_cost(critique_usage.cost_usd)?;
+            telemetry.sync(
+                db,
+                scheduler,
+                phase_temperature(phase),
+                scheduler.active_count() as i64,
+            )?;
+        }
 
         if verify.is_ok() {
             return Ok(verification_candidate_outcome(
@@ -1859,7 +1905,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             .file_path
                             .resolve_under(&attempt_two_root)?;
                         let retry_verify = verifier
-                            .verify_internal(
+                            .verify_with_options(
                                 &attempt_two_file,
                                 &retry_candidate,
                                 &attempt_two_root,
@@ -2949,6 +2995,7 @@ mod tests {
             test_ok: true,
             lint_ok: true,
             critique: None,
+            critique_usage: None,
             command_results: vec![],
             errors: vec![],
         };
@@ -2958,11 +3005,17 @@ mod tests {
             parse_ok: true,
             test_ok: false,
             lint_ok: true,
-            critique: None,
+            critique: Some("fix test".to_string()),
+            critique_usage: Some(ApiUsage {
+                tokens_used: 48,
+                cost_usd: 0.0007,
+            }),
             command_results: vec![],
             errors: vec!["test failed".to_string()],
         };
         assert!(!fail.is_ok());
+        let serialized = serde_json::to_value(&fail).expect("VerifyResult should serialize");
+        assert!(serialized.get("critique_usage").is_none());
     }
 
     #[test]
