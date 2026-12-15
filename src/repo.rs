@@ -5,12 +5,14 @@
 //! inside Mercury 2's context window while still giving the model a useful
 //! structural overview of the code it is about to edit.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 use git2::Repository;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -230,7 +232,7 @@ fn invalid_repo_relative_path(path: &str, reason: &str) -> RepoError {
 // ---------------------------------------------------------------------------
 
 /// The category of a code symbol extracted by tree-sitter.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SymbolKind {
     /// A `fn` item.
     Function,
@@ -257,7 +259,7 @@ impl std::fmt::Display for SymbolKind {
 }
 
 /// A single code symbol extracted from a supported source file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Symbol {
     /// The identifier (e.g. function name, struct name).
     pub name: String,
@@ -276,7 +278,7 @@ pub struct Symbol {
 // ---------------------------------------------------------------------------
 
 /// Git churn score for a single file, derived from recent commit history.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChurnScore {
     /// Path of the file relative to the repo root.
     pub file_path: String,
@@ -622,7 +624,14 @@ fn should_skip_workspace_copy(relative: &RepoRelativePath) -> bool {
 pub fn parse_file(path: &str, source: &str) -> Result<Vec<Symbol>> {
     let mut parser = parser_for_language(Language::Rust)
         .ok_or_else(|| RepoError::ParseFailed(path.to_string()))?;
+    parse_rust_file_with_parser(&mut parser, path, source)
+}
 
+fn parse_rust_file_with_parser(
+    parser: &mut Parser,
+    path: &str,
+    source: &str,
+) -> Result<Vec<Symbol>> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| RepoError::ParseFailed(path.to_string()))?;
@@ -726,10 +735,11 @@ pub fn parse_directory_with_languages(
     languages: &RepoLanguages,
 ) -> Result<Vec<Symbol>> {
     let mut all_symbols = Vec::new();
+    let mut rust_parser: Option<Parser> = None;
     walk_source_files(Path::new(dir_path), languages, &mut |path, language| {
         let source = fs::read_to_string(path)?;
         let path_str = path.to_string_lossy().to_string();
-        let syms = parse_file_for_language(&path_str, &source, language)?;
+        let syms = parse_file_for_language(&path_str, &source, language, &mut rust_parser)?;
         all_symbols.extend(syms);
         Ok(())
     })?;
@@ -737,9 +747,24 @@ pub fn parse_directory_with_languages(
     Ok(all_symbols)
 }
 
-fn parse_file_for_language(path: &str, source: &str, language: Language) -> Result<Vec<Symbol>> {
+fn parse_file_for_language(
+    path: &str,
+    source: &str,
+    language: Language,
+    rust_parser: &mut Option<Parser>,
+) -> Result<Vec<Symbol>> {
     match language {
-        Language::Rust => parse_file(path, source),
+        Language::Rust => {
+            let parser = match rust_parser {
+                Some(parser) => parser,
+                None => {
+                    let created = parser_for_language(Language::Rust)
+                        .ok_or_else(|| RepoError::ParseFailed(path.to_string()))?;
+                    rust_parser.insert(created)
+                }
+            };
+            parse_rust_file_with_parser(parser, path, source)
+        }
         Language::TypeScript => Ok(parse_typescript_file(path, source)),
         Language::Python | Language::Go | Language::Java => Ok(Vec::new()),
     }
@@ -1464,32 +1489,56 @@ fn should_skip_directory(relative: &RepoRelativePath) -> bool {
 }
 
 /// Internal helper that recursively visits source files under `dir` keyed by
+/// extension and language enablement, exposing repo-relative path and metadata.
+fn walk_source_files_with_metadata(
+    dir: &Path,
+    languages: &RepoLanguages,
+    visitor: &mut dyn FnMut(&RepoRelativePath, &Path, &fs::Metadata, Language) -> Result<()>,
+) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    walk_repo_tree(
+        dir,
+        should_skip_directory,
+        &mut |relative, path, metadata| {
+            if metadata.is_file() {
+                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    if let Some(language) = Language::from_extension(ext) {
+                        if languages.is_enabled(language) {
+                            visitor(relative, path, metadata, language)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Internal helper that recursively visits source files under `dir` keyed by
 /// extension and language enablement.
 fn walk_source_files(
     dir: &Path,
     languages: &RepoLanguages,
     visitor: &mut dyn FnMut(&Path, Language) -> Result<()>,
 ) -> Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    walk_repo_tree(dir, should_skip_directory, &mut |_, path, metadata| {
-        if metadata.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if let Some(language) = Language::from_extension(ext) {
-                    if languages.is_enabled(language) {
-                        visitor(path, language)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+    walk_source_files_with_metadata(dir, languages, &mut |_relative, path, _meta, language| {
+        visitor(path, language)
     })
 }
 
 // ---------------------------------------------------------------------------
 // Git churn
 // ---------------------------------------------------------------------------
+
+fn delta_file_path(delta: &git2::DiffDelta<'_>) -> Option<String> {
+    delta
+        .new_file()
+        .path()
+        .or_else(|| delta.old_file().path())
+        .map(|p| p.to_string_lossy().to_string())
+}
 
 /// Walk the last 100 commits of the repository at `repo_path` and compute
 /// per-file churn scores.
@@ -1522,35 +1571,30 @@ pub fn git_churn_scores(repo_path: &str) -> Result<Vec<ChurnScore>> {
 
         let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
 
-        // Collect per-file delta stats from the diff.
-        let diff_stats = diff.stats()?;
-        let _ = diff_stats; // we iterate deltas instead for per-file info
-
-        let num_deltas = diff.deltas().len();
-        for delta_idx in 0..num_deltas {
-            let delta = diff.get_delta(delta_idx);
-            if let Some(delta) = delta {
-                let file_path = delta
-                    .new_file()
-                    .path()
-                    .or_else(|| delta.old_file().path())
-                    .map(|p| p.to_string_lossy().to_string());
-
-                if let Some(fp) = file_path {
-                    let entry = stats.entry(fp).or_insert((0, 0));
-                    entry.0 += 1; // commit_count
-
-                    // Walk hunks to count changed lines for this delta.
-                    let mut lines_in_delta: u32 = 0;
-                    let patch = git2::Patch::from_diff(&diff, delta_idx);
-                    if let Ok(Some(patch)) = patch {
-                        let (_, additions, deletions) = patch.line_stats().unwrap_or((0, 0, 0));
-                        lines_in_delta = (additions + deletions) as u32;
-                    }
-                    entry.1 += lines_in_delta;
+        // Collect per-file commit counts and changed lines in a single pass.
+        let stats_cell = RefCell::new(&mut stats);
+        diff.foreach(
+            &mut |delta, _progress| {
+                if let Some(fp) = delta_file_path(&delta) {
+                    stats_cell.borrow_mut().entry(fp).or_insert((0, 0)).0 += 1;
                 }
-            }
-        }
+                true
+            },
+            None,
+            None,
+            Some(&mut |delta, _hunk, line| {
+                if matches!(line.origin(), '+' | '-') {
+                    if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path())
+                    {
+                        let fp = path.to_string_lossy();
+                        if let Some(entry) = stats_cell.borrow_mut().get_mut(fp.as_ref()) {
+                            entry.1 += 1;
+                        }
+                    }
+                }
+                true
+            }),
+        )?;
     }
 
     // Find max raw score for normalisation.
@@ -1576,9 +1620,84 @@ pub fn git_churn_scores(repo_path: &str) -> Result<Vec<ChurnScore>> {
         b.normalized_score
             .partial_cmp(&a.normalized_score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.file_path.cmp(&b.file_path))
     });
 
     Ok(scores)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent repository index cache
+// ---------------------------------------------------------------------------
+
+const REPO_INDEX_CACHE_VERSION: u32 = 1;
+const REPO_INDEX_CACHE_FILENAME: &str = "repo-index-cache.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RepoIndexCache {
+    version: u32,
+    files: HashMap<String, CachedFileIndex>,
+    churn: Option<CachedChurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFileIndex {
+    language: String,
+    len: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+    line_count: usize,
+    symbols: Vec<Symbol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedChurn {
+    head_oid: String,
+    scores: Vec<ChurnScore>,
+}
+
+fn load_repo_index_cache(mercury_dir: &Path) -> Option<RepoIndexCache> {
+    let cache_path = mercury_dir.join(REPO_INDEX_CACHE_FILENAME);
+    let raw = fs::read_to_string(cache_path).ok()?;
+    let cache: RepoIndexCache = serde_json::from_str(&raw).ok()?;
+    if cache.version != REPO_INDEX_CACHE_VERSION {
+        return None;
+    }
+    Some(cache)
+}
+
+fn save_repo_index_cache_atomic(mercury_dir: &Path, cache: &RepoIndexCache) {
+    let Ok(serialized) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp_name = format!(
+        ".repo-index-cache.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = mercury_dir.join(tmp_name);
+    let cache_path = mercury_dir.join(REPO_INDEX_CACHE_FILENAME);
+
+    if fs::write(&tmp_path, serialized).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if fs::rename(&tmp_path, &cache_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn file_mtime(metadata: &fs::Metadata) -> Option<(u64, u32)> {
+    let modified = metadata.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some((duration.as_secs(), duration.subsec_nanos()))
+}
+
+fn resolve_head_oid(repo_path: &str) -> Option<String> {
+    let repo = Repository::open(repo_path).ok()?;
+    let head = repo.head().ok()?;
+    let oid = head.peel_to_commit().ok()?.id();
+    Some(oid.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,24 +1715,136 @@ pub fn build_repo_map(dir_path: &str) -> Result<RepoMap> {
 }
 
 pub fn build_repo_map_with_languages(dir_path: &str, languages: &RepoLanguages) -> Result<RepoMap> {
-    let symbols = parse_directory_with_languages(dir_path, languages)?;
+    let root = Path::new(dir_path);
+    let mercury_dir = root.join(".mercury");
+    let has_mercury_dir = mercury_dir.is_dir();
 
-    // Count files and total lines.
+    let loaded_cache = if has_mercury_dir {
+        load_repo_index_cache(&mercury_dir)
+    } else {
+        None
+    };
+    let cache_loaded = loaded_cache.is_some();
+    let (prev_files, prev_churn) = match loaded_cache {
+        Some(cache) => (cache.files, cache.churn),
+        None => (HashMap::new(), None),
+    };
+    let prev_files_len = prev_files.len();
+
+    let mut symbols = Vec::new();
     let mut indexed_file_count: usize = 0;
     let mut language_file_counts: HashMap<String, usize> = HashMap::new();
     let mut total_lines: usize = 0;
-    walk_source_files(Path::new(dir_path), languages, &mut |path, language| {
-        indexed_file_count += 1;
-        *language_file_counts
-            .entry(language.as_str().to_string())
-            .or_insert(0) += 1;
-        let content = fs::read_to_string(path)?;
-        total_lines += content.lines().count();
-        Ok(())
-    })?;
+    let mut next_files: HashMap<String, CachedFileIndex> = HashMap::new();
+    let mut cache_dirty = !cache_loaded;
+    let mut rust_parser: Option<Parser> = None;
+
+    walk_source_files_with_metadata(
+        root,
+        languages,
+        &mut |relative, path, metadata, language| {
+            indexed_file_count += 1;
+            let lang_str = language.as_str();
+            *language_file_counts
+                .entry(lang_str.to_string())
+                .or_insert(0) += 1;
+
+            let rel_key = relative.as_str();
+            let path_str = path.to_string_lossy().to_string();
+            let file_len = metadata.len();
+            let mtime = file_mtime(metadata);
+
+            if let Some((modified_secs, modified_nanos)) = mtime {
+                if let Some(cached) = prev_files.get(rel_key) {
+                    if cached.language == lang_str
+                        && cached.len == file_len
+                        && cached.modified_secs == modified_secs
+                        && cached.modified_nanos == modified_nanos
+                    {
+                        total_lines += cached.line_count;
+                        for sym in &cached.symbols {
+                            let mut sym = sym.clone();
+                            if sym.file_path != path_str {
+                                sym.file_path = path_str.clone();
+                            }
+                            symbols.push(sym);
+                        }
+                        if has_mercury_dir {
+                            next_files.insert(rel_key.to_string(), cached.clone());
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
+            let content = fs::read_to_string(path)?;
+            let line_count = content.lines().count();
+            total_lines += line_count;
+
+            let file_symbols =
+                parse_file_for_language(&path_str, &content, language, &mut rust_parser)?;
+            if has_mercury_dir {
+                if let Some((modified_secs, modified_nanos)) = mtime {
+                    next_files.insert(
+                        rel_key.to_string(),
+                        CachedFileIndex {
+                            language: lang_str.to_string(),
+                            len: file_len,
+                            modified_secs,
+                            modified_nanos,
+                            line_count,
+                            symbols: file_symbols.clone(),
+                        },
+                    );
+                }
+                cache_dirty = true;
+            }
+            symbols.extend(file_symbols);
+            Ok(())
+        },
+    )?;
+
+    sort_symbols(&mut symbols);
+
+    if next_files.len() != prev_files_len {
+        cache_dirty = true;
+    }
 
     // Git churn is best-effort; a missing `.git` folder should not be fatal.
-    let churn_scores = git_churn_scores(dir_path).unwrap_or_default();
+    let head_oid = resolve_head_oid(dir_path);
+    let (churn_scores, next_churn) = match head_oid {
+        Some(oid) => {
+            if let Some(cached) = prev_churn.filter(|c| c.head_oid == oid) {
+                let scores = cached.scores.clone();
+                (scores, Some(cached))
+            } else {
+                let scores = git_churn_scores(dir_path).unwrap_or_default();
+                cache_dirty = true;
+                (
+                    scores.clone(),
+                    Some(CachedChurn {
+                        head_oid: oid,
+                        scores,
+                    }),
+                )
+            }
+        }
+        None => {
+            if prev_churn.is_some() {
+                cache_dirty = true;
+            }
+            (Vec::new(), None)
+        }
+    };
+
+    if has_mercury_dir && cache_dirty {
+        let updated_cache = RepoIndexCache {
+            version: REPO_INDEX_CACHE_VERSION,
+            files: next_files,
+            churn: next_churn,
+        };
+        save_repo_index_cache_atomic(&mercury_dir, &updated_cache);
+    }
 
     Ok(RepoMap {
         symbols,
@@ -2364,6 +2595,301 @@ const ViewModel = class InternalViewModel {};
         assert!(err
             .to_string()
             .contains("symlink escapes the repository root"));
+    }
+
+    #[test]
+    fn test_git_churn_scores_counts_commits_and_changed_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").expect("write a.rs");
+        fs::write(dir.path().join("src/b.rs"), "fn b() {}\n").expect("write b.rs");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "initial"]);
+
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "fn a() {\n    let x = 1;\n    let y = 2;\n}\n",
+        )
+        .expect("update a.rs");
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "expand a.rs"]);
+
+        let scores =
+            git_churn_scores(&dir.path().to_string_lossy()).expect("git_churn_scores should work");
+        assert_eq!(scores.len(), 2);
+
+        let a = scores
+            .iter()
+            .find(|s| s.file_path == "src/a.rs")
+            .expect("a.rs churn");
+        let b = scores
+            .iter()
+            .find(|s| s.file_path == "src/b.rs")
+            .expect("b.rs churn");
+
+        // Commit 1: +1 line for a.rs; Commit 2: -1 +4 = 5 lines for a.rs => 2 commits, 6 lines.
+        assert_eq!(a.commit_count, 2);
+        assert_eq!(a.lines_changed, 6);
+        assert!((a.normalized_score - 1.0).abs() < f64::EPSILON);
+
+        // Commit 1: +1 line for b.rs => 1 commit, 1 line.
+        assert_eq!(b.commit_count, 1);
+        assert_eq!(b.lines_changed, 1);
+        assert!((b.normalized_score - (2.0 / 8.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_build_repo_map_without_mercury_dir_does_not_create_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "pub fn solo() {}\n").expect("write lib.rs");
+
+        let map = build_repo_map(&dir.path().to_string_lossy()).expect("build_repo_map");
+        assert_eq!(map.indexed_file_count, 1);
+        assert_eq!(map.total_lines, 1);
+        assert!(map.symbols.iter().any(|s| s.name == "solo"));
+        assert!(
+            !dir.path().join(".mercury").exists(),
+            "build_repo_map must not create .mercury/ automatically"
+        );
+    }
+
+    #[test]
+    fn test_build_repo_map_cache_populates_and_reuses_when_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+        fs::create_dir_all(dir.path().join(".mercury")).expect("mkdir .mercury");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn alpha() {}\npub struct Beta;\n",
+        )
+        .expect("write lib.rs");
+        run_git(dir.path(), &["add", "src"]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        let root = dir.path().to_string_lossy().to_string();
+        let languages = RepoLanguages::default();
+
+        let cold_map = build_repo_map_with_languages(&root, &languages).expect("cold build");
+        let cold_text = format_repo_map(&cold_map);
+
+        let cache_path = dir.path().join(".mercury").join(REPO_INDEX_CACHE_FILENAME);
+        assert!(cache_path.is_file(), "cache file should be written");
+
+        let warm_map = build_repo_map_with_languages(&root, &languages).expect("warm build");
+        let warm_text = format_repo_map(&warm_map);
+        assert_eq!(warm_text, cold_text);
+        assert_eq!(warm_map.symbols, cold_map.symbols);
+        assert_eq!(warm_map.churn_scores, cold_map.churn_scores);
+        assert_eq!(warm_map.indexed_file_count, cold_map.indexed_file_count);
+        assert_eq!(warm_map.total_lines, cold_map.total_lines);
+
+        // Mutate the cached symbol name on disk without changing src/lib.rs metadata to prove
+        // warm runs serve directly from cache rather than re-reading and re-parsing the file.
+        let mut cache: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache"))
+                .expect("parse cache");
+        assert_eq!(cache.version, REPO_INDEX_CACHE_VERSION);
+        cache
+            .files
+            .get_mut("src/lib.rs")
+            .expect("cached lib.rs")
+            .symbols[0]
+            .name = "cached_sentinel".to_string();
+        fs::write(
+            &cache_path,
+            serde_json::to_vec(&cache).expect("serialize sentinel cache"),
+        )
+        .expect("write sentinel cache");
+
+        let sentinel_map =
+            build_repo_map_with_languages(&root, &languages).expect("warm build with sentinel");
+        assert!(
+            sentinel_map
+                .symbols
+                .iter()
+                .any(|s| s.name == "cached_sentinel"),
+            "unchanged file should be served from cache without re-parsing"
+        );
+    }
+
+    #[test]
+    fn test_build_repo_map_cache_invalidates_edited_added_deleted_and_disabled_language_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".mercury")).expect("mkdir .mercury");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/a.rs"), "fn original_a() {}\n").expect("write a.rs");
+        fs::write(
+            dir.path().join("src/b.ts"),
+            "export function originalB() { return 1; }\n",
+        )
+        .expect("write b.ts");
+
+        let root = dir.path().to_string_lossy().to_string();
+        let both_langs = RepoLanguages {
+            rust: true,
+            typescript: true,
+            ..Default::default()
+        };
+        let cache_path = dir.path().join(".mercury").join(REPO_INDEX_CACHE_FILENAME);
+
+        let _ = build_repo_map_with_languages(&root, &both_langs).expect("initial build");
+
+        // Edit a.rs and add c.rs.
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "fn updated_a() {\n    let x = 42;\n}\n",
+        )
+        .expect("edit a.rs");
+        fs::write(dir.path().join("src/c.rs"), "struct AddedC;\n").expect("add c.rs");
+
+        let incremental_map =
+            build_repo_map_with_languages(&root, &both_langs).expect("incremental build");
+        fs::remove_file(&cache_path).expect("remove cache for cold compare");
+        let cold_map = build_repo_map_with_languages(&root, &both_langs).expect("cold compare");
+        assert_eq!(
+            format_repo_map(&incremental_map),
+            format_repo_map(&cold_map)
+        );
+
+        // Delete c.rs and verify cache prunes it.
+        fs::remove_file(dir.path().join("src/c.rs")).expect("delete c.rs");
+        let after_delete =
+            build_repo_map_with_languages(&root, &both_langs).expect("after delete build");
+        let cache_after_delete: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache"))
+                .expect("parse cache");
+        assert!(!cache_after_delete.files.contains_key("src/c.rs"));
+        assert!(!after_delete.symbols.iter().any(|s| s.name == "AddedC"));
+
+        // Disable TypeScript and verify cache prunes b.ts.
+        let rust_only = RepoLanguages::default();
+        let after_disable =
+            build_repo_map_with_languages(&root, &rust_only).expect("rust-only build");
+        let cache_after_disable: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache"))
+                .expect("parse cache");
+        assert!(!cache_after_disable.files.contains_key("src/b.ts"));
+        assert_eq!(after_disable.indexed_file_count, 1);
+        assert!(!after_disable.symbols.iter().any(|s| s.name == "originalB"));
+    }
+
+    #[test]
+    fn test_build_repo_map_cache_invalidates_churn_when_head_advances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+        fs::create_dir_all(dir.path().join(".mercury")).expect("mkdir .mercury");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "fn v1() {}\n").expect("write v1");
+        run_git(dir.path(), &["add", "src"]);
+        run_git(dir.path(), &["commit", "-m", "commit 1"]);
+
+        let root = dir.path().to_string_lossy().to_string();
+        let languages = RepoLanguages::default();
+        let cache_path = dir.path().join(".mercury").join(REPO_INDEX_CACHE_FILENAME);
+
+        let map1 = build_repo_map_with_languages(&root, &languages).expect("build 1");
+        assert_eq!(map1.churn_scores[0].commit_count, 1);
+        let cache1: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache 1"))
+                .expect("parse cache 1");
+        let head1 = cache1.churn.expect("churn 1").head_oid;
+
+        // Advance HEAD with a new commit.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "fn v1() {}\nfn v2() {}\nfn v3() {}\n",
+        )
+        .expect("write v2");
+        run_git(dir.path(), &["add", "src"]);
+        run_git(dir.path(), &["commit", "-m", "commit 2"]);
+
+        let map2 = build_repo_map_with_languages(&root, &languages).expect("build 2");
+        assert_eq!(map2.churn_scores[0].commit_count, 2);
+        let cache2: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache 2"))
+                .expect("parse cache 2");
+        let head2 = cache2.churn.expect("churn 2").head_oid;
+        assert_ne!(head1, head2);
+        assert_eq!(
+            map2.churn_scores,
+            git_churn_scores(&root).expect("fresh churn")
+        );
+    }
+
+    #[test]
+    fn test_build_repo_map_cache_recovers_from_corrupt_and_version_mismatched_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".mercury")).expect("mkdir .mercury");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "fn recover() {}\n").expect("write lib.rs");
+
+        let root = dir.path().to_string_lossy().to_string();
+        let cache_path = dir.path().join(".mercury").join(REPO_INDEX_CACHE_FILENAME);
+
+        // Corrupted JSON.
+        fs::write(&cache_path, "{ not valid json !!!").expect("write corrupt cache");
+        let map_from_corrupt = build_repo_map(&root).expect("should recover from corrupt cache");
+        assert!(map_from_corrupt.symbols.iter().any(|s| s.name == "recover"));
+        let repaired: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read repaired cache"))
+                .expect("repaired cache should be valid JSON");
+        assert_eq!(repaired.version, REPO_INDEX_CACHE_VERSION);
+
+        // Schema version mismatch.
+        let mismatched = RepoIndexCache {
+            version: REPO_INDEX_CACHE_VERSION + 99,
+            files: HashMap::new(),
+            churn: None,
+        };
+        fs::write(
+            &cache_path,
+            serde_json::to_vec(&mismatched).expect("serialize mismatched"),
+        )
+        .expect("write mismatched cache");
+        let map_from_mismatch =
+            build_repo_map(&root).expect("should recover from version mismatch");
+        assert!(map_from_mismatch
+            .symbols
+            .iter()
+            .any(|s| s.name == "recover"));
+        let rewritten: RepoIndexCache =
+            serde_json::from_str(&fs::read_to_string(&cache_path).expect("read rewritten cache"))
+                .expect("rewritten cache should be valid JSON");
+        assert_eq!(rewritten.version, REPO_INDEX_CACHE_VERSION);
+        assert!(rewritten.files.contains_key("src/lib.rs"));
+    }
+
+    #[test]
+    fn test_build_repo_map_cache_normalizes_symbol_paths_across_dir_path_spellings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".mercury")).expect("mkdir .mercury");
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "fn portable() {}\n").expect("write lib.rs");
+
+        let root_a = dir.path().to_string_lossy().to_string();
+        let root_b = dir.path().join(".").to_string_lossy().to_string();
+
+        let map_a = build_repo_map(&root_a).expect("build with root_a");
+        let map_b = build_repo_map(&root_b).expect("build with root_b");
+
+        assert_eq!(
+            map_a.symbols[0].file_path,
+            Path::new(&root_a)
+                .join("src/lib.rs")
+                .to_string_lossy()
+                .to_string()
+        );
+        assert_eq!(
+            map_b.symbols[0].file_path,
+            Path::new(&root_b)
+                .join("src/lib.rs")
+                .to_string_lossy()
+                .to_string()
+        );
     }
 
     fn init_git_repo(path: &Path) {

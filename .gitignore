@@ -8,3 +8,4 @@
 *.db
 .env
 .DS_Store
+.mercury/repo-index-cache.json
