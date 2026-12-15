@@ -457,25 +457,6 @@ fn load_project() -> Result<(MercuryConfig, ThermalDb, PathBuf)> {
 }
 
 const VERIFIER_ALLOWLIST_OVERRIDE_ENV: &str = "MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS";
-const SENSITIVE_ENV_VARS: &[&str] = &[
-    "INCEPTION_API_KEY",
-    "MERCURY_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
-const SENSITIVE_MARKERS: &[&str] = &[
-    "token",
-    "api_key",
-    "apikey",
-    "authorization",
-    "password",
-    "secret",
-];
 const SANDBOX_POLICY: &str = "repo_isolated_worktree_copy";
 const EXECUTION_SANDBOX_ENFORCED: bool = false;
 
@@ -545,62 +526,11 @@ fn enforce_verifier_allowlist(verify_config: &VerifyConfig) -> Result<()> {
     )
 }
 
-fn redact_secrets(text: &str) -> String {
-    let mut redacted = text.to_string();
-
-    for key in SENSITIVE_ENV_VARS {
-        if let Ok(value) = env::var(key) {
-            let trimmed = value.trim();
-            if trimmed.len() >= 4 && redacted.contains(trimmed) {
-                redacted = redacted.replace(trimmed, &format!("[REDACTED:{}]", key));
-            }
-        }
-    }
-
-    let mut sanitized_lines = Vec::new();
-    for line in redacted.lines() {
-        let lowercase = line.to_ascii_lowercase();
-        if SENSITIVE_MARKERS
-            .iter()
-            .any(|marker| lowercase.contains(marker))
-        {
-            if let Some((prefix, _)) = line.split_once('=') {
-                sanitized_lines.push(format!("{prefix}=[REDACTED]"));
-                continue;
-            }
-            if let Some((prefix, _)) = line.split_once(':') {
-                sanitized_lines.push(format!("{prefix}: [REDACTED]"));
-                continue;
-            }
-        }
-        sanitized_lines.push(line.to_string());
-    }
-
-    let mut joined = sanitized_lines.join("\n");
-    if text.ends_with('\n') && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
-}
-
-fn redact_json_value(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact_secrets(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_value).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| (key, redact_json_value(value)))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn event_payload(event: &str, details: Value) -> Value {
     serde_json::json!({
         "timestamp": Utc::now().to_rfc3339(),
         "event": event,
-        "details": redact_json_value(details),
+        "details": verification::redact_sensitive_value(details),
     })
 }
 
@@ -1652,18 +1582,18 @@ async fn cmd_fix_with_verify_config(
     let started_at = Utc::now();
     let started = Instant::now();
     let artifact_root = create_run_artifact_root(project_root)?;
-    let description_redacted = redact_secrets(description);
+    let description_redacted = verification::redact_sensitive_text(description);
     let start_security = security_runtime_context(noninteractive, None);
     let benchmark_verifier = FixBenchmarkVerifier {
         parse_before_write: verify_config.parse_before_write,
         test_after_write: verify_config.test_after_write,
         lint_after_write: verify_config.lint_after_write,
-        test_command: redact_secrets(&verify_config.test_command),
-        lint_command: redact_secrets(&verify_config.lint_command),
+        test_command: verification::redact_sensitive_text(&verify_config.test_command),
+        lint_command: verification::redact_sensitive_text(&verify_config.lint_command),
     };
 
     if let Err(err) = enforce_verifier_allowlist(&verify_config) {
-        let error = redact_secrets(&err.to_string());
+        let error = verification::redact_sensitive_text(&err.to_string());
         let finished_at = Utc::now();
         let duration_ms = started.elapsed().as_millis() as u64;
         let _ = write_fix_failure_artifacts(
@@ -2177,7 +2107,7 @@ async fn cmd_fix_with_verify_config(
         Err(err) => {
             let finished_at = Utc::now();
             let duration_ms = started.elapsed().as_millis() as u64;
-            let error = redact_secrets(&err.to_string());
+            let error = verification::redact_sensitive_text(&err.to_string());
             let _ = write_fix_failure_artifacts(
                 &artifact_root,
                 &description_redacted,
@@ -2226,7 +2156,7 @@ async fn cmd_watch(
     let watch_parts = verification::parse_allowlisted_verifier_parts(command)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
     let normalized_watch_command = watch_parts.join(" ");
-    let watch_command = redact_secrets(&normalized_watch_command);
+    let watch_command = verification::redact_sensitive_text(&normalized_watch_command);
     let continuous_mode = !noninteractive;
     emit_runtime_event(
         noninteractive,
@@ -2337,7 +2267,7 @@ async fn execute_watch_cycle(
     let started = Instant::now();
     let artifact_root = create_run_artifact_root(project_root)?;
     let command_display = command_parts.join(" ");
-    let command_display_redacted = redact_secrets(&command_display);
+    let command_display_redacted = verification::redact_sensitive_text(&command_display);
     let watch_security = security_runtime_context(noninteractive, None);
 
     emit_runtime_event(
@@ -2395,7 +2325,7 @@ async fn execute_watch_cycle(
                 "watch_cycle_repair_started",
                 serde_json::json!({
                     "command": command_display_redacted,
-                    "target_verifier_command": redact_secrets(&target.verifier_command),
+                    "target_verifier_command": verification::redact_sensitive_text(&target.verifier_command),
                     "artifact_root": artifact_root.display().to_string(),
                 }),
             );
@@ -2423,7 +2353,9 @@ async fn execute_watch_cycle(
                 Ok(outcome) => {
                     repair_record = Some(WatchRepairRecord {
                         supported: true,
-                        verifier_command: Some(redact_secrets(&target.verifier_command)),
+                        verifier_command: Some(verification::redact_sensitive_text(
+                            &target.verifier_command,
+                        )),
                         fix_artifact_root: Some(outcome.artifact_root.display().to_string()),
                         sandbox_run_root: outcome
                             .execution_summary
@@ -2478,7 +2410,7 @@ async fn execute_watch_cycle(
                         &artifact_root,
                         "watch_cycle_repair_completed",
                         serde_json::json!({
-                            "target_verifier_command": redact_secrets(&target.verifier_command),
+                            "target_verifier_command": verification::redact_sensitive_text(&target.verifier_command),
                             "fix_artifact_root": outcome.artifact_root.display().to_string(),
                             "sandbox_run_root": outcome
                                 .execution_summary
@@ -2497,7 +2429,7 @@ async fn execute_watch_cycle(
                         noninteractive,
                         "watch_cycle_repair_completed",
                         serde_json::json!({
-                            "target_verifier_command": redact_secrets(&target.verifier_command),
+                            "target_verifier_command": verification::redact_sensitive_text(&target.verifier_command),
                             "fix_artifact_root": outcome.artifact_root.display().to_string(),
                             "sandbox_run_root": outcome
                                 .execution_summary
@@ -2552,7 +2484,9 @@ async fn execute_watch_cycle(
                 Err(err) => {
                     repair_record = Some(WatchRepairRecord {
                         supported: true,
-                        verifier_command: Some(redact_secrets(&target.verifier_command)),
+                        verifier_command: Some(verification::redact_sensitive_text(
+                            &target.verifier_command,
+                        )),
                         fix_artifact_root: None,
                         sandbox_run_root: None,
                         accepted_steps: 0,
@@ -2560,7 +2494,7 @@ async fn execute_watch_cycle(
                         verification_failures: 0,
                         final_bundle_verified: false,
                         applied: false,
-                        error: Some(redact_secrets(&err.to_string())),
+                        error: Some(verification::redact_sensitive_text(&err.to_string())),
                     });
                     decision = "repair_flow_failed".to_string();
                 }
@@ -3904,7 +3838,7 @@ fn classify_rust_repair_command(command: &str) -> Option<RustRepairTarget> {
 }
 
 fn build_watch_repair_description(command: &str, result: &WatchCommandResult) -> String {
-    let command = redact_secrets(command);
+    let command = verification::redact_sensitive_text(command);
     let mut description = format!(
         "Repair the repository so the Rust verifier command `{command}` succeeds.\nExit code: {}.\nFocus only on the changes needed to make that command pass.\n",
         result
@@ -3974,11 +3908,11 @@ fn run_watch_command(command_parts: &[String], working_dir: &Path) -> Result<Wat
     } else {
         parse_supported_watch_failure(command_parts, &stdout_raw, &stderr_raw)
     };
-    let stdout = redact_secrets(&stdout_raw);
-    let stderr = redact_secrets(&stderr_raw);
+    let stdout = verification::redact_sensitive_text(&stdout_raw);
+    let stderr = verification::redact_sensitive_text(&stderr_raw);
 
     Ok(WatchCommandResult {
-        command: redact_secrets(&command_parts.join(" ")),
+        command: verification::redact_sensitive_text(&command_parts.join(" ")),
         success: output.status.success(),
         exit_code: output.status.code(),
         stdout,
@@ -4840,9 +4774,9 @@ mod tests {
     }
 
     #[test]
-    fn redact_secrets_scrubs_marker_lines() {
+    fn redact_sensitive_text_scrubs_marker_lines() {
         let input = "Authorization: Bearer abcdef\napi_key=12345\nnormal=value\n";
-        let output = redact_secrets(input);
+        let output = verification::redact_sensitive_text(input);
         assert!(output.contains("Authorization: [REDACTED]"));
         assert!(output.contains("api_key=[REDACTED]"));
         assert!(output.contains("normal=value"));
@@ -4854,6 +4788,7 @@ mod tests {
             "test_event",
             serde_json::json!({
                 "token_line": "Authorization: Bearer secret-token",
+                "command": "env AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE cargo test --quiet",
                 "nested": {
                     "api_key": "api_key=12345",
                 },
@@ -4871,8 +4806,12 @@ mod tests {
             Value::String("Authorization: [REDACTED]".to_string())
         );
         assert_eq!(
+            details["command"],
+            Value::String("env AWS_ACCESS_KEY_ID=[REDACTED] cargo test --quiet".to_string())
+        );
+        assert_eq!(
             details["nested"]["api_key"],
-            Value::String("api_key=[REDACTED]".to_string())
+            Value::String("[REDACTED]".to_string())
         );
         assert_eq!(
             details["items"][1],

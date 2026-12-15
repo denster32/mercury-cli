@@ -62,7 +62,7 @@ const NONINTERACTIVE_VERIFIER_ENV: &[(&str, &str)] = &[
 ];
 const CI_VERIFIER_ENV: &[(&str, &str)] = &[("CI", "1")];
 
-fn redact_sensitive_text(text: &str) -> String {
+pub fn redact_sensitive_text(text: &str) -> String {
     let mut redacted = text.to_string();
 
     for key in SENSITIVE_ENV_VARS {
@@ -169,7 +169,7 @@ fn sensitive_colon_prefix(line: &str) -> Option<&str> {
     }
 }
 
-fn redact_sensitive_value(value: Value) -> Value {
+pub fn redact_sensitive_value(value: Value) -> Value {
     match value {
         Value::String(text) => Value::String(redact_sensitive_text(&text)),
         Value::Array(items) => {
@@ -1780,5 +1780,58 @@ fn leaks_secret() {
         assert_eq!(context.rounds[0].tool_calls[0].name, READ_FILE_TOOL);
         assert!(context.rounds[0].tool_calls[0].result.success);
         assert!(context.summary.contains("Repair failing tests"));
+    }
+
+    #[test]
+    fn redact_sensitive_text_preserves_surrounding_tokens_and_scrubs_aws_access_key_id() {
+        let input = "env AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE INCEPTION_API_KEY=secret-123 cargo test --quiet\n";
+        let output = redact_sensitive_text(input);
+
+        assert_eq!(
+            output,
+            "env AWS_ACCESS_KEY_ID=[REDACTED] INCEPTION_API_KEY=[REDACTED] cargo test --quiet\n"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_value_redacts_sensitive_object_keys_and_preserves_other_fields() {
+        let input = json!({
+            "api_key": "raw-api-key-value",
+            "nested": {
+                "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+                "auth_token": "tok-98765",
+                "command": "env AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE cargo test --quiet",
+            },
+            "items": [
+                "normal=value",
+                "Authorization: Bearer top-secret",
+            ],
+            "count": 3,
+        });
+
+        let redacted = redact_sensitive_value(input);
+
+        assert_eq!(redacted["api_key"], Value::String("[REDACTED]".to_string()));
+        assert_eq!(
+            redacted["nested"]["AWS_ACCESS_KEY_ID"],
+            Value::String("[REDACTED]".to_string())
+        );
+        assert_eq!(
+            redacted["nested"]["auth_token"],
+            Value::String("[REDACTED]".to_string())
+        );
+        assert_eq!(
+            redacted["nested"]["command"],
+            Value::String("env AWS_ACCESS_KEY_ID=[REDACTED] cargo test --quiet".to_string())
+        );
+        assert_eq!(
+            redacted["items"][0],
+            Value::String("normal=value".to_string())
+        );
+        assert_eq!(
+            redacted["items"][1],
+            Value::String("Authorization: [REDACTED]".to_string())
+        );
+        assert_eq!(redacted["count"], json!(3));
     }
 }
