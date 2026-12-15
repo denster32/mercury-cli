@@ -249,6 +249,17 @@ impl Client {
         &self.candidates
     }
 
+    /// Clone this client with a fresh spend ledger preserving `limit_usd`.
+    pub fn with_fresh_ledger(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            candidates: self.candidates.clone(),
+            ledger: Ledger::new(self.ledger.limit_usd),
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+        }
+    }
+
     /// Send one chat request, walking the provider list on transport failures.
     pub async fn chat(
         &self,
@@ -466,6 +477,24 @@ mod tests {
         assert!(l.check().is_ok());
         l.record(0.02);
         assert!(matches!(l.check(), Err(ProviderError::Budget { .. })));
+    }
+
+    #[test]
+    fn client_with_fresh_ledger_resets_spend_and_preserves_limit() {
+        let ledger = Ledger::new(Some(0.05));
+        ledger.record(0.04);
+        let client = Client::new(vec![("p".into(), provider())], ledger);
+        let fresh = client.with_fresh_ledger();
+        assert_eq!(fresh.ledger.limit_usd, Some(0.05));
+        assert_eq!(fresh.ledger.spent(), 0.0);
+        assert!(fresh.ledger.check().is_ok());
+        assert_eq!(fresh.candidates().len(), 1);
+        assert_eq!(fresh.max_retries, client.max_retries);
+        assert_eq!(fresh.base_backoff_ms, client.base_backoff_ms);
+        // Recording on the fresh ledger does not affect the original.
+        fresh.ledger.record(0.02);
+        assert!((client.ledger.spent() - 0.04).abs() < 1e-9);
+        assert!((fresh.ledger.spent() - 0.02).abs() < 1e-9);
     }
 
     #[test]
