@@ -277,6 +277,10 @@ jobs:
                   "winning_candidates": winning_candidates,
                   "final_bundle_verified": final_bundle_verified,
                   "applied": applied,
+                  "total_cost_usd": metadata.get("total_cost_usd"),
+                  "budget_remaining_usd": metadata.get("budget_remaining_usd"),
+                  "max_cost": metadata.get("max_cost"),
+                  "duration_ms": metadata.get("duration_ms"),
               }
 
           def format_count_rollup(counts: object) -> str:
@@ -339,6 +343,168 @@ jobs:
                       parts.append(f"reason={winner['reason']}")
                   lines.append(", ".join(parts))
               return lines or ["none"]
+
+          def extract_bounded_excerpt(
+              stdout: str,
+              stderr: str,
+              max_lines: int = 30,
+              max_chars: int = 4000,
+              secret_values: list[str] | None = None,
+          ) -> str:
+              chunks = [chunk.strip() for chunk in (stdout, stderr) if chunk and chunk.strip()]
+              combined = "\n".join(chunks).strip()
+              if not combined:
+                  return "(no output captured)"
+              for secret in secret_values or []:
+                  if secret:
+                      combined = combined.replace(secret, "[REDACTED]")
+              combined = combined.replace("```", "` ` `")
+              lines = combined.splitlines()
+              truncated = False
+              if len(lines) > max_lines:
+                  lines = lines[-max_lines:]
+                  truncated = True
+              excerpt = "\n".join(lines)
+              if len(excerpt) > max_chars:
+                  excerpt = excerpt[-max_chars:]
+                  truncated = True
+              if truncated:
+                  excerpt = "... (truncated)\n" + excerpt
+              return excerpt
+
+          def parse_float(value: object) -> float | None:
+              if isinstance(value, bool) or value is None:
+                  return None
+              try:
+                  return float(value)
+              except (TypeError, ValueError):
+                  return None
+
+          def format_spend_summary(mercury_run: dict | None, fallback_max_cost: str | None = None) -> str | None:
+              if not isinstance(mercury_run, dict):
+                  return None
+              total_cost = parse_float(mercury_run.get("total_cost_usd"))
+              budget = parse_float(mercury_run.get("max_cost"))
+              if budget is None:
+                  budget = parse_float(fallback_max_cost)
+              remaining = parse_float(mercury_run.get("budget_remaining_usd"))
+              duration_ms = parse_float(mercury_run.get("duration_ms"))
+              if total_cost is None:
+                  if budget is not None:
+                      return f"n/a (budget ${budget:.4f})"
+                  return None
+              parts = [f"${total_cost:.4f}"]
+              if budget is not None:
+                  parts[0] = f"${total_cost:.4f} / ${budget:.4f} budget"
+              if remaining is not None:
+                  parts.append(f"${remaining:.4f} remaining")
+              summary = f"{parts[0]} ({parts[1]})" if len(parts) > 1 else parts[0]
+              if duration_ms is not None:
+                  summary += f" in {duration_ms / 1000.0:.2f}s"
+              return summary
+
+          def render_non_pr_body(
+              status: str,
+              failure_command: str,
+              source_sha: str,
+              base_ref: str,
+              dry_run: bool,
+          ) -> str:
+              lines = [
+                  "## Mercury CI Auto-Repair (No Draft PR Created)",
+                  "",
+                  f"No Draft PR was created for this run (status: `{status}`).",
+                  "",
+                  f"- Failure command: `{failure_command or 'n/a'}`",
+                  f"- Source SHA: `{source_sha or 'unknown'}`",
+                  f"- Base ref: `{base_ref or 'n/a'}`",
+                  f"- Dry run: `{str(dry_run).lower()}`",
+                  "",
+                  "Inspect `summary.md`, `repair.diff`, and `logs/` in this evidence bundle for full diagnostics.",
+              ]
+              return "\n".join(lines) + "\n"
+
+          def render_verified_pr_body(
+              failure_command: str,
+              repair_goal: str,
+              source_sha: str,
+              base_ref: str,
+              baseline_reproduced: bool,
+              baseline_excerpt: str,
+              diffstat_text: str,
+              diff_bytes: int,
+              spend_summary: str | None,
+              final_bundle_verified: bool,
+              applied: bool,
+              winning_candidates: object,
+              post_verify_exit: int | None,
+              post_verify_excerpt: str,
+          ) -> str:
+              rendered_diffstat = diffstat_text.strip() or "(no diffstat captured)"
+              rendered_diffstat = rendered_diffstat.replace("```", "` ` `")
+              lines = [
+                  "## Mercury CI Auto-Repair",
+                  "",
+                  f"Automated repair verified in an isolated CI worktree against `{source_sha or 'unknown'}` targeting `{base_ref}`.",
+                  "",
+                  "### Failure reproduction",
+                  "",
+                  f"- Failure command: `{failure_command}`",
+                  f"- Repair goal: `{repair_goal}`",
+                  f"- Source SHA: `{source_sha or 'unknown'}`",
+                  f"- Base ref: `{base_ref}`",
+                  f"- Baseline reproduced: `{str(baseline_reproduced).lower()}`",
+                  "",
+                  "<details>",
+                  "<summary>Baseline failure output (bounded)</summary>",
+                  "",
+                  "```text",
+                  baseline_excerpt or "(no output captured)",
+                  "```",
+                  "",
+                  "</details>",
+                  "",
+                  "### Accepted diff summary",
+                  "",
+                  f"- Non-`.mercury` diff bytes: `{diff_bytes}`",
+                  "",
+                  "```text",
+                  rendered_diffstat,
+                  "```",
+                  "",
+                  "### Repair summary & spend",
+                  "",
+                  f"- Spend: `{spend_summary or 'n/a'}`",
+                  f"- Final bundle verified: `{str(final_bundle_verified).lower()}`",
+                  f"- Patch applied: `{str(applied).lower()}`",
+                  "- Winning candidates:",
+              ]
+              for winner in format_winning_candidates(winning_candidates):
+                  lines.append(f"  - `{winner}`")
+              lines.extend(
+                  [
+                      "",
+                      "### Post-repair verifier output",
+                      "",
+                      f"- Post-repair verifier exit: `{post_verify_exit if post_verify_exit is not None else 'n/a'}`",
+                      "",
+                      "<details>",
+                      "<summary>Post-repair verifier output (bounded)</summary>",
+                      "",
+                      "```text",
+                      post_verify_excerpt or "(no output captured)",
+                      "```",
+                      "",
+                      "</details>",
+                      "",
+                      "### Evidence bundle",
+                      "",
+                      "- Artifact bundle: __ARTIFACT_URL__",
+                      "- `.mercury/` state is excluded from the commit; only repository file changes are pushed.",
+                      "- Inspect `repair.diff`, the copied `mercury-run/` bundle, and verifier logs before merging.",
+                  ]
+              )
+              return "\n".join(lines) + "\n"
 
           def upsert_section_value(text: str, section: str, key: str, rendered_value: str) -> str:
               section_pattern = re.compile(rf"(?ms)(^\[{re.escape(section)}\]\s*$)(.*?)(?=^\[|\Z)")
@@ -437,6 +603,14 @@ jobs:
           commit_message = ""
           base_ref = (os.environ.get("BASE_REF") or "").strip()
           dry_run = False
+          mercury_run = None
+          diffstat_text = ""
+          baseline_excerpt = ""
+          post_verify_excerpt = ""
+          spend_summary = None
+          failure_command = ""
+          repair_goal = ""
+          max_cost = str(os.environ.get("MAX_COST") or "0.5")
 
           try:
               failure_command = (os.environ.get("FAILURE_COMMAND") or "").strip()
@@ -488,6 +662,12 @@ jobs:
               baseline = run_bash(failure_command, worktree_dir, env)
               write_text(logs_dir / "baseline.stdout.log", baseline.stdout)
               write_text(logs_dir / "baseline.stderr.log", baseline.stderr)
+              secret_values = [value for value in (api_key, env.get("MERCURY_API_KEY", "")) if value]
+              baseline_excerpt = extract_bounded_excerpt(
+                  baseline.stdout,
+                  baseline.stderr,
+                  secret_values=secret_values,
+              )
               baseline_reproduced = baseline.returncode != 0
               if not baseline_reproduced:
                   status = "baseline_not_reproduced"
@@ -534,6 +714,7 @@ jobs:
                   execution_summary = load_json((run_dir / "execution-summary.json") if run_dir else Path("/dev/null"))
                   mercury_summary = load_json((run_dir / "summary-index.json") if run_dir else Path("/dev/null"))
                   mercury_run = build_mercury_run_payload(mercury_summary, metadata, execution_summary)
+                  spend_summary = format_spend_summary(mercury_run, fallback_max_cost=max_cost)
                   final_bundle_verified = bool(
                       metadata.get("final_bundle_verified", execution_summary.get("final_bundle_verified", False))
                   )
@@ -543,6 +724,11 @@ jobs:
                   write_text(logs_dir / "post-repair.stdout.log", post_verify.stdout)
                   write_text(logs_dir / "post-repair.stderr.log", post_verify.stderr)
                   post_verify_exit = post_verify.returncode
+                  post_verify_excerpt = extract_bounded_excerpt(
+                      post_verify.stdout,
+                      post_verify.stderr,
+                      secret_values=secret_values,
+                  )
 
                   diff_result = run_bash(
                       f"git diff --binary {shlex.quote(source_sha)} -- . ':(exclude).mercury'",
@@ -557,7 +743,8 @@ jobs:
                       worktree_dir,
                       env,
                   )
-                  write_text(artifact_dir / "repair.diffstat.txt", diff_stat.stdout)
+                  diffstat_text = diff_stat.stdout
+                  write_text(artifact_dir / "repair.diffstat.txt", diffstat_text)
                   git_status = run_bash("git status --short", worktree_dir, env)
                   write_text(artifact_dir / "git-status.txt", git_status.stdout)
 
@@ -644,62 +831,86 @@ jobs:
                   )
                   for winner in format_winning_candidates(mercury_run.get("winning_candidates")):
                       summary_lines.append(f"- Winning candidate: `{winner}`")
+                  if spend_summary:
+                      summary_lines.append(f"- Spend: `{spend_summary}`")
               write_text(artifact_dir / "summary.md", "\n".join(summary_lines) + "\n")
 
-              pr_body_lines = [
-                  "## Mercury CI Auto-Repair",
-                  "",
-                  "If this run reaches the draft-PR mutation step, this body accompanies the PR opened or updated by the `Mercury CI Auto-Repair Draft PR` workflow after reproducing a failing verifier in an isolated git worktree.",
-                  "",
-                  f"- Failure command: `{failure_command}`",
-                  f"- Repair goal: `{repair_goal}`",
-                  f"- Source SHA: `{source_sha or 'unknown'}`",
-                  f"- Base ref: `{base_ref}`",
-                  f"- Baseline reproduced: `{str(baseline_reproduced).lower()}`",
-                  f"- Final bundle verified: `{str(final_bundle_verified).lower()}`",
-                  f"- Mercury applied a patch: `{str(applied).lower()}`",
-                  f"- Dry run: `{str(dry_run).lower()}`",
-                  f"- Post-repair verifier exit: `{post_verify_exit if post_verify_exit is not None else 'n/a'}`",
-                  "- Evidence bundle: __ARTIFACT_URL__",
-                  "",
-                  "### Review notes",
-                  "",
-                  "- The presence of `pr-body.md` in the artifact bundle does not mean the workflow actually created or updated a PR.",
-                  "- The patch was generated and verified in CI, not applied directly to the default branch.",
-                  "- `.mercury/` state is excluded from the commit; only repo file changes are pushed.",
-                  "- Inspect `repair.diff`, the copied `mercury-run/` bundle, and verifier logs before merging.",
-              ]
-              write_text(artifact_dir / "pr-body.md", "\n".join(pr_body_lines) + "\n")
-
-          except Exception:
-              trace = traceback.format_exc()
-              write_text(artifact_dir / "internal-error.txt", trace)
-              if status == "internal_error":
-                  write_json(
-                      artifact_dir / "decision.json",
-                      {
-                          "status": status,
-                          "baseline_reproduced": baseline_reproduced,
-                          "repair_verified": repair_verified,
-                          "final_bundle_verified": final_bundle_verified,
-                          "applied": applied,
-                          "post_verify_exit": post_verify_exit,
-                          "diff_bytes": diff_bytes,
-                          "pr_branch": pr_branch,
-                      },
+              if repair_verified:
+                  pr_body_content = render_verified_pr_body(
+                      failure_command=failure_command,
+                      repair_goal=repair_goal,
+                      source_sha=source_sha,
+                      base_ref=base_ref,
+                      baseline_reproduced=baseline_reproduced,
+                      baseline_excerpt=baseline_excerpt,
+                      diffstat_text=diffstat_text,
+                      diff_bytes=diff_bytes,
+                      spend_summary=spend_summary,
+                      final_bundle_verified=final_bundle_verified,
+                      applied=applied,
+                      winning_candidates=mercury_run.get("winning_candidates") if mercury_run else None,
+                      post_verify_exit=post_verify_exit,
+                      post_verify_excerpt=post_verify_excerpt,
                   )
-                  write_text(
-                      artifact_dir / "summary.md",
+              else:
+                  pr_body_content = render_non_pr_body(
+                      status=status,
+                      failure_command=failure_command,
+                      source_sha=source_sha,
+                      base_ref=base_ref,
+                      dry_run=dry_run,
+                  )
+              write_text(artifact_dir / "pr-body.md", pr_body_content)
+
+          except Exception as exc:
+              known_blocking_statuses = {"setup_failed"}
+              if status not in known_blocking_statuses:
+                  status = "internal_error"
+              repair_verified = False
+              if status == "internal_error":
+                  trace = traceback.format_exc()
+                  write_text(artifact_dir / "internal-error.txt", trace)
+              write_json(
+                  artifact_dir / "decision.json",
+                  {
+                      "status": status,
+                      "baseline_reproduced": baseline_reproduced,
+                      "repair_verified": repair_verified,
+                      "final_bundle_verified": final_bundle_verified,
+                      "applied": applied,
+                      "dry_run": dry_run,
+                      "post_verify_exit": post_verify_exit,
+                      "diff_bytes": diff_bytes,
+                      "pr_branch": pr_branch,
+                      "pr_title": pr_title,
+                      "commit_message": commit_message,
+                  },
+              )
+              if status == "internal_error":
+                  error_summary = (
                       "# Mercury CI Repair\n\n"
                       f"- Status: `{status}`\n"
                       "- The workflow hit an internal orchestration error before finishing.\n"
-                      "- See `internal-error.txt` in this artifact bundle.\n",
+                      "- See `internal-error.txt` in this artifact bundle.\n"
                   )
-                  write_text(
-                      artifact_dir / "pr-body.md",
-                      "## Mercury CI Auto-Repair\n\n"
-                      "This run did not produce a PR-ready patch, so the workflow did not reach the draft-PR mutation step. See the artifact bundle for details.\n",
+              else:
+                  error_summary = (
+                      "# Mercury CI Repair\n\n"
+                      f"- Status: `{status}`\n"
+                      f"- Failure details: `{exc}`\n"
+                      "- See `logs/` in this artifact bundle for command output.\n"
                   )
+              write_text(artifact_dir / "summary.md", error_summary)
+              write_text(
+                  artifact_dir / "pr-body.md",
+                  render_non_pr_body(
+                      status=status,
+                      failure_command=failure_command,
+                      source_sha=source_sha,
+                      base_ref=base_ref,
+                      dry_run=dry_run,
+                  ),
+              )
           finally:
               write_json(
                   artifact_dir / "artifact-index.json",
@@ -799,6 +1010,27 @@ jobs:
                   raise SystemExit("artifact-index.json entrypoints must map to string file paths")
               if rel_path not in indexed_paths:
                   raise SystemExit(f"artifact-index.json missing entrypoint file entry {rel_path!r}")
+          status = payload.get("status")
+          if not isinstance(status, str) or not status.strip():
+              raise SystemExit("artifact-index.json missing non-empty status")
+          decision = json.loads((artifact_dir / "decision.json").read_text(encoding="utf-8"))
+          if decision.get("status") != status:
+              raise SystemExit(
+                  f"decision.json status {decision.get('status')!r} does not match artifact-index.json status {status!r}"
+              )
+          summary_text = (artifact_dir / "summary.md").read_text(encoding="utf-8")
+          expected_status_line = f"- Status: `{status}`"
+          if expected_status_line not in summary_text:
+              raise SystemExit(
+                  f"summary.md missing expected status line {expected_status_line!r}"
+              )
+          internal_error_path = artifact_dir / "internal-error.txt"
+          if status != "internal_error" and (
+              internal_error_path.exists() or "internal-error.txt" in indexed_paths
+          ):
+              raise SystemExit(
+                  f"internal-error.txt must not exist when status is {status!r}"
+              )
           PY
 
       - name: Publish run summary

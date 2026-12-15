@@ -865,10 +865,31 @@ fn repair_workflow_contract_exposes_expected_inputs_and_artifacts() {
         "repair.diffstat.txt",
         "baseline.stdout.log",
         "baseline.stderr.log",
+        "mercury_run = None",
+        "diffstat_text = \"\"",
+        "baseline_excerpt = \"\"",
+        "post_verify_excerpt = \"\"",
+        "spend_summary = None",
+        "\"total_cost_usd\": metadata.get(\"total_cost_usd\")",
+        "\"budget_remaining_usd\": metadata.get(\"budget_remaining_usd\")",
+        "\"max_cost\": metadata.get(\"max_cost\")",
+        "\"duration_ms\": metadata.get(\"duration_ms\")",
+        "decision.get(\"status\") != status",
+        "internal-error.txt must not exist when status is",
     ] {
         assert!(
             workflow.contains(expected),
             "repair workflow should contain `{expected}`",
+        );
+    }
+
+    for forbidden in [
+        "If this run reaches the draft-PR mutation step, this body accompanies",
+        "The presence of `pr-body.md` in the artifact bundle does not mean the workflow actually created or updated a PR.",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "repair workflow should not contain internal PR disclaimer `{forbidden}`",
         );
     }
 }
@@ -3826,4 +3847,435 @@ fn typescript_eval_runner_writes_expected_run_bundle_for_single_case() {
         report["selection"]["selected_case_ids"][0],
         "ts_type_mismatch"
     );
+}
+
+#[cfg(unix)]
+fn extract_repair_workflow_python_block(step_name: &str) -> String {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = fs::read_to_string(repo_root.join(".github/workflows/repair.yml"))
+        .expect("repair workflow should exist");
+    let step_marker = format!("- name: {step_name}");
+    let step_start = workflow
+        .find(&step_marker)
+        .unwrap_or_else(|| panic!("repair workflow should contain step `{step_name}`"));
+    let after_step = &workflow[step_start..];
+    let py_marker = "python3 - <<'PY'\n";
+    let py_start = after_step
+        .find(py_marker)
+        .unwrap_or_else(|| panic!("step `{step_name}` should contain inline python block"));
+    let body_start = &after_step[py_start + py_marker.len()..];
+
+    let mut raw_lines = Vec::new();
+    for line in body_start.lines() {
+        if line.trim() == "PY" {
+            break;
+        }
+        raw_lines.push(line);
+    }
+    let min_indent = raw_lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or(0);
+    raw_lines
+        .into_iter()
+        .map(|line| {
+            if line.len() >= min_indent {
+                &line[min_indent..]
+            } else {
+                line.trim()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+#[cfg(unix)]
+fn parse_github_outputs(raw: &str) -> BTreeMap<String, String> {
+    let mut outputs = BTreeMap::new();
+    let mut lines = raw.lines();
+    while let Some(line) = lines.next() {
+        if let Some((name, delimiter)) = line.split_once("<<") {
+            let mut value_lines = Vec::new();
+            for val_line in lines.by_ref() {
+                if val_line == delimiter {
+                    break;
+                }
+                value_lines.push(val_line);
+            }
+            outputs.insert(name.to_string(), value_lines.join("\n"));
+        }
+    }
+    outputs
+}
+
+#[cfg(unix)]
+fn init_temp_git_repo(repo_dir: &Path) {
+    fs::create_dir_all(repo_dir).expect("temp repo dir should be created");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "Mercury Test"],
+        vec!["config", "user.email", "mercury-test@example.com"],
+    ] {
+        let status = Command::new("git")
+            .args(&args)
+            .current_dir(repo_dir)
+            .status()
+            .expect("git command should run");
+        assert!(status.success(), "git {args:?} should succeed");
+    }
+    fs::write(repo_dir.join("sample.txt"), "broken\n").expect("sample.txt should be written");
+    for args in [vec!["add", "sample.txt"], vec!["commit", "-m", "initial"]] {
+        let status = Command::new("git")
+            .args(&args)
+            .current_dir(repo_dir)
+            .status()
+            .expect("git command should run");
+        assert!(status.success(), "git {args:?} should succeed");
+    }
+}
+
+#[cfg(unix)]
+fn run_repair_orchestrate(
+    script: &str,
+    repo_dir: &Path,
+    runner_temp: &Path,
+    github_output: &Path,
+    extra_env: &[(&str, &str)],
+) -> BTreeMap<String, String> {
+    fs::write(github_output, "").expect("github_output file should be reset");
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c")
+        .arg(script)
+        .env("GITHUB_WORKSPACE", repo_dir)
+        .env("RUNNER_TEMP", runner_temp)
+        .env("GITHUB_OUTPUT", github_output)
+        .env("GITHUB_REPOSITORY", "denster32/mercury-cli")
+        .env("GITHUB_RUN_ID", "42")
+        .env("GITHUB_RUN_ATTEMPT", "1")
+        .env("GITHUB_WORKFLOW", "Mercury CI Auto-Repair Draft PR")
+        .env("GITHUB_ACTOR", "ci-tester")
+        .env("GITHUB_REF_NAME", "main")
+        .env("GITHUB_REF_TYPE", "branch")
+        .env("DEFAULT_BRANCH", "main")
+        .env("MAX_AGENTS", "4")
+        .env("MAX_COST", "0.5")
+        .env_remove("INCEPTION_API_KEY")
+        .env_remove("MERCURY_API_KEY")
+        .env_remove("SETUP_COMMAND")
+        .env_remove("LINT_COMMAND")
+        .env_remove("REPAIR_GOAL")
+        .env_remove("SOURCE_REF")
+        .env_remove("BASE_REF");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("orchestration python should execute");
+    assert!(
+        output.status.success(),
+        "orchestration script should exit cleanly; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let raw_outputs = fs::read_to_string(github_output).expect("github_output should be readable");
+    parse_github_outputs(&raw_outputs)
+}
+
+#[cfg(unix)]
+fn run_repair_validator(validator_script: &str, artifact_dir: &Path) -> std::process::Output {
+    Command::new("python3")
+        .arg("-c")
+        .arg(validator_script)
+        .env("ARTIFACT_DIR", artifact_dir)
+        .output()
+        .expect("validator python should execute")
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_workflow_early_exits_and_setup_failure_preserve_consistent_status() {
+    let orchestrate_script =
+        extract_repair_workflow_python_block("Orchestrate isolated repair attempt");
+    let validator_script =
+        extract_repair_workflow_python_block("Validate evidence bundle contract");
+
+    for (label, extra_env, expected_status) in [
+        (
+            "baseline_not_reproduced",
+            vec![("FAILURE_COMMAND", "echo 'all green'"), ("DRY_RUN", "true")],
+            "baseline_not_reproduced",
+        ),
+        (
+            "missing_api_key",
+            vec![
+                ("FAILURE_COMMAND", "echo 'failing test' >&2; exit 1"),
+                ("DRY_RUN", "false"),
+            ],
+            "missing_api_key",
+        ),
+        (
+            "setup_failed",
+            vec![
+                ("SETUP_COMMAND", "echo 'setup failed' >&2; exit 1"),
+                ("FAILURE_COMMAND", "echo 'should not run'"),
+                ("DRY_RUN", "true"),
+            ],
+            "setup_failed",
+        ),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir should be created");
+        let repo_dir = temp.path().join("repo");
+        let runner_temp = temp.path().join("runner-temp");
+        let github_output = temp.path().join("github_output.txt");
+        fs::create_dir_all(&runner_temp).expect("runner_temp should be created");
+        init_temp_git_repo(&repo_dir);
+
+        let outputs = run_repair_orchestrate(
+            &orchestrate_script,
+            &repo_dir,
+            &runner_temp,
+            &github_output,
+            &extra_env,
+        );
+        let artifact_dir = PathBuf::from(
+            outputs
+                .get("artifact_dir")
+                .expect("artifact_dir output should be set"),
+        );
+
+        assert_eq!(
+            outputs.get("repair_status").map(String::as_str),
+            Some(expected_status),
+            "{label}: repair_status output mismatch"
+        );
+        assert_eq!(
+            outputs.get("repair_verified").map(String::as_str),
+            Some("false"),
+            "{label}: repair_verified should be false"
+        );
+        assert!(
+            !artifact_dir.join("internal-error.txt").exists(),
+            "{label}: internal-error.txt must not be created"
+        );
+
+        let decision: Value = serde_json::from_str(
+            &fs::read_to_string(artifact_dir.join("decision.json"))
+                .expect("decision.json should be readable"),
+        )
+        .expect("decision.json should be valid json");
+        let index: Value = serde_json::from_str(
+            &fs::read_to_string(artifact_dir.join("artifact-index.json"))
+                .expect("artifact-index.json should be readable"),
+        )
+        .expect("artifact-index.json should be valid json");
+        let summary = fs::read_to_string(artifact_dir.join("summary.md"))
+            .expect("summary.md should be readable");
+        let pr_body = fs::read_to_string(artifact_dir.join("pr-body.md"))
+            .expect("pr-body.md should be readable");
+
+        assert_eq!(decision["status"], expected_status);
+        assert_eq!(index["status"], expected_status);
+        assert!(summary.contains(&format!("- Status: `{expected_status}`")));
+        assert!(pr_body.contains("No Draft PR was created"));
+        assert!(pr_body.contains("`summary.md`"));
+        assert!(pr_body.contains("`repair.diff`"));
+        assert!(pr_body.contains("`logs/`"));
+        assert!(!pr_body.contains("If this run reaches the draft-PR mutation step"));
+
+        let validation = run_repair_validator(&validator_script, &artifact_dir);
+        assert!(
+            validation.status.success(),
+            "{label}: validator should pass; stderr={}",
+            String::from_utf8_lossy(&validation.stderr)
+        );
+
+        if label == "baseline_not_reproduced" {
+            let mut mismatched = decision.clone();
+            mismatched["status"] = json!("internal_error");
+            fs::write(
+                artifact_dir.join("decision.json"),
+                serde_json::to_string_pretty(&mismatched).unwrap(),
+            )
+            .expect("mismatched decision.json should be written");
+            let mismatch_check = run_repair_validator(&validator_script, &artifact_dir);
+            assert!(
+                !mismatch_check.status.success(),
+                "validator must fail when decision.json status differs from artifact-index.json"
+            );
+
+            fs::write(
+                artifact_dir.join("decision.json"),
+                serde_json::to_string_pretty(&decision).unwrap(),
+            )
+            .expect("original decision.json should be restored");
+            fs::write(
+                artifact_dir.join("internal-error.txt"),
+                "unexpected trace\n",
+            )
+            .expect("stray internal-error.txt should be written");
+            let stray_error_check = run_repair_validator(&validator_script, &artifact_dir);
+            assert!(
+                !stray_error_check.status.success(),
+                "validator must fail when internal-error.txt exists for non-internal_error status"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_workflow_verified_patch_ready_renders_reviewer_pr_body_and_spend() {
+    let orchestrate_script =
+        extract_repair_workflow_python_block("Orchestrate isolated repair attempt");
+    let validator_script =
+        extract_repair_workflow_python_block("Validate evidence bundle contract");
+
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    let repo_dir = temp.path().join("repo");
+    let runner_temp = temp.path().join("runner-temp");
+    let github_output = temp.path().join("github_output.txt");
+    fs::create_dir_all(&runner_temp).expect("runner_temp should be created");
+    init_temp_git_repo(&repo_dir);
+
+    let fake_bin = repo_dir.join("target/release/mercury-cli");
+    fs::create_dir_all(fake_bin.parent().unwrap()).expect("target/release dir should exist");
+    fs::write(
+        &fake_bin,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+subcmd="${1:-}"
+if [[ "$subcmd" == "init" ]]; then
+  mkdir -p .mercury
+  cat > .mercury/config.toml <<'EOF'
+[api]
+api_key_env = "INCEPTION_API_KEY"
+EOF
+  exit 0
+fi
+if [[ "$subcmd" == "fix" ]]; then
+  printf 'fixed\n' > sample.txt
+  mkdir -p .mercury/runs/run-001
+  cat > .mercury/runs/run-001/metadata.json <<'EOF'
+{
+  "final_bundle_verified": true,
+  "applied": true,
+  "total_cost_usd": 0.1234,
+  "budget_remaining_usd": 0.3766,
+  "max_cost": 0.5,
+  "duration_ms": 4250
+}
+EOF
+  cat > .mercury/runs/run-001/execution-summary.json <<'EOF'
+{
+  "outcome": "verified",
+  "final_bundle_verified": true,
+  "applied": true
+}
+EOF
+  cat > .mercury/runs/run-001/summary-index.json <<'EOF'
+{
+  "headline": "verified repair",
+  "outcome": "verified",
+  "final_bundle_verified": true,
+  "applied": true,
+  "counts": {
+    "accepted_steps": 1
+  },
+  "winning_candidates": [
+    {
+      "agent_id": "agent-1",
+      "file_path": "sample.txt",
+      "phase": "apply_edit",
+      "touched_lines": 1
+    }
+  ]
+}
+EOF
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .expect("fake mercury-cli should be written");
+    let mut perms = fs::metadata(&fake_bin)
+        .expect("fake mercury-cli metadata should exist")
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bin, perms).expect("fake mercury-cli should be executable");
+
+    let failure_cmd = "grep -q '^fixed$' sample.txt && echo 'post-repair verifier passed' || (echo \"baseline failure: $INCEPTION_API_KEY\" >&2; exit 1)";
+    let outputs = run_repair_orchestrate(
+        &orchestrate_script,
+        &repo_dir,
+        &runner_temp,
+        &github_output,
+        &[
+            ("FAILURE_COMMAND", failure_cmd),
+            ("INCEPTION_API_KEY", "sk-test-secret-value"),
+            ("DRY_RUN", "false"),
+        ],
+    );
+    let artifact_dir = PathBuf::from(
+        outputs
+            .get("artifact_dir")
+            .expect("artifact_dir output should be set"),
+    );
+
+    assert_eq!(
+        outputs.get("repair_status").map(String::as_str),
+        Some("verified_patch_ready")
+    );
+    assert_eq!(
+        outputs.get("repair_verified").map(String::as_str),
+        Some("true")
+    );
+    assert!(!artifact_dir.join("internal-error.txt").exists());
+
+    let validation = run_repair_validator(&validator_script, &artifact_dir);
+    assert!(
+        validation.status.success(),
+        "validator should pass for verified_patch_ready; stderr={}",
+        String::from_utf8_lossy(&validation.stderr)
+    );
+
+    let decision: Value = serde_json::from_str(
+        &fs::read_to_string(artifact_dir.join("decision.json"))
+            .expect("decision.json should be readable"),
+    )
+    .expect("decision.json should be valid json");
+    assert_eq!(decision["status"], "verified_patch_ready");
+    assert_eq!(decision["repair_verified"], true);
+    assert_eq!(decision["mercury_run"]["total_cost_usd"], 0.1234);
+    assert_eq!(decision["mercury_run"]["budget_remaining_usd"], 0.3766);
+    assert_eq!(decision["mercury_run"]["max_cost"], 0.5);
+    assert_eq!(decision["mercury_run"]["duration_ms"], 4250);
+
+    let pr_body =
+        fs::read_to_string(artifact_dir.join("pr-body.md")).expect("pr-body.md should be readable");
+    for expected in [
+        failure_cmd,
+        "baseline failure: [REDACTED]",
+        "sample.txt",
+        "$0.1234 / $0.5000 budget ($0.3766 remaining) in 4.25s",
+        "agent-1, sample.txt, phase=apply_edit, lines=1",
+        "post-repair verifier passed",
+        "__ARTIFACT_URL__",
+    ] {
+        assert!(
+            pr_body.contains(expected),
+            "verified pr-body.md should contain `{expected}`;\nactual:\n{pr_body}"
+        );
+    }
+    for forbidden in [
+        "sk-test-secret-value",
+        "If this run reaches the draft-PR mutation step",
+        "The presence of `pr-body.md` in the artifact bundle does not mean",
+        "No Draft PR was created",
+    ] {
+        assert!(
+            !pr_body.contains(forbidden),
+            "verified pr-body.md should not contain `{forbidden}`"
+        );
+    }
 }
