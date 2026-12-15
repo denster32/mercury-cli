@@ -531,3 +531,128 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+#[test]
+fn edit_partial_failure_writes_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "keep_a\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged_a\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "a.txt",
+            "missing.txt",
+            "-i",
+            "x",
+            "--write",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], true);
+    assert_eq!(report["files"][0]["written"], false);
+    assert_eq!(report["files"][1]["ok"], false);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "keep_a\n"
+    );
+}
+
+#[test]
+fn batch_serializes_same_path_edits_in_input_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "0\n").unwrap();
+    let file_for_stub = file.clone();
+    let stub = Stub::start(move |req, _| {
+        let p = user_prompt(req);
+        if p.contains("first") {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let cur = std::fs::read_to_string(&file_for_stub).unwrap();
+            (200, reply(&format!("```\n{cur}1\n```")))
+        } else if p.contains("second") {
+            let cur = std::fs::read_to_string(&file_for_stub).unwrap();
+            (200, reply(&format!("```\n{cur}2\n```")))
+        } else {
+            (200, reply("gen-done"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"first"}
+{"id":"g","op":"gen","prompt":"hi"}
+{"id":"e2","op":"edit","file":"./a.txt","instruction":"second"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[1]["id"], "g");
+    assert_eq!(lines[2]["id"], "e2");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "0\n1\n2\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_verify_with_failed_rollback_reports_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Non-JSON mode: stderr must note rollback failure and not claim all changes rolled back.
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.txt",
+            "-i",
+            "x",
+            "--verify",
+            "rm a.txt && mkdir a.txt && exit 7",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("rollback failed:"))
+        .stderr(predicates::str::contains(
+            "some changes failed to roll back",
+        ));
+
+    // Reset and verify JSON report fields.
+    std::fs::remove_dir(dir.path().join("a.txt")).unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "a.txt",
+            "-i",
+            "x",
+            "--verify",
+            "rm a.txt && mkdir a.txt && exit 7",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], false);
+    assert_eq!(report["files"][0]["written"], true);
+    assert!(report["files"][0].get("reverted").is_none());
+    assert!(report["files"][0]["error"]
+        .as_str()
+        .is_some_and(|e| e.starts_with("rollback failed:")));
+}

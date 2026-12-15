@@ -232,6 +232,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         if let Some(v) = &report.verify {
             if v.passed {
                 eprintln!("mercury: verify passed: {}", v.command);
+            } else if report.files.iter().any(|f| f.written && !f.reverted) {
+                eprintln!(
+                    "mercury: verify FAILED ({}), some changes failed to roll back:\n{}",
+                    v.command, v.output_tail
+                );
             } else {
                 eprintln!(
                     "mercury: verify FAILED ({}), all changes rolled back:\n{}",
