@@ -1380,7 +1380,7 @@ fn release_workflow_requires_manual_version_to_match_manifest_version() {
         "if [[ \"$VERSION\" == *-* ]]; then",
         "echo \"version=$VERSION\" >> \"$GITHUB_OUTPUT\"",
         "echo \"prerelease=$PRERELEASE\" >> \"$GITHUB_OUTPUT\"",
-        "prerelease: ${{ steps.version.outputs.prerelease == 'true' }}",
+        "prerelease: ${{ needs.tier1-release-gate.outputs.prerelease == 'true' }}",
         "evals/v0/tier0-manifest.json",
         "evals/v0/tier1-manifest.json",
         "evals/v0/tier2-manifest.json",
