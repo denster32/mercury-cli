@@ -1,8 +1,7 @@
 //! OpenAI-compatible chat client with timeouts, jittered retries, `Retry-After`
 //! support, provider fallback and a shared spend ledger.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +29,8 @@ pub enum ProviderError {
     Malformed { provider: String, detail: String },
     #[error("spend limit reached: ${spent:.4} of ${limit:.4} used")]
     Budget { spent: f64, limit: f64 },
+    #[error("cannot enforce spend limit for provider `{provider}`: token pricing or usage cost is unavailable")]
+    UnpricedBudget { provider: String },
 }
 
 impl ProviderError {
@@ -46,7 +47,7 @@ impl ProviderError {
                     || *status == 429
                     || *status >= 500
             }
-            ProviderError::Budget { .. } => false,
+            ProviderError::Budget { .. } | ProviderError::UnpricedBudget { .. } => false,
         }
     }
 }
@@ -125,37 +126,151 @@ impl Completion {
     }
 }
 
-/// Lock-free USD spend counter shared by every request in one invocation.
+#[derive(Debug, Default)]
+struct LedgerState {
+    spent_micro_usd: u64,
+    reserved_micro_usd: u64,
+}
+
+fn usd_to_micro(usd: f64) -> u64 {
+    if usd.is_finite() && usd > 0.0 {
+        (usd * 1e6).round() as u64
+    } else {
+        0
+    }
+}
+
+fn estimated_to_micro(usd: f64) -> u64 {
+    if usd.is_nan() || (usd.is_infinite() && usd.is_sign_positive()) {
+        u64::MAX
+    } else if usd > 0.0 {
+        ((usd * 1e6).round() as u64).max(1)
+    } else {
+        0
+    }
+}
+
+/// RAII guard for an in-flight USD budget reservation.
+///
+/// Calling [`Reservation::commit`] releases the reserved amount and records
+/// actual spend. Dropping without committing releases the reservation.
+#[derive(Debug)]
+pub struct Reservation<'a> {
+    ledger: &'a Ledger,
+    reserved_micro_usd: u64,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    pub fn commit(mut self, actual_usd: f64) {
+        self.committed = true;
+        let actual = usd_to_micro(actual_usd);
+        if self.reserved_micro_usd == 0 && actual == 0 {
+            return;
+        }
+        let mut s = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved_micro_usd = s.reserved_micro_usd.saturating_sub(self.reserved_micro_usd);
+        s.spent_micro_usd = s.spent_micro_usd.saturating_add(actual);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.reserved_micro_usd > 0 {
+            let mut s = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.reserved_micro_usd = s.reserved_micro_usd.saturating_sub(self.reserved_micro_usd);
+        }
+    }
+}
+
+/// Shared USD spend tracker with in-flight budget reservations for one invocation.
 #[derive(Debug, Default)]
 pub struct Ledger {
-    micro_usd: AtomicU64,
+    state: Mutex<LedgerState>,
     pub limit_usd: Option<f64>,
 }
 
 impl Ledger {
     pub fn new(limit_usd: Option<f64>) -> Arc<Self> {
         Arc::new(Self {
-            micro_usd: AtomicU64::new(0),
+            state: Mutex::new(LedgerState::default()),
             limit_usd,
         })
     }
     pub fn spent(&self) -> f64 {
-        self.micro_usd.load(Ordering::Relaxed) as f64 / 1e6
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spent_micro_usd as f64
+            / 1e6
+    }
+    pub fn reserved(&self) -> f64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved_micro_usd as f64
+            / 1e6
     }
     pub fn record(&self, usd: f64) {
-        if usd > 0.0 {
-            self.micro_usd
-                .fetch_add((usd * 1e6).round() as u64, Ordering::Relaxed);
+        let add = usd_to_micro(usd);
+        if add > 0 {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.spent_micro_usd = s.spent_micro_usd.saturating_add(add);
         }
     }
     pub fn check(&self) -> Result<(), ProviderError> {
-        match self.limit_usd {
-            Some(limit) if self.spent() >= limit => Err(ProviderError::Budget {
-                spent: self.spent(),
-                limit,
-            }),
-            _ => Ok(()),
+        let Some(limit) = self.limit_usd else {
+            return Ok(());
+        };
+        if limit.is_infinite() && limit.is_sign_positive() {
+            return Ok(());
         }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        let limit_micro = usd_to_micro(limit);
+        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+            });
+        }
+        Ok(())
+    }
+    pub fn reserve(&self, estimated_usd: f64) -> Result<Reservation<'_>, ProviderError> {
+        let Some(limit) = self.limit_usd else {
+            return Ok(Reservation {
+                ledger: self,
+                reserved_micro_usd: 0,
+                committed: false,
+            });
+        };
+        if limit.is_infinite() && limit.is_sign_positive() {
+            return Ok(Reservation {
+                ledger: self,
+                reserved_micro_usd: 0,
+                committed: false,
+            });
+        }
+        let limit_micro = usd_to_micro(limit);
+        let est_micro = estimated_to_micro(estimated_usd);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if limit.is_nan()
+            || limit <= 0.0
+            || used >= limit_micro
+            || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
+        {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+            });
+        }
+        s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
+        Ok(Reservation {
+            ledger: self,
+            reserved_micro_usd: est_micro,
+            committed: false,
+        })
     }
 }
 
@@ -250,6 +365,26 @@ impl Client {
         &self.candidates
     }
 
+    /// Estimate worst-case USD cost for a request before dispatch.
+    /// Returns `None` when the provider has no configured token prices.
+    fn estimate_request_cost(
+        provider: &Provider,
+        messages: &[Message],
+        opts: &ChatOptions,
+    ) -> Option<f64> {
+        let input_bytes: usize = messages
+            .iter()
+            .map(|m| m.role.len() + m.content.len())
+            .sum();
+        let prompt_tokens = ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4;
+        let completion_tokens = opts.max_tokens.unwrap_or_else(|| {
+            // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
+            let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
+            est.clamp(1024, 32_000)
+        }) as u64;
+        provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
     /// Send one chat request, walking the provider list on transport failures.
     pub async fn chat(
         &self,
@@ -259,8 +394,20 @@ impl Client {
         let mut failed = Vec::new();
         let mut last_err = None;
         for (name, provider) in &self.candidates {
-            self.ledger.check()?;
-            match self.chat_one(name, provider, messages, opts).await {
+            let reservation =
+                if self.ledger.limit_usd.is_some() {
+                    let estimated = Self::estimate_request_cost(provider, messages, opts)
+                        .ok_or_else(|| ProviderError::UnpricedBudget {
+                            provider: name.clone(),
+                        })?;
+                    Some(self.ledger.reserve(estimated)?)
+                } else {
+                    None
+                };
+            match self
+                .chat_one(name, provider, messages, opts, reservation)
+                .await
+            {
                 Ok(mut c) => {
                     c.fell_back_from = failed;
                     return Ok(c);
@@ -309,6 +456,7 @@ impl Client {
         provider: &Provider,
         messages: &[Message],
         opts: &ChatOptions,
+        reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
         let url = format!(
             "{}/chat/completions",
@@ -355,7 +503,7 @@ impl Client {
                             detail: e.to_string(),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        return self.parse(name, provider, &bytes, latency_ms);
+                        return self.parse(name, provider, &bytes, latency_ms, reservation);
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
@@ -387,6 +535,7 @@ impl Client {
         provider: &Provider,
         bytes: &[u8],
         latency_ms: u64,
+        reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
         let wire: WireResponse =
             serde_json::from_slice(bytes).map_err(|e| ProviderError::Malformed {
@@ -419,8 +568,15 @@ impl Client {
             },
             None => Usage::default(),
         };
-        if let Some(c) = usage.cost_usd {
-            self.ledger.record(c);
+        match (reservation, usage.cost_usd) {
+            (Some(res), Some(c)) => res.commit(c),
+            (Some(_), None) => {
+                return Err(ProviderError::UnpricedBudget {
+                    provider: name.into(),
+                });
+            }
+            (None, Some(c)) => self.ledger.record(c),
+            (None, None) => {}
         }
         Ok(Completion {
             text,
@@ -473,8 +629,128 @@ mod tests {
     fn ledger_enforces_limit() {
         let l = Ledger::new(Some(0.01));
         assert!(l.check().is_ok());
-        l.record(0.02);
+        let r = l.reserve(0.006).unwrap();
+        assert!((l.reserved() - 0.006).abs() < 1e-9);
+        assert!(matches!(
+            l.reserve(0.005),
+            Err(ProviderError::Budget { .. })
+        ));
+        r.commit(0.004);
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+        assert!((l.spent() - 0.004).abs() < 1e-9);
+        l.record(0.006);
         assert!(matches!(l.check(), Err(ProviderError::Budget { .. })));
+        assert!(matches!(
+            l.reserve(0.001),
+            Err(ProviderError::Budget { .. })
+        ));
+    }
+
+    #[test]
+    fn ledger_reservation_releases_on_drop() {
+        let l = Ledger::new(Some(0.01));
+        {
+            let _r = l.reserve(0.008).unwrap();
+            assert!((l.reserved() - 0.008).abs() < 1e-9);
+            assert!(matches!(
+                l.reserve(0.005),
+                Err(ProviderError::Budget { .. })
+            ));
+        }
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+        let r = l.reserve(0.005).unwrap();
+        r.commit(0.005);
+        assert!((l.spent() - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ledger_concurrent_reservations_never_exceed_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let l = Ledger::new(Some(0.01));
+        let threads = 16;
+        let start = Barrier::new(threads);
+        let hold = Barrier::new(threads);
+        let acquired = AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let l = &l;
+                let start = &start;
+                let hold = &hold;
+                let acquired = &acquired;
+                s.spawn(move || {
+                    start.wait();
+                    let guard = l.reserve(0.003).ok();
+                    if guard.is_some() {
+                        acquired.fetch_add(1, Ordering::Relaxed);
+                    }
+                    hold.wait();
+                    drop(guard);
+                });
+            }
+        });
+
+        assert_eq!(acquired.load(Ordering::Relaxed), 3);
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn unpriced_provider_rejected_under_budget_cap() {
+        let client = Client::new(vec![("custom".into(), provider())], Ledger::new(Some(1.0)));
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::UnpricedBudget { ref provider } if provider == "custom"
+        ));
+        assert!(!err.is_transport());
+    }
+
+    #[test]
+    fn parse_rejects_missing_usage_cost_under_budget_cap() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(1.0);
+        p.price_out_per_mtok = Some(2.0);
+        let ledger = Ledger::new(Some(1.0));
+        let res = ledger.reserve(0.01).unwrap();
+        let client = Client::new(vec![("p".into(), p.clone())], ledger.clone());
+        let body = br#"{"choices":[{"message":{"content":"hi"}}]}"#;
+        let err = client.parse("p", &p, body, 10, Some(res)).unwrap_err();
+        assert!(matches!(err, ProviderError::UnpricedBudget { .. }));
+        assert!((ledger.reserved() - 0.0).abs() < 1e-9);
+        assert!((ledger.spent() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_priced_provider_allowed_under_budget_cap() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(0.0);
+        let est =
+            Client::estimate_request_cost(&p, &[Message::user("hi")], &ChatOptions::default())
+                .unwrap();
+        assert!((est - 0.0).abs() < 1e-12);
+        let l = Ledger::new(Some(0.01));
+        let r = l.reserve(est).unwrap();
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+        r.commit(0.0);
+        assert!((l.spent() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_request_cost_uses_fallback_when_max_tokens_unset() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(1.0);
+        let est =
+            Client::estimate_request_cost(&p, &[Message::user("hi")], &ChatOptions::default())
+                .unwrap();
+        // Floor completion budget is 1024 tokens at $1/Mtok = $0.001024.
+        assert!((est - 0.001024).abs() < 1e-9);
     }
 
     #[test]
@@ -491,6 +767,10 @@ mod tests {
             body: String::new(),
         };
         assert!(e.is_transport());
+        let e = ProviderError::UnpricedBudget {
+            provider: "p".into(),
+        };
+        assert!(!e.is_transport());
     }
 
     #[test]
