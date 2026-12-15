@@ -26,7 +26,7 @@ use crate::api::{
     planner_response_json_schema_v1, ApiError, ApiUsage, Mercury2Api, MercuryEditApi,
     ThermalAssessment, PLANNER_RESPONSE_SCHEMA_NAME, THERMAL_ANALYSIS_PROMPT,
 };
-use crate::db::{DbError, ThermalDb};
+use crate::db::{AggregateBatchEntry, DbError, ThermalDb};
 use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
@@ -1326,248 +1326,255 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
     .collect::<Vec<_>>()
     .await;
 
-    let mut ranked_candidates = Vec::new();
-    for outcome in outcomes {
-        let outcome = outcome?;
-        summary.retry_attempts += outcome.retry_attempts;
-        summary.record_candidate_attempt(outcome.source);
-        if outcome.candidate.is_some() {
-            ranked_candidates.push(outcome);
-        } else {
-            record_rejected_outcome(&mut summary, &outcome);
-            let metadata = serde_json::json!({
-                "outcome":"rejected",
-                "reason": outcome.reason,
-                "sandbox_root": outcome.sandbox_root.display().to_string(),
-                "candidate_source": outcome.source.as_str(),
-                "failure_stage": outcome.failure_stage.map(CandidateFailureStage::as_str),
-                "retry_attempts": outcome.retry_attempts,
-                "phase": work_item.phase.to_string(),
-                "parse_ok": outcome.verification_signal.map(|signal| signal.parse_ok),
-                "test_ok": outcome.verification_signal.map(|signal| signal.test_ok),
-                "lint_ok": outcome.verification_signal.map(|signal| signal.lint_ok),
-                "verification_error_count": outcome.verification_errors.len(),
-            });
-            context.db.update_agent_status(
-                outcome.log_id,
-                "failed",
-                outcome.total_tokens,
-                outcome.total_cost,
-                Some(&metadata.to_string()),
-            )?;
-        }
-    }
+    let outcomes = outcomes
+        .into_iter()
+        .collect::<Result<Vec<_>, EngineError>>()?;
 
-    let mut eligible_candidates = Vec::new();
-    for mut outcome in ranked_candidates {
-        if outcome
-            .state_hash
-            .as_ref()
-            .is_some_and(|hash| work_item.seen_hashes.contains(hash))
-        {
-            record_rejected_outcome(&mut summary, &outcome);
-            outcome.reason = Some(
-                "oscillation suppressed: candidate matches a previously accepted file state"
-                    .to_string(),
-            );
-            let metadata = serde_json::json!({
-                "outcome":"rejected",
-                "reason": outcome.reason,
-                "sandbox_root": outcome.sandbox_root.display().to_string(),
-                "candidate_source": outcome.source.as_str(),
-                "retry_attempts": outcome.retry_attempts,
-                "phase": work_item.phase.to_string(),
-                "parse_ok": outcome.verification_signal.map(|signal| signal.parse_ok),
-                "test_ok": outcome.verification_signal.map(|signal| signal.test_ok),
-                "lint_ok": outcome.verification_signal.map(|signal| signal.lint_ok),
-                "verification_error_count": outcome.verification_errors.len(),
-            });
-            context.db.update_agent_status(
-                outcome.log_id,
-                "failed",
-                outcome.total_tokens,
-                outcome.total_cost,
-                Some(&metadata.to_string()),
-            )?;
-        } else {
-            eligible_candidates.push(outcome);
-        }
-    }
-
-    let mut ranked_candidates = eligible_candidates;
-    rank_candidate_outcomes(&mut ranked_candidates);
-    let (mut ranked_candidates, duplicate_candidates) =
-        split_duplicate_state_candidates(ranked_candidates);
-    let suppressed_duplicate_candidates = duplicate_candidates.len();
-    for duplicate in duplicate_candidates {
-        record_rejected_outcome(&mut summary, &duplicate);
-        let metadata = serde_json::json!({
-            "outcome":"rejected",
-            "reason": duplicate_suppression_reason(),
-            "sandbox_root": duplicate.sandbox_root.display().to_string(),
-            "candidate_source": duplicate.source.as_str(),
-            "retry_attempts": duplicate.retry_attempts,
-            "phase": work_item.phase.to_string(),
-            "fanout": work_item.fanout,
-            "temperature": phase_temperature,
-            "touched_lines": duplicate.change_footprint.touched_lines,
-            "byte_delta": duplicate.change_footprint.byte_delta,
-            "parse_ok": duplicate.verification_signal.map(|signal| signal.parse_ok),
-            "test_ok": duplicate.verification_signal.map(|signal| signal.test_ok),
-            "lint_ok": duplicate.verification_signal.map(|signal| signal.lint_ok),
-            "verification_error_count": duplicate.verification_errors.len(),
-        });
-        context.db.update_agent_status(
-            duplicate.log_id,
-            "failed",
-            duplicate.total_tokens,
-            duplicate.total_cost,
-            Some(&metadata.to_string()),
-        )?;
-    }
-
-    let winner_index = ranked_candidates
-        .iter()
-        .position(CandidateOutcome::is_verified_candidate);
-    let winner = if let Some(winner_index) = winner_index {
-        let winner = ranked_candidates.remove(winner_index);
-        let competing_verified_candidates = ranked_candidates
-            .iter()
-            .filter(|candidate| candidate.is_verified_candidate())
-            .count();
-        let winner_reason = winner_selection_reason(
-            competing_verified_candidates,
-            suppressed_duplicate_candidates,
-        );
-        let accepted = winner
-            .candidate
-            .as_ref()
-            .cloned()
-            .expect("verified candidate must carry content");
-        summary.accepted += 1;
-        summary.record_accepted_candidate(winner.source);
-        if summary.time_to_first_candidate_ms.is_none() {
-            summary.time_to_first_candidate_ms =
-                Some(context.started_at.elapsed().as_millis() as u64);
-        }
-
-        let winner_metadata = serde_json::json!({
-            "outcome":"accepted",
-            "reason": winner_reason,
-            "sandbox_root": winner.sandbox_root.display().to_string(),
-            "candidate_source": winner.source.as_str(),
-            "retry_attempts": winner.retry_attempts,
-            "phase": work_item.phase.to_string(),
-            "fanout": work_item.fanout,
-            "temperature": phase_temperature,
-            "touched_lines": winner.change_footprint.touched_lines,
-            "byte_delta": winner.change_footprint.byte_delta,
-            "parse_ok": winner.verification_signal.map(|signal| signal.parse_ok),
-            "test_ok": winner.verification_signal.map(|signal| signal.test_ok),
-            "lint_ok": winner.verification_signal.map(|signal| signal.lint_ok),
-            "verification_error_count": winner.verification_errors.len(),
-        });
-        context.db.update_agent_status(
-            winner.log_id,
-            "success",
-            winner.total_tokens,
-            winner.total_cost,
-            Some(&winner_metadata.to_string()),
-        )?;
-
-        for loser in ranked_candidates {
-            record_rejected_outcome(&mut summary, &loser);
-            let reason = if loser.is_verified_candidate() {
-                losing_selection_reason(&winner)
-            } else {
-                loser
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "candidate failed verification".to_string())
-            };
-            let metadata = serde_json::json!({
-                "outcome":"rejected",
-                "reason": reason,
-                "sandbox_root": loser.sandbox_root.display().to_string(),
-                "candidate_source": loser.source.as_str(),
-                "retry_attempts": loser.retry_attempts,
-                "phase": work_item.phase.to_string(),
-                "fanout": work_item.fanout,
-                "temperature": phase_temperature,
-                "touched_lines": loser.change_footprint.touched_lines,
-                "byte_delta": loser.change_footprint.byte_delta,
-                "failure_stage": loser.failure_stage.map(CandidateFailureStage::as_str),
-                "parse_ok": loser.verification_signal.map(|signal| signal.parse_ok),
-                "test_ok": loser.verification_signal.map(|signal| signal.test_ok),
-                "lint_ok": loser.verification_signal.map(|signal| signal.lint_ok),
-                "verification_error_count": loser.verification_errors.len(),
-            });
-            context.db.update_agent_status(
-                loser.log_id,
-                "failed",
-                loser.total_tokens,
-                loser.total_cost,
-                Some(&metadata.to_string()),
-            )?;
-        }
-
-        Some(AcceptedCandidate {
-            file_key: work_item.file_key.clone(),
-            relative_path: work_item.relative_path.clone(),
-            content: accepted,
-            agent_id: winner.agent_id,
-            state_hash: winner
-                .state_hash
-                .expect("accepted winner must carry a state hash"),
-        })
-    } else {
-        if let Some(closest_miss) = ranked_candidates.first().cloned() {
-            let competing_failed_candidates = ranked_candidates.len().saturating_sub(1);
-            for (index, candidate) in ranked_candidates.into_iter().enumerate() {
-                record_rejected_outcome(&mut summary, &candidate);
-                let is_closest_miss = index == 0;
-                let reason = if is_closest_miss {
-                    closest_miss_selection_reason(
-                        competing_failed_candidates,
-                        suppressed_duplicate_candidates,
-                    )
+    let winner = context
+        .db
+        .with_transaction(|db| -> Result<Option<AcceptedCandidate>, EngineError> {
+            let mut ranked_candidates = Vec::new();
+            for outcome in outcomes {
+                summary.retry_attempts += outcome.retry_attempts;
+                summary.record_candidate_attempt(outcome.source);
+                if outcome.candidate.is_some() {
+                    ranked_candidates.push(outcome);
                 } else {
-                    losing_failed_selection_reason(&closest_miss)
-                };
+                    record_rejected_outcome(&mut summary, &outcome);
+                    let metadata = serde_json::json!({
+                        "outcome":"rejected",
+                        "reason": outcome.reason,
+                        "sandbox_root": outcome.sandbox_root.display().to_string(),
+                        "candidate_source": outcome.source.as_str(),
+                        "failure_stage": outcome.failure_stage.map(CandidateFailureStage::as_str),
+                        "retry_attempts": outcome.retry_attempts,
+                        "phase": work_item.phase.to_string(),
+                        "parse_ok": outcome.verification_signal.map(|signal| signal.parse_ok),
+                        "test_ok": outcome.verification_signal.map(|signal| signal.test_ok),
+                        "lint_ok": outcome.verification_signal.map(|signal| signal.lint_ok),
+                        "verification_error_count": outcome.verification_errors.len(),
+                    });
+                    db.update_agent_status(
+                        outcome.log_id,
+                        "failed",
+                        outcome.total_tokens,
+                        outcome.total_cost,
+                        Some(&metadata.to_string()),
+                    )?;
+                }
+            }
+
+            let mut eligible_candidates = Vec::new();
+            for mut outcome in ranked_candidates {
+                if outcome
+                    .state_hash
+                    .as_ref()
+                    .is_some_and(|hash| work_item.seen_hashes.contains(hash))
+                {
+                    record_rejected_outcome(&mut summary, &outcome);
+                    outcome.reason = Some(
+                        "oscillation suppressed: candidate matches a previously accepted file state"
+                            .to_string(),
+                    );
+                    let metadata = serde_json::json!({
+                        "outcome":"rejected",
+                        "reason": outcome.reason,
+                        "sandbox_root": outcome.sandbox_root.display().to_string(),
+                        "candidate_source": outcome.source.as_str(),
+                        "retry_attempts": outcome.retry_attempts,
+                        "phase": work_item.phase.to_string(),
+                        "parse_ok": outcome.verification_signal.map(|signal| signal.parse_ok),
+                        "test_ok": outcome.verification_signal.map(|signal| signal.test_ok),
+                        "lint_ok": outcome.verification_signal.map(|signal| signal.lint_ok),
+                        "verification_error_count": outcome.verification_errors.len(),
+                    });
+                    db.update_agent_status(
+                        outcome.log_id,
+                        "failed",
+                        outcome.total_tokens,
+                        outcome.total_cost,
+                        Some(&metadata.to_string()),
+                    )?;
+                } else {
+                    eligible_candidates.push(outcome);
+                }
+            }
+
+            let mut ranked_candidates = eligible_candidates;
+            rank_candidate_outcomes(&mut ranked_candidates);
+            let (mut ranked_candidates, duplicate_candidates) =
+                split_duplicate_state_candidates(ranked_candidates);
+            let suppressed_duplicate_candidates = duplicate_candidates.len();
+            for duplicate in duplicate_candidates {
+                record_rejected_outcome(&mut summary, &duplicate);
                 let metadata = serde_json::json!({
-                    "outcome": if is_closest_miss { "closest_miss" } else { "rejected" },
-                    "reason": reason,
-                    "sandbox_root": candidate.sandbox_root.display().to_string(),
-                    "candidate_source": candidate.source.as_str(),
-                    "retry_attempts": candidate.retry_attempts,
+                    "outcome":"rejected",
+                    "reason": duplicate_suppression_reason(),
+                    "sandbox_root": duplicate.sandbox_root.display().to_string(),
+                    "candidate_source": duplicate.source.as_str(),
+                    "retry_attempts": duplicate.retry_attempts,
                     "phase": work_item.phase.to_string(),
                     "fanout": work_item.fanout,
                     "temperature": phase_temperature,
-                    "touched_lines": candidate.change_footprint.touched_lines,
-                    "byte_delta": candidate.change_footprint.byte_delta,
-                    "failure_stage": candidate.failure_stage.map(CandidateFailureStage::as_str),
-                    "parse_ok": candidate.verification_signal.map(|signal| signal.parse_ok),
-                    "test_ok": candidate.verification_signal.map(|signal| signal.test_ok),
-                    "lint_ok": candidate.verification_signal.map(|signal| signal.lint_ok),
-                    "verification_error_count": candidate.verification_errors.len(),
+                    "touched_lines": duplicate.change_footprint.touched_lines,
+                    "byte_delta": duplicate.change_footprint.byte_delta,
+                    "parse_ok": duplicate.verification_signal.map(|signal| signal.parse_ok),
+                    "test_ok": duplicate.verification_signal.map(|signal| signal.test_ok),
+                    "lint_ok": duplicate.verification_signal.map(|signal| signal.lint_ok),
+                    "verification_error_count": duplicate.verification_errors.len(),
                 });
-                context.db.update_agent_status(
-                    candidate.log_id,
+                db.update_agent_status(
+                    duplicate.log_id,
                     "failed",
-                    candidate.total_tokens,
-                    candidate.total_cost,
+                    duplicate.total_tokens,
+                    duplicate.total_cost,
                     Some(&metadata.to_string()),
                 )?;
             }
-        }
-        context.telemetry.sync(
-            context.db,
-            context.scheduler,
-            phase_temperature,
-            context.scheduler.active_count() as i64,
-        )?;
-        None
-    };
+
+            let winner_index = ranked_candidates
+                .iter()
+                .position(CandidateOutcome::is_verified_candidate);
+            if let Some(winner_index) = winner_index {
+                let winner = ranked_candidates.remove(winner_index);
+                let competing_verified_candidates = ranked_candidates
+                    .iter()
+                    .filter(|candidate| candidate.is_verified_candidate())
+                    .count();
+                let winner_reason = winner_selection_reason(
+                    competing_verified_candidates,
+                    suppressed_duplicate_candidates,
+                );
+                let accepted = winner
+                    .candidate
+                    .as_ref()
+                    .cloned()
+                    .expect("verified candidate must carry content");
+                summary.accepted += 1;
+                summary.record_accepted_candidate(winner.source);
+                if summary.time_to_first_candidate_ms.is_none() {
+                    summary.time_to_first_candidate_ms =
+                        Some(context.started_at.elapsed().as_millis() as u64);
+                }
+
+                let winner_metadata = serde_json::json!({
+                    "outcome":"accepted",
+                    "reason": winner_reason,
+                    "sandbox_root": winner.sandbox_root.display().to_string(),
+                    "candidate_source": winner.source.as_str(),
+                    "retry_attempts": winner.retry_attempts,
+                    "phase": work_item.phase.to_string(),
+                    "fanout": work_item.fanout,
+                    "temperature": phase_temperature,
+                    "touched_lines": winner.change_footprint.touched_lines,
+                    "byte_delta": winner.change_footprint.byte_delta,
+                    "parse_ok": winner.verification_signal.map(|signal| signal.parse_ok),
+                    "test_ok": winner.verification_signal.map(|signal| signal.test_ok),
+                    "lint_ok": winner.verification_signal.map(|signal| signal.lint_ok),
+                    "verification_error_count": winner.verification_errors.len(),
+                });
+                db.update_agent_status(
+                    winner.log_id,
+                    "success",
+                    winner.total_tokens,
+                    winner.total_cost,
+                    Some(&winner_metadata.to_string()),
+                )?;
+
+                for loser in ranked_candidates {
+                    record_rejected_outcome(&mut summary, &loser);
+                    let reason = if loser.is_verified_candidate() {
+                        losing_selection_reason(&winner)
+                    } else {
+                        loser
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "candidate failed verification".to_string())
+                    };
+                    let metadata = serde_json::json!({
+                        "outcome":"rejected",
+                        "reason": reason,
+                        "sandbox_root": loser.sandbox_root.display().to_string(),
+                        "candidate_source": loser.source.as_str(),
+                        "retry_attempts": loser.retry_attempts,
+                        "phase": work_item.phase.to_string(),
+                        "fanout": work_item.fanout,
+                        "temperature": phase_temperature,
+                        "touched_lines": loser.change_footprint.touched_lines,
+                        "byte_delta": loser.change_footprint.byte_delta,
+                        "failure_stage": loser.failure_stage.map(CandidateFailureStage::as_str),
+                        "parse_ok": loser.verification_signal.map(|signal| signal.parse_ok),
+                        "test_ok": loser.verification_signal.map(|signal| signal.test_ok),
+                        "lint_ok": loser.verification_signal.map(|signal| signal.lint_ok),
+                        "verification_error_count": loser.verification_errors.len(),
+                    });
+                    db.update_agent_status(
+                        loser.log_id,
+                        "failed",
+                        loser.total_tokens,
+                        loser.total_cost,
+                        Some(&metadata.to_string()),
+                    )?;
+                }
+
+                Ok(Some(AcceptedCandidate {
+                    file_key: work_item.file_key.clone(),
+                    relative_path: work_item.relative_path.clone(),
+                    content: accepted,
+                    agent_id: winner.agent_id,
+                    state_hash: winner
+                        .state_hash
+                        .expect("accepted winner must carry a state hash"),
+                }))
+            } else {
+                if let Some(closest_miss) = ranked_candidates.first().cloned() {
+                    let competing_failed_candidates = ranked_candidates.len().saturating_sub(1);
+                    for (index, candidate) in ranked_candidates.into_iter().enumerate() {
+                        record_rejected_outcome(&mut summary, &candidate);
+                        let is_closest_miss = index == 0;
+                        let reason = if is_closest_miss {
+                            closest_miss_selection_reason(
+                                competing_failed_candidates,
+                                suppressed_duplicate_candidates,
+                            )
+                        } else {
+                            losing_failed_selection_reason(&closest_miss)
+                        };
+                        let metadata = serde_json::json!({
+                            "outcome": if is_closest_miss { "closest_miss" } else { "rejected" },
+                            "reason": reason,
+                            "sandbox_root": candidate.sandbox_root.display().to_string(),
+                            "candidate_source": candidate.source.as_str(),
+                            "retry_attempts": candidate.retry_attempts,
+                            "phase": work_item.phase.to_string(),
+                            "fanout": work_item.fanout,
+                            "temperature": phase_temperature,
+                            "touched_lines": candidate.change_footprint.touched_lines,
+                            "byte_delta": candidate.change_footprint.byte_delta,
+                            "failure_stage": candidate.failure_stage.map(CandidateFailureStage::as_str),
+                            "parse_ok": candidate.verification_signal.map(|signal| signal.parse_ok),
+                            "test_ok": candidate.verification_signal.map(|signal| signal.test_ok),
+                            "lint_ok": candidate.verification_signal.map(|signal| signal.lint_ok),
+                            "verification_error_count": candidate.verification_errors.len(),
+                        });
+                        db.update_agent_status(
+                            candidate.log_id,
+                            "failed",
+                            candidate.total_tokens,
+                            candidate.total_cost,
+                            Some(&metadata.to_string()),
+                        )?;
+                    }
+                }
+                context.telemetry.sync(
+                    db,
+                    context.scheduler,
+                    phase_temperature,
+                    context.scheduler.active_count() as i64,
+                )?;
+                Ok(None)
+            }
+        })?;
 
     Ok(StepDispatchResult {
         file_key: work_item.file_key,
@@ -1608,23 +1615,29 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         indexed_step.index + 1,
         candidate_index + 1
     );
-    let log_id = db.log_agent_spawn(
-        &agent_id,
-        &format!("fix:{}", phase),
-        indexed_step.step.file_path.as_str(),
-    )?;
-    db.update_agent_status(log_id, "running", 0, 0.0, None)?;
+    let log_id = db.with_transaction(|db| -> Result<i64, EngineError> {
+        let log_id = db.log_agent_spawn(
+            &agent_id,
+            &format!("fix:{}", phase),
+            indexed_step.step.file_path.as_str(),
+        )?;
+        db.update_agent_status(log_id, "running", 0, 0.0, None)?;
+        Ok(log_id)
+    })?;
     telemetry.record_spawn();
     telemetry.next_iteration();
 
     let permit = SchedulerPermit::new(scheduler.acquire().await?, scheduler);
-    db.increment_density(indexed_step.step.file_path.as_str())?;
-    telemetry.sync(
-        db,
-        scheduler,
-        phase_temperature(phase),
-        scheduler.active_count() as i64,
-    )?;
+    db.with_transaction(|db| -> Result<(), EngineError> {
+        db.increment_density(indexed_step.step.file_path.as_str())?;
+        telemetry.sync(
+            db,
+            scheduler,
+            phase_temperature(phase),
+            scheduler.active_count() as i64,
+        )?;
+        Ok(())
+    })?;
 
     let result = async {
         let mut total_tokens = 0i64;
@@ -1932,14 +1945,17 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     }
     .await;
 
-    db.decrement_density(indexed_step.step.file_path.as_str())?;
     drop(permit);
-    telemetry.sync(
-        db,
-        scheduler,
-        phase_temperature(phase),
-        scheduler.active_count() as i64,
-    )?;
+    db.with_transaction(|db| -> Result<(), EngineError> {
+        db.decrement_density(indexed_step.step.file_path.as_str())?;
+        telemetry.sync(
+            db,
+            scheduler,
+            phase_temperature(phase),
+            scheduler.active_count() as i64,
+        )?;
+        Ok(())
+    })?;
     result
 }
 
@@ -2728,15 +2744,12 @@ impl Scheduler {
 
     /// Run a thermal decay cycle on the database.
     pub fn run_decay_cycle(&self, db: &ThermalDb, elapsed_seconds: f64) -> Result<(), EngineError> {
-        let scores = db.get_all_scores()?;
-        for score in &scores {
-            let decayed = thermal::apply_decay(
-                score.decay_factor,
-                elapsed_seconds,
-                self.config.decay_half_life_seconds,
-            );
-            db.update_decay_factor(score.id, decayed)?;
+        let half_life = self.config.decay_half_life_seconds;
+        if half_life <= 0.0 || elapsed_seconds <= 0.0 {
+            return Ok(());
         }
+        let multiplier = thermal::apply_decay(1.0, elapsed_seconds, half_life);
+        db.apply_decay_multiplier(multiplier)?;
         Ok(())
     }
 
@@ -2754,18 +2767,20 @@ impl Scheduler {
                 .push(s.score * s.decay_factor);
         }
 
+        let mut aggregates = Vec::with_capacity(file_scores.len());
         for (file_path, scores_vec) in &file_scores {
             let composite = thermal::thermal_merge(scores_vec, temperature)?;
             let max = scores_vec.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let density = db.agent_density_at(file_path)?;
-            db.upsert_aggregate(
-                file_path,
-                composite.clamp(0.0, 1.0),
-                max.clamp(0.0, 1.0),
-                density,
-            )?;
+            aggregates.push(AggregateBatchEntry {
+                file_path: file_path.clone(),
+                composite_score: composite.clamp(0.0, 1.0),
+                max_score: max.clamp(0.0, 1.0),
+                agent_density: density,
+            });
         }
 
+        db.upsert_aggregates_batch(&aggregates)?;
         Ok(())
     }
 }
@@ -3286,5 +3301,96 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    #[test]
+    fn test_run_decay_cycle_matches_apply_decay_and_edge_cases() {
+        let db = ThermalDb::in_memory().unwrap();
+        let seed_rows = [
+            ("src/a.rs", "complexity", 0.9, 1.0_f64),
+            ("src/a.rs", "risk", 0.4, 0.75_f64),
+            ("src/b.rs", "churn", 0.6, 0.3333333333333333_f64),
+            ("src/c.rs", "dependency", 0.2, 0.125_f64),
+        ];
+        for (file, score_type, score, initial_decay) in seed_rows {
+            db.upsert_thermal_score(file, 1, 10, score, score_type, "plan", "planner")
+                .unwrap();
+            let id = db
+                .get_scores_for_file(file)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.score_type == score_type)
+                .unwrap()
+                .id;
+            db.update_decay_factor(id, initial_decay).unwrap();
+        }
+
+        let before: Vec<(i64, f64)> = db
+            .get_all_scores()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.decay_factor))
+            .collect();
+
+        // Edge case 1: elapsed_seconds <= 0.0 should return early without modifying decay_factor.
+        let scheduler = Scheduler::new(SchedulerConfig {
+            decay_half_life_seconds: 300.0,
+            ..SchedulerConfig::default()
+        });
+        scheduler.run_decay_cycle(&db, 0.0).unwrap();
+        scheduler.run_decay_cycle(&db, -45.0).unwrap();
+        let after_zero_elapsed: Vec<(i64, f64)> = db
+            .get_all_scores()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.decay_factor))
+            .collect();
+        assert_eq!(before, after_zero_elapsed);
+
+        // Edge case 2: half_life <= 0.0 should return early without modifying decay_factor.
+        let zero_hl_scheduler = Scheduler::new(SchedulerConfig {
+            decay_half_life_seconds: 0.0,
+            ..SchedulerConfig::default()
+        });
+        zero_hl_scheduler.run_decay_cycle(&db, 120.0).unwrap();
+        let neg_hl_scheduler = Scheduler::new(SchedulerConfig {
+            decay_half_life_seconds: -10.0,
+            ..SchedulerConfig::default()
+        });
+        neg_hl_scheduler.run_decay_cycle(&db, 120.0).unwrap();
+        let after_non_pos_hl: Vec<(i64, f64)> = db
+            .get_all_scores()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.decay_factor))
+            .collect();
+        assert_eq!(before, after_non_pos_hl);
+
+        // Normal case: must match row-by-row thermal::apply_decay bit-for-bit.
+        let elapsed = 137.5;
+        let expected: Vec<(i64, f64)> = before
+            .iter()
+            .map(|&(id, factor)| (id, thermal::apply_decay(factor, elapsed, 300.0)))
+            .collect();
+
+        scheduler.run_decay_cycle(&db, elapsed).unwrap();
+        let actual: Vec<(i64, f64)> = db
+            .get_all_scores()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.decay_factor))
+            .collect();
+
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_id, actual_val), (expected_id, expected_val)) in
+            actual.iter().zip(expected.iter())
+        {
+            assert_eq!(actual_id, expected_id);
+            assert_eq!(
+                actual_val.to_bits(),
+                expected_val.to_bits(),
+                "decay_factor mismatch for row {actual_id}: got {actual_val}, expected {expected_val}"
+            );
+        }
     }
 }

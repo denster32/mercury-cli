@@ -2636,48 +2636,30 @@ fn store_assessments(
     assessments: &[api::ThermalAssessment],
     command: &str,
 ) -> Result<()> {
+    let mut entries = Vec::with_capacity(assessments.len() * 4);
     for (i, assessment) in assessments.iter().enumerate() {
         let file_path = steps
             .get(i)
             .map(|s| s.file_path.as_str())
             .unwrap_or("unknown");
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.complexity_score,
-            "complexity",
-            command,
-            "planner",
-        )?;
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.dependency_score,
-            "dependency",
-            command,
-            "planner",
-        )?;
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.risk_score,
-            "risk",
-            command,
-            "planner",
-        )?;
-        db.upsert_thermal_score(
-            file_path,
-            1,
-            1000,
-            assessment.churn_score,
-            "churn",
-            command,
-            "planner",
-        )?;
+        for (score, score_type) in [
+            (assessment.complexity_score, "complexity"),
+            (assessment.dependency_score, "dependency"),
+            (assessment.risk_score, "risk"),
+            (assessment.churn_score, "churn"),
+        ] {
+            entries.push(db::ThermalScoreBatchEntry {
+                file_path,
+                line_start: 1,
+                line_end: 1000,
+                score,
+                score_type,
+                source_command: command,
+                source_agent_id: "planner",
+            });
+        }
     }
+    db.upsert_thermal_scores_batch(&entries)?;
     Ok(())
 }
 
@@ -4882,5 +4864,71 @@ mod tests {
             details["items"][0],
             Value::String("normal=value".to_string())
         );
+    }
+
+    fn count_wal_commit_frames(db_path: &Path) -> usize {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_bytes = std::fs::read(PathBuf::from(wal_os)).expect("WAL file should exist");
+        if wal_bytes.len() < 32 {
+            return 0;
+        }
+        let page_size = u32::from_be_bytes(wal_bytes[8..12].try_into().unwrap()) as usize;
+        let salt = &wal_bytes[16..24];
+        let frame_size = 24 + page_size;
+        let mut commits = 0;
+        let mut offset = 32;
+        while offset + frame_size <= wal_bytes.len() {
+            let header = &wal_bytes[offset..offset + 24];
+            if &header[8..16] != salt {
+                break;
+            }
+            let db_size = u32::from_be_bytes(header[4..8].try_into().unwrap());
+            if db_size != 0 {
+                commits += 1;
+            }
+            offset += frame_size;
+        }
+        commits
+    }
+
+    #[test]
+    fn store_assessments_commits_in_constant_single_transaction_on_disk() {
+        for num_steps in [5_usize, 30_usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("thermal.db");
+            let db = ThermalDb::open(&db_path).unwrap();
+
+            let before_commits = count_wal_commit_frames(&db_path);
+            let steps: Vec<engine::PlanStep> = (0..num_steps)
+                .map(|i| engine::PlanStep {
+                    file_path: repo::RepoRelativePath::new(format!("src/file_{i}.rs")).unwrap(),
+                    instruction: format!("fix {i}"),
+                    priority: 1.0,
+                    estimated_tokens: 100,
+                })
+                .collect();
+            let assessments: Vec<api::ThermalAssessment> = (0..num_steps)
+                .map(|_| api::ThermalAssessment {
+                    complexity_score: 0.7,
+                    dependency_score: 0.5,
+                    risk_score: 0.6,
+                    churn_score: 0.4,
+                    suggested_action: "refactor".to_string(),
+                    reasoning: "test".to_string(),
+                })
+                .collect();
+
+            store_assessments(&db, &steps, &assessments, "plan").unwrap();
+            let after_commits = count_wal_commit_frames(&db_path);
+
+            assert_eq!(
+                after_commits - before_commits,
+                1,
+                "store_assessments for {num_steps} steps ({} rows) must commit in 1 transaction",
+                num_steps * 4
+            );
+            assert_eq!(db.get_all_scores().unwrap().len(), num_steps * 4);
+        }
     }
 }

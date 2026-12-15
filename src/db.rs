@@ -96,6 +96,27 @@ pub struct CoolLock {
     pub locked_by_agent: String,
 }
 
+/// Input record for batch upserting thermal map scores.
+#[derive(Debug, Clone)]
+pub struct ThermalScoreBatchEntry<'a> {
+    pub file_path: &'a str,
+    pub line_start: u32,
+    pub line_end: u32,
+    pub score: f64,
+    pub score_type: &'a str,
+    pub source_command: &'a str,
+    pub source_agent_id: &'a str,
+}
+
+/// Input record for batch upserting file-level thermal aggregates.
+#[derive(Debug, Clone)]
+pub struct AggregateBatchEntry {
+    pub file_path: String,
+    pub composite_score: f64,
+    pub max_score: f64,
+    pub agent_density: i32,
+}
+
 // ---------------------------------------------------------------------------
 // Database handle
 // ---------------------------------------------------------------------------
@@ -107,8 +128,23 @@ pub struct ThermalDb {
 
 impl ThermalDb {
     /// Open (or create) the thermal database at the given path.
+    ///
+    /// Configures SQLite in WAL mode (`journal_mode = WAL`, `synchronous = NORMAL`,
+    /// `busy_timeout = 5000`) so batched writes avoid per-row fsync stalls and
+    /// concurrent readers (such as `mercury status --live`) observe consistent
+    /// snapshots without lock contention.
+    ///
+    /// While open, WAL mode creates `.mercury/thermal.db-wal` and
+    /// `.mercury/thermal.db-shm` sidecar files alongside the database file.
+    /// `synchronous = NORMAL` is crash-safe against database corruption, with
+    /// power-loss rollback bounded to the latest uncheckpointed WAL frames.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
         let db = Self { conn };
         db.initialize_schema()?;
         Ok(db)
@@ -117,9 +153,26 @@ impl ThermalDb {
     /// Create an in-memory database (useful for tests).
     pub fn in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         let db = Self { conn };
         db.initialize_schema()?;
         Ok(db)
+    }
+
+    /// Execute a synchronous closure inside an explicit SQLite transaction.
+    ///
+    /// Callers must never hold an open transaction across an `.await` point.
+    /// If the closure returns an error (or unwinds), all writes in the
+    /// transaction are automatically rolled back.
+    pub fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<DbError>,
+        F: FnOnce(&Self) -> Result<T, E>,
+    {
+        let tx = self.conn.unchecked_transaction().map_err(DbError::from)?;
+        let result = f(self)?;
+        tx.commit().map_err(DbError::from)?;
+        Ok(result)
     }
 
     // -----------------------------------------------------------------------
@@ -234,6 +287,45 @@ impl ThermalDb {
         Ok(())
     }
 
+    /// Validate and insert or replace a batch of thermal scores in a single transaction.
+    ///
+    /// If any score is outside `0.0..=1.0`, returns [`DbError::ScoreOutOfRange`]
+    /// and rolls back the entire batch.
+    pub fn upsert_thermal_scores_batch(
+        &self,
+        entries: &[ThermalScoreBatchEntry<'_>],
+    ) -> Result<(), DbError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.with_transaction(|db| {
+            let mut stmt = db.conn.prepare_cached(
+                "INSERT OR REPLACE INTO thermal_map
+                 (file_path, line_start, line_end, score, score_type, source_command, source_agent_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for entry in entries {
+                if !(0.0..=1.0).contains(&entry.score) {
+                    return Err(DbError::ScoreOutOfRange {
+                        score: entry.score,
+                        file: entry.file_path.to_string(),
+                        line: entry.line_start,
+                    });
+                }
+                stmt.execute(params![
+                    entry.file_path,
+                    entry.line_start,
+                    entry.line_end,
+                    entry.score,
+                    entry.score_type,
+                    entry.source_command,
+                    entry.source_agent_id
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
     /// Get all thermal scores for a file.
     pub fn get_scores_for_file(&self, file_path: &str) -> Result<Vec<ThermalScore>, DbError> {
         let mut stmt = self.conn.prepare(
@@ -291,6 +383,15 @@ impl ThermalDb {
         Ok(())
     }
 
+    /// Multiply `decay_factor` across all `thermal_map` rows in a single SQL statement.
+    pub fn apply_decay_multiplier(&self, multiplier: f64) -> Result<usize, DbError> {
+        let updated = self.conn.execute(
+            "UPDATE thermal_map SET decay_factor = decay_factor * ?1",
+            params![multiplier],
+        )?;
+        Ok(updated)
+    }
+
     // -----------------------------------------------------------------------
     // thermal_aggregate CRUD
     // -----------------------------------------------------------------------
@@ -310,6 +411,29 @@ impl ThermalDb {
             params![file_path, composite_score, max_score, agent_density],
         )?;
         Ok(())
+    }
+
+    /// Insert or replace a batch of file aggregates in a single transaction.
+    pub fn upsert_aggregates_batch(&self, entries: &[AggregateBatchEntry]) -> Result<(), DbError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.with_transaction(|db| {
+            let mut stmt = db.conn.prepare_cached(
+                "INSERT OR REPLACE INTO thermal_aggregate
+                 (file_path, composite_score, max_score, agent_density, last_updated)
+                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
+            )?;
+            for entry in entries {
+                stmt.execute(params![
+                    entry.file_path,
+                    entry.composite_score,
+                    entry.max_score,
+                    entry.agent_density
+                ])?;
+            }
+            Ok(())
+        })
     }
 
     /// Get all file aggregates ordered by composite score descending.
@@ -842,5 +966,166 @@ mod tests {
         let cold = db.zones_below(0.3).unwrap();
         assert_eq!(cold.len(), 1);
         assert_eq!(cold[0].file_path, "cold.rs");
+    }
+
+    #[test]
+    fn test_open_sets_wal_pragmas_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("thermal.db");
+        let db = ThermalDb::open(&db_path).unwrap();
+
+        let journal_mode: String = db
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = db
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        let busy_timeout: i64 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        assert_eq!(synchronous, 1); // NORMAL
+        assert_eq!(busy_timeout, 5000);
+    }
+
+    #[test]
+    fn test_in_memory_sets_busy_timeout() {
+        let db = ThermalDb::in_memory().unwrap();
+        let busy_timeout: i64 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+    }
+
+    #[test]
+    fn test_with_transaction_commits_and_rolls_back() {
+        let db = ThermalDb::in_memory().unwrap();
+
+        db.with_transaction(|tx_db| -> Result<(), DbError> {
+            tx_db.upsert_aggregate("committed.rs", 0.7, 0.9, 1)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.get_aggregate("committed.rs").unwrap().is_some());
+
+        let err = db.with_transaction(|tx_db| -> Result<(), DbError> {
+            tx_db.upsert_aggregate("rolled_back.rs", 0.5, 0.6, 0)?;
+            Err(DbError::ScoreOutOfRange {
+                score: 2.0,
+                file: "rolled_back.rs".to_string(),
+                line: 1,
+            })
+        });
+        assert!(matches!(err, Err(DbError::ScoreOutOfRange { .. })));
+        assert!(db.get_aggregate("rolled_back.rs").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_upsert_thermal_scores_batch_rolls_back_on_out_of_range() {
+        let db = ThermalDb::in_memory().unwrap();
+        let entries = vec![
+            ThermalScoreBatchEntry {
+                file_path: "src/a.rs",
+                line_start: 1,
+                line_end: 10,
+                score: 0.5,
+                score_type: "complexity",
+                source_command: "plan",
+                source_agent_id: "planner",
+            },
+            ThermalScoreBatchEntry {
+                file_path: "src/b.rs",
+                line_start: 1,
+                line_end: 20,
+                score: 1.5,
+                score_type: "risk",
+                source_command: "plan",
+                source_agent_id: "planner",
+            },
+        ];
+
+        let err = db.upsert_thermal_scores_batch(&entries).unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::ScoreOutOfRange { score, ref file, line }
+            if (score - 1.5).abs() < f64::EPSILON && file == "src/b.rs" && line == 1
+        ));
+        assert!(
+            db.get_all_scores().unwrap().is_empty(),
+            "failed batch must roll back earlier rows in the same batch"
+        );
+
+        let neg_entries = vec![ThermalScoreBatchEntry {
+            file_path: "src/c.rs",
+            line_start: 5,
+            line_end: 10,
+            score: -0.1,
+            score_type: "churn",
+            source_command: "plan",
+            source_agent_id: "planner",
+        }];
+        assert!(matches!(
+            db.upsert_thermal_scores_batch(&neg_entries),
+            Err(DbError::ScoreOutOfRange { .. })
+        ));
+        assert!(db.get_all_scores().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_upsert_aggregates_batch_and_apply_decay_multiplier() {
+        let db = ThermalDb::in_memory().unwrap();
+        let scores = vec![
+            ThermalScoreBatchEntry {
+                file_path: "src/a.rs",
+                line_start: 1,
+                line_end: 10,
+                score: 0.8,
+                score_type: "complexity",
+                source_command: "plan",
+                source_agent_id: "planner",
+            },
+            ThermalScoreBatchEntry {
+                file_path: "src/b.rs",
+                line_start: 1,
+                line_end: 20,
+                score: 0.4,
+                score_type: "risk",
+                source_command: "plan",
+                source_agent_id: "planner",
+            },
+        ];
+        db.upsert_thermal_scores_batch(&scores).unwrap();
+
+        let updated = db.apply_decay_multiplier(0.5).unwrap();
+        assert_eq!(updated, 2);
+        for row in db.get_all_scores().unwrap() {
+            assert!((row.decay_factor - 0.5).abs() < f64::EPSILON);
+        }
+
+        let aggs = vec![
+            AggregateBatchEntry {
+                file_path: "src/a.rs".to_string(),
+                composite_score: 0.8,
+                max_score: 0.8,
+                agent_density: 1,
+            },
+            AggregateBatchEntry {
+                file_path: "src/b.rs".to_string(),
+                composite_score: 0.4,
+                max_score: 0.4,
+                agent_density: 0,
+            },
+        ];
+        db.upsert_aggregates_batch(&aggs).unwrap();
+        let stored = db.get_all_aggregates().unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].file_path, "src/a.rs");
+        assert!(!stored[0].last_updated.is_empty());
+        assert_eq!(stored[1].file_path, "src/b.rs");
     }
 }

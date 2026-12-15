@@ -101,6 +101,7 @@ If a nested Mercury run directory is available, it is copied into `mercury-run/`
 - Eval harnesses (`evals/v0` for Rust and `evals/v1_typescript` for TypeScript lane) are manifest-driven and emit schema/version metadata in reports.
 - Rust repository analysis is parser-backed; the current TypeScript lane relies on token-aware repository scanning plus failure parsing rather than a real TypeScript parser.
 - Planner critique text remains advisory prose and should not be treated as a strict machine contract.
+- The local thermal SQLite database (`.mercury/thermal.db`) runs in WAL mode (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA busy_timeout = 5000`). While the database is open, SQLite creates `.mercury/thermal.db-wal` and `.mercury/thermal.db-shm` sidecar files alongside `.mercury/thermal.db`. `synchronous = NORMAL` is crash-safe against database corruption, with power-loss rollback bounded to the latest uncheckpointed WAL frames, while allowing concurrent `mercury status --live` readers to observe consistent snapshots during batched writes.
 
 ## Enterprise Hardening Baselines
 

@@ -6,5 +6,7 @@
 /evals/repair_benchmark/reports/agent-sweep/run-*/
 .cursor/
 *.db
+*.db-wal
+*.db-shm
 .env
 .DS_Store
