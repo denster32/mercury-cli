@@ -4,12 +4,15 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::provider::{Client, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
@@ -45,6 +48,8 @@ pub struct RunOptions {
     pub context: Vec<(String, String)>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    /// Optional shared concurrency semaphore enforced across concurrent callers (e.g. MCP).
+    pub permits: Option<Arc<Semaphore>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,6 +124,14 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 Ok(r) => r,
                 Err(e) => return failed(&job.path, format!("bad line range: {e}")),
             };
+            let _permit = match &opts.permits {
+                Some(sem) => Some(
+                    sem.acquire()
+                        .await
+                        .expect("shared concurrency semaphore closed"),
+                ),
+                None => None,
+            };
             tasks::edit(
                 client,
                 &EditRequest {
@@ -133,19 +146,29 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             .await
             .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill { marker, hint } => tasks::fill(
-            client,
-            &FillRequest {
-                path: &job.path,
-                original: &original,
-                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                hint: hint.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-            },
-        )
-        .await
-        .map(|o| (o.new_content, o.meta)),
+        FileTask::Fill { marker, hint } => {
+            let _permit = match &opts.permits {
+                Some(sem) => Some(
+                    sem.acquire()
+                        .await
+                        .expect("shared concurrency semaphore closed"),
+                ),
+                None => None,
+            };
+            tasks::fill(
+                client,
+                &FillRequest {
+                    path: &job.path,
+                    original: &original,
+                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                    hint: hint.as_deref(),
+                    temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
+                },
+            )
+            .await
+            .map(|o| (o.new_content, o.meta))
+        }
     };
     match result {
         Err(e) => failed(&job.path, format!("{e:#}")),
@@ -174,22 +197,29 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
 
 /// Write atomically: temp file in the same directory, then rename.
 async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let name = path
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let tmp = dir
         .map(Path::to_path_buf)
         .unwrap_or_default()
-        .join(format!(".{name}.mercury-tmp"));
+        .join(format!(".{name}.mercury-tmp.{pid}.{seq}"));
     tokio::fs::write(&tmp, content).await?;
     if let Ok(meta) = tokio::fs::metadata(path).await {
         let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
     }
-    tokio::fs::rename(&tmp, path)
+    let res = tokio::fs::rename(&tmp, path)
         .await
-        .with_context(|| format!("writing {}", path.display()))
+        .with_context(|| format!("writing {}", path.display()));
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
@@ -255,8 +285,8 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
-    let mut files: Vec<FileReport> = stream::iter(jobs.iter())
-        .map(|job| run_one(client, job, opts))
+    let mut files: Vec<FileReport> = stream::iter(0..jobs.len())
+        .map(|i| run_one(client, &jobs[i], opts))
         .buffered(opts.concurrency.max(1))
         .collect()
         .await;

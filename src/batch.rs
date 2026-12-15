@@ -130,13 +130,23 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
                         v["id"] = id;
                         v
                     }
-                    Job::Gen { id, req } => match tasks::generate(client, &req).await {
-                        Ok(r) => json!({
-                            "id": id, "ok": !r.truncated, "output": r.output,
-                            "truncated": r.truncated, "meta": r.meta
-                        }),
-                        Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                    },
+                    Job::Gen { id, req } => {
+                        let _permit = match &per_job.permits {
+                            Some(sem) => Some(
+                                sem.acquire()
+                                    .await
+                                    .expect("shared concurrency semaphore closed"),
+                            ),
+                            None => None,
+                        };
+                        match tasks::generate(client, &req).await {
+                            Ok(r) => json!({
+                                "id": id, "ok": !r.truncated, "output": r.output,
+                                "truncated": r.truncated, "meta": r.meta
+                            }),
+                            Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        }
+                    }
                 }
             }
         })

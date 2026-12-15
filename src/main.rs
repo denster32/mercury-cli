@@ -492,6 +492,7 @@ async fn run_file_jobs(
         context,
         temperature: ctx.g.temperature,
         max_tokens,
+        permits: None,
     };
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))

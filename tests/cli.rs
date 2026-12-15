@@ -1,10 +1,13 @@
 //! End-to-end tests: the real binary against a stub OpenAI-compatible server.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use serde_json::{json, Value};
@@ -26,36 +29,43 @@ impl Stub {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
+                let reqs = reqs.clone();
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let Ok(cloned) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(cloned);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
                     }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(v) = lower.strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).ok();
-                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let n = {
-                    let mut r = reqs.lock().unwrap();
-                    r.push(req.clone());
-                    r.len()
-                };
-                let (status, resp) = handler(&req, n);
-                let text = resp.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                    text.len()
-                );
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let n = {
+                        let mut r = reqs.lock().unwrap();
+                        r.push(req.clone());
+                        r.len()
+                    };
+                    let (status, resp) = handler(&req, n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
             }
         });
         Self { url, requests }
@@ -471,8 +481,12 @@ fn mcp_server_lists_and_calls_tools() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 4, "notification must not get a reply");
-    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mercury");
-    let tools: Vec<&str> = replies[1]["result"]["tools"]
+    let by_id: HashMap<i64, Value> = replies
+        .into_iter()
+        .map(|r| (r["id"].as_i64().unwrap(), r))
+        .collect();
+    assert_eq!(by_id[&1]["result"]["serverInfo"]["name"], "mercury");
+    let tools: Vec<&str> = by_id[&2]["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
@@ -487,15 +501,254 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_batch"
         ]
     );
-    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(by_id[&3]["result"]["isError"], false);
     assert_eq!(
-        replies[2]["result"]["structuredContent"]["files"][0]["written"],
+        by_id[&3]["result"]["structuredContent"]["files"][0]["written"],
         true
     );
-    assert_eq!(replies[3]["error"]["code"], -32601);
+    assert_eq!(by_id[&4]["error"]["code"], -32601);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "b\n"
+    );
+}
+
+#[test]
+fn mcp_concurrent_dispatch_latency_and_control_responsiveness() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        thread::sleep(Duration::from_millis(250));
+        (200, reply("generated"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p1"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p2"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p3"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p4"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let started = Instant::now();
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let elapsed = started.elapsed();
+
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 6);
+
+    // Control requests (ping=5, tools/list=6) must not wait behind 250ms tool calls.
+    let order: Vec<i64> = replies.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+    let pos = |id: i64| order.iter().position(|&x| x == id).unwrap();
+    let last_tool_pos = [1, 2, 3, 4].into_iter().map(pos).max().unwrap();
+    assert!(
+        pos(5) < last_tool_pos && pos(6) < last_tool_pos,
+        "control methods should return before slow tool calls finish; reply order: {order:?}"
+    );
+
+    // Four 250ms calls run in parallel (~260ms) rather than sequentially (>1000ms).
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "expected parallel MCP dispatch (<800ms), took {elapsed:?}"
+    );
+
+    let by_id: HashMap<i64, Value> = replies
+        .into_iter()
+        .map(|r| (r["id"].as_i64().unwrap(), r))
+        .collect();
+    for id in 1..=4 {
+        assert_eq!(by_id[&id]["result"]["isError"], false);
+        assert_eq!(
+            by_id[&id]["result"]["structuredContent"]["output"],
+            "generated"
+        );
+    }
+    assert_eq!(by_id[&5]["result"], json!({}));
+    assert_eq!(by_id[&6]["result"]["tools"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn mcp_same_file_writes_serialize_without_lost_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        thread::sleep(Duration::from_millis(80));
+        let has_first = prompt.contains("FIRST_LINE");
+        let has_second = prompt.contains("SECOND_LINE");
+        let next = if prompt.contains("ADD_FIRST") {
+            if has_second {
+                "base\nSECOND_LINE\nFIRST_LINE\n"
+            } else {
+                "base\nFIRST_LINE\n"
+            }
+        } else if has_first {
+            "base\nFIRST_LINE\nSECOND_LINE\n"
+        } else {
+            "base\nSECOND_LINE\n"
+        };
+        (200, reply(&format!("```\n{next}```")))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"ADD_FIRST","write":true}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["./a.txt"],"instruction":"ADD_SECOND","write":true}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    for r in &replies {
+        assert_eq!(r["result"]["isError"], false);
+    }
+    let final_content = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert!(
+        final_content.contains("FIRST_LINE") && final_content.contains("SECOND_LINE"),
+        "expected both serialized edits to be preserved, got:\n{final_content}"
+    );
+}
+
+#[test]
+fn mcp_verify_rollback_isolated_from_concurrent_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig_a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig_b\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        thread::sleep(Duration::from_millis(60));
+        if prompt.contains("MAKE_BROKEN") {
+            (200, reply("```\nbroken_a\n```"))
+        } else if prompt.contains("MAKE_CLEAN_A") {
+            (200, reply("```\nclean_a\n```"))
+        } else {
+            (200, reply("```\nupdated_b\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"MAKE_BROKEN","write":true,"verify":"exit 7"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"MAKE_CLEAN_A","write":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["b.txt"],"instruction":"MAKE_B","write":true}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: HashMap<i64, Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|r| (r["id"].as_i64().unwrap(), r))
+        .collect();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[&1]["result"]["isError"], true);
+    assert_eq!(
+        replies[&1]["result"]["structuredContent"]["files"][0]["reverted"],
+        true
+    );
+    assert_eq!(replies[&2]["result"]["isError"], false);
+    assert_eq!(replies[&3]["result"]["isError"], false);
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "clean_a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "updated_b\n"
+    );
+}
+
+#[test]
+fn mcp_shared_permits_bound_nested_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..4 {
+        std::fs::write(dir.path().join(format!("f{n}.txt")), "old\n").unwrap();
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_c = Arc::clone(&active);
+    let peak_c = Arc::clone(&peak);
+    let stub = Stub::start(move |_, _| {
+        let now = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_c.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(80));
+        active_c.fetch_sub(1, Ordering::SeqCst);
+        (200, reply("```\nnew\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["f0.txt","f1.txt","f2.txt","f3.txt"],"instruction":"x","write":false}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"op":"edit","file":"f0.txt","instruction":"x"},{"op":"edit","file":"f1.txt","instruction":"x"},{"op":"gen","prompt":"p1"},{"op":"gen","prompt":"p2"}],"write":false}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p3"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p4"}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "2", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    for r in &replies {
+        assert_eq!(r["result"]["isError"], false);
+    }
+    assert_eq!(stub.count(), 10);
+    let max_seen = peak.load(Ordering::SeqCst);
+    assert!(
+        max_seen <= 2,
+        "simultaneous upstream HTTP requests exceeded concurrency=2: peak={max_seen}"
+    );
+    assert!(
+        max_seen >= 2,
+        "expected concurrent requests up to permit bound 2, peak={max_seen}"
     );
 }
 
