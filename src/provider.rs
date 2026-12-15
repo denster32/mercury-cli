@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -366,7 +365,7 @@ impl Client {
             }
             attempt += 1;
             let backoff = self.base_backoff_ms * 2u64.pow(attempt - 1);
-            let jitter = rand::thread_rng().gen_range(0..=backoff / 2 + 1);
+            let jitter = rand::random_range(0..=backoff / 2 + 1);
             let delay = wait.unwrap_or(Duration::from_millis(backoff + jitter));
             tokio::time::sleep(delay).await;
         }
