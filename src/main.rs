@@ -2250,7 +2250,7 @@ async fn cmd_watch(
         println!("Press Ctrl-C to stop.\n");
     }
 
-    let mut snapshot = capture_repo_watch_snapshot(project_root)?;
+    let mut snapshot: Option<RepoWatchSnapshot> = None;
     let mut cycle = 0usize;
 
     loop {
@@ -2318,7 +2318,7 @@ async fn cmd_watch(
             );
         }
 
-        snapshot = capture_repo_watch_snapshot(project_root)?;
+        snapshot = None;
         if !noninteractive {
             println!();
         }
@@ -2353,7 +2353,7 @@ async fn execute_watch_cycle(
     if !noninteractive {
         println!("Running watch command...");
     }
-    let initial_run = run_watch_command(command_parts, project_root)?;
+    let initial_run = run_watch_command(command_parts, project_root).await?;
     replay_watch_command_output("initial", &initial_run, noninteractive);
     write_audit_event(
         &artifact_root,
@@ -2537,7 +2537,7 @@ async fn execute_watch_cycle(
                             "artifact_root": artifact_root.display().to_string(),
                         }),
                     );
-                    let rerun = run_watch_command(command_parts, project_root)?;
+                    let rerun = run_watch_command(command_parts, project_root).await?;
                     replay_watch_command_output("confirmation", &rerun, noninteractive);
                     let rerun_success = rerun.success;
                     confirmation_run = Some(rerun);
@@ -3960,11 +3960,17 @@ fn truncate_watch_output(output: &str, max_chars: usize) -> String {
     format!("{truncated}\n...[truncated]")
 }
 
-fn run_watch_command(command_parts: &[String], working_dir: &Path) -> Result<WatchCommandResult> {
-    let mut process = verification::build_allowlisted_verifier_command(command_parts, working_dir)
+async fn run_watch_command(
+    command_parts: &[String],
+    working_dir: &Path,
+) -> Result<WatchCommandResult> {
+    let process = verification::build_allowlisted_verifier_command(command_parts, working_dir)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
-    let output = process
+    let mut async_process = tokio::process::Command::from(process);
+    async_process.kill_on_drop(true);
+    let output = async_process
         .output()
+        .await
         .context("failed to execute watch command")?;
 
     let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
@@ -4130,30 +4136,225 @@ fn capture_repo_watch_snapshot(project_root: &Path) -> Result<RepoWatchSnapshot>
     Ok(RepoWatchSnapshot(files))
 }
 
+const WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(200);
+const WATCH_FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(750);
+
+#[derive(Debug)]
+enum WatchBackendEvent {
+    Changed,
+    WatcherError(String),
+}
+
+struct WatchPathFilter {
+    project_root: PathBuf,
+    canonical_root: PathBuf,
+    gitignore: ignore::gitignore::Gitignore,
+}
+
+impl WatchPathFilter {
+    fn new(project_root: &Path) -> Result<Self> {
+        let canonical_root = std::fs::canonicalize(project_root)?;
+        let gitignore = repo::build_repo_gitignore_matcher(&canonical_root)?;
+        Ok(Self {
+            project_root: project_root.to_path_buf(),
+            canonical_root,
+            gitignore,
+        })
+    }
+
+    fn relative_path(&self, event_path: &Path) -> Option<PathBuf> {
+        if let Ok(rel) = event_path.strip_prefix(&self.canonical_root) {
+            return Some(rel.to_path_buf());
+        }
+        if let Ok(rel) = event_path.strip_prefix(&self.project_root) {
+            return Some(rel.to_path_buf());
+        }
+        if let Ok(canonical_event) = std::fs::canonicalize(event_path) {
+            if let Ok(rel) = canonical_event.strip_prefix(&self.canonical_root) {
+                return Some(rel.to_path_buf());
+            }
+        }
+        None
+    }
+
+    fn should_trigger(&self, event_path: &Path) -> bool {
+        let Some(relative) = self.relative_path(event_path) else {
+            return false;
+        };
+        if relative.as_os_str().is_empty() {
+            return false;
+        }
+        if should_skip_watch_path(&relative) {
+            return false;
+        }
+        let full_path = self.canonical_root.join(&relative);
+        let is_dir = full_path.is_dir();
+        !self
+            .gitignore
+            .matched_path_or_any_parents(&full_path, is_dir)
+            .is_ignore()
+    }
+}
+
+struct OsRepoWatcher {
+    _debouncer: notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>,
+}
+
+fn start_os_repo_watcher(
+    project_root: &Path,
+    debounce_window: Duration,
+) -> Result<(
+    OsRepoWatcher,
+    tokio::sync::mpsc::Receiver<WatchBackendEvent>,
+)> {
+    let filter = WatchPathFilter::new(project_root)?;
+    let watch_root = filter.canonical_root.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+
+    let mut debouncer = notify_debouncer_mini::new_debouncer(
+        debounce_window,
+        move |result: notify_debouncer_mini::DebounceEventResult| match result {
+            Ok(notify_debouncer_mini::DebouncedEventBatch::Events(events)) => {
+                if events.iter().any(|event| {
+                    event.kind == notify_debouncer_mini::DebouncedEventKind::Any
+                        && filter.should_trigger(&event.path)
+                }) {
+                    let _ = tx.try_send(WatchBackendEvent::Changed);
+                }
+            }
+            Ok(notify_debouncer_mini::DebouncedEventBatch::Rescan) => {
+                let _ = tx.try_send(WatchBackendEvent::WatcherError(
+                    "OS file watcher dropped events (rescan required)".to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let _ = tx.try_send(WatchBackendEvent::WatcherError(err.to_string()));
+            }
+        },
+    )
+    .context("failed to initialize OS file watcher")?;
+
+    debouncer
+        .watcher()
+        .watch(&watch_root, notify::RecursiveMode::Recursive)
+        .with_context(|| format!("failed to watch repository root {}", watch_root.display()))?;
+
+    Ok((
+        OsRepoWatcher {
+            _debouncer: debouncer,
+        },
+        rx,
+    ))
+}
+
 fn should_skip_watch_path(relative: &Path) -> bool {
-    let relative = relative.to_string_lossy();
-    relative == ".git"
-        || relative.starts_with(".git/")
-        || relative == "target"
-        || relative.starts_with("target/")
-        || relative == ".mercury"
-        || relative.starts_with(".mercury/")
+    if repo::is_default_ignored_repo_path(relative) {
+        return true;
+    }
+    relative
+        .components()
+        .next()
+        .and_then(|component| component.as_os_str().to_str())
+        == Some(".mercury")
 }
 
 async fn wait_for_repo_change(
     project_root: &Path,
-    baseline: &mut RepoWatchSnapshot,
+    baseline: &mut Option<RepoWatchSnapshot>,
 ) -> Result<bool> {
+    wait_for_repo_change_with_backend(
+        project_root,
+        baseline,
+        WATCH_DEBOUNCE_WINDOW,
+        WATCH_FALLBACK_POLL_INTERVAL,
+        start_os_repo_watcher,
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await
+}
+
+async fn wait_for_repo_change_with_backend<W, F, S>(
+    project_root: &Path,
+    baseline: &mut Option<RepoWatchSnapshot>,
+    debounce_window: Duration,
+    poll_interval: Duration,
+    start_watcher: F,
+    shutdown: S,
+) -> Result<bool>
+where
+    F: FnOnce(&Path, Duration) -> Result<(W, tokio::sync::mpsc::Receiver<WatchBackendEvent>)>,
+    S: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+
+    match start_watcher(project_root, debounce_window) {
+        Ok((_watcher, mut rx)) => {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    println!("Stopping watch.");
+                    return Ok(false);
+                }
+                maybe_event = rx.recv() => {
+                    match maybe_event {
+                        Some(WatchBackendEvent::Changed) => return Ok(true),
+                        Some(WatchBackendEvent::WatcherError(err)) => {
+                            eprintln!(
+                                "OS file watcher error ({err}); falling back to periodic polling."
+                            );
+                            tracing::warn!(error = %err, "OS file watcher error; falling back to periodic polling");
+                        }
+                        None => {
+                            eprintln!(
+                                "OS file watcher stopped unexpectedly; falling back to periodic polling."
+                            );
+                            tracing::warn!("OS file watcher channel closed; falling back to periodic polling");
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("OS file watcher unavailable ({err}); falling back to periodic polling.");
+            tracing::warn!(error = %err, "OS file watcher unavailable; falling back to periodic polling");
+        }
+    }
+
+    wait_for_repo_change_polling(project_root, baseline, poll_interval, shutdown).await
+}
+
+async fn wait_for_repo_change_polling<S>(
+    project_root: &Path,
+    baseline: &mut Option<RepoWatchSnapshot>,
+    poll_interval: Duration,
+    mut shutdown: std::pin::Pin<&mut S>,
+) -> Result<bool>
+where
+    S: std::future::Future<Output = ()>,
+{
+    if baseline.is_none() {
+        let root = project_root.to_path_buf();
+        let initial = tokio::task::spawn_blocking(move || capture_repo_watch_snapshot(&root))
+            .await
+            .context("watch snapshot task failed")??;
+        *baseline = Some(initial);
+    }
+
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut shutdown => {
                 println!("Stopping watch.");
                 return Ok(false);
             }
-            _ = tokio::time::sleep(Duration::from_millis(750)) => {
-                let current = capture_repo_watch_snapshot(project_root)?;
-                if &current != baseline {
-                    *baseline = current;
+            _ = tokio::time::sleep(poll_interval) => {
+                let root = project_root.to_path_buf();
+                let current = tokio::task::spawn_blocking(move || capture_repo_watch_snapshot(&root))
+                    .await
+                    .context("watch snapshot task failed")??;
+                if baseline.as_ref() != Some(&current) {
+                    *baseline = Some(current);
                     return Ok(true);
                 }
             }
@@ -4881,6 +5082,149 @@ mod tests {
         assert_eq!(
             details["items"][0],
             Value::String("normal=value".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn os_watcher_detects_debounced_source_edits() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let (_watcher, mut rx) =
+            start_os_repo_watcher(temp.path(), Duration::from_millis(150)).unwrap();
+
+        // Give the OS watcher a brief moment to settle, then trigger a rapid burst of edits.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(src.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        std::fs::write(src.join("lib.rs"), "pub fn v() -> i32 { 3 }\n").unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("watcher should deliver debounced change within timeout");
+        assert!(matches!(event, Some(WatchBackendEvent::Changed)));
+
+        // Rapid burst should collapse into a single debounced wake with no spurious second wake while idle.
+        let idle = tokio::time::timeout(Duration::from_millis(350), rx.recv()).await;
+        assert!(
+            idle.is_err(),
+            "idle watcher should not emit additional events without new edits"
+        );
+    }
+
+    #[tokio::test]
+    async fn os_watcher_ignores_ignored_dirs_and_gitignore_rules() {
+        let temp = tempdir().unwrap();
+        std::fs::write(temp.path().join(".gitignore"), "generated/\n*.log\n").unwrap();
+        for dir in [
+            "src",
+            "generated",
+            "node_modules/pkg",
+            ".venv/lib",
+            "dist",
+            "build",
+            "target/debug",
+            ".mercury/runs",
+        ] {
+            std::fs::create_dir_all(temp.path().join(dir)).unwrap();
+        }
+        std::fs::write(temp.path().join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let (_watcher, mut rx) =
+            start_os_repo_watcher(temp.path(), Duration::from_millis(120)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Write into ignored/excluded paths only.
+        std::fs::write(temp.path().join("generated/out.rs"), "fn g() {}\n").unwrap();
+        std::fs::write(temp.path().join("debug.log"), "log\n").unwrap();
+        std::fs::write(temp.path().join("node_modules/pkg/index.js"), "1\n").unwrap();
+        std::fs::write(temp.path().join(".venv/lib/mod.py"), "x = 1\n").unwrap();
+        std::fs::write(temp.path().join("dist/bundle.js"), "2\n").unwrap();
+        std::fs::write(temp.path().join("build/out.o"), "3\n").unwrap();
+        std::fs::write(temp.path().join("target/debug/bin"), "4\n").unwrap();
+        std::fs::write(temp.path().join(".mercury/runs/watch.json"), "{}\n").unwrap();
+
+        let no_event = tokio::time::timeout(Duration::from_millis(450), rx.recv()).await;
+        assert!(
+            no_event.is_err(),
+            "edits in ignored directories or .gitignore paths must not wake the watch loop"
+        );
+
+        // Now edit a tracked source file and verify the watcher wakes up.
+        std::fs::write(temp.path().join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("source edit should wake the watcher");
+        assert!(matches!(event, Some(WatchBackendEvent::Changed)));
+    }
+
+    #[tokio::test]
+    async fn wait_for_repo_change_falls_back_to_polling_when_os_watcher_fails() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let lib_rs = src.join("lib.rs");
+        std::fs::write(&lib_rs, "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        let mut baseline = Some(capture_repo_watch_snapshot(temp.path()).unwrap());
+        let writer_path = lib_rs.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            std::fs::write(&writer_path, "pub fn v() -> i32 { 200 }\n").unwrap();
+        });
+
+        let changed = wait_for_repo_change_with_backend::<OsRepoWatcher, _, _>(
+            temp.path(),
+            &mut baseline,
+            Duration::from_millis(100),
+            Duration::from_millis(80),
+            |_root, _debounce| Err(anyhow!("simulated inotify watch limit exhausted")),
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+
+        writer.await.unwrap();
+        assert!(
+            changed,
+            "fallback polling should detect source edit when OS watcher init fails"
+        );
+        assert!(baseline.is_some());
+    }
+
+    #[tokio::test]
+    async fn wait_for_repo_change_cancels_cleanly_on_shutdown() {
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "fn main() {}\n").unwrap();
+
+        let mut baseline = None;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send(());
+        });
+
+        let started = Instant::now();
+        let changed = wait_for_repo_change_with_backend(
+            temp.path(),
+            &mut baseline,
+            Duration::from_millis(150),
+            Duration::from_millis(750),
+            start_os_repo_watcher,
+            async move {
+                let _ = rx.await;
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!changed, "shutdown signal should stop waiting cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown should interrupt wait_for_repo_change promptly"
         );
     }
 }

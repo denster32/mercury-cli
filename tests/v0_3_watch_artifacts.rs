@@ -617,6 +617,99 @@ fn watch_repair_persistent_failure_emits_confirmation_failure_json() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn watch_continuous_triggers_cycle_on_debounced_source_edit_and_ignores_ignored_dirs() {
+    let temp = tempfile::tempdir().expect("tempdir should be created");
+    init_repo(temp.path());
+    write_passing_rust_library(temp.path());
+    fs::write(temp.path().join(".gitignore"), "generated/\n*.log\n")
+        .expect("gitignore should be written");
+    for dir in [
+        "generated",
+        "node_modules/pkg",
+        ".venv/lib",
+        "dist",
+        "build",
+    ] {
+        fs::create_dir_all(temp.path().join(dir)).expect("ignored dir should be created");
+    }
+
+    let bin = assert_cmd::cargo::cargo_bin!("mercury-cli");
+    let shell_cmd = format!("'{}' watch 'cargo check --quiet'", bin.display());
+    let child = ChildGuard::spawn(
+        Command::new("script")
+            .current_dir(temp.path())
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .args(["-qefc", &shell_cmd, "/dev/null"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+
+    let (first_root, first_record) = wait_for_watch_record(temp.path());
+    assert_eq!(first_record["decision"], "passed_without_repair");
+
+    // Allow watch loop to enter OS-event wait state.
+    thread::sleep(Duration::from_millis(300));
+
+    // Edits in ignored directories and .gitignore-matched files must not trigger a new cycle.
+    fs::write(temp.path().join("generated/out.rs"), "pub fn gen() {}\n")
+        .expect("write generated file");
+    fs::write(temp.path().join("debug.log"), "noise\n").expect("write log file");
+    fs::write(
+        temp.path().join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .expect("write node_modules file");
+    fs::write(temp.path().join(".venv/lib/mod.py"), "x = 1\n").expect("write venv file");
+    fs::write(temp.path().join("dist/app.js"), "console.log(1);\n").expect("write dist file");
+    fs::write(temp.path().join("build/out.txt"), "artifact\n").expect("write build file");
+
+    thread::sleep(Duration::from_millis(900));
+    let count_after_ignored = count_watch_records(temp.path());
+    assert_eq!(
+        count_after_ignored, 1,
+        "ignored directory and .gitignore edits must not trigger a second watch cycle"
+    );
+
+    // Burst of edits to a real source file should trigger a debounced second cycle.
+    let lib_rs = temp.path().join("src/lib.rs");
+    let current_src = fs::read_to_string(&lib_rs).expect("lib.rs should be readable");
+    fs::write(&lib_rs, format!("{current_src}\n// edit 1\n")).expect("write edit 1");
+    thread::sleep(Duration::from_millis(30));
+    fs::write(&lib_rs, format!("{current_src}\n// edit 2\n")).expect("write edit 2");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if count_watch_records(temp.path()) >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let final_count = count_watch_records(temp.path());
+    assert!(
+        final_count >= 2,
+        "source edit should trigger a second watch cycle (first_root={})",
+        first_root.display()
+    );
+
+    drop(child);
+}
+
+#[cfg(target_os = "linux")]
+fn count_watch_records(project_root: &Path) -> usize {
+    let runs_dir = project_root.join(".mercury").join("runs");
+    let Ok(entries) = fs::read_dir(runs_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().join("watch.json").exists())
+        .count()
+}
+
+#[test]
 fn config_set_round_trips_supported_scalar_keys_and_validates() {
     let temp = tempfile::tempdir().expect("tempdir should be created");
     init_repo(temp.path());
