@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose a scoped improvement to Mercury CLI
+about: Propose a scoped improvement to mercury
 labels: enhancement
 ---
 
@@ -14,7 +14,7 @@ Describe the smallest useful version of the feature.
 
 ## Why now
 
-Explain why this should be prioritized over repair-core work.
+How does this make delegation from agents faster, cheaper or safer?
 
 ## Alternatives considered
 
@@ -22,13 +22,4 @@ List any simpler or lower-risk alternatives.
 
 ## Evidence
 
-Reference any benchmark data, failing workflow, or release gap that justifies the work.
-
-## Scope label
-
-Choose one:
-
-- [ ] v0.2 repair core
-- [ ] v0.3 CI auto-repair
-- [ ] post-1.0 runtime
-- [ ] other
+Any measurements, agent transcripts or failing cases that motivate it.

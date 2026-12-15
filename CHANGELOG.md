@@ -4,24 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning for tagged releases.
 
-## [Unreleased]
+## [2.0.0-alpha.1] - Unreleased
+
+The project returns to its original goal: a fast, cheap, diffusion-LLM-backed worker CLI that other AI agents call. The Inception Labs Mercury API is no longer available, so every Inception dependency is gone.
 
 ### Added
 
-- release-ready GitHub Actions workflows for CI, build artifacts, and tagged releases
-- issue templates for bugs, eval corpus additions, and scoped feature requests
-- contributor and security policy documents for triage, release, and disclosure flow
-- Mercury-native CI auto-repair runtime with isolated candidate execution, atomic acceptance, and run artifact bundles
-- TypeScript eval-lane coverage alongside the Rust repair and verifier path
-- checked-in Rust benchmark publication assets under `docs/benchmarks/` plus the `evals/repair_benchmark/publish.py` generator
+- Provider-agnostic OpenAI-compatible client with built-in presets: `local` (LLaDA 2.1 via SGLang, or any local server), `zenmux` (hosted LLaDA 2.1 flash diffusion LLM) and `openrouter` (fast autoregressive fallback). Custom providers and per-request `extra` body fields are set in TOML.
+- `auto` provider fallback on connection errors, 5xx/429 and auth failures; timeouts, jittered retries and `Retry-After` support.
+- `mercury edit` (multi-file, concurrent, `--lines` region mode, `--context` files), `mercury fill` (marker-based infill), `mercury gen` and `mercury batch` (JSONL fan-out).
+- `--verify CMD` writes changes, runs the check, and rolls back every file on failure. Writes are atomic, and truncated or empty output is never applied.
+- `mercury mcp`: an MCP stdio server exposing `mercury_edit`, `mercury_fill`, `mercury_generate` and `mercury_batch`.
+- Per-call usage, latency, tokens/sec and USD cost reporting, plus a shared `--max-cost` spend ceiling.
+- `mercury doctor`, `mercury providers` and `mercury init`.
+- Agent docs: `docs/AGENT_GUIDE.md` and a Claude Code skill at `skills/mercury/SKILL.md`.
+- The installer verifies SHA-256 checksums and supports Linux arm64.
 
 ### Changed
 
-- release archives now package the built `mercury-cli` binary as the `mercury` command plus top-level project docs
-- manual release dispatch now validates that the requested version matches `Cargo.toml`
-- project hygiene now defaults to issue templates and private security reporting instead of blank issues
-- CI auto-repair product docs and workflow copy now describe draft-PR creation as a conditional same-repository promotion step, with evidence bundles remaining the primary output for every run
-- branch-head release truth now stays on `1.0.0-beta.1`, `config set` updates documented scalar keys safely, `edit apply` requires concrete snippet content, and benchmark reporting publishes scoped runtime/evidence caveats instead of pending-proof language
+- The binary is now `mercury` (the installer still creates a `mercury-cli` alias).
+
+### Removed
+
+- The 1.x Rust CI auto-repair product: `plan`, `ask`, `fix`, `watch`, `status`, the swarm/thermal engine, SQLite state, tree-sitter indexing, the repair GitHub workflow, benchmark/eval harnesses and starter repos. All of it is still in git history at `8d59bd5`.
+- Every Inception Labs / Mercury API integration (`INCEPTION_API_KEY`, `MERCURY_API_KEY`, Mercury Edit endpoints).
+
+### Fixed
+
+- `scripts/install.sh` no longer exits with an error after a successful install (its EXIT trap referenced a variable that had gone out of scope).
 
 ## [1.0.0-beta.1] - 2026-03-13
 

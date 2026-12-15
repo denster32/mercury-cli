@@ -1,11 +1,14 @@
-pub mod api;
-pub mod db;
-pub mod engine;
-pub mod failure_parser;
-pub mod repo;
-pub mod swarm;
-pub mod thermal;
-pub mod verification;
+//! Mercury: a fast, cheap code-generation worker for AI agents.
+//!
+//! Agents (Claude Code, Codex, Cursor, scripts) call `mercury` from a shell or
+//! over MCP to delegate mechanical work: edits, infills, boilerplate and bulk
+//! fan-out. Diffusion LLMs generate whole spans in parallel, which makes them
+//! much faster per call than autoregressive models for this kind of work; any
+//! OpenAI-compatible endpoint can serve as a fallback.
 
-// Re-export config types for integration tests.
-pub use crate::db::ThermalDb;
+pub mod batch;
+pub mod config;
+pub mod mcp;
+pub mod ops;
+pub mod provider;
+pub mod tasks;

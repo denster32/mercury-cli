@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a reproducible defect or regression in Mercury CLI
+about: Report a reproducible defect or regression in mercury
 labels: bug
 ---
 
@@ -34,21 +34,17 @@ Describe what happened instead.
 2.
 3.
 
-## Evidence bundle
+## Details
 
-Attach or paste:
-
-- artifact bundle path or release asset name
-- verifier output
-- relevant diff
-- planner or edit payload excerpts if relevant
+- provider and model (`mercury providers`):
+- `--json` output, if relevant (redact keys):
 
 ## Safety impact
 
 Check any that apply:
 
 - [ ] dirtied my worktree after failure
-- [ ] accepted an unverified change
-- [ ] emitted malformed structured output
+- [ ] kept a change after --verify failed
+- [ ] emitted malformed --json output
 - [ ] leaked sensitive data into logs or artifacts
 - [ ] none of the above

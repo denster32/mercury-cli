@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Mercury CLI is currently on the `1.0.0-beta.1` prerelease track. Security fixes are handled on a best-effort basis for:
+mercury is currently on the `2.0.0-alpha` prerelease track. Security fixes are handled on a best-effort basis for:
 
 - the latest commit on `main`
 - the most recent tagged release, once releases begin
@@ -30,7 +30,7 @@ A good report includes:
 - expected behavior
 - actual behavior
 - whether secrets, filesystem integrity, or arbitrary command execution are involved
-- whether the issue can dirty a repository or bypass verification gates
+- whether the issue can dirty a repository or bypass `--verify` rollback
 - whether the issue affects release archives, installers, or shipped checksums
 
 ## Response targets
@@ -44,8 +44,8 @@ Best-effort targets:
 
 High-priority issues include:
 
-- sandbox escape or unsafe write behavior
-- secret leakage in logs, artifacts, prompts, or release bundles
-- command execution beyond documented verification surfaces
-- acceptance of unverified or schema-invalid model output
+- writes outside the files a command was given, or writes without `--write`/`--verify`
+- a failed `--verify` that leaves changes in place
+- API key leakage in output, errors or JSON reports
+- command execution beyond the documented `--verify` surface
 - compromised release artifacts or incorrect checksum publication
