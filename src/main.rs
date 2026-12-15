@@ -27,6 +27,7 @@ use mercury_cli::engine::{
     self, Scheduler, SchedulerConfig, StepExecutionSummary, Verifier, VerifyConfig,
 };
 use mercury_cli::failure_parser::{self, CargoCommandKind};
+use mercury_cli::output::{self, JsonEnvelope, JsonMeta};
 use mercury_cli::repo::{self, RepoRelativePath};
 use mercury_cli::swarm;
 use mercury_cli::thermal::{self, render_heatmap_to_string};
@@ -231,8 +232,35 @@ impl MercuryConfig {
 #[derive(Parser)]
 #[command(name = "mercury", version, about)]
 struct Cli {
+    /// Emit a single versioned JSON envelope on stdout and route diagnostics to stderr.
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Commands {
+    fn command_id(&self) -> &'static str {
+        match self {
+            Commands::Init => "init",
+            Commands::Plan { .. } => "plan",
+            Commands::Status { .. } => "status",
+            Commands::Ask { .. } => "ask",
+            Commands::Edit { action } => match action {
+                EditAction::Apply { .. } => "edit.apply",
+                EditAction::Complete { .. } => "edit.complete",
+                EditAction::Next { .. } => "edit.next",
+            },
+            Commands::Fix { .. } => "fix",
+            Commands::Watch { .. } => "watch",
+            Commands::Config { action } => match action {
+                ConfigAction::Get { .. } => "config.get",
+                ConfigAction::Set { .. } => "config.set",
+                ConfigAction::Validate => "config.validate",
+            },
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -604,12 +632,17 @@ fn event_payload(event: &str, details: Value) -> Value {
     })
 }
 
-fn emit_runtime_event(noninteractive: bool, event: &str, details: Value) {
-    if !noninteractive {
+fn emit_runtime_event(noninteractive: bool, json_mode: bool, event: &str, details: Value) {
+    if !noninteractive && !json_mode {
         return;
     }
 
     let payload = event_payload(event, details);
+    if json_mode {
+        output::write_stderr_json_event(event, &payload);
+        return;
+    }
+
     match serde_json::to_string(&payload) {
         Ok(line) => println!("{line}"),
         Err(err) => eprintln!("failed to serialize runtime event {event}: {err}"),
@@ -1191,9 +1224,15 @@ fn format_live_event_line(event: &LiveStatusEvent) -> String {
 fn emit_live_status_events(
     events: &[LiveStatusEvent],
     render_mode: LiveRenderMode,
+    json_mode: bool,
     buffer: &mut VecDeque<String>,
 ) {
     for event in events {
+        if json_mode {
+            let payload = event_payload(event.event, event.details.clone());
+            output::write_stderr_json_event(event.event, &payload);
+            continue;
+        }
         match render_mode {
             LiveRenderMode::Terminal => push_live_event_line(buffer, format_live_event_line(event)),
             LiveRenderMode::JsonStream => {
@@ -1210,29 +1249,166 @@ fn emit_live_status_events(
 }
 
 // ---------------------------------------------------------------------------
+// Structured command outputs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+struct InitOutput {
+    already_initialized: bool,
+    mercury_dir: String,
+    config_path: String,
+    database_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StatusOutput {
+    live: bool,
+    aggregates: Vec<db::ThermalAggregate>,
+    active_agents: Vec<db::AgentLogEntry>,
+    swarm_state: Option<db::SwarmState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heatmap_rendered: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AskOutput {
+    query: String,
+    response: String,
+    tokens_used: i64,
+    cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlanOutput {
+    goal: String,
+    plan: engine::ExecutionPlan,
+    assessments: Vec<api::ThermalAssessment>,
+    aggregates: Vec<db::ThermalAggregate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EditApplyOutput {
+    file: String,
+    dry_run: bool,
+    force: bool,
+    applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<String>,
+    tokens_used: i64,
+    cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EditCompleteOutput {
+    file: String,
+    line: u32,
+    completion: String,
+    tokens_used: i64,
+    cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EditNextOutput {
+    file: String,
+    line: u32,
+    prediction: String,
+    tokens_used: i64,
+    cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FixOutput {
+    artifact_root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    execution_summary: StepExecutionSummary,
+    total_cost_usd: f64,
+    budget_remaining_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WatchOutput {
+    command: String,
+    cycles: usize,
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record: Option<WatchRunRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConfigGetOutput {
+    key: String,
+    value: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConfigSetOutput {
+    config_path: String,
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConfigValidateOutput {
+    config_path: String,
+    valid: bool,
+}
+
+fn run_id_from_artifact_root(artifact_root: &Path) -> Option<String> {
+    artifact_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|s| s.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Command handlers
 // ---------------------------------------------------------------------------
 
-fn cmd_init() -> Result<()> {
+fn cmd_init() -> Result<InitOutput> {
     let mercury_dir = PathBuf::from(".mercury");
+    let config_path = mercury_dir.join("config.toml");
+    let database_path = mercury_dir.join("thermal.db");
     if mercury_dir.exists() {
-        println!("Mercury already initialized in this directory.");
-        return Ok(());
+        return Ok(InitOutput {
+            already_initialized: true,
+            mercury_dir: mercury_dir.display().to_string(),
+            config_path: config_path.display().to_string(),
+            database_path: database_path.display().to_string(),
+        });
     }
 
     std::fs::create_dir_all(&mercury_dir)?;
 
     // Write default config
-    std::fs::write(mercury_dir.join("config.toml"), DEFAULT_CONFIG)?;
+    std::fs::write(&config_path, DEFAULT_CONFIG)?;
 
     // Create the SQLite database
-    let _db = ThermalDb::open(&mercury_dir.join("thermal.db"))?;
+    let _db = ThermalDb::open(&database_path)?;
 
+    Ok(InitOutput {
+        already_initialized: false,
+        mercury_dir: mercury_dir.display().to_string(),
+        config_path: config_path.display().to_string(),
+        database_path: database_path.display().to_string(),
+    })
+}
+
+fn render_init_human(out: &InitOutput) {
+    if out.already_initialized {
+        println!("Mercury already initialized in this directory.");
+        return;
+    }
     println!("Initialized Mercury in .mercury/");
     println!("  config: .mercury/config.toml");
     println!("  database: .mercury/thermal.db");
     println!("\nSet your API key: export INCEPTION_API_KEY=<your-key>");
-    Ok(())
 }
 
 fn cmd_status(
@@ -1242,7 +1418,8 @@ fn cmd_status(
     interval_ms: u64,
     agents: bool,
     budget: bool,
-) -> Result<()> {
+    json_mode: bool,
+) -> Result<StatusOutput> {
     if live {
         return cmd_status_live(
             db,
@@ -1250,27 +1427,46 @@ fn cmd_status(
             agents,
             budget,
             validate_live_interval_ms(interval_ms)?,
+            json_mode,
         );
     }
 
+    let aggregates = db.get_all_aggregates()?;
+    let active_agents = db.get_active_agents()?;
+    let swarm_state = db.get_swarm_state()?;
+    let heatmap_rendered = if !aggregates.is_empty() {
+        Some(render_heatmap_to_string(&aggregates, &active_agents))
+    } else {
+        None
+    };
+
+    Ok(StatusOutput {
+        live: false,
+        aggregates,
+        active_agents,
+        swarm_state,
+        heatmap_rendered,
+    })
+}
+
+fn render_status_human(out: &StatusOutput, heatmap: bool, agents: bool, budget: bool) {
+    if out.live {
+        return;
+    }
     if heatmap || (!agents && !budget) {
-        let aggregates = db.get_all_aggregates()?;
-        if aggregates.is_empty() {
-            println!("No thermal data yet. Run `mercury plan` to generate a heat map.");
+        if let Some(rendered) = out.heatmap_rendered.as_deref() {
+            println!("{rendered}");
         } else {
-            let active = db.get_active_agents()?;
-            let output = render_heatmap_to_string(&aggregates, &active);
-            println!("{output}");
+            println!("No thermal data yet. Run `mercury plan` to generate a heat map.");
         }
     }
 
     if agents {
-        let active = db.get_active_agents()?;
-        if active.is_empty() {
+        if out.active_agents.is_empty() {
             println!("No active agents.");
         } else {
-            println!("\nActive Agents ({}):", active.len());
-            for a in &active {
+            println!("\nActive Agents ({}):", out.active_agents.len());
+            for a in &out.active_agents {
                 println!(
                     "  {} | {} | {} | {}",
                     a.agent_id, a.file_path, a.status, a.started_at
@@ -1280,7 +1476,7 @@ fn cmd_status(
     }
 
     if budget {
-        if let Some(state) = db.get_swarm_state()? {
+        if let Some(state) = out.swarm_state.as_ref() {
             println!("\nBudget:");
             println!("  Total cost: ${:.4}", state.total_cost_usd);
             println!("  Total tokens: {}", state.total_tokens_used);
@@ -1291,8 +1487,6 @@ fn cmd_status(
             println!("No swarm session active.");
         }
     }
-
-    Ok(())
 }
 
 fn cmd_status_live(
@@ -1301,11 +1495,12 @@ fn cmd_status_live(
     agents: bool,
     budget: bool,
     interval_ms: u64,
-) -> Result<()> {
-    let render_mode = if std::io::stdout().is_terminal() {
-        LiveRenderMode::Terminal
-    } else {
+    json_mode: bool,
+) -> Result<StatusOutput> {
+    let render_mode = if json_mode || !std::io::stdout().is_terminal() {
         LiveRenderMode::JsonStream
+    } else {
+        LiveRenderMode::Terminal
     };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1328,10 +1523,10 @@ fn cmd_status_live(
                 Some(previous) => diff_live_status_events(previous, &snapshot),
                 None => initial_live_status_events(&snapshot, render_mode, interval_ms),
             };
-            emit_live_status_events(&events, render_mode, &mut event_buffer);
+            emit_live_status_events(&events, render_mode, json_mode, &mut event_buffer);
             previous_snapshot = Some(snapshot.clone());
 
-            if render_mode == LiveRenderMode::Terminal {
+            if !json_mode && render_mode == LiveRenderMode::Terminal {
                 print!("\x1B[2J\x1B[H");
                 println!(
                     "Mercury live status  |  {}  |  refresh={}ms  |  mode={}  |  ctrl-c to stop\n",
@@ -1389,25 +1584,54 @@ fn cmd_status_live(
 
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    match render_mode {
-                        LiveRenderMode::Terminal => println!("\nStopping live status."),
-                        LiveRenderMode::JsonStream => {
-                            let stop_event = LiveStatusEvent {
-                                event: "live_stopped",
-                                details: serde_json::json!({
-                                    "mode": render_mode.as_str(),
-                                    "reason": "ctrl_c",
-                                    "interval_ms": interval_ms,
-                                }),
-                            };
-                            emit_live_status_events(
-                                &[stop_event],
-                                render_mode,
-                                &mut event_buffer,
-                            );
+                    if json_mode {
+                        let stop_event = LiveStatusEvent {
+                            event: "live_stopped",
+                            details: serde_json::json!({
+                                "mode": render_mode.as_str(),
+                                "reason": "ctrl_c",
+                                "interval_ms": interval_ms,
+                            }),
+                        };
+                        emit_live_status_events(
+                            &[stop_event],
+                            render_mode,
+                            true,
+                            &mut event_buffer,
+                        );
+                    } else {
+                        match render_mode {
+                            LiveRenderMode::Terminal => println!("\nStopping live status."),
+                            LiveRenderMode::JsonStream => {
+                                let stop_event = LiveStatusEvent {
+                                    event: "live_stopped",
+                                    details: serde_json::json!({
+                                        "mode": render_mode.as_str(),
+                                        "reason": "ctrl_c",
+                                        "interval_ms": interval_ms,
+                                    }),
+                                };
+                                emit_live_status_events(
+                                    &[stop_event],
+                                    render_mode,
+                                    false,
+                                    &mut event_buffer,
+                                );
+                            }
                         }
                     }
-                    break Ok(());
+                    let heatmap_rendered = if !aggregates.is_empty() {
+                        Some(render_heatmap_to_string(&aggregates, &active))
+                    } else {
+                        None
+                    };
+                    break Ok(StatusOutput {
+                        live: true,
+                        aggregates,
+                        active_agents: active,
+                        swarm_state: state,
+                        heatmap_rendered,
+                    });
                 }
                 _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
             }
@@ -1420,7 +1644,7 @@ async fn cmd_ask(
     _db: &ThermalDb,
     query: &str,
     effort: Option<api::ReasoningEffort>,
-) -> Result<()> {
+) -> Result<AskOutput> {
     let api_key = api::resolve_api_key(&config.api.api_key_env)?;
 
     let mut client = Mercury2Client::new(api_key)
@@ -1448,26 +1672,33 @@ async fn cmd_ask(
     let (response, usage) =
         mercury_cli::api::Mercury2Api::chat(&client, &system, &user_msg, 4096).await?;
 
-    println!("{response}");
-    println!("\n---");
-    println!(
-        "Tokens: {} | Cost: ${:.4}",
-        usage.tokens_used, usage.cost_usd
-    );
+    Ok(AskOutput {
+        query: query.to_string(),
+        response,
+        tokens_used: usage.tokens_used,
+        cost_usd: usage.cost_usd,
+    })
+}
 
-    Ok(())
+fn render_ask_human(out: &AskOutput) {
+    println!("{}", out.response);
+    println!("\n---");
+    println!("Tokens: {} | Cost: ${:.4}", out.tokens_used, out.cost_usd);
 }
 
 async fn cmd_plan(
     config: &MercuryConfig,
     db: &ThermalDb,
     goal: &str,
-    output: Option<&Path>,
-) -> Result<()> {
+    output_path: Option<&Path>,
+    json_mode: bool,
+) -> Result<PlanOutput> {
     let api_key = api::resolve_api_key(&config.api.api_key_env)?;
 
     // Build repo map
-    println!("Indexing repository...");
+    if !json_mode {
+        println!("Indexing repository...");
+    }
     let repo_languages = config.repo_languages();
     let repo_map = repo::build_repo_map_with_languages(".", &repo_languages)?;
     let repo_map_str = repo::format_repo_map(&repo_map);
@@ -1481,7 +1712,9 @@ async fn cmd_plan(
 
     let planner = engine::Planner::new(client, config.constitutional_prompt());
 
-    println!("Planning with Mercury 2...");
+    if !json_mode {
+        println!("Planning with Mercury 2...");
+    }
     let (plan, assessments) = planner.plan(goal, &repo_map_str, Path::new(".")).await?;
 
     store_assessments(db, &plan.steps, &assessments, "plan")?;
@@ -1490,16 +1723,37 @@ async fn cmd_plan(
     let scheduler = Scheduler::new(config.to_scheduler_config());
     scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
 
-    // Display plan
-    println!("\nExecution Plan ({} steps):", plan.steps.len());
+    let aggregates = db.get_all_aggregates()?;
+
+    // Write JSON output if requested
+    let written_path = if let Some(path) = output_path {
+        let json = serde_json::to_string_pretty(&plan)?;
+        std::fs::write(path, json)?;
+        Some(path.display().to_string())
+    } else {
+        None
+    };
+
+    Ok(PlanOutput {
+        goal: goal.to_string(),
+        plan,
+        assessments,
+        aggregates,
+        output_path: written_path,
+    })
+}
+
+fn render_plan_human(db: &ThermalDb, out: &PlanOutput) -> Result<()> {
+    println!("\nExecution Plan ({} steps):", out.plan.steps.len());
     println!(
         "Estimated planning cost: ${:.4}{}",
-        plan.estimated_cost,
-        plan.estimated_tokens
+        out.plan.estimated_cost,
+        out.plan
+            .estimated_tokens
             .map(|tokens| format!(" | tokens: {tokens}"))
             .unwrap_or_default()
     );
-    for (i, step) in plan.steps.iter().enumerate() {
+    for (i, step) in out.plan.steps.iter().enumerate() {
         println!(
             "  {}. {} (priority: {:.2})",
             i + 1,
@@ -1508,20 +1762,15 @@ async fn cmd_plan(
         );
         println!("     {}", step.instruction);
     }
-    print_assessment_summary(&plan.steps, &assessments);
+    print_assessment_summary(&out.plan.steps, &out.assessments);
 
-    // Display heatmap
-    let aggregates = db.get_all_aggregates()?;
-    if !aggregates.is_empty() {
+    if !out.aggregates.is_empty() {
         let active = db.get_active_agents()?;
-        println!("\n{}", render_heatmap_to_string(&aggregates, &active));
+        println!("\n{}", render_heatmap_to_string(&out.aggregates, &active));
     }
 
-    // Write JSON output if requested
-    if let Some(output_path) = output {
-        let json = serde_json::to_string_pretty(&plan)?;
-        std::fs::write(output_path, json)?;
-        println!("\nPlan written to {}", output_path.display());
+    if let Some(output_path) = out.output_path.as_deref() {
+        println!("\nPlan written to {output_path}");
     }
 
     Ok(())
@@ -1600,6 +1849,7 @@ struct RepoFileFingerprint {
     len: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_fix(
     config: &MercuryConfig,
     db: &ThermalDb,
@@ -1608,8 +1858,9 @@ async fn cmd_fix(
     max_agents: usize,
     max_cost: f64,
     noninteractive: bool,
-) -> Result<()> {
-    let _ = cmd_fix_with_verify_config(
+    json_mode: bool,
+) -> Result<FixOutput> {
+    let outcome = cmd_fix_with_verify_config(
         config,
         db,
         project_root,
@@ -1620,10 +1871,17 @@ async fn cmd_fix(
             verify_config: build_verify_config(config),
             parsed_failure: None,
             noninteractive,
+            json_mode,
         },
     )
     .await?;
-    Ok(())
+    Ok(FixOutput {
+        run_id: run_id_from_artifact_root(&outcome.artifact_root),
+        artifact_root: outcome.artifact_root.display().to_string(),
+        execution_summary: outcome.execution_summary,
+        total_cost_usd: outcome.total_cost_usd,
+        budget_remaining_usd: outcome.budget_remaining_usd,
+    })
 }
 
 struct FixCommandRequest<'a> {
@@ -1633,6 +1891,7 @@ struct FixCommandRequest<'a> {
     verify_config: VerifyConfig,
     parsed_failure: Option<&'a failure_parser::ParsedFailureReport>,
     noninteractive: bool,
+    json_mode: bool,
 }
 
 async fn cmd_fix_with_verify_config(
@@ -1648,12 +1907,14 @@ async fn cmd_fix_with_verify_config(
         verify_config,
         parsed_failure,
         noninteractive,
+        json_mode,
     } = request;
+    let suppress_human_stdout = noninteractive || json_mode;
     let started_at = Utc::now();
     let started = Instant::now();
     let artifact_root = create_run_artifact_root(project_root)?;
     let description_redacted = redact_secrets(description);
-    let start_security = security_runtime_context(noninteractive, None);
+    let start_security = security_runtime_context(suppress_human_stdout, None);
     let benchmark_verifier = FixBenchmarkVerifier {
         parse_before_write: verify_config.parse_before_write,
         test_after_write: verify_config.test_after_write,
@@ -1689,6 +1950,7 @@ async fn cmd_fix_with_verify_config(
         );
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_run_rejected_allowlist",
             serde_json::json!({
                 "description": description_redacted,
@@ -1712,6 +1974,7 @@ async fn cmd_fix_with_verify_config(
     )?;
     emit_runtime_event(
         noninteractive,
+        json_mode,
         "fix_run_started",
         serde_json::json!({
             "description": description_redacted,
@@ -1722,7 +1985,7 @@ async fn cmd_fix_with_verify_config(
         }),
     );
 
-    if !noninteractive {
+    if !suppress_human_stdout {
         println!("Mercury Fix: {}", description_redacted);
         println!("  Max agents: {max_agents}");
         println!("  Max cost: ${max_cost:.2}");
@@ -1737,13 +2000,14 @@ async fn cmd_fix_with_verify_config(
         // Step 2: Index
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_stage",
             serde_json::json!({
                 "stage": "index_repository",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[1/7] Indexing repository...");
         }
         let repo_languages = config.repo_languages();
@@ -1754,13 +2018,14 @@ async fn cmd_fix_with_verify_config(
         // Step 3: Plan
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_stage",
             serde_json::json!({
                 "stage": "plan_repair",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[2/7] Planning with Mercury 2...");
             println!("  Grounding repair context...");
         }
@@ -1797,7 +2062,7 @@ async fn cmd_fix_with_verify_config(
         let (plan, assessments) = planner
             .plan(&planner_description, &repo_map_str, project_root)
             .await?;
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!(
                 "  Plan estimate: ${:.4}{}",
                 plan.estimated_cost,
@@ -1808,7 +2073,7 @@ async fn cmd_fix_with_verify_config(
         }
 
         store_assessments(db, &plan.steps, &assessments, "fix")?;
-        if !noninteractive {
+        if !suppress_human_stdout {
             print_assessment_summary(&plan.steps, &assessments);
         }
         write_audit_event(
@@ -1823,6 +2088,7 @@ async fn cmd_fix_with_verify_config(
         )?;
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_plan_ready",
             serde_json::json!({
                 "plan_steps": plan.steps.len(),
@@ -1842,47 +2108,50 @@ async fn cmd_fix_with_verify_config(
         // Step 4: Scaffold (cool zones)
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_stage",
             serde_json::json!({
                 "stage": "scaffold_cool_zones",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[3/7] Scaffolding cool zones...");
         }
         let cool_zones = db.zones_below(config.thermal.cool_threshold)?;
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("  {} cool zone files identified", cool_zones.len());
         }
 
         // Step 5: Resolve (hot zones)
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_stage",
             serde_json::json!({
                 "stage": "resolve_hot_zones",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[4/7] Resolving hot zones...");
         }
         let hot_zones = db.zones_above(config.thermal.hot_threshold)?;
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("  {} hot zone files identified", hot_zones.len());
         }
 
         // Step 6: Execute planned edits with verification gating
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_stage",
             serde_json::json!({
                 "stage": "patch_and_verify",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[5/7] Patching and verifying plan steps...");
         }
         let edit_client =
@@ -1918,7 +2187,7 @@ async fn cmd_fix_with_verify_config(
         )
         .await?;
         let final_security =
-            security_runtime_context(noninteractive, execution_summary.run_root.as_deref());
+            security_runtime_context(suppress_human_stdout, execution_summary.run_root.as_deref());
         write_audit_event(
             &artifact_root,
             "fix_execution_complete",
@@ -1933,6 +2202,7 @@ async fn cmd_fix_with_verify_config(
         )?;
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_execution_complete",
             serde_json::json!({
                 "accepted_steps": execution_summary.accepted,
@@ -1948,30 +2218,31 @@ async fn cmd_fix_with_verify_config(
         // Step 7: Anneal + report
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_stage",
             serde_json::json!({
                 "stage": "anneal_and_report",
                 "artifact_root": artifact_root.display().to_string(),
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[6/7] Annealing...");
         }
         scheduler.run_decay_cycle(db, config.thermal.decay_half_life_seconds)?;
         scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
 
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("[7/7] Complete!");
         }
 
         let aggregates = db.get_all_aggregates()?;
-        if !noninteractive && !aggregates.is_empty() {
+        if !suppress_human_stdout && !aggregates.is_empty() {
             let active = db.get_active_agents()?;
             println!("\nFinal Thermal Map:");
             println!("{}", render_heatmap_to_string(&aggregates, &active));
         }
 
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("\nExecution summary:");
             println!("  Accepted steps: {}", execution_summary.accepted);
             println!("  Rejected steps: {}", execution_summary.rejected);
@@ -2150,6 +2421,7 @@ async fn cmd_fix_with_verify_config(
         )?;
         emit_runtime_event(
             noninteractive,
+            json_mode,
             "fix_run_completed",
             serde_json::json!({
                 "duration_ms": duration_ms,
@@ -2159,7 +2431,7 @@ async fn cmd_fix_with_verify_config(
                 "security": final_security,
             }),
         );
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!("Artifacts written to {}", artifact_root.display());
         }
 
@@ -2202,6 +2474,7 @@ async fn cmd_fix_with_verify_config(
             );
             emit_runtime_event(
                 noninteractive,
+                json_mode,
                 "fix_run_failed",
                 serde_json::json!({
                     "description": description_redacted,
@@ -2222,24 +2495,27 @@ async fn cmd_watch(
     command: &str,
     repair: bool,
     noninteractive: bool,
-) -> Result<()> {
+    json_mode: bool,
+) -> Result<WatchOutput> {
     let watch_parts = verification::parse_allowlisted_verifier_parts(command)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
     let normalized_watch_command = watch_parts.join(" ");
     let watch_command = redact_secrets(&normalized_watch_command);
-    let continuous_mode = !noninteractive;
+    let suppress_human_stdout = noninteractive || json_mode;
+    let continuous_mode = !suppress_human_stdout;
     emit_runtime_event(
         noninteractive,
+        json_mode,
         "watch_started",
         serde_json::json!({
             "command": watch_command,
             "continuous": continuous_mode,
             "repair_requested": repair,
             "repair_supported": classify_rust_repair_command(&normalized_watch_command).is_some(),
-            "security": security_runtime_context(noninteractive, None),
+            "security": security_runtime_context(suppress_human_stdout, None),
         }),
     );
-    if !noninteractive {
+    if !suppress_human_stdout {
         println!("Watching: {watch_command}");
         println!("Execution mode: direct allowlisted verifier command (no shell).");
         if repair {
@@ -2258,27 +2534,36 @@ async fn cmd_watch(
         if cycle > 1 {
             emit_runtime_event(
                 noninteractive,
+                json_mode,
                 "watch_waiting_for_changes",
                 serde_json::json!({
                     "command": watch_command,
                     "cycle": cycle,
                 }),
             );
-            if !noninteractive {
+            if !suppress_human_stdout {
                 println!("Waiting for repository changes...");
             }
             if !wait_for_repo_change(project_root, &mut snapshot).await? {
-                return Ok(());
+                return Ok(WatchOutput {
+                    command: watch_command,
+                    cycles: cycle - 1,
+                    success: true,
+                    artifact_root: None,
+                    run_id: None,
+                    record: None,
+                });
             }
             emit_runtime_event(
                 noninteractive,
+                json_mode,
                 "watch_change_detected",
                 serde_json::json!({
                     "command": watch_command,
                     "cycle": cycle,
                 }),
             );
-            if !noninteractive {
+            if !suppress_human_stdout {
                 println!("Change detected. Re-running watch cycle.\n");
             }
         }
@@ -2290,14 +2575,16 @@ async fn cmd_watch(
             &watch_parts,
             repair,
             noninteractive,
+            json_mode,
         )
         .await?;
-        print_watch_cycle_result(&outcome, noninteractive);
+        print_watch_cycle_result(&outcome, noninteractive, json_mode);
 
         if !continuous_mode {
             let success = watch_decision_succeeded(&outcome.record.decision);
             emit_runtime_event(
                 noninteractive,
+                json_mode,
                 "watch_completed",
                 serde_json::json!({
                     "command": watch_command,
@@ -2309,7 +2596,14 @@ async fn cmd_watch(
                 }),
             );
             if success {
-                return Ok(());
+                return Ok(WatchOutput {
+                    command: watch_command,
+                    cycles: cycle,
+                    success: true,
+                    run_id: run_id_from_artifact_root(&outcome.artifact_root),
+                    artifact_root: Some(outcome.artifact_root.display().to_string()),
+                    record: Some(outcome.record),
+                });
             }
             anyhow::bail!(
                 "watch cycle failed: decision={} artifact={}",
@@ -2319,7 +2613,7 @@ async fn cmd_watch(
         }
 
         snapshot = capture_repo_watch_snapshot(project_root)?;
-        if !noninteractive {
+        if !suppress_human_stdout {
             println!();
         }
     }
@@ -2332,16 +2626,19 @@ async fn execute_watch_cycle(
     command_parts: &[String],
     repair: bool,
     noninteractive: bool,
+    json_mode: bool,
 ) -> Result<WatchCycleOutcome> {
+    let suppress_human_stdout = noninteractive || json_mode;
     let started_at = Utc::now();
     let started = Instant::now();
     let artifact_root = create_run_artifact_root(project_root)?;
     let command_display = command_parts.join(" ");
     let command_display_redacted = redact_secrets(&command_display);
-    let watch_security = security_runtime_context(noninteractive, None);
+    let watch_security = security_runtime_context(suppress_human_stdout, None);
 
     emit_runtime_event(
         noninteractive,
+        json_mode,
         "watch_cycle_started",
         serde_json::json!({
             "command": command_display_redacted,
@@ -2350,11 +2647,11 @@ async fn execute_watch_cycle(
             "security": watch_security.clone(),
         }),
     );
-    if !noninteractive {
+    if !suppress_human_stdout {
         println!("Running watch command...");
     }
     let initial_run = run_watch_command(command_parts, project_root)?;
-    replay_watch_command_output("initial", &initial_run, noninteractive);
+    replay_watch_command_output("initial", &initial_run, noninteractive, json_mode);
     write_audit_event(
         &artifact_root,
         "watch_cycle_initial_run",
@@ -2369,6 +2666,7 @@ async fn execute_watch_cycle(
     )?;
     emit_runtime_event(
         noninteractive,
+        json_mode,
         "watch_cycle_initial_run",
         serde_json::json!({
             "command": initial_run.command,
@@ -2392,6 +2690,7 @@ async fn execute_watch_cycle(
             let description = build_watch_repair_description(&command_display, &initial_run);
             emit_runtime_event(
                 noninteractive,
+                json_mode,
                 "watch_cycle_repair_started",
                 serde_json::json!({
                     "command": command_display_redacted,
@@ -2399,7 +2698,7 @@ async fn execute_watch_cycle(
                     "artifact_root": artifact_root.display().to_string(),
                 }),
             );
-            if !noninteractive {
+            if !suppress_human_stdout {
                 println!(
                     "Watch repair targeting `{}` with Mercury fix...",
                     target.verifier_command
@@ -2416,6 +2715,7 @@ async fn execute_watch_cycle(
                     verify_config,
                     parsed_failure: initial_run.parsed_failure.as_ref(),
                     noninteractive,
+                    json_mode,
                 },
             )
             .await
@@ -2471,7 +2771,7 @@ async fn execute_watch_cycle(
                     )?;
 
                     let repair_security = security_runtime_context(
-                        noninteractive,
+                        suppress_human_stdout,
                         outcome.execution_summary.run_root.as_deref(),
                     );
                     write_audit_event(
@@ -2495,6 +2795,7 @@ async fn execute_watch_cycle(
                     )?;
                     emit_runtime_event(
                         noninteractive,
+                        json_mode,
                         "watch_cycle_repair_completed",
                         serde_json::json!({
                             "target_verifier_command": redact_secrets(&target.verifier_command),
@@ -2514,7 +2815,7 @@ async fn execute_watch_cycle(
                         }),
                     );
 
-                    if !noninteractive {
+                    if !suppress_human_stdout {
                         println!(
                             "Repair attempt cost: ${:.4} | budget remaining: ${:.4}",
                             outcome.total_cost_usd, outcome.budget_remaining_usd
@@ -2531,6 +2832,7 @@ async fn execute_watch_cycle(
                     )?;
                     emit_runtime_event(
                         noninteractive,
+                        json_mode,
                         "watch_cycle_confirmation_run",
                         serde_json::json!({
                             "command": command_display_redacted,
@@ -2538,7 +2840,7 @@ async fn execute_watch_cycle(
                         }),
                     );
                     let rerun = run_watch_command(command_parts, project_root)?;
-                    replay_watch_command_output("confirmation", &rerun, noninteractive);
+                    replay_watch_command_output("confirmation", &rerun, noninteractive, json_mode);
                     let rerun_success = rerun.success;
                     confirmation_run = Some(rerun);
                     decision = if rerun_success {
@@ -2614,6 +2916,7 @@ async fn execute_watch_cycle(
     )?;
     emit_runtime_event(
         noninteractive,
+        json_mode,
         "watch_cycle_completed",
         serde_json::json!({
             "decision": record.decision.clone(),
@@ -3626,12 +3929,42 @@ naming_conventions = ""
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
 
     let cli = Cli::parse();
+    let started = Instant::now();
+    let command_id = cli.command.command_id();
 
-    match cli.command {
-        Commands::Init => cmd_init()?,
+    match dispatch_command(&cli, started).await {
+        Ok(()) => Ok(()),
+        Err(err) if cli.json => {
+            let json_err = output::classify_anyhow_error(&err, redact_secrets);
+            let envelope =
+                JsonEnvelope::error(command_id, json_err, Some(JsonMeta::with_duration(started)));
+            output::write_json_stdout(&envelope)?;
+            std::process::exit(1);
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn dispatch_command(cli: &Cli, started: Instant) -> Result<()> {
+    let json_mode = cli.json;
+    let command_id = cli.command.command_id();
+
+    match &cli.command {
+        Commands::Init => {
+            let out = cmd_init()?;
+            if json_mode {
+                let envelope =
+                    JsonEnvelope::success(command_id, out, Some(JsonMeta::with_duration(started)));
+                output::write_json_stdout(&envelope)?;
+            } else {
+                render_init_human(&out);
+            }
+        }
 
         Commands::Status {
             heatmap,
@@ -3641,12 +3974,35 @@ async fn main() -> Result<()> {
             budget,
         } => {
             let (_config, db, _root) = load_project()?;
-            cmd_status(&db, heatmap, live, interval_ms, agents, budget)?;
+            let out = cmd_status(
+                &db,
+                *heatmap,
+                *live,
+                *interval_ms,
+                *agents,
+                *budget,
+                json_mode,
+            )?;
+            if json_mode {
+                let envelope =
+                    JsonEnvelope::success(command_id, out, Some(JsonMeta::with_duration(started)));
+                output::write_json_stdout(&envelope)?;
+            } else {
+                render_status_human(&out, *heatmap, *agents, *budget);
+            }
         }
 
         Commands::Plan { goal, output } => {
             let (config, db, _root) = load_project()?;
-            cmd_plan(&config, &db, &goal, output.as_deref()).await?;
+            let out = cmd_plan(&config, &db, goal, output.as_deref(), json_mode).await?;
+            if json_mode {
+                let mut meta = JsonMeta::with_duration(started);
+                meta.cost_usd = Some(out.plan.estimated_cost);
+                let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                output::write_json_stdout(&envelope)?;
+            } else {
+                render_plan_human(&db, &out)?;
+            }
         }
 
         Commands::Ask {
@@ -3655,7 +4011,15 @@ async fn main() -> Result<()> {
         } => {
             let (config, db, _root) = load_project()?;
             let effort = reasoning_effort.as_deref().and_then(parse_reasoning_effort);
-            cmd_ask(&config, &db, &query, effort).await?;
+            let out = cmd_ask(&config, &db, query, effort).await?;
+            if json_mode {
+                let mut meta = JsonMeta::with_duration(started);
+                meta.cost_usd = Some(out.cost_usd);
+                let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                output::write_json_stdout(&envelope)?;
+            } else {
+                render_ask_human(&out);
+            }
         }
 
         Commands::Edit { action } => {
@@ -3677,90 +4041,47 @@ async fn main() -> Result<()> {
                     dry_run,
                     force,
                 } => {
-                    let relative_path = parse_cli_repo_relative_path(&file, &project_root)?;
-                    let file_path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&file_path)?;
-                    let (patched, usage) = patcher.patch(&content, &update_snippet).await?;
-                    if dry_run {
-                        let diff =
-                            render_edit_apply_dry_run_diff(&relative_path, &content, &patched)?;
-                        println!("--- Dry run (not written) ---");
-                        if diff.trim().is_empty() {
-                            println!("No changes.");
-                        } else {
-                            print!("{diff}");
-                            if !diff.ends_with('\n') {
-                                println!();
-                            }
-                        }
-                    } else if force {
-                        println!("WARNING: verification bypassed due to --force");
-                        atomic_write_string(&file_path, &patched)?;
-                        println!("Patched {relative_path}");
+                    let out = cmd_edit_apply(
+                        &config,
+                        &api_key,
+                        &patcher,
+                        &project_root,
+                        file,
+                        update_snippet,
+                        *dry_run,
+                        *force,
+                    )
+                    .await?;
+                    if json_mode {
+                        let mut meta = JsonMeta::with_duration(started);
+                        meta.cost_usd = Some(out.cost_usd);
+                        let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                        output::write_json_stdout(&envelope)?;
                     } else {
-                        let verify_client = Mercury2Client::new(api_key.clone())
-                            .with_base_url(config.api.mercury2_endpoint.clone())
-                            .with_retries(
-                                config.scheduler.retry_limit,
-                                config.scheduler.backoff_base_ms,
-                            );
-                        let verifier = Verifier::new(
-                            build_verify_config(&config),
-                            if config.verification.mercury2_critique_on_failure {
-                                Some(verify_client)
-                            } else {
-                                None
-                            },
-                        );
-                        verify_and_accept_patch(&verifier, &relative_path, &patched, &project_root)
-                            .await?;
-                        println!("Patched {relative_path}");
+                        render_edit_apply_human(&out);
                     }
-                    println!(
-                        "Tokens: {} | Cost: ${:.4}",
-                        usage.tokens_used, usage.cost_usd
-                    );
                 }
                 EditAction::Complete { file } => {
-                    let (relative_path, line) = parse_file_line(&file, &project_root)?;
-                    let path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&path)?;
-                    // Split at the cursor line for FIM prompt/suffix
-                    let lines: Vec<&str> = content.lines().collect();
-                    let split_at = (line as usize).min(lines.len());
-                    let prompt = lines[..split_at].join("\n");
-                    let suffix = if split_at < lines.len() {
-                        lines[split_at..].join("\n")
+                    let out = cmd_edit_complete(&patcher, &project_root, file).await?;
+                    if json_mode {
+                        let mut meta = JsonMeta::with_duration(started);
+                        meta.cost_usd = Some(out.cost_usd);
+                        let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                        output::write_json_stdout(&envelope)?;
                     } else {
-                        String::new()
-                    };
-                    let (result, usage) = patcher.complete(&prompt, &suffix).await?;
-                    println!("{result}");
-                    println!(
-                        "Tokens: {} | Cost: ${:.4}",
-                        usage.tokens_used, usage.cost_usd
-                    );
+                        render_edit_complete_human(&out);
+                    }
                 }
                 EditAction::Next { file } => {
-                    let (relative_path, line) = parse_file_line(&file, &project_root)?;
-                    let path = relative_path.resolve_under(&project_root)?;
-                    let content = std::fs::read_to_string(&path)?;
-                    let context = build_next_edit_cli_context(&relative_path, &content, line)?;
-                    let (result, usage) = patcher
-                        .next_edit_with_context(
-                            &context.current_file_path,
-                            &content,
-                            &context.code_to_edit,
-                            &context.cursor,
-                            &context.recent_snippets,
-                            "",
-                        )
-                        .await?;
-                    println!("{result}");
-                    println!(
-                        "Tokens: {} | Cost: ${:.4}",
-                        usage.tokens_used, usage.cost_usd
-                    );
+                    let out = cmd_edit_next(&patcher, &project_root, file).await?;
+                    if json_mode {
+                        let mut meta = JsonMeta::with_duration(started);
+                        meta.cost_usd = Some(out.cost_usd);
+                        let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                        output::write_json_stdout(&envelope)?;
+                    } else {
+                        render_edit_next_human(&out);
+                    }
                 }
             }
         }
@@ -3772,17 +4093,25 @@ async fn main() -> Result<()> {
             noninteractive,
         } => {
             let (config, db, root) = load_project()?;
-            let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_fix(
+            let noninteractive = is_noninteractive_mode(*noninteractive);
+            let out = cmd_fix(
                 &config,
                 &db,
                 &root,
-                &description,
-                max_agents,
-                max_cost,
+                description,
+                *max_agents,
+                *max_cost,
                 noninteractive,
+                json_mode,
             )
             .await?;
+            if json_mode {
+                let mut meta = JsonMeta::with_duration(started);
+                meta.cost_usd = Some(out.total_cost_usd);
+                meta.run_id = out.run_id.clone();
+                let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                output::write_json_stdout(&envelope)?;
+            }
         }
 
         Commands::Watch {
@@ -3791,47 +4120,281 @@ async fn main() -> Result<()> {
             noninteractive,
         } => {
             let (config, db, root) = load_project()?;
-            let noninteractive = is_noninteractive_mode(noninteractive);
-            cmd_watch(&config, &db, &root, &command, repair, noninteractive).await?;
+            let noninteractive = is_noninteractive_mode(*noninteractive);
+            let out = cmd_watch(
+                &config,
+                &db,
+                &root,
+                command,
+                *repair,
+                noninteractive,
+                json_mode,
+            )
+            .await?;
+            if json_mode {
+                let mut meta = JsonMeta::with_duration(started);
+                meta.run_id = out.run_id.clone();
+                let envelope = JsonEnvelope::success(command_id, out, Some(meta));
+                output::write_json_stdout(&envelope)?;
+            }
         }
 
         Commands::Config { action } => match action {
             ConfigAction::Get { key } => {
-                let mercury_dir = find_mercury_dir()?;
-                let content = std::fs::read_to_string(mercury_dir.join("config.toml"))?;
-                println!("Config key '{key}':");
-                // Simple key lookup in TOML
-                let table: toml::Value = toml::from_str(&content)?;
-                let parts: Vec<&str> = key.split('.').collect();
-                let mut current = &table;
-                for part in &parts {
-                    match current.get(part) {
-                        Some(v) => current = v,
-                        None => {
-                            println!("  Key not found: {key}");
-                            return Ok(());
-                        }
-                    }
+                let maybe_out = cmd_config_get(key)?;
+                if json_mode {
+                    let out = maybe_out.ok_or_else(|| anyhow!("Key not found: {key}"))?;
+                    let envelope = JsonEnvelope::success(
+                        command_id,
+                        out,
+                        Some(JsonMeta::with_duration(started)),
+                    );
+                    output::write_json_stdout(&envelope)?;
+                } else {
+                    render_config_get_human(key, maybe_out.as_ref());
                 }
-                println!("  {current}");
             }
             ConfigAction::Set { key, value } => {
-                let mercury_dir = find_mercury_dir()?;
-                let config_path = mercury_dir.join("config.toml");
-                update_config_key(&config_path, &key, &value)?;
-                println!("Updated {}: {key} = {value}", config_path.display());
+                let out = cmd_config_set(key, value)?;
+                if json_mode {
+                    let envelope = JsonEnvelope::success(
+                        command_id,
+                        out,
+                        Some(JsonMeta::with_duration(started)),
+                    );
+                    output::write_json_stdout(&envelope)?;
+                } else {
+                    println!("Updated {}: {} = {}", out.config_path, out.key, out.value);
+                }
             }
             ConfigAction::Validate => {
-                let mercury_dir = find_mercury_dir()?;
-                match MercuryConfig::load(&mercury_dir.join("config.toml")) {
-                    Ok(_) => println!("Configuration is valid."),
-                    Err(e) => println!("Configuration error: {e}"),
+                let (config_path, validation) = cmd_config_validate()?;
+                if json_mode {
+                    validation?;
+                    let out = ConfigValidateOutput {
+                        config_path: config_path.display().to_string(),
+                        valid: true,
+                    };
+                    let envelope = JsonEnvelope::success(
+                        command_id,
+                        out,
+                        Some(JsonMeta::with_duration(started)),
+                    );
+                    output::write_json_stdout(&envelope)?;
+                } else {
+                    match validation {
+                        Ok(()) => println!("Configuration is valid."),
+                        Err(e) => println!("Configuration error: {e}"),
+                    }
                 }
             }
         },
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_edit_apply(
+    config: &MercuryConfig,
+    api_key: &str,
+    patcher: &engine::Patcher<MercuryEditClient>,
+    project_root: &Path,
+    file: &str,
+    update_snippet: &str,
+    dry_run: bool,
+    force: bool,
+) -> Result<EditApplyOutput> {
+    let relative_path = parse_cli_repo_relative_path(file, project_root)?;
+    let file_path = relative_path.resolve_under(project_root)?;
+    let content = std::fs::read_to_string(&file_path)?;
+    let (patched, usage) = patcher.patch(&content, update_snippet).await?;
+
+    if dry_run {
+        let diff = render_edit_apply_dry_run_diff(&relative_path, &content, &patched)?;
+        Ok(EditApplyOutput {
+            file: relative_path.to_string(),
+            dry_run: true,
+            force,
+            applied: false,
+            diff: Some(diff),
+            tokens_used: usage.tokens_used,
+            cost_usd: usage.cost_usd,
+        })
+    } else if force {
+        atomic_write_string(&file_path, &patched)?;
+        Ok(EditApplyOutput {
+            file: relative_path.to_string(),
+            dry_run: false,
+            force: true,
+            applied: true,
+            diff: None,
+            tokens_used: usage.tokens_used,
+            cost_usd: usage.cost_usd,
+        })
+    } else {
+        let verify_client = Mercury2Client::new(api_key.to_string())
+            .with_base_url(config.api.mercury2_endpoint.clone())
+            .with_retries(
+                config.scheduler.retry_limit,
+                config.scheduler.backoff_base_ms,
+            );
+        let verifier = Verifier::new(
+            build_verify_config(config),
+            if config.verification.mercury2_critique_on_failure {
+                Some(verify_client)
+            } else {
+                None
+            },
+        );
+        verify_and_accept_patch(&verifier, &relative_path, &patched, project_root).await?;
+        Ok(EditApplyOutput {
+            file: relative_path.to_string(),
+            dry_run: false,
+            force: false,
+            applied: true,
+            diff: None,
+            tokens_used: usage.tokens_used,
+            cost_usd: usage.cost_usd,
+        })
+    }
+}
+
+fn render_edit_apply_human(out: &EditApplyOutput) {
+    if out.dry_run {
+        let diff = out.diff.as_deref().unwrap_or_default();
+        println!("--- Dry run (not written) ---");
+        if diff.trim().is_empty() {
+            println!("No changes.");
+        } else {
+            print!("{diff}");
+            if !diff.ends_with('\n') {
+                println!();
+            }
+        }
+    } else {
+        if out.force {
+            println!("WARNING: verification bypassed due to --force");
+        }
+        println!("Patched {}", out.file);
+    }
+    println!("Tokens: {} | Cost: ${:.4}", out.tokens_used, out.cost_usd);
+}
+
+async fn cmd_edit_complete(
+    patcher: &engine::Patcher<MercuryEditClient>,
+    project_root: &Path,
+    file: &str,
+) -> Result<EditCompleteOutput> {
+    let (relative_path, line) = parse_file_line(file, project_root)?;
+    let path = relative_path.resolve_under(project_root)?;
+    let content = std::fs::read_to_string(&path)?;
+    // Split at the cursor line for FIM prompt/suffix
+    let lines: Vec<&str> = content.lines().collect();
+    let split_at = (line as usize).min(lines.len());
+    let prompt = lines[..split_at].join("\n");
+    let suffix = if split_at < lines.len() {
+        lines[split_at..].join("\n")
+    } else {
+        String::new()
+    };
+    let (completion, usage) = patcher.complete(&prompt, &suffix).await?;
+    Ok(EditCompleteOutput {
+        file: relative_path.to_string(),
+        line,
+        completion,
+        tokens_used: usage.tokens_used,
+        cost_usd: usage.cost_usd,
+    })
+}
+
+fn render_edit_complete_human(out: &EditCompleteOutput) {
+    println!("{}", out.completion);
+    println!("Tokens: {} | Cost: ${:.4}", out.tokens_used, out.cost_usd);
+}
+
+async fn cmd_edit_next(
+    patcher: &engine::Patcher<MercuryEditClient>,
+    project_root: &Path,
+    file: &str,
+) -> Result<EditNextOutput> {
+    let (relative_path, line) = parse_file_line(file, project_root)?;
+    let path = relative_path.resolve_under(project_root)?;
+    let content = std::fs::read_to_string(&path)?;
+    let context = build_next_edit_cli_context(&relative_path, &content, line)?;
+    let (prediction, usage) = patcher
+        .next_edit_with_context(
+            &context.current_file_path,
+            &content,
+            &context.code_to_edit,
+            &context.cursor,
+            &context.recent_snippets,
+            "",
+        )
+        .await?;
+    Ok(EditNextOutput {
+        file: relative_path.to_string(),
+        line,
+        prediction,
+        tokens_used: usage.tokens_used,
+        cost_usd: usage.cost_usd,
+    })
+}
+
+fn render_edit_next_human(out: &EditNextOutput) {
+    println!("{}", out.prediction);
+    println!("Tokens: {} | Cost: ${:.4}", out.tokens_used, out.cost_usd);
+}
+
+fn cmd_config_get(key: &str) -> Result<Option<ConfigGetOutput>> {
+    let mercury_dir = find_mercury_dir()?;
+    let content = std::fs::read_to_string(mercury_dir.join("config.toml"))?;
+    let table: toml::Value = toml::from_str(&content)?;
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut current = &table;
+    for part in &parts {
+        match current.get(part) {
+            Some(v) => current = v,
+            None => return Ok(None),
+        }
+    }
+    let json_val = serde_json::to_value(current)?;
+    Ok(Some(ConfigGetOutput {
+        key: key.to_string(),
+        value: json_val,
+    }))
+}
+
+fn render_config_get_human(key: &str, out: Option<&ConfigGetOutput>) {
+    println!("Config key '{key}':");
+    match out {
+        Some(found) => {
+            if let Ok(toml_val) = serde_json::from_value::<toml::Value>(found.value.clone()) {
+                println!("  {toml_val}");
+            } else {
+                println!("  {}", found.value);
+            }
+        }
+        None => println!("  Key not found: {key}"),
+    }
+}
+
+fn cmd_config_set(key: &str, value: &str) -> Result<ConfigSetOutput> {
+    let mercury_dir = find_mercury_dir()?;
+    let config_path = mercury_dir.join("config.toml");
+    update_config_key(&config_path, key, value)?;
+    Ok(ConfigSetOutput {
+        config_path: config_path.display().to_string(),
+        key: key.to_string(),
+        value: value.to_string(),
+    })
+}
+
+fn cmd_config_validate() -> Result<(PathBuf, Result<()>)> {
+    let mercury_dir = find_mercury_dir()?;
+    let config_path = mercury_dir.join("config.toml");
+    let validation = MercuryConfig::load(&config_path).map(|_| ());
+    Ok((config_path, validation))
 }
 
 /// Parse a reasoning effort string into the enum.
@@ -4004,14 +4567,20 @@ fn parse_supported_watch_failure(
     ))
 }
 
-fn replay_watch_command_output(label: &str, result: &WatchCommandResult, noninteractive: bool) {
+fn replay_watch_command_output(
+    label: &str,
+    result: &WatchCommandResult,
+    noninteractive: bool,
+    json_mode: bool,
+) {
     let status = result
         .exit_code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "signal".to_string());
-    if noninteractive {
+    if noninteractive || json_mode {
         emit_runtime_event(
-            true,
+            noninteractive,
+            json_mode,
             "watch_command_output",
             serde_json::json!({
                 "label": label,
@@ -4040,10 +4609,11 @@ fn replay_watch_command_output(label: &str, result: &WatchCommandResult, noninte
     }
 }
 
-fn print_watch_cycle_result(outcome: &WatchCycleOutcome, noninteractive: bool) {
-    if noninteractive {
+fn print_watch_cycle_result(outcome: &WatchCycleOutcome, noninteractive: bool, json_mode: bool) {
+    if noninteractive || json_mode {
         emit_runtime_event(
-            true,
+            noninteractive,
+            json_mode,
             "watch_cycle_result",
             serde_json::json!({
                 "decision": outcome.record.decision.clone(),
