@@ -20,18 +20,36 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  pull-requests: write
-  actions: read
+  contents: read
 
 jobs:
-  repair:
+  repair-dry-run:
+    if: inputs.dry_run == true
+    permissions:
+      contents: read
+      actions: read
     uses: denster32/mercury-cli/.github/workflows/repair.yml@v1.0.0-beta.1
     with:
       failure_command: ${{ inputs.failure_command }}
       repair_goal: ${{ inputs.repair_goal }}
       base_ref: ${{ github.ref_name }}
-      dry_run: ${{ inputs.dry_run }}
+      dry_run: true
+      max_agents: 8
+      max_cost: 0.25
+    secrets: inherit
+
+  repair-publish-draft-pr:
+    if: inputs.dry_run != true
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    uses: denster32/mercury-cli/.github/workflows/repair.yml@v1.0.0-beta.1
+    with:
+      failure_command: ${{ inputs.failure_command }}
+      repair_goal: ${{ inputs.repair_goal }}
+      base_ref: ${{ github.ref_name }}
+      dry_run: false
       max_agents: 8
       max_cost: 0.25
     secrets: inherit

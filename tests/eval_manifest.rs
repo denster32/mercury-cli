@@ -1372,6 +1372,181 @@ fn release_workflow_requires_manual_version_to_match_manifest_version() {
 }
 
 #[test]
+fn workflows_enforce_top_level_read_only_and_isolated_publish_permissions() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let all_workflows = [
+        ".github/workflows/ci.yml",
+        ".github/workflows/build.yml",
+        ".github/workflows/repair-benchmark.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/repair.yml",
+        "starter-repos/ci-draft-pr-repair/.github/workflows/ci.yml",
+        "starter-repos/ci-draft-pr-repair/.github/workflows/mercury-repair.yml",
+    ];
+
+    for rel_path in all_workflows {
+        let workflow = fs::read_to_string(repo_root.join(rel_path))
+            .unwrap_or_else(|err| panic!("workflow `{rel_path}` should be readable: {err}"));
+        let top_perms = workflow_top_level_permissions_block(&workflow);
+        assert!(
+            top_perms.contains("contents: read"),
+            "`{rel_path}` should declare top-level `contents: read`, got:\n{top_perms}"
+        );
+        assert!(
+            !top_perms.contains(": write"),
+            "`{rel_path}` should not grant top-level write permissions, got:\n{top_perms}"
+        );
+    }
+
+    for readonly_workflow in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/build.yml",
+        ".github/workflows/repair-benchmark.yml",
+        "starter-repos/ci-draft-pr-repair/.github/workflows/ci.yml",
+    ] {
+        let workflow =
+            fs::read_to_string(repo_root.join(readonly_workflow)).unwrap_or_else(|err| {
+                panic!("workflow `{readonly_workflow}` should be readable: {err}")
+            });
+        assert!(
+            !workflow.contains(": write"),
+            "read-only workflow `{readonly_workflow}` should not declare any write permissions"
+        );
+    }
+
+    // Release workflow: read-only gate + matrix build, isolated write publish-release job.
+    let release = fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+        .expect("release workflow should exist");
+    let gate_job = workflow_job_block(&release, "tier1-release-gate");
+    assert!(
+        workflow_job_permissions_block(&gate_job).is_none(),
+        "tier1-release-gate should inherit top-level read-only permissions"
+    );
+    let build_job = workflow_job_block(&release, "build");
+    assert!(
+        workflow_job_permissions_block(&build_job).is_none_or(|perms| !perms.contains(": write")),
+        "release build matrix job must not receive write permissions"
+    );
+    assert!(
+        !build_job.contains("softprops/action-gh-release"),
+        "release build matrix job must not publish GitHub releases directly"
+    );
+    assert!(
+        build_job.contains("name: release-notes") && build_job.contains("path: release-notes.md"),
+        "release build job should upload release-notes.md as a workflow artifact"
+    );
+    let publish_release_job = workflow_job_block(&release, "publish-release");
+    let publish_release_perms = workflow_job_permissions_block(&publish_release_job)
+        .expect("publish-release should declare explicit permissions");
+    assert!(
+        publish_release_perms.contains("contents: write"),
+        "publish-release should declare `contents: write`"
+    );
+    assert!(
+        publish_release_job.contains("actions/download-artifact@v4")
+            && publish_release_job.contains("softprops/action-gh-release@v2"),
+        "publish-release should download artifacts and publish via softprops/action-gh-release@v2"
+    );
+
+    // Repair workflow: read-only repair job, isolated write publish-draft-pr job.
+    let repair = fs::read_to_string(repo_root.join(".github/workflows/repair.yml"))
+        .expect("repair workflow should exist");
+    let repair_job = workflow_job_block(&repair, "repair");
+    let repair_perms = workflow_job_permissions_block(&repair_job)
+        .expect("repair job should declare explicit read-only permissions");
+    assert!(
+        repair_perms.contains("contents: read") && repair_perms.contains("actions: read"),
+        "repair job should declare `contents: read` and `actions: read`"
+    );
+    assert!(
+        !repair_perms.contains(": write"),
+        "repair job must not receive write permissions"
+    );
+    assert!(
+        !repair_job.contains("git push") && !repair_job.contains("actions/github-script"),
+        "repair job must not push branches or call github-script"
+    );
+    for expected_output in [
+        "source_sha:",
+        "pr_branch:",
+        "base_ref:",
+        "pr_title:",
+        "commit_message:",
+        "artifact_name:",
+        "artifact_id:",
+    ] {
+        assert!(
+            repair_job.contains(expected_output),
+            "repair job should expose output `{expected_output}`"
+        );
+    }
+    assert!(
+        repair_job.contains("ls-files") && repair_job.contains("--intent-to-add"),
+        "repair job should capture untracked non-.mercury files in repair.diff"
+    );
+
+    let publish_pr_job = workflow_job_block(&repair, "publish-draft-pr");
+    let publish_pr_perms = workflow_job_permissions_block(&publish_pr_job)
+        .expect("publish-draft-pr should declare explicit permissions");
+    assert!(
+        publish_pr_perms.contains("contents: write")
+            && publish_pr_perms.contains("pull-requests: write")
+            && publish_pr_perms.contains("actions: read"),
+        "publish-draft-pr should declare contents: write, pull-requests: write, and actions: read"
+    );
+    for expected in [
+        "needs: repair",
+        "if: needs.repair.outputs.repair_verified == 'true' && inputs.dry_run != true",
+        "ref: ${{ needs.repair.outputs.source_sha }}",
+        "actions/download-artifact@v4",
+        "git apply --check",
+        "git apply \"$DIFF_FILE\"",
+        ":(exclude).mercury",
+        "actions/github-script@v7",
+    ] {
+        assert!(
+            publish_pr_job.contains(expected),
+            "publish-draft-pr job should contain `{expected}`"
+        );
+    }
+
+    // Starter mercury-repair workflow: mutually exclusive dry-run and publish caller jobs.
+    let starter_repair = fs::read_to_string(
+        repo_root.join("starter-repos/ci-draft-pr-repair/.github/workflows/mercury-repair.yml"),
+    )
+    .expect("starter mercury-repair workflow should exist");
+    let dry_run_job = workflow_job_block(&starter_repair, "repair-dry-run");
+    let dry_run_perms = workflow_job_permissions_block(&dry_run_job)
+        .expect("repair-dry-run should declare explicit read-only permissions");
+    assert!(
+        dry_run_job.contains("if: inputs.dry_run == true"),
+        "repair-dry-run should run only when inputs.dry_run == true"
+    );
+    assert!(
+        dry_run_perms.contains("contents: read") && dry_run_perms.contains("actions: read"),
+        "repair-dry-run should grant contents: read and actions: read"
+    );
+    assert!(
+        !dry_run_perms.contains(": write"),
+        "repair-dry-run must not grant write permissions"
+    );
+
+    let live_job = workflow_job_block(&starter_repair, "repair-publish-draft-pr");
+    let live_perms = workflow_job_permissions_block(&live_job)
+        .expect("repair-publish-draft-pr should declare explicit permissions");
+    assert!(
+        live_job.contains("if: inputs.dry_run != true"),
+        "repair-publish-draft-pr should run only when inputs.dry_run != true"
+    );
+    assert!(
+        live_perms.contains("contents: write")
+            && live_perms.contains("pull-requests: write")
+            && live_perms.contains("actions: read"),
+        "repair-publish-draft-pr should grant contents: write, pull-requests: write, and actions: read"
+    );
+}
+
+#[test]
 fn repair_benchmark_checked_in_report_matches_generator_output() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let checked_in =
@@ -2919,6 +3094,72 @@ fn workflow_secret_block(workflow: &str, secret: &str) -> String {
         cursor += line.len();
     }
     workflow[absolute_start..end].to_string()
+}
+
+fn workflow_top_level_permissions_block(workflow: &str) -> String {
+    let jobs_start = workflow
+        .find("\njobs:\n")
+        .unwrap_or_else(|| panic!("workflow should contain top-level `jobs:`"));
+    let top_level = &workflow[..jobs_start];
+    let anchor = "\npermissions:\n";
+    let start = top_level
+        .find(anchor)
+        .unwrap_or_else(|| panic!("workflow should declare top-level `permissions:`"));
+    let body_start = start + anchor.len();
+    let mut cursor = body_start;
+    let mut end = top_level.len();
+    for line in top_level[body_start..].split_inclusive('\n') {
+        if !line.trim().is_empty() && !line.starts_with("  ") {
+            end = cursor;
+            break;
+        }
+        cursor += line.len();
+    }
+    top_level[start + 1..end].to_string()
+}
+
+fn workflow_job_block(workflow: &str, job_name: &str) -> String {
+    let jobs_anchor = "\njobs:\n";
+    let jobs_start = workflow
+        .find(jobs_anchor)
+        .unwrap_or_else(|| panic!("workflow should contain `jobs:`"))
+        + jobs_anchor.len();
+    let job_anchor = format!("  {job_name}:\n");
+    let local_start = workflow[jobs_start..]
+        .find(&job_anchor)
+        .unwrap_or_else(|| panic!("workflow should contain job `{job_name}`"));
+    let start = jobs_start + local_start;
+    let body_start = start + job_anchor.len();
+    let mut cursor = body_start;
+    let mut end = workflow.len();
+    for line in workflow[body_start..].split_inclusive('\n') {
+        if line.starts_with("  ")
+            && !line.starts_with("    ")
+            && !line.trim().is_empty()
+            && line.trim_end().ends_with(':')
+        {
+            end = cursor;
+            break;
+        }
+        cursor += line.len();
+    }
+    workflow[start..end].to_string()
+}
+
+fn workflow_job_permissions_block(job_block: &str) -> Option<String> {
+    let anchor = "\n    permissions:\n";
+    let start = job_block.find(anchor)?;
+    let body_start = start + anchor.len();
+    let mut cursor = body_start;
+    let mut end = job_block.len();
+    for line in job_block[body_start..].split_inclusive('\n') {
+        if !line.trim().is_empty() && !line.starts_with("      ") {
+            end = cursor;
+            break;
+        }
+        cursor += line.len();
+    }
+    Some(job_block[start + 1..end].to_string())
 }
 
 fn command_available(command: &str) -> bool {

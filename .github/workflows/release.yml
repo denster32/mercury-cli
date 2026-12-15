@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
+      prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,8 +76,8 @@ jobs:
       - name: Validate checked-in Tier 1 benchmark gate
         run: python3 scripts/check_tier1_gate.py --current-version "${{ steps.version.outputs.version }}"
 
-  build-and-release:
-    name: Build and release (${{ matrix.label }})
+  build:
+    name: Build release artifacts (${{ matrix.label }})
     needs: tier1-release-gate
     runs-on: ${{ matrix.os }}
     strategy:
@@ -100,6 +100,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Render benchmark-tied release notes
+        if: matrix.archive_target == 'x86_64-unknown-linux-gnu'
         run: |
           python3 scripts/check_tier1_gate.py \
             --current-version "${{ needs.tier1-release-gate.outputs.version }}" \
@@ -173,6 +174,7 @@ jobs:
           path: |
             ${{ steps.package.outputs.archive }}
             ${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
 
       - name: Upload benchmark publication artifact
         if: steps.benchmark_bundle.outputs.archive != ''
@@ -182,6 +184,52 @@ jobs:
           path: |
             ${{ steps.benchmark_bundle.outputs.archive }}
             ${{ steps.benchmark_bundle.outputs.archive }}.sha256
+          if-no-files-found: error
+
+      - name: Upload release notes artifact
+        if: matrix.archive_target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub release
+    needs:
+      - tier1-release-gate
+      - build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mercury-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: .
+
+      - name: Verify downloaded release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.tier1-release-gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -s release-notes.md
+          for archive in \
+            "dist/mercury-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "dist/mercury-${VERSION}-aarch64-apple-darwin.tar.gz" \
+            "dist/mercury-benchmarks-${VERSION}.tar.gz"; do
+            test -s "$archive"
+            test -s "${archive}.sha256"
+          done
 
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
@@ -190,15 +238,5 @@ jobs:
           prerelease: ${{ needs.tier1-release-gate.outputs.prerelease == 'true' }}
           body_path: release-notes.md
           files: |
-            ${{ steps.package.outputs.archive }}
-            ${{ steps.package.outputs.archive }}.sha256
-
-      - name: Publish benchmark release asset
-        if: steps.benchmark_bundle.outputs.archive != ''
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.tier1-release-gate.outputs.version }}
-          prerelease: ${{ needs.tier1-release-gate.outputs.prerelease == 'true' }}
-          files: |
-            ${{ steps.benchmark_bundle.outputs.archive }}
-            ${{ steps.benchmark_bundle.outputs.archive }}.sha256
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
