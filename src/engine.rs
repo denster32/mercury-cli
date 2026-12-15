@@ -2777,9 +2777,12 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::api::{ApiUsage, PLANNER_RESPONSE_SCHEMA_NAME};
+    #[cfg(unix)]
     use crate::failure_parser::{CargoCommandKind, FailureStage};
     use serde_json::Value;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct MockPlannerApi {
@@ -2997,6 +3000,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_verify_captures_structured_cargo_failures() {
         let temp = tempfile::tempdir().unwrap();
