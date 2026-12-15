@@ -65,3 +65,37 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --all-features --verbose
+
+  scripts:
+    name: Scripts & Tier 1 Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check shell script syntax and lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/install.sh
+          shellcheck scripts/install.sh
+
+      - name: Check Python script syntax
+        shell: bash
+        env:
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/pycache
+        run: |
+          set -euo pipefail
+          python3 -m py_compile \
+            scripts/check_tier1_gate.py \
+            evals/repair_benchmark/run.py \
+            evals/repair_benchmark/publish.py \
+            evals/v0/run.py \
+            evals/v1_typescript/run.py
+
+      - name: Validate Tier 1 benchmark gate and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_tier1_gate.py --release-notes-out "${RUNNER_TEMP}/release-notes.md"
