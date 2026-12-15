@@ -2,7 +2,7 @@
 //! support, provider fallback and a shared spend ledger.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -160,6 +160,9 @@ impl Ledger {
     }
 }
 
+/// Default duration to skip a provider after a transport failure.
+pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -167,6 +170,8 @@ pub struct Client {
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
+    pub cooldown: Duration,
+    cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
 }
 
 #[derive(Deserialize)]
@@ -236,17 +241,52 @@ impl Client {
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building HTTP client");
+        let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         Self {
             http,
             candidates,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
+            cooldown: DEFAULT_COOLDOWN,
+            cooldowns,
         }
     }
 
     pub fn candidates(&self) -> &[(String, Provider)] {
         &self.candidates
+    }
+
+    fn cooldown_skip_mask(&self) -> Vec<bool> {
+        if self.candidates.len() <= 1 {
+            return vec![false; self.candidates.len()];
+        }
+        let now = Instant::now();
+        let slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let flags: Vec<bool> = slots
+            .iter()
+            .map(|until| until.is_some_and(|t| t > now))
+            .collect();
+        if flags.iter().all(|&s| s) {
+            vec![false; self.candidates.len()]
+        } else {
+            flags
+        }
+    }
+
+    fn record_cooldown(&self, idx: usize) {
+        let until = Instant::now() + self.cooldown;
+        let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(until);
+        }
+    }
+
+    fn clear_cooldown(&self, idx: usize) {
+        let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = None;
+        }
     }
 
     /// Send one chat request, walking the provider list on transport failures.
@@ -255,16 +295,23 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Completion, ProviderError> {
+        let skip = self.cooldown_skip_mask();
         let mut failed = Vec::new();
         let mut last_err = None;
-        for (name, provider) in &self.candidates {
+        for (idx, (name, provider)) in self.candidates.iter().enumerate() {
+            if skip[idx] {
+                failed.push(name.clone());
+                continue;
+            }
             self.ledger.check()?;
             match self.chat_one(name, provider, messages, opts).await {
                 Ok(mut c) => {
+                    self.clear_cooldown(idx);
                     c.fell_back_from = failed;
                     return Ok(c);
                 }
                 Err(e) if e.is_transport() => {
+                    self.record_cooldown(idx);
                     failed.push(name.clone());
                     last_err = Some(e);
                 }
@@ -487,5 +534,200 @@ mod tests {
     #[test]
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("héllo", 2), "h…");
+    }
+
+    struct MiniStub {
+        url: String,
+        hits: Arc<AtomicU64>,
+    }
+
+    impl MiniStub {
+        fn start(handler: impl Fn(u64) -> (u16, Value) + Send + Sync + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let hits = Arc::new(AtomicU64::new(0));
+            let hits_bg = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body);
+                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (status, resp) = handler(n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                }
+            });
+            Self { url, hits }
+        }
+
+        fn count(&self) -> u64 {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    fn stub_provider(url: &str) -> Provider {
+        Provider {
+            base_url: url.into(),
+            model: "m".into(),
+            api_key_env: None,
+            diffusion: false,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            timeout_secs: Some(5),
+            request_usage_cost: false,
+        }
+    }
+
+    fn ok_body(text: &str) -> Value {
+        json!({
+            "model": "m",
+            "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+        })
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_retries_recovered_primary() {
+        let primary = MiniStub::start(|n| {
+            if n == 1 {
+                (503, json!({"error": "down"}))
+            } else {
+                (200, ok_body("from primary"))
+            }
+        });
+        let secondary = MiniStub::start(|_| (200, ok_body("from secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), stub_provider(&primary.url)),
+                ("secondary".into(), stub_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_millis(50);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // First call fails on primary and falls back to secondary.
+        let c1 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c1.provider, "secondary");
+        assert_eq!(c1.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 1);
+        assert_eq!(secondary.count(), 1);
+
+        // Second call via cloned Client during cooldown skips primary completely.
+        let cloned = client.clone();
+        let c2 = cloned.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c2.provider, "secondary");
+        assert_eq!(c2.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 1);
+        assert_eq!(secondary.count(), 2);
+
+        // After cooldown expires, Client retries and returns to the recovered primary.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let c3 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c3.provider, "primary");
+        assert!(c3.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 2);
+
+        // Subsequent calls continue using primary with cleared cooldown.
+        let c4 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c4.provider, "primary");
+        assert!(c4.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn all_candidates_in_cooldown_still_attempts_and_returns_error() {
+        let p1 = MiniStub::start(|_| (503, json!({"error": "p1 down"})));
+        let p2 = MiniStub::start(|_| (503, json!({"error": "p2 down"})));
+
+        let mut client = Client::new(
+            vec![
+                ("p1".into(), stub_provider(&p1.url)),
+                ("p2".into(), stub_provider(&p2.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // First call puts both candidates in cooldown.
+        let err1 = client.chat(&msgs, &opts).await.unwrap_err();
+        assert!(matches!(err1, ProviderError::Http { status: 503, .. }));
+        assert_eq!(p1.count(), 1);
+        assert_eq!(p2.count(), 1);
+
+        // Second call with all candidates in cooldown ignores filtering and tries both.
+        let err2 = client.chat(&msgs, &opts).await.unwrap_err();
+        assert!(matches!(err2, ProviderError::Http { status: 503, .. }));
+        assert_eq!(p1.count(), 2);
+        assert_eq!(p2.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn non_transport_error_does_not_trigger_cooldown() {
+        let primary = MiniStub::start(|n| {
+            if n == 1 {
+                (400, json!({"error": "bad request"}))
+            } else {
+                (200, ok_body("ok"))
+            }
+        });
+        let secondary = MiniStub::start(|_| (200, ok_body("secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), stub_provider(&primary.url)),
+                ("secondary".into(), stub_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        let err = client.chat(&msgs, &opts).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 400, .. }));
+        assert_eq!(primary.count(), 1);
+        assert_eq!(secondary.count(), 0);
+
+        // Next call still hits primary because 400 did not cool it down.
+        let c = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c.provider, "primary");
+        assert!(c.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 0);
     }
 }
