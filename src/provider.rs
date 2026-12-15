@@ -77,7 +77,6 @@ impl Message {
 pub struct ChatOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
-    pub stop: Vec<String>,
     /// Extra request-body fields for this call; merged over provider extras.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -245,10 +244,6 @@ impl Client {
         }
     }
 
-    pub fn candidates(&self) -> &[(String, Provider)] {
-        &self.candidates
-    }
-
     /// Send one chat request, walking the provider list on transport failures.
     pub async fn chat(
         &self,
@@ -286,9 +281,6 @@ impl Client {
         }
         if let Some(t) = opts.temperature {
             obj.insert("temperature".into(), json!(t));
-        }
-        if !opts.stop.is_empty() {
-            obj.insert("stop".into(), json!(opts.stop));
         }
         if provider.request_usage_cost {
             obj.insert("usage".into(), json!({ "include": true }));

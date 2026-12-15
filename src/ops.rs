@@ -8,24 +8,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::process::Command;
 
 use crate::provider::{Client, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
+#[derive(Debug, Clone)]
 pub enum FileTask {
     Edit {
         instruction: String,
-        #[serde(default)]
         lines: Option<String>,
     },
     Fill {
-        #[serde(default)]
         marker: Option<String>,
-        #[serde(default)]
         hint: Option<String>,
     },
 }
@@ -85,12 +81,6 @@ pub struct RunReport {
     pub verify: Option<VerifyReport>,
     pub usage: Usage,
     pub wall_ms: u64,
-}
-
-impl RunReport {
-    pub fn any_changed(&self) -> bool {
-        self.files.iter().any(|f| f.changed)
-    }
 }
 
 fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {

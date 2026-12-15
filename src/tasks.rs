@@ -295,11 +295,9 @@ pub struct FillRequest<'a> {
     pub max_tokens: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct FillOutcome {
     pub new_content: String,
-    pub filled: String,
-    pub line: usize,
     pub meta: Meta,
 }
 
@@ -361,12 +359,10 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     }
     let filled = reindent(&filled, &indent);
     let mut parts: Vec<String> = lines[..idx].iter().map(|s| s.to_string()).collect();
-    parts.push(filled.clone());
+    parts.push(filled);
     parts.extend(lines[idx + 1..].iter().map(|s| s.to_string()));
     Ok(FillOutcome {
         new_content: match_trailing_newline(req.original, parts.join("\n")),
-        filled,
-        line: idx + 1,
         meta: Meta::from(&c),
     })
 }
