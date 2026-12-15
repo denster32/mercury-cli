@@ -513,7 +513,7 @@ pub fn render_heatmap(aggregates: &[ThermalAggregate]) -> Result<(), ThermalErro
         // Header.
         let header = Paragraph::new(Line::from(vec![
             Span::styled(
-                " Mercury Thermal Heatmap ",
+                " Mercury File Repair Priorities ",
                 Style::default()
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
@@ -523,7 +523,7 @@ pub fn render_heatmap(aggregates: &[ThermalAggregate]) -> Result<(), ThermalErro
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Thermal Field"),
+                .title("Repair Priority"),
         );
         frame.render_widget(header, chunks[0]);
 
@@ -550,7 +550,7 @@ pub fn render_heatmap(aggregates: &[ThermalAggregate]) -> Result<(), ThermalErro
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Composite Scores (0-100)"),
+                    .title("Repair Priority (0-100)"),
             )
             .data(BarGroup::default().bars(&bars))
             .bar_width(3)
@@ -590,10 +590,10 @@ pub fn render_heatmap_to_string(
     active_agents: &[AgentLogEntry],
 ) -> String {
     if aggregates.is_empty() {
-        return String::from("(no thermal data)");
+        return String::from("(no file priority data yet)");
     }
 
-    // Pre-compute agent counts per file.
+    // Pre-compute active worker counts per file.
     let agent_counts: std::collections::HashMap<&str, usize> = {
         let mut map = std::collections::HashMap::new();
         for agent in active_agents {
@@ -612,15 +612,15 @@ pub fn render_heatmap_to_string(
 
     let mut lines = Vec::with_capacity(aggregates.len() + 2);
     lines.push(format!(
-        "{:<width$}  {:>12}  {:>5}  {:>8}  {:>9}",
+        "{:<width$}  {:>12}  {:>5}  {:>8}  {:>10}",
         "FILE",
-        "BAR",
-        "SCORE",
+        "PRIORITY",
+        "LEVEL",
         "LOCK",
-        "AGENTS",
+        "WORKERS",
         width = max_path_len
     ));
-    lines.push("-".repeat(max_path_len + 2 + 12 + 2 + 5 + 2 + 8 + 2 + 9));
+    lines.push("-".repeat(max_path_len + 2 + 12 + 2 + 5 + 2 + 8 + 2 + 10));
 
     for agg in aggregates {
         let path_display = if agg.file_path.len() > max_path_len {
@@ -629,13 +629,14 @@ pub fn render_heatmap_to_string(
             agg.file_path.clone()
         };
         let bar = score_bar(agg.composite_score);
+        let level = crate::presentation::priority_label(agg.composite_score);
         let lock_status = if agg.is_locked { "LOCKED" } else { "UNLOCKED" };
         let count = agent_counts.get(agg.file_path.as_str()).unwrap_or(&0);
         lines.push(format!(
-            "{:<width$}  {:>12}  {:>5.2}  {:>8}  agents: {}",
+            "{:<width$}  {:>12}  {:>5}  {:>8}  workers: {}",
             path_display,
             bar,
-            agg.composite_score,
+            level,
             lock_status,
             count,
             width = max_path_len
@@ -1030,7 +1031,8 @@ mod tests {
     #[test]
     fn ascii_heatmap_empty() {
         let output = render_heatmap_to_string(&[], &[]);
-        assert_eq!(output, "(no thermal data)");
+        assert_eq!(output, "(no file priority data yet)");
+        assert!(!output.contains("no thermal data"));
     }
 
     #[test]
@@ -1042,11 +1044,15 @@ mod tests {
         let agents = vec![make_agent("src/hot.rs")];
         let output = render_heatmap_to_string(&aggs, &agents);
 
+        assert!(output.contains("PRIORITY"), "should show priority header");
+        assert!(output.contains("WORKERS"), "should show workers header");
         assert!(output.contains("src/hot.rs"), "should contain file path");
         assert!(output.contains("src/cold.rs"), "should contain file path");
+        assert!(output.contains("HIGH"), "should show plain priority level");
+        assert!(output.contains("MIN"), "should show plain priority level");
         assert!(output.contains("LOCKED"), "should show lock status");
         assert!(output.contains("UNLOCKED"), "should show unlock status");
-        assert!(output.contains("agents: 1"), "should show agent count");
-        assert!(output.contains("agents: 0"), "should show zero agents");
+        assert!(output.contains("workers: 1"), "should show worker count");
+        assert!(output.contains("workers: 0"), "should show zero workers");
     }
 }

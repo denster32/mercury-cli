@@ -929,6 +929,48 @@ struct FocusedEditContext {
     recent_snippets: String,
 }
 
+/// Progress events emitted during `execute_plan_steps_with_progress`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanProgressEvent {
+    StepStarted {
+        step_index: usize,
+        total_steps: usize,
+        file_path: String,
+        candidate_count: usize,
+    },
+    CandidateEvaluated {
+        step_index: usize,
+        total_steps: usize,
+        file_path: String,
+        worker_id: String,
+        verified: bool,
+        reason: Option<String>,
+    },
+    StepCompleted {
+        step_index: usize,
+        total_steps: usize,
+        file_path: String,
+        accepted: bool,
+        worker_id: Option<String>,
+    },
+    FinalVerificationStarted {
+        file_count: usize,
+    },
+    FinalVerificationFinished {
+        verified: bool,
+        applied: bool,
+    },
+}
+
+/// Callback type used by interactive callers to receive step-level progress updates.
+pub type PlanProgressCallback<'a> = &'a (dyn Fn(PlanProgressEvent) + Send + Sync);
+
+fn emit_plan_progress(progress: Option<PlanProgressCallback<'_>>, event: PlanProgressEvent) {
+    if let Some(callback) = progress {
+        callback(event);
+    }
+}
+
 /// Execute a plan's steps by patching and verifying each candidate edit.
 pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     plan: &ExecutionPlan,
@@ -939,8 +981,35 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     project_root: &Path,
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<StepExecutionSummary, EngineError> {
+    execute_plan_steps_with_progress(
+        plan,
+        patcher,
+        verifier,
+        scheduler,
+        db,
+        project_root,
+        parsed_failure,
+        None,
+    )
+    .await
+}
+
+/// Execute a plan's steps by patching and verifying each candidate edit,
+/// optionally invoking `progress` with concise per-step and verification events.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_plan_steps_with_progress<E: MercuryEditApi, A: Mercury2Api>(
+    plan: &ExecutionPlan,
+    patcher: &Patcher<E>,
+    verifier: &Verifier<A>,
+    scheduler: &Scheduler,
+    db: &ThermalDb,
+    project_root: &Path,
+    parsed_failure: Option<&ParsedFailureReport>,
+    progress: Option<PlanProgressCallback<'_>>,
+) -> Result<StepExecutionSummary, EngineError> {
     let run_root = create_run_root(project_root)?;
     let started = Instant::now();
+    let total_steps = plan.steps.len().max(1);
     let parsed_failure = parsed_failure.cloned();
     let swarm_state = db.get_swarm_state()?;
     let swarm_id = swarm_state
@@ -1040,6 +1109,8 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                             telemetry: &telemetry,
                             started_at: started,
                             parsed_failure,
+                            total_steps,
+                            progress,
                         },
                     )
                     .await
@@ -1071,6 +1142,12 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         return Ok(summary);
     }
 
+    emit_plan_progress(
+        progress,
+        PlanProgressEvent::FinalVerificationStarted {
+            file_count: accepted_snapshot.len(),
+        },
+    );
     let final_workspace = run_root.join("final-bundle");
     prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
     let final_verify = verifier
@@ -1100,6 +1177,14 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
         summary.verification_failures += 1;
         summary.final_bundle_failures += 1;
     }
+
+    emit_plan_progress(
+        progress,
+        PlanProgressEvent::FinalVerificationFinished {
+            verified: final_verify.is_ok(),
+            applied: summary.applied,
+        },
+    );
 
     telemetry.sync(db, scheduler, 0.0, scheduler.active_count() as i64)?;
 
@@ -1196,6 +1281,8 @@ struct DispatchContext<'a, E: MercuryEditApi, A: Mercury2Api> {
     telemetry: &'a ExecutionTelemetry,
     started_at: Instant,
     parsed_failure: Option<ParsedFailureReport>,
+    total_steps: usize,
+    progress: Option<PlanProgressCallback<'a>>,
 }
 
 fn build_dispatch_batch(
@@ -1299,6 +1386,17 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
     context: DispatchContext<'_, E, A>,
 ) -> Result<StepDispatchResult, EngineError> {
     let mut summary = StepExecutionSummary::default();
+    let step_index = work_item.indexed_step.index;
+    let file_path = work_item.indexed_step.step.file_path.as_str().to_string();
+    emit_plan_progress(
+        context.progress,
+        PlanProgressEvent::StepStarted {
+            step_index,
+            total_steps: context.total_steps,
+            file_path: file_path.clone(),
+            candidate_count: work_item.fanout,
+        },
+    );
     let step_root = run_root.join("candidates").join(format!(
         "step-{:04}-{}",
         work_item.indexed_step.index + 1,
@@ -1329,6 +1427,17 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
     let mut ranked_candidates = Vec::new();
     for outcome in outcomes {
         let outcome = outcome?;
+        emit_plan_progress(
+            context.progress,
+            PlanProgressEvent::CandidateEvaluated {
+                step_index,
+                total_steps: context.total_steps,
+                file_path: file_path.clone(),
+                worker_id: outcome.agent_id.clone(),
+                verified: outcome.is_verified_candidate(),
+                reason: outcome.reason.clone(),
+            },
+        );
         summary.retry_attempts += outcome.retry_attempts;
         summary.record_candidate_attempt(outcome.source);
         if outcome.candidate.is_some() {
@@ -1568,6 +1677,17 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
         )?;
         None
     };
+
+    emit_plan_progress(
+        context.progress,
+        PlanProgressEvent::StepCompleted {
+            step_index,
+            total_steps: context.total_steps,
+            file_path,
+            accepted: winner.is_some(),
+            worker_id: winner.as_ref().map(|accepted| accepted.agent_id.clone()),
+        },
+    );
 
     Ok(StepDispatchResult {
         file_key: work_item.file_key,

@@ -1,7 +1,8 @@
-//! Mercury CLI — the first diffusion-native CLI for autonomous code synthesis.
+//! Mercury CLI — direct Rust cargo verifier repair and local verification.
 //!
-//! Uses Inception Labs' Mercury 2 with thermal heat maps as a stigmergic
-//! coordination primitive for multi-agent code editing.
+//! Uses Inception Labs' Mercury 2 and Mercury Edit to diagnose failing cargo
+//! verifier runs, generate candidate patches in isolated workspaces, and apply
+//! verified repairs.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -27,6 +28,7 @@ use mercury_cli::engine::{
     self, Scheduler, SchedulerConfig, StepExecutionSummary, Verifier, VerifyConfig,
 };
 use mercury_cli::failure_parser::{self, CargoCommandKind};
+use mercury_cli::presentation;
 use mercury_cli::repo::{self, RepoRelativePath};
 use mercury_cli::swarm;
 use mercury_cli::thermal::{self, render_heatmap_to_string};
@@ -227,9 +229,13 @@ impl MercuryConfig {
 // CLI
 // ---------------------------------------------------------------------------
 
-/// Mercury CLI — diffusion-native autonomous code synthesis.
+/// Mercury CLI — direct Rust cargo verifier repair and local verification.
 #[derive(Parser)]
-#[command(name = "mercury", version, about)]
+#[command(
+    name = "mercury",
+    version,
+    about = "Mercury CLI — direct Rust cargo verifier repair with local verification and evidence."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -240,7 +246,7 @@ enum Commands {
     /// Initialize Mercury in the current repository.
     Init,
 
-    /// Generate a thermal heat map and execution plan.
+    /// Analyze the repository and generate a prioritized repair plan.
     Plan {
         /// The goal or description of what to accomplish.
         goal: String,
@@ -249,9 +255,9 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
-    /// Show thermal state, active agents, and budget consumption.
+    /// Show repair file priorities, active workers, and budget usage.
     Status {
-        /// Render the thermal heatmap.
+        /// Render the file repair priority map.
         #[arg(long)]
         heatmap: bool,
         /// Stream live status in a TTY dashboard or JSONL event feed until Ctrl-C.
@@ -260,7 +266,7 @@ enum Commands {
         /// Live refresh interval in milliseconds (minimum 250 when --live is set).
         #[arg(long, default_value = "1500")]
         interval_ms: u64,
-        /// Show active agents.
+        /// Show active repair workers.
         #[arg(long)]
         agents: bool,
         /// Show budget consumption.
@@ -283,11 +289,11 @@ enum Commands {
         action: EditAction,
     },
 
-    /// The killer command: plan, index, patch, verify, commit.
+    /// Plan, patch, and verify a repair against the configured Rust cargo verifier.
     Fix {
         /// Issue or description of what to fix.
         description: String,
-        /// Maximum number of agents to spawn.
+        /// Maximum number of workers to run in parallel.
         #[arg(long, default_value = "20")]
         max_agents: usize,
         /// Maximum cost in USD.
@@ -1114,34 +1120,26 @@ fn format_live_event_line(event: &LiveStatusEvent) -> String {
             value_u64(details, "observed_candidates").unwrap_or_default(),
             value_u64(details, "active_candidates").unwrap_or_default()
         ),
-        "runtime_state" => {
-            let hot = match (
-                value_string(details, "hottest_file"),
-                value_f64(details, "hottest_score"),
-            ) {
-                (Some(file), Some(score)) => format!(" | hottest={file}@{score:.2}"),
-                (Some(file), None) => format!(" | hottest={file}"),
-                _ => String::new(),
-            };
-            format!(
-                "[{now}] runtime | active={} | total={} | tokens={} | cost=${:.4} | temp={:.2} | iter={} | density={} | locks={}{}",
-                value_i64(details, "active_agents").unwrap_or_default(),
-                value_i64(details, "total_agents_spawned").unwrap_or_default(),
-                value_i64(details, "total_tokens_used").unwrap_or_default(),
-                value_f64(details, "total_cost_usd").unwrap_or_default(),
-                value_f64(details, "global_temperature").unwrap_or_default(),
-                value_i64(details, "iteration_count").unwrap_or_default(),
-                value_i64(details, "max_agent_density").unwrap_or_default(),
-                value_u64(details, "locked_files").unwrap_or_default(),
-                hot
-            )
-        }
+        "runtime_state" => presentation::format_runtime_metrics_line(
+            &now.to_string(),
+            value_i64(details, "active_agents").unwrap_or_default(),
+            value_i64(details, "total_agents_spawned").unwrap_or_default(),
+            value_i64(details, "total_tokens_used").unwrap_or_default(),
+            value_f64(details, "total_cost_usd").unwrap_or_default(),
+            value_i64(details, "iteration_count").unwrap_or_default(),
+            value_i64(details, "max_agent_density").unwrap_or_default(),
+            value_u64(details, "locked_files").unwrap_or_default(),
+            value_string(details, "hottest_file"),
+            value_f64(details, "hottest_score"),
+        ),
         "candidate_event" => {
+            let worker_id = presentation::short_worker_id(
+                value_string(details, "agent_id").unwrap_or("unknown"),
+            );
             let mut parts = vec![format!(
-                "[{now}] {} | {} | {}",
+                "[{now}] {} | {} | {worker_id}",
                 value_string(details, "transition").unwrap_or("observed"),
                 value_string(details, "phase").unwrap_or("unknown"),
-                value_string(details, "agent_id").unwrap_or("unknown-agent")
             )];
             parts.push(format!(
                 "{} | {}",
@@ -1256,7 +1254,9 @@ fn cmd_status(
     if heatmap || (!agents && !budget) {
         let aggregates = db.get_all_aggregates()?;
         if aggregates.is_empty() {
-            println!("No thermal data yet. Run `mercury plan` to generate a heat map.");
+            println!(
+                "No file priority data yet. Run `mercury plan` or `mercury fix` to analyze the repository."
+            );
         } else {
             let active = db.get_active_agents()?;
             let output = render_heatmap_to_string(&aggregates, &active);
@@ -1267,13 +1267,18 @@ fn cmd_status(
     if agents {
         let active = db.get_active_agents()?;
         if active.is_empty() {
-            println!("No active agents.");
+            println!("No active workers.");
         } else {
-            println!("\nActive Agents ({}):", active.len());
+            println!("\nActive Workers ({}):", active.len());
             for a in &active {
                 println!(
-                    "  {} | {} | {} | {}",
-                    a.agent_id, a.file_path, a.status, a.started_at
+                    "{}",
+                    presentation::format_active_worker_row(
+                        &a.agent_id,
+                        &a.file_path,
+                        &a.status,
+                        &a.started_at
+                    )
                 );
             }
         }
@@ -1282,13 +1287,18 @@ fn cmd_status(
     if budget {
         if let Some(state) = db.get_swarm_state()? {
             println!("\nBudget:");
-            println!("  Total cost: ${:.4}", state.total_cost_usd);
-            println!("  Total tokens: {}", state.total_tokens_used);
-            println!("  Agents spawned: {}", state.total_agents_spawned);
-            println!("  Temperature: {:.2}", state.global_temperature);
-            println!("  Iteration: {}", state.iteration_count);
+            for line in presentation::format_budget_lines(
+                state.total_cost_usd,
+                state.total_tokens_used,
+                state.total_agents_spawned,
+                None,
+                state.iteration_count,
+                false,
+            ) {
+                println!("{line}");
+            }
         } else {
-            println!("No swarm session active.");
+            println!("No active repair session.");
         }
     }
 
@@ -1346,13 +1356,18 @@ fn cmd_status_live(
 
                 if agents {
                     if active.is_empty() {
-                        println!("\nActive Agents: 0");
+                        println!("\nActive Workers: 0");
                     } else {
-                        println!("\nActive Agents ({}):", active.len());
+                        println!("\nActive Workers ({}):", active.len());
                         for agent in active.iter().take(12) {
                             println!(
-                                "  {} | {} | {} | {}",
-                                agent.agent_id, agent.file_path, agent.status, agent.started_at
+                                "{}",
+                                presentation::format_active_worker_row(
+                                    &agent.agent_id,
+                                    &agent.file_path,
+                                    &agent.status,
+                                    &agent.started_at
+                                )
                             );
                         }
                         if active.len() > 12 {
@@ -1363,17 +1378,15 @@ fn cmd_status_live(
 
                 if budget {
                     println!("\nBudget:");
-                    println!("  Total cost: ${:.4}", snapshot.runtime.total_cost_usd);
-                    println!("  Total tokens: {}", snapshot.runtime.total_tokens_used);
-                    println!(
-                        "  Agents spawned: {}",
-                        snapshot.runtime.total_agents_spawned
-                    );
-                    println!("  Active agents: {}", snapshot.runtime.active_agents);
-                    println!("  Temperature: {:.2}", snapshot.runtime.global_temperature);
-                    println!("  Iteration: {}", snapshot.runtime.iteration_count);
-                    if state.is_none() {
-                        println!("  Source: derived from persisted agent logs");
+                    for line in presentation::format_budget_lines(
+                        snapshot.runtime.total_cost_usd,
+                        snapshot.runtime.total_tokens_used,
+                        snapshot.runtime.total_agents_spawned,
+                        Some(snapshot.runtime.active_agents),
+                        snapshot.runtime.iteration_count,
+                        state.is_none(),
+                    ) {
+                        println!("{line}");
                     }
                 }
 
@@ -1531,6 +1544,8 @@ async fn cmd_plan(
 struct FixCommandOutcome {
     artifact_root: PathBuf,
     execution_summary: StepExecutionSummary,
+    headline: String,
+    failure_reason_rollup: Option<String>,
     total_cost_usd: f64,
     budget_remaining_usd: f64,
 }
@@ -1609,7 +1624,7 @@ async fn cmd_fix(
     max_cost: f64,
     noninteractive: bool,
 ) -> Result<()> {
-    let _ = cmd_fix_with_verify_config(
+    let outcome = cmd_fix_with_verify_config(
         config,
         db,
         project_root,
@@ -1623,7 +1638,26 @@ async fn cmd_fix(
         },
     )
     .await?;
-    Ok(())
+    ensure_fix_outcome_succeeded(&outcome)
+}
+
+fn ensure_fix_outcome_succeeded(outcome: &FixCommandOutcome) -> Result<()> {
+    if outcome.execution_summary.applied && outcome.execution_summary.final_bundle_verified {
+        return Ok(());
+    }
+    match outcome.failure_reason_rollup.as_deref() {
+        Some(reason) => anyhow::bail!(
+            "{}: {} (artifacts: {})",
+            outcome.headline,
+            reason,
+            outcome.artifact_root.display()
+        ),
+        None => anyhow::bail!(
+            "{} (artifacts: {})",
+            outcome.headline,
+            outcome.artifact_root.display()
+        ),
+    }
 }
 
 struct FixCommandRequest<'a> {
@@ -1724,14 +1758,14 @@ async fn cmd_fix_with_verify_config(
 
     if !noninteractive {
         println!("Mercury Fix: {}", description_redacted);
-        println!("  Max agents: {max_agents}");
+        println!("  Max workers: {max_agents}");
         println!("  Max cost: ${max_cost:.2}");
         println!("  Artifact bundle: {}", artifact_root.display());
         println!();
     }
 
     let run: Result<FixCommandOutcome> = async {
-        // Step 1: Init swarm session
+        // Step 1: Init session
         let _swarm_id = db.init_swarm()?;
 
         // Step 2: Index
@@ -1744,14 +1778,14 @@ async fn cmd_fix_with_verify_config(
             }),
         );
         if !noninteractive {
-            println!("[1/7] Indexing repository...");
+            println!("[1/4] Indexing repository...");
         }
         let repo_languages = config.repo_languages();
         let repo_map =
             repo::build_repo_map_with_languages(&project_root.to_string_lossy(), &repo_languages)?;
         let repo_map_str = repo::format_repo_map(&repo_map);
 
-        // Step 3: Plan
+        // Step 3: Ground failure context and plan
         emit_runtime_event(
             noninteractive,
             "fix_stage",
@@ -1761,8 +1795,7 @@ async fn cmd_fix_with_verify_config(
             }),
         );
         if !noninteractive {
-            println!("[2/7] Planning with Mercury 2...");
-            println!("  Grounding repair context...");
+            println!("[2/4] Grounding failure context and planning repair...");
         }
         let api_key = api::resolve_api_key(&config.api.api_key_env)?;
         let grounding_client = Mercury2Client::new(api_key.clone())
@@ -1832,48 +1865,14 @@ async fn cmd_fix_with_verify_config(
             }),
         );
 
-        // Run initial merge
+        // Run initial priority merge
         let mut sched_config = config.to_scheduler_config();
         sched_config.max_cost_per_command = max_cost;
         sched_config.max_concurrency = max_agents;
         let scheduler = Scheduler::new(sched_config);
         scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
 
-        // Step 4: Scaffold (cool zones)
-        emit_runtime_event(
-            noninteractive,
-            "fix_stage",
-            serde_json::json!({
-                "stage": "scaffold_cool_zones",
-                "artifact_root": artifact_root.display().to_string(),
-            }),
-        );
-        if !noninteractive {
-            println!("[3/7] Scaffolding cool zones...");
-        }
-        let cool_zones = db.zones_below(config.thermal.cool_threshold)?;
-        if !noninteractive {
-            println!("  {} cool zone files identified", cool_zones.len());
-        }
-
-        // Step 5: Resolve (hot zones)
-        emit_runtime_event(
-            noninteractive,
-            "fix_stage",
-            serde_json::json!({
-                "stage": "resolve_hot_zones",
-                "artifact_root": artifact_root.display().to_string(),
-            }),
-        );
-        if !noninteractive {
-            println!("[4/7] Resolving hot zones...");
-        }
-        let hot_zones = db.zones_above(config.thermal.hot_threshold)?;
-        if !noninteractive {
-            println!("  {} hot zone files identified", hot_zones.len());
-        }
-
-        // Step 6: Execute planned edits with verification gating
+        // Step 4: Execute planned edits with verification gating
         emit_runtime_event(
             noninteractive,
             "fix_stage",
@@ -1883,7 +1882,7 @@ async fn cmd_fix_with_verify_config(
             }),
         );
         if !noninteractive {
-            println!("[5/7] Patching and verifying plan steps...");
+            println!("[3/4] Patching and verifying candidate edits...");
         }
         let edit_client =
             MercuryEditClient::new(api_key.clone(), config.api.mercury_edit_endpoint.clone())
@@ -1907,7 +1906,15 @@ async fn cmd_fix_with_verify_config(
                 None
             },
         );
-        let execution_summary: StepExecutionSummary = engine::execute_plan_steps(
+        let progress_printer = |event: engine::PlanProgressEvent| {
+            println!("{}", presentation::format_step_progress_event(&event));
+        };
+        let progress_hook: Option<engine::PlanProgressCallback<'_>> = if noninteractive {
+            None
+        } else {
+            Some(&progress_printer)
+        };
+        let execution_summary: StepExecutionSummary = engine::execute_plan_steps_with_progress(
             &plan,
             &patcher,
             &verifier,
@@ -1915,6 +1922,7 @@ async fn cmd_fix_with_verify_config(
             db,
             project_root,
             grounded_context.parsed_failure.as_ref(),
+            progress_hook,
         )
         .await?;
         let final_security =
@@ -1945,7 +1953,7 @@ async fn cmd_fix_with_verify_config(
             }),
         );
 
-        // Step 7: Anneal + report
+        // Step 5: Finalize priority state and write artifacts
         emit_runtime_event(
             noninteractive,
             "fix_stage",
@@ -1955,34 +1963,12 @@ async fn cmd_fix_with_verify_config(
             }),
         );
         if !noninteractive {
-            println!("[6/7] Annealing...");
+            println!("[4/4] Finalizing repair report...");
         }
         scheduler.run_decay_cycle(db, config.thermal.decay_half_life_seconds)?;
         scheduler.run_merge_cycle(db, config.annealing.initial_temperature)?;
 
-        if !noninteractive {
-            println!("[7/7] Complete!");
-        }
-
         let aggregates = db.get_all_aggregates()?;
-        if !noninteractive && !aggregates.is_empty() {
-            let active = db.get_active_agents()?;
-            println!("\nFinal Thermal Map:");
-            println!("{}", render_heatmap_to_string(&aggregates, &active));
-        }
-
-        if !noninteractive {
-            println!("\nExecution summary:");
-            println!("  Accepted steps: {}", execution_summary.accepted);
-            println!("  Rejected steps: {}", execution_summary.rejected);
-            println!(
-                "  Verification failures: {}",
-                execution_summary.verification_failures
-            );
-
-            println!("\nCost: ${:.4}", scheduler.current_cost());
-            println!("Budget remaining: ${:.4}", scheduler.budget_remaining());
-        }
 
         let finished_at = Utc::now();
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -2137,6 +2123,16 @@ async fn cmd_fix_with_verify_config(
             &agent_logs,
             summary_artifacts,
         )?;
+        let headline = fix_summary_headline(
+            &benchmark_run.outcome,
+            benchmark_run.final_bundle_verified,
+            benchmark_run.accepted_patch,
+        )
+        .to_string();
+        let failure_reason_rollup = benchmark_run
+            .failure_attribution
+            .as_deref()
+            .map(fix_failure_reason_rollup);
         write_audit_event(
             &artifact_root,
             "fix_run_completed",
@@ -2160,12 +2156,31 @@ async fn cmd_fix_with_verify_config(
             }),
         );
         if !noninteractive {
-            println!("Artifacts written to {}", artifact_root.display());
+            if !aggregates.is_empty() {
+                let active = db.get_active_agents()?;
+                println!("\nFile Repair Priorities:");
+                println!("{}", render_heatmap_to_string(&aggregates, &active));
+            }
+            println!();
+            for line in presentation::format_fix_outcome_lines(
+                &headline,
+                failure_reason_rollup.as_deref(),
+                execution_summary.accepted,
+                execution_summary.rejected,
+                execution_summary.verification_failures,
+                total_cost_usd,
+                budget_remaining_usd,
+                &artifact_root,
+            ) {
+                println!("{line}");
+            }
         }
 
         Ok(FixCommandOutcome {
             artifact_root: artifact_root.clone(),
             execution_summary,
+            headline,
+            failure_reason_rollup,
             total_cost_usd,
             budget_remaining_usd,
         })
@@ -2986,29 +3001,11 @@ fn fix_summary_headline(
     final_bundle_verified: bool,
     accepted_patch: bool,
 ) -> &'static str {
-    match outcome {
-        "verified_repair" => "verified repair",
-        "accepted_patch_unverified" => "accepted patch but final bundle failed",
-        "no_patch" => "no accepted patch",
-        "fix_failed" => "fix run failed before a repair was accepted",
-        "rejected_allowlist" => "verifier command rejected by allowlist",
-        _ if final_bundle_verified => "verified repair",
-        _ if accepted_patch => "accepted patch but final bundle failed",
-        _ => "no accepted patch",
-    }
+    presentation::fix_summary_headline(outcome, final_bundle_verified, accepted_patch)
 }
 
 fn fix_failure_reason_rollup(failure: &str) -> String {
-    match failure {
-        "final_bundle_verification_failed" => "final bundle verification failed".to_string(),
-        "candidate_failed_verifier" => "candidate verification failed".to_string(),
-        "candidate_failed_safety" => "candidate rejected by safety policy".to_string(),
-        "patch_generation_failed" => "patch generation failed".to_string(),
-        "no_patch_emitted" => "no patch was emitted".to_string(),
-        "fix_failed" => "fix run failed before a verified repair was produced".to_string(),
-        "rejected_allowlist" => "verifier command rejected by allowlist".to_string(),
-        _ => failure.to_string(),
-    }
+    presentation::fix_failure_reason_rollup(failure)
 }
 
 fn write_fix_summary_index(
@@ -3050,18 +3047,7 @@ fn write_fix_summary_index(
 }
 
 fn watch_summary_headline(decision: &str) -> &'static str {
-    match decision {
-        "passed_without_repair" => "watch command passed without repair",
-        "failed_without_repair" => "watch command failed without repair",
-        "repaired_and_verified" => "verified repair",
-        "repair_applied_but_command_still_failing" => {
-            "repair applied but watched command still failing"
-        }
-        "repair_not_applied" => "repair produced no applied patch",
-        "repair_flow_failed" => "repair flow failed",
-        "repair_not_supported" => "repair not supported for watched command",
-        _ => "watch cycle completed",
-    }
+    presentation::watch_summary_headline(decision)
 }
 
 fn watch_phase_summary(result: &WatchCommandResult) -> WatchCommandPhaseSummary {
@@ -4053,7 +4039,10 @@ fn print_watch_cycle_result(outcome: &WatchCycleOutcome, noninteractive: bool) {
         );
         return;
     }
-    println!("Decision: {}", outcome.record.decision);
+    println!(
+        "Outcome: {}",
+        watch_summary_headline(&outcome.record.decision)
+    );
     println!("Artifact bundle: {}", outcome.artifact_root.display());
     if let Some(repair) = outcome.record.repair.as_ref() {
         if let Some(verifier_command) = repair.verifier_command.as_ref() {
@@ -4737,6 +4726,86 @@ mod tests {
         assert!(line.contains("decision=won"));
         assert!(line.contains("why=highest-ranked verified candidate over 2 competing verified candidates; suppressed 1 duplicate verified output"));
         assert!(line.contains("verify=passed"));
+    }
+
+    #[test]
+    fn format_live_event_line_shortens_uuids_and_uses_plain_runtime_metrics() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let candidate_event = LiveStatusEvent {
+            event: "candidate_event",
+            details: serde_json::json!({
+                "transition": "launched",
+                "phase": "verify",
+                "agent_id": uuid,
+                "status": "running",
+                "file_path": "src/lib.rs",
+                "tokens_used": 100,
+                "cost_usd": 0.01
+            }),
+        };
+        let candidate_line = format_live_event_line(&candidate_event);
+        assert!(candidate_line.contains("550e8400"));
+        assert!(!candidate_line.contains(uuid));
+
+        let runtime_event = LiveStatusEvent {
+            event: "runtime_state",
+            details: serde_json::json!({
+                "active_agents": 2,
+                "total_agents_spawned": 4,
+                "total_tokens_used": 900,
+                "total_cost_usd": 0.05,
+                "global_temperature": 0.72,
+                "iteration_count": 3,
+                "max_agent_density": 2,
+                "locked_files": 1,
+                "hottest_file": "src/lib.rs",
+                "hottest_score": 0.84
+            }),
+        };
+        let runtime_line = format_live_event_line(&runtime_event);
+        assert!(runtime_line.contains("passes=3"));
+        assert!(runtime_line.contains("max_parallel=2"));
+        assert!(runtime_line.contains("locked=1"));
+        assert!(runtime_line.contains("top_priority=src/lib.rs (HIGH)"));
+        assert!(!runtime_line.contains("temp="));
+        assert!(!runtime_line.contains("iter="));
+        assert!(!runtime_line.contains("density="));
+        assert!(!runtime_line.contains("hottest="));
+    }
+
+    #[test]
+    fn ensure_fix_outcome_succeeded_checks_verified_and_applied() {
+        let verified = FixCommandOutcome {
+            artifact_root: PathBuf::from(".mercury/runs/run-1"),
+            execution_summary: StepExecutionSummary {
+                applied: true,
+                final_bundle_verified: true,
+                ..StepExecutionSummary::default()
+            },
+            headline: "verified repair".to_string(),
+            failure_reason_rollup: None,
+            total_cost_usd: 0.01,
+            budget_remaining_usd: 0.49,
+        };
+        assert!(ensure_fix_outcome_succeeded(&verified).is_ok());
+
+        let unverified = FixCommandOutcome {
+            artifact_root: PathBuf::from(".mercury/runs/run-2"),
+            execution_summary: StepExecutionSummary {
+                applied: false,
+                final_bundle_verified: false,
+                ..StepExecutionSummary::default()
+            },
+            headline: "no accepted patch".to_string(),
+            failure_reason_rollup: Some("candidate verification failed".to_string()),
+            total_cost_usd: 0.01,
+            budget_remaining_usd: 0.49,
+        };
+        let err = ensure_fix_outcome_succeeded(&unverified)
+            .expect_err("unverified fix should return an error")
+            .to_string();
+        assert!(err.contains("no accepted patch"));
+        assert!(err.contains("candidate verification failed"));
     }
 
     #[test]
