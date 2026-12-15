@@ -59,10 +59,11 @@ jobs:
           cp README.md CHANGELOG.md SECURITY.md "$PACKAGE_ROOT/"
           tar -czf "$ARCHIVE" "$PACKAGE_ROOT"
 
-          python3 - <<'PY'
+          ARCHIVE_PATH="$ARCHIVE" python3 - <<'PY'
           import hashlib
+          import os
           from pathlib import Path
-          archive = Path("${ARCHIVE}")
+          archive = Path(os.environ["ARCHIVE_PATH"])
           checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
           Path(f"{archive}.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="utf-8")
           PY

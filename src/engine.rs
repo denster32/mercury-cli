@@ -1901,6 +1901,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             ));
                         }
 
+                        initial_failure_outcome.retry_attempts = 1;
                         let mut failed_candidates = vec![
                             initial_failure_outcome,
                             verification_candidate_outcome(
