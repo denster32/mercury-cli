@@ -4168,14 +4168,14 @@ async fn verify_and_accept_patch(
     project_root: &Path,
 ) -> Result<()> {
     let sandbox_root = create_cli_worktree_root(project_root)?;
-    let accepted_states = HashMap::new();
-    repo::prepare_repair_workspace(project_root, &sandbox_root, &accepted_states)?;
-    let sandbox_file = relative_path.resolve_under(&sandbox_root)?;
-
-    if let Some(parent) = sandbox_file.parent() {
-        std::fs::create_dir_all(parent)?;
+    let mut accepted_states = HashMap::new();
+    accepted_states.insert(relative_path.clone(), patched_content.to_string());
+    if let Err(err) = repo::prepare_repair_workspace(project_root, &sandbox_root, &accepted_states)
+    {
+        let _ = repo::cleanup_repair_workspace(project_root, &sandbox_root);
+        return Err(err.into());
     }
-    std::fs::write(&sandbox_file, patched_content)?;
+    let sandbox_file = relative_path.resolve_under(&sandbox_root)?;
 
     let verification = verifier
         .verify(&sandbox_file, patched_content, &sandbox_root)
@@ -4456,6 +4456,114 @@ mod tests {
             .to_string()
             .contains("symlink escapes the repository root"));
         assert!(!outside.join("file.rs").exists());
+    }
+
+    #[tokio::test]
+    async fn verify_and_accept_patch_respects_uncommitted_sibling_edit() {
+        let temp = tempdir().unwrap();
+        let project_root = temp.path();
+        init_git_repo(project_root);
+
+        std::fs::create_dir_all(project_root.join("src")).unwrap();
+        std::fs::write(
+            project_root.join("Cargo.toml"),
+            concat!(
+                "[package]\n",
+                "name = \"dirty-edit-apply\"\n",
+                "version = \"0.1.0\"\n",
+                "edition = \"2021\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join("src/sibling.rs"),
+            "pub fn helper() -> i32 {\n    1\n}\n",
+        )
+        .unwrap();
+        let committed_lib = concat!(
+            "mod sibling;\n\n",
+            "pub fn answer() -> i32 {\n",
+            "    sibling::helper()\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn works() {\n",
+            "        assert_eq!(super::answer(), 1);\n",
+            "    }\n",
+            "}\n"
+        );
+        std::fs::write(project_root.join("src/lib.rs"), committed_lib).unwrap();
+        run_git(project_root, &["add", "."]);
+        run_git(project_root, &["commit", "-m", "init"]);
+
+        // Uncommitted sibling edit changes `helper()` signature to `helper(offset: i32)`.
+        std::fs::write(
+            project_root.join("src/sibling.rs"),
+            "pub fn helper(offset: i32) -> i32 {\n    40 + offset\n}\n",
+        )
+        .unwrap();
+
+        let verifier = Verifier::<Mercury2Client>::new(
+            engine::VerifyConfig {
+                parse_before_write: true,
+                test_after_write: true,
+                lint_after_write: false,
+                mercury2_critique_on_failure: false,
+                test_command: "cargo test --quiet".to_string(),
+                lint_command: "cargo clippy".to_string(),
+            },
+            None,
+        );
+        let relative = RepoRelativePath::new("src/lib.rs").unwrap();
+
+        // A patch matching HEAD (`helper()`) conflicts with the uncommitted sibling edit and must be rejected.
+        let conflicting_patch = concat!(
+            "mod sibling;\n\n",
+            "pub fn answer() -> i32 {\n",
+            "    sibling::helper() + 0\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn works() {\n",
+            "        assert_eq!(super::answer(), 1);\n",
+            "    }\n",
+            "}\n"
+        );
+        let rejected =
+            verify_and_accept_patch(&verifier, &relative, conflicting_patch, project_root).await;
+        assert!(
+            rejected.is_err(),
+            "patch conflicting with uncommitted sibling edit should be rejected"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_root.join("src/lib.rs")).unwrap(),
+            committed_lib,
+            "rejected patch must not modify target file on disk"
+        );
+
+        // A patch depending on the uncommitted sibling edit (`helper(2)`) must be accepted.
+        let dependent_patch = concat!(
+            "mod sibling;\n\n",
+            "pub fn answer() -> i32 {\n",
+            "    sibling::helper(2)\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn works() {\n",
+            "        assert_eq!(super::answer(), 42);\n",
+            "    }\n",
+            "}\n"
+        );
+        verify_and_accept_patch(&verifier, &relative, dependent_patch, project_root)
+            .await
+            .expect("patch depending on uncommitted sibling edit should be accepted");
+        assert_eq!(
+            std::fs::read_to_string(project_root.join("src/lib.rs")).unwrap(),
+            dependent_patch
+        );
     }
 
     #[test]

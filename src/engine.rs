@@ -31,7 +31,9 @@ use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
 };
-use crate::repo::{prepare_repair_workspace, RepoError, RepoRelativePath};
+use crate::repo::{
+    prepare_repair_workspace_with_baseline, RepoError, RepoRelativePath, WorkspaceBaseline,
+};
 use crate::swarm::DensityController;
 use crate::thermal::{self, ThermalError};
 use crate::verification::build_allowlisted_verifier_command;
@@ -972,6 +974,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
             .push(IndexedPlanStep { index, step });
     }
 
+    let workspace_baseline = WorkspaceBaseline::capture(project_root)?;
     let mut file_states = BTreeMap::<String, FileExecutionState>::new();
     for (file_key, steps) in grouped_steps {
         if db.is_file_locked(&file_key)? {
@@ -1027,6 +1030,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                 let run_root = run_root.clone();
                 let telemetry = Arc::clone(&telemetry);
                 let parsed_failure = parsed_failure.clone();
+                let workspace_baseline = &workspace_baseline;
                 async move {
                     execute_dispatch_work_item(
                         work_item,
@@ -1037,6 +1041,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
                             scheduler,
                             db,
                             project_root,
+                            workspace_baseline,
                             telemetry: &telemetry,
                             started_at: started,
                             parsed_failure,
@@ -1072,16 +1077,27 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+    prepare_workspace(
+        project_root,
+        &final_workspace,
+        &accepted_snapshot,
+        &workspace_baseline,
+    )?;
+
+    let original_workspace = run_root.join("original-bundle");
+    prepare_workspace(
+        project_root,
+        &original_workspace,
+        &HashMap::new(),
+        &workspace_baseline,
+    )?;
+    write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
+
     let final_verify = verifier
         .verify_workspace(&accepted_snapshot, &final_workspace)
         .await?;
     summary.final_bundle_verified = final_verify.is_ok();
     summary.final_verification = Some(final_verify.clone());
-
-    let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
-    write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
 
     if final_verify.is_ok() {
         summary.time_to_verified_repair_ms = Some(started.elapsed().as_millis() as u64);
@@ -1193,6 +1209,7 @@ struct DispatchContext<'a, E: MercuryEditApi, A: Mercury2Api> {
     scheduler: &'a Scheduler,
     db: &'a ThermalDb,
     project_root: &'a Path,
+    workspace_baseline: &'a WorkspaceBaseline,
     telemetry: &'a ExecutionTelemetry,
     started_at: Instant,
     parsed_failure: Option<ParsedFailureReport>,
@@ -1317,6 +1334,7 @@ async fn execute_dispatch_work_item<E: MercuryEditApi, A: Mercury2Api>(
             context.scheduler,
             context.db,
             context.project_root,
+            context.workspace_baseline,
             &step_root,
             context.telemetry,
             context.parsed_failure.as_ref(),
@@ -1599,6 +1617,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
     scheduler: &Scheduler,
     db: &ThermalDb,
     project_root: &Path,
+    workspace_baseline: &WorkspaceBaseline,
     step_root: &Path,
     telemetry: &ExecutionTelemetry,
     initial_parsed_failure: Option<&ParsedFailureReport>,
@@ -1742,7 +1761,12 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         }
 
         let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
+        prepare_workspace(
+            project_root,
+            &attempt_one_root,
+            accepted_snapshot,
+            workspace_baseline,
+        )?;
         let attempt_one_file = indexed_step
             .step
             .file_path
@@ -1853,7 +1877,12 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         }
 
                         let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
+                        prepare_workspace(
+                            project_root,
+                            &attempt_two_root,
+                            accepted_snapshot,
+                            workspace_baseline,
+                        )?;
                         let attempt_two_file = indexed_step
                             .step
                             .file_path
@@ -1954,8 +1983,14 @@ fn prepare_workspace(
     project_root: &Path,
     workspace_root: &Path,
     accepted_states: &HashMap<RepoRelativePath, String>,
+    baseline: &WorkspaceBaseline,
 ) -> Result<(), EngineError> {
-    prepare_repair_workspace(project_root, workspace_root, accepted_states)?;
+    prepare_repair_workspace_with_baseline(
+        project_root,
+        workspace_root,
+        accepted_states,
+        baseline,
+    )?;
     Ok(())
 }
 

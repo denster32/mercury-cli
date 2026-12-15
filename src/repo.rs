@@ -5,7 +5,7 @@
 //! inside Mercury 2's context window while still giving the model a useful
 //! structural overview of the code it is about to edit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Component;
@@ -396,18 +396,70 @@ impl RepoLanguages {
 // Workspace isolation
 // ---------------------------------------------------------------------------
 
+/// A single added or modified file captured from the live working tree.
+#[derive(Debug, Clone)]
+pub struct DirtyFileEntry {
+    pub relative_path: RepoRelativePath,
+    pub contents: Vec<u8>,
+    pub permissions: fs::Permissions,
+}
+
+/// Snapshot of uncommitted working-tree differences relative to `HEAD`.
+#[derive(Debug, Clone, Default)]
+pub struct DirtyTreeDelta {
+    pub upserts: Vec<DirtyFileEntry>,
+    pub deletions: Vec<RepoRelativePath>,
+}
+
+/// Captured baseline strategy for preparing isolated repair workspaces.
+#[derive(Debug, Clone)]
+pub enum WorkspaceBaseline {
+    /// Detached `HEAD` git worktree with the captured dirty working-tree delta replayed on top.
+    GitWorktree(DirtyTreeDelta),
+    /// Non-git directory or git repository with an unresolvable/unborn `HEAD`.
+    FallbackCopy,
+}
+
+impl WorkspaceBaseline {
+    /// Capture a reusable baseline snapshot from `project_root` without mutating
+    /// `.git/index`, `HEAD`, the working tree, or the stash list.
+    pub fn capture(project_root: &Path) -> Result<Self> {
+        let Ok(repo) = Repository::discover(project_root) else {
+            return Ok(Self::FallbackCopy);
+        };
+        if repo.is_bare() || !has_resolvable_head(&repo) {
+            return Ok(Self::FallbackCopy);
+        }
+
+        let delta = capture_dirty_tree_delta(project_root)?;
+        Ok(Self::GitWorktree(delta))
+    }
+}
+
 /// Prepare an isolated repair workspace rooted at `workspace_root`.
 ///
-/// When `project_root` is a git repository, this creates a detached git
-/// worktree to avoid repository copies and guarantee candidate isolation from
-/// the user's primary working directory.
+/// When `project_root` is a git repository with a resolvable `HEAD`, this
+/// creates a detached git worktree and replays the live dirty working-tree
+/// delta before overlaying `accepted_states`.
 ///
-/// If the project is not a git repo, this falls back to a filtered copy so
-/// local tests and non-git fixtures still work.
+/// If the project is not a git repo or `HEAD` cannot be resolved (such as an
+/// unborn branch), this falls back to a filtered copy so local tests, newly
+/// initialized repos, and non-git fixtures still work.
 pub fn prepare_repair_workspace(
     project_root: &Path,
     workspace_root: &Path,
     accepted_states: &HashMap<RepoRelativePath, String>,
+) -> Result<()> {
+    let baseline = WorkspaceBaseline::capture(project_root)?;
+    prepare_repair_workspace_with_baseline(project_root, workspace_root, accepted_states, &baseline)
+}
+
+/// Prepare an isolated repair workspace using a pre-captured [`WorkspaceBaseline`].
+pub fn prepare_repair_workspace_with_baseline(
+    project_root: &Path,
+    workspace_root: &Path,
+    accepted_states: &HashMap<RepoRelativePath, String>,
+    baseline: &WorkspaceBaseline,
 ) -> Result<()> {
     if workspace_root.exists() {
         let _ = cleanup_repair_workspace(project_root, workspace_root);
@@ -416,11 +468,15 @@ pub fn prepare_repair_workspace(
         fs::create_dir_all(parent)?;
     }
 
-    if Repository::discover(project_root).is_ok() {
-        create_detached_worktree(project_root, workspace_root)?;
-    } else {
-        fs::create_dir_all(workspace_root)?;
-        copy_filtered_repo_tree(project_root, workspace_root)?;
+    match baseline {
+        WorkspaceBaseline::GitWorktree(delta) => {
+            create_detached_worktree(project_root, workspace_root)?;
+            replay_dirty_tree_delta(workspace_root, delta)?;
+        }
+        WorkspaceBaseline::FallbackCopy => {
+            fs::create_dir_all(workspace_root)?;
+            copy_filtered_repo_tree(project_root, workspace_root)?;
+        }
     }
 
     for (relative_path, content) in accepted_states {
@@ -428,10 +484,188 @@ pub fn prepare_repair_workspace(
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
+        if fs::symlink_metadata(&destination)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            fs::remove_file(&destination)?;
+        }
         fs::write(destination, content)?;
     }
 
     Ok(())
+}
+
+fn has_resolvable_head(repo: &Repository) -> bool {
+    repo.head().and_then(|head| head.peel_to_commit()).is_ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirtyPathAction {
+    Upsert,
+    Delete,
+}
+
+fn capture_dirty_tree_delta(project_root: &Path) -> Result<DirtyTreeDelta> {
+    let output = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(project_root)
+        .arg("status")
+        .arg("--porcelain=v1")
+        .arg("-z")
+        .arg("--untracked-files=all")
+        .arg("--no-renames")
+        .arg("--")
+        .arg(".")
+        .arg(":(exclude)target")
+        .arg(":(exclude).mercury/worktrees")
+        .arg(":(exclude).mercury/runs")
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let command = format!(
+            "git --no-optional-locks -C {} status --porcelain=v1 -z --untracked-files=all --no-renames",
+            project_root.display()
+        );
+        return Err(RepoError::GitCommandFailed { command, stderr });
+    }
+
+    let mut actions = BTreeMap::<RepoRelativePath, DirtyPathAction>::new();
+    let mut records = output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|slice| !slice.is_empty());
+
+    while let Some(record) = records.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        let x = record[0];
+        let y = record[1];
+        let path_str = std::str::from_utf8(&record[3..]).map_err(|_| {
+            invalid_repo_relative_path(
+                &String::from_utf8_lossy(&record[3..]),
+                "path is not valid UTF-8",
+            )
+        })?;
+        let relative = RepoRelativePath::new(path_str)?;
+
+        // Defensively consume old path for rename/copy records if emitted.
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(old_path_bytes) = records.next() {
+                let old_path_str = std::str::from_utf8(old_path_bytes).map_err(|_| {
+                    invalid_repo_relative_path(
+                        &String::from_utf8_lossy(old_path_bytes),
+                        "path is not valid UTF-8",
+                    )
+                })?;
+                let old_relative = RepoRelativePath::new(old_path_str)?;
+                if !should_skip_workspace_copy(&old_relative) {
+                    actions
+                        .entry(old_relative)
+                        .or_insert(DirtyPathAction::Delete);
+                }
+            }
+        }
+
+        if should_skip_workspace_copy(&relative) {
+            continue;
+        }
+
+        if x == b'?' && y == b'?' {
+            actions.insert(relative, DirtyPathAction::Upsert);
+        } else if y == b'D' {
+            actions.insert(relative, DirtyPathAction::Delete);
+        } else if x == b'D' && y == b' ' {
+            actions.entry(relative).or_insert(DirtyPathAction::Delete);
+        } else {
+            actions.insert(relative, DirtyPathAction::Upsert);
+        }
+    }
+
+    let mut delta = DirtyTreeDelta::default();
+    for (relative_path, action) in actions {
+        let resolved = relative_path.resolve_under(project_root)?;
+        match action {
+            DirtyPathAction::Delete => {
+                delta.deletions.push(relative_path);
+            }
+            DirtyPathAction::Upsert => match fs::metadata(&resolved) {
+                Ok(metadata) => {
+                    if metadata.is_dir() {
+                        // Nested git repos/submodules are out of scope; skip directories.
+                        continue;
+                    }
+                    let contents = fs::read(&resolved)?;
+                    delta.upserts.push(DirtyFileEntry {
+                        relative_path,
+                        contents,
+                        permissions: metadata.permissions(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    delta.deletions.push(relative_path);
+                }
+                Err(err) => return Err(err.into()),
+            },
+        }
+    }
+
+    Ok(delta)
+}
+
+fn replay_dirty_tree_delta(workspace_root: &Path, delta: &DirtyTreeDelta) -> Result<()> {
+    let canonical_workspace = fs::canonicalize(workspace_root)?;
+
+    // Apply deletions before upserts so file-to-directory replacements succeed.
+    for relative_path in &delta.deletions {
+        let destination = relative_path.resolve_under(workspace_root)?;
+        match fs::symlink_metadata(&destination) {
+            Ok(meta) => {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    fs::remove_dir_all(&destination)?;
+                } else {
+                    fs::remove_file(&destination)?;
+                }
+                prune_empty_parent_dirs(&destination, &canonical_workspace);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    for entry in &delta.upserts {
+        let destination = entry.relative_path.resolve_under(workspace_root)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&destination) {
+            if meta.file_type().is_symlink() {
+                fs::remove_file(&destination)?;
+            } else if meta.is_dir() {
+                fs::remove_dir_all(&destination)?;
+            }
+        }
+        fs::write(&destination, &entry.contents)?;
+        fs::set_permissions(&destination, entry.permissions.clone())?;
+    }
+
+    Ok(())
+}
+
+fn prune_empty_parent_dirs(path: &Path, workspace_root: &Path) {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir == workspace_root || !dir.starts_with(workspace_root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
 }
 
 /// Remove an isolated repair workspace if it exists.
@@ -2274,9 +2508,267 @@ const ViewModel = class InternalViewModel {};
             fs::read_to_string(workspace_root.join("src/lib.rs")).expect("read patched file"),
             "fn patched() {}\n"
         );
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("scratch.txt")).expect("read untracked file"),
+            "untracked\n",
+            "non-ignored untracked files should be overlaid onto detached worktree snapshots"
+        );
+    }
+
+    #[test]
+    fn test_prepare_repair_workspace_overlays_dirty_tracked_modifications_renames_and_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(
+            dir.path().join("src/staged.rs"),
+            "pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/unstaged.rs"),
+            "pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/old_name.rs"), "pub fn renamed() {}\n").unwrap();
+        fs::write(
+            dir.path().join("src/target.rs"),
+            "pub fn target() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        // Staged edit
+        fs::write(
+            dir.path().join("src/staged.rs"),
+            "pub fn v() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        run_git(dir.path(), &["add", "src/staged.rs"]);
+
+        // Unstaged edit
+        fs::write(
+            dir.path().join("src/unstaged.rs"),
+            "pub fn v() -> i32 { 3 }\n",
+        )
+        .unwrap();
+
+        // Staged rename
+        run_git(dir.path(), &["mv", "src/old_name.rs", "src/new_name.rs"]);
+
+        // Dirty target file that will be overridden by accepted_states
+        fs::write(
+            dir.path().join("src/target.rs"),
+            "pub fn target() -> i32 { 99 }\n",
+        )
+        .unwrap();
+
+        // Untracked executable script (permissions check on Unix)
+        let script_path = dir.path().join("scripts/check.sh");
+        fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+        fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script_path, perms).unwrap();
+        }
+
+        let status_before = Command::new("git")
+            .args([
+                "-C",
+                &dir.path().to_string_lossy(),
+                "status",
+                "--porcelain=v1",
+                "--",
+                ".",
+                ":(exclude).mercury",
+            ])
+            .output()
+            .expect("git status before")
+            .stdout;
+
+        let workspace_root = dir.path().join(".mercury/worktrees/dirty-overlay");
+        let mut accepted = HashMap::new();
+        accepted.insert(
+            RepoRelativePath::new("src/target.rs").unwrap(),
+            "pub fn target() -> i32 { 42 }\n".to_string(),
+        );
+        prepare_repair_workspace(dir.path(), &workspace_root, &accepted)
+            .expect("prepare workspace");
+
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("src/staged.rs")).unwrap(),
+            "pub fn v() -> i32 { 2 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("src/unstaged.rs")).unwrap(),
+            "pub fn v() -> i32 { 3 }\n"
+        );
+        assert!(!workspace_root.join("src/old_name.rs").exists());
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("src/new_name.rs")).unwrap(),
+            "pub fn renamed() {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("src/target.rs")).unwrap(),
+            "pub fn target() -> i32 { 42 }\n",
+            "accepted_states must override pre-repair dirty state of target files"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("scripts/check.sh")).unwrap(),
+            "#!/bin/sh\necho ok\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(workspace_root.join("scripts/check.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "executable bit should be preserved");
+        }
+
+        // Verify user's git status and stash list were not mutated.
+        let status_after = Command::new("git")
+            .args([
+                "-C",
+                &dir.path().to_string_lossy(),
+                "status",
+                "--porcelain=v1",
+                "--",
+                ".",
+                ":(exclude).mercury",
+            ])
+            .output()
+            .expect("git status after")
+            .stdout;
+        assert_eq!(status_before, status_after);
+        let stash_list = Command::new("git")
+            .args(["-C", &dir.path().to_string_lossy(), "stash", "list"])
+            .output()
+            .expect("git stash list")
+            .stdout;
+        assert!(stash_list.is_empty(), "stash list should remain empty");
+    }
+
+    #[test]
+    fn test_prepare_repair_workspace_removes_deleted_tracked_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/keep.rs"), "pub fn keep() {}\n").unwrap();
+        fs::write(
+            dir.path().join("src/deleted_unstaged.rs"),
+            "pub fn a() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/deleted_staged.rs"), "pub fn b() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        fs::remove_file(dir.path().join("src/deleted_unstaged.rs")).unwrap();
+        run_git(dir.path(), &["rm", "src/deleted_staged.rs"]);
+
+        let workspace_root = dir.path().join(".mercury/worktrees/deletions");
+        prepare_repair_workspace(dir.path(), &workspace_root, &HashMap::new())
+            .expect("prepare workspace");
+
+        assert!(workspace_root.join("src/keep.rs").exists());
+        assert!(!workspace_root.join("src/deleted_unstaged.rs").exists());
+        assert!(!workspace_root.join("src/deleted_staged.rs").exists());
+    }
+
+    #[test]
+    fn test_prepare_repair_workspace_skips_ignored_and_internal_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        fs::write(dir.path().join("debug.log"), "secret log\n").unwrap();
+        fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        fs::write(dir.path().join("ignored_dir/cache.txt"), "cache\n").unwrap();
+        fs::create_dir_all(dir.path().join("target/debug")).unwrap();
+        fs::write(dir.path().join("target/debug/bin"), "artifact\n").unwrap();
+        fs::create_dir_all(dir.path().join(".mercury/worktrees/other")).unwrap();
+        fs::write(dir.path().join(".mercury/worktrees/other/file.txt"), "wt\n").unwrap();
+        fs::create_dir_all(dir.path().join(".mercury/runs/run-1")).unwrap();
+        fs::write(dir.path().join(".mercury/runs/run-1/summary.json"), "{}\n").unwrap();
+
+        let workspace_root = dir.path().join(".mercury/worktrees/ignored-check");
+        prepare_repair_workspace(dir.path(), &workspace_root, &HashMap::new())
+            .expect("prepare workspace");
+
+        assert!(!workspace_root.join("debug.log").exists());
+        assert!(!workspace_root.join("ignored_dir/cache.txt").exists());
+        assert!(!workspace_root.join("target/debug/bin").exists());
+        assert!(!workspace_root
+            .join(".mercury/worktrees/other/file.txt")
+            .exists());
+        assert!(!workspace_root
+            .join(".mercury/runs/run-1/summary.json")
+            .exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_prepare_repair_workspace_git_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        fs::write(outside.path().join("secret.txt"), "top secret\n").unwrap();
+
+        init_git_repo(dir.path());
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "init"]);
+
+        symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("escape.txt"),
+        )
+        .expect("create escape symlink");
+
+        let workspace_root = dir.path().join(".mercury/worktrees/git-escape");
+        let err = prepare_repair_workspace(dir.path(), &workspace_root, &HashMap::new())
+            .expect_err("symlink escape in dirty git repo should be rejected");
+
+        assert!(matches!(err, RepoError::InvalidRepoRelativePath { .. }));
+        assert!(err
+            .to_string()
+            .contains("symlink escapes the repository root"));
+    }
+
+    #[test]
+    fn test_prepare_repair_workspace_falls_back_on_unborn_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_git_repo(dir.path());
+
+        fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+        fs::write(dir.path().join("src/lib.rs"), "pub fn unborn() {}\n").unwrap();
+
+        let workspace_root = dir.path().join(".mercury/worktrees/unborn-head");
+        prepare_repair_workspace(dir.path(), &workspace_root, &HashMap::new())
+            .expect("unborn HEAD should fall back cleanly to copy_filtered_repo_tree");
+
+        assert_eq!(
+            fs::read_to_string(workspace_root.join("src/lib.rs")).unwrap(),
+            "pub fn unborn() {}\n"
+        );
         assert!(
-            !workspace_root.join("scratch.txt").exists(),
-            "untracked files should not appear in detached worktree snapshots"
+            !workspace_root.join(".git").exists(),
+            "fallback copy for unborn HEAD should not copy .git metadata"
         );
     }
 
