@@ -18,6 +18,7 @@ use crate::failure_parser::{
     is_env_assignment, parse_command_parts, parse_verifier_failure, repo_native_tool_surface,
     ParsedFailureReport, RepoNativeTool, VerifierCommandKind,
 };
+use crate::redaction::{is_sensitive_key, redact_sensitive_text, redact_sensitive_value};
 use crate::repo::{self, RepoRelativePath};
 
 pub const GROUNDED_REPAIR_CONTEXT_SCHEMA_NAME: &str = "grounded-repair-context-v1";
@@ -31,25 +32,6 @@ pub const ROLLBACK_CANDIDATE_TOOL: &str = "rollback_candidate";
 const MAX_GROUNDING_ROUNDS: usize = 2;
 const MAX_GROUNDING_TOOL_CALLS: usize = 6;
 const MAX_SUMMARY_CHARS: usize = 2400;
-const SENSITIVE_ENV_VARS: &[&str] = &[
-    "INCEPTION_API_KEY",
-    "MERCURY_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
-const SENSITIVE_MARKERS: &[&str] = &[
-    "token",
-    "api_key",
-    "apikey",
-    "authorization",
-    "password",
-    "secret",
-];
 const NONINTERACTIVE_VERIFIER_ENV: &[(&str, &str)] = &[
     ("MERCURY_NONINTERACTIVE", "1"),
     ("NO_COLOR", "1"),
@@ -61,135 +43,6 @@ const NONINTERACTIVE_VERIFIER_ENV: &[(&str, &str)] = &[
     ("TERM", "dumb"),
 ];
 const CI_VERIFIER_ENV: &[(&str, &str)] = &[("CI", "1")];
-
-fn redact_sensitive_text(text: &str) -> String {
-    let mut redacted = text.to_string();
-
-    for key in SENSITIVE_ENV_VARS {
-        if let Ok(value) = env::var(key) {
-            let trimmed = value.trim();
-            if trimmed.len() >= 4 && redacted.contains(trimmed) {
-                redacted = redacted.replace(trimmed, &format!("[REDACTED:{key}]"));
-            }
-        }
-    }
-
-    let mut sanitized_lines = Vec::new();
-    for line in redacted.lines() {
-        let mut sanitized = String::with_capacity(line.len());
-        let mut idx = 0usize;
-        while idx < line.len() {
-            let ch = line[idx..].chars().next().unwrap();
-            if ch.is_whitespace() {
-                sanitized.push(ch);
-                idx += ch.len_utf8();
-                continue;
-            }
-
-            let start = idx;
-            while idx < line.len() {
-                let current = line[idx..].chars().next().unwrap();
-                if current.is_whitespace() {
-                    break;
-                }
-                idx += current.len_utf8();
-            }
-            let token = &line[start..idx];
-            sanitized.push_str(&redact_sensitive_token(token));
-        }
-
-        if !line.contains('=') {
-            if let Some(key) = sensitive_colon_prefix(&sanitized) {
-                sanitized_lines.push(format!("{key}: [REDACTED]"));
-                continue;
-            }
-        }
-        sanitized_lines.push(sanitized);
-    }
-
-    let mut joined = sanitized_lines.join("\n");
-    if text.ends_with('\n') && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.trim().to_ascii_lowercase();
-    let exact_marker = SENSITIVE_MARKERS
-        .iter()
-        .any(|marker| normalized == *marker || normalized == format!("{}_value", marker));
-    let suffixed_marker = [
-        "_token",
-        "_api_key",
-        "_apikey",
-        "_password",
-        "_secret",
-        "-token",
-        "-api-key",
-        "-apikey",
-        "-password",
-        "-secret",
-    ]
-    .iter()
-    .any(|suffix| normalized.ends_with(suffix));
-
-    SENSITIVE_ENV_VARS
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(key))
-        || exact_marker
-        || suffixed_marker
-}
-
-fn redacted_secret_value() -> Value {
-    Value::String("[REDACTED]".to_string())
-}
-
-fn redact_sensitive_token(token: &str) -> String {
-    if let Some((key, _)) = token.split_once('=') {
-        if is_sensitive_key(key) {
-            return format!("{key}=[REDACTED]");
-        }
-    }
-    if let Some((key, _)) = token.split_once(':') {
-        if is_sensitive_key(key) {
-            return format!("{key}:[REDACTED]");
-        }
-    }
-    token.to_string()
-}
-
-fn sensitive_colon_prefix(line: &str) -> Option<&str> {
-    let (prefix, _) = line.split_once(':')?;
-    let key = prefix.trim();
-    if is_sensitive_key(key) {
-        Some(key)
-    } else {
-        None
-    }
-}
-
-fn redact_sensitive_value(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact_sensitive_text(&text)),
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(redact_sensitive_value).collect())
-        }
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| {
-                    let value = if is_sensitive_key(&key) {
-                        redacted_secret_value()
-                    } else {
-                        redact_sensitive_value(value)
-                    };
-                    (key, value)
-                })
-                .collect(),
-        ),
-        other => other,
-    }
-}
 
 fn redact_parsed_failure_report(report: ParsedFailureReport) -> ParsedFailureReport {
     let redacted = redact_sensitive_value(json!(report.clone()));
