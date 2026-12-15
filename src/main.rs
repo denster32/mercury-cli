@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 
 use mercury::batch;
-use mercury::config::{self, Config};
+use mercury::config::{self, Config, Provider, ProviderStatus};
 use mercury::mcp;
 use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
@@ -175,19 +175,51 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn apply_overrides(&self, provider: &mut Provider, extra: &serde_json::Map<String, Value>) {
+        if let Some(m) = &self.g.model {
+            provider.model = m.clone();
+            provider.diffusion = config::looks_like_diffusion(m);
+        }
+        for (k, v) in extra {
+            if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
+                provider.extra.insert(k.clone(), tv);
+            }
+        }
+    }
+
+    fn inspect_providers(&self) -> Result<Vec<(String, Provider, ProviderStatus)>> {
+        let extra = parse_extra(&self.g.extra)?;
+        let selected: Vec<(String, Provider)> = match self.g.provider.as_deref() {
+            Some(name) if name != "auto" => {
+                let p = self.cfg.providers.get(name).with_context(|| {
+                    format!("unknown provider `{name}` (see `mercury providers`)")
+                })?;
+                vec![(name.to_string(), p.clone())]
+            }
+            _ => self
+                .cfg
+                .providers
+                .iter()
+                .map(|(n, p)| (n.clone(), p.clone()))
+                .collect(),
+        };
+        let mut out = Vec::with_capacity(selected.len());
+        for (name, mut p) in selected {
+            self.apply_overrides(&mut p, &extra);
+            let status = self
+                .cfg
+                .provider_status(&name)
+                .unwrap_or(ProviderStatus::NotConfigured);
+            out.push((name, p, status));
+        }
+        Ok(out)
+    }
+
     fn client(&self) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
-            if let Some(m) = &self.g.model {
-                p.model = m.clone();
-                p.diffusion = config::looks_like_diffusion(m);
-            }
-            for (k, v) in &extra {
-                if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
-                    p.extra.insert(k.clone(), tv);
-                }
-            }
+            self.apply_overrides(p, &extra);
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         Ok(Client::new(candidates, ledger))
@@ -266,6 +298,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
 async fn run(cli: Cli) -> Result<u8> {
     let cfg = Config::load(cli.global.config.as_deref())?;
     let ctx = Ctx { cfg, g: cli.global };
+    if !ctx.g.quiet {
+        for warning in &ctx.cfg.warnings {
+            eprintln!("mercury: warning: {warning}");
+        }
+    }
 
     match cli.command {
         Command::Gen {
@@ -401,18 +438,18 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Providers => {
-            let rows: Vec<Value> = ctx
-                .cfg
-                .providers
+            let items = ctx.inspect_providers()?;
+            let rows: Vec<Value> = items
                 .iter()
-                .map(|(name, p)| {
+                .map(|(name, p, status)| {
                     json!({
                         "name": name,
                         "base_url": p.base_url,
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
-                        "ready": p.is_ready(),
+                        "ready": status.is_ready(),
+                        "status": status.as_str(),
                     })
                 })
                 .collect();
@@ -431,22 +468,14 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                for r in rows {
+                for (name, p, status) in &items {
                     println!(
-                        "{:<12} {:<6} {:<10} {}  ({})",
-                        r["name"].as_str().unwrap_or(""),
-                        if r["ready"].as_bool() == Some(true) {
-                            "ready"
-                        } else {
-                            "no key"
-                        },
-                        if r["diffusion"].as_bool() == Some(true) {
-                            "diffusion"
-                        } else {
-                            "autoreg"
-                        },
-                        r["model"].as_str().unwrap_or(""),
-                        r["base_url"].as_str().unwrap_or(""),
+                        "{:<12} {:<15} {:<10} {}  ({})",
+                        name,
+                        status.label(),
+                        if p.diffusion { "diffusion" } else { "autoreg" },
+                        p.model,
+                        p.base_url,
                     );
                 }
             }
@@ -498,62 +527,86 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let mut rows = Vec::new();
+    let targets = ctx.inspect_providers()?;
+    let config_files: Vec<String> = ctx
+        .cfg
+        .sources
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     println_if(
         !ctx.g.json,
         &format!(
             "config files: {}",
-            if ctx.cfg.sources.is_empty() {
+            if config_files.is_empty() {
                 "(none, using built-in presets)".to_string()
             } else {
-                ctx.cfg
-                    .sources
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                config_files.join(", ")
             }
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    let mut any_ok = false;
-    for (name, p) in &ctx.cfg.providers {
-        let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
-        if !p.is_ready() {
-            row["status"] = json!("missing_key");
-            row["detail"] = json!(format!("set ${}", p.api_key_env.as_deref().unwrap_or("")));
-        } else {
-            let mut provider = p.clone();
-            provider.timeout_secs = Some(20);
-            let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-            client.max_retries = 0;
-            let opts = ChatOptions {
-                max_tokens: Some(8),
-                temperature: Some(0.0),
-                ..Default::default()
-            };
-            match client
-                .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                .await
-            {
-                Ok(c) => {
-                    any_ok = true;
-                    row["status"] = json!("ok");
-                    row["latency_ms"] = json!(c.latency_ms);
-                    row["reply"] = json!(c.text.trim());
+    let probes = targets.into_iter().map(|(name, p, status)| {
+        let in_auto = auto
+            .as_ref()
+            .is_some_and(|a| a.iter().any(|(n, _)| n == &name));
+        async move {
+            let mut row = json!({
+                "name": name,
+                "model": p.model,
+                "base_url": p.base_url,
+                "diffusion": p.diffusion,
+            });
+            let mut ok = false;
+            match status {
+                ProviderStatus::NotConfigured => {
+                    row["status"] = json!("not_configured");
+                    row["detail"] = json!("set MERCURY_LOCAL_URL or [providers.local]");
                 }
-                Err(e) => {
-                    row["status"] = json!("error");
-                    row["detail"] = json!(e.to_string());
+                ProviderStatus::MissingKey(env_var) => {
+                    row["status"] = json!("missing_key");
+                    row["detail"] = json!(format!("set ${env_var}"));
+                }
+                ProviderStatus::Ready => {
+                    let mut provider = p;
+                    provider.timeout_secs = Some(20);
+                    let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
+                    client.max_retries = 0;
+                    let opts = ChatOptions {
+                        max_tokens: Some(8),
+                        temperature: Some(0.0),
+                        ..Default::default()
+                    };
+                    match client
+                        .chat(&[Message::user("Reply with the single word: ok")], &opts)
+                        .await
+                    {
+                        Ok(c) => {
+                            ok = true;
+                            row["status"] = json!("ok");
+                            row["latency_ms"] = json!(c.latency_ms);
+                            row["reply"] = json!(c.text.trim());
+                        }
+                        Err(e) => {
+                            row["status"] = json!("error");
+                            row["detail"] = json!(e.to_string());
+                        }
+                    }
                 }
             }
+            row["in_auto"] = json!(in_auto);
+            (name, row, ok)
         }
-        row["in_auto"] = json!(auto
-            .as_ref()
-            .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+    });
+
+    let results = futures::future::join_all(probes).await;
+    let mut rows = Vec::with_capacity(results.len());
+    let mut any_ok = false;
+    for (name, row, ok) in results {
+        any_ok |= ok;
         if !ctx.g.json {
             println!(
-                "{:<12} {:<12} {}{}",
+                "{:<12} {:<15} {}{}",
                 name,
                 row["status"].as_str().unwrap_or(""),
                 row.get("latency_ms")
@@ -567,7 +620,10 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     if ctx.g.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "providers": rows }))?
+            serde_json::to_string_pretty(&json!({
+                "config_files": config_files,
+                "providers": rows,
+            }))?
         );
     } else if !any_ok {
         println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
