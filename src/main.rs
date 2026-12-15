@@ -10,12 +10,12 @@ use std::fs::OpenOptions;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -26,6 +26,7 @@ use mercury_cli::db::{self, ThermalDb};
 use mercury_cli::engine::{
     self, Scheduler, SchedulerConfig, StepExecutionSummary, Verifier, VerifyConfig,
 };
+use mercury_cli::exit_codes::{CliError, CliExitCode};
 use mercury_cli::failure_parser::{self, CargoCommandKind};
 use mercury_cli::repo::{self, RepoRelativePath};
 use mercury_cli::swarm;
@@ -171,10 +172,11 @@ impl Default for RepoLanguagesConfig {
 impl MercuryConfig {
     /// Load configuration from a TOML file.
     fn load(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read config: {}", path.display()))?;
-        let config: MercuryConfig =
-            toml::from_str(&content).with_context(|| "failed to parse config.toml")?;
+        let content = std::fs::read_to_string(path).map_err(|err| {
+            CliError::ConfigError(format!("failed to read config {}: {err}", path.display()))
+        })?;
+        let config: MercuryConfig = toml::from_str(&content)
+            .map_err(|err| CliError::ConfigError(format!("failed to parse config.toml: {err}")))?;
         Ok(config)
     }
 
@@ -231,8 +233,32 @@ impl MercuryConfig {
 #[derive(Parser)]
 #[command(name = "mercury", version, about)]
 struct Cli {
+    /// Emit structured JSON error envelopes to stderr on failure.
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReasoningEffortArg {
+    Instant,
+    Low,
+    #[value(alias = "med")]
+    Medium,
+    High,
+}
+
+impl From<ReasoningEffortArg> for api::ReasoningEffort {
+    fn from(value: ReasoningEffortArg) -> Self {
+        match value {
+            ReasoningEffortArg::Instant => api::ReasoningEffort::Instant,
+            ReasoningEffortArg::Low => api::ReasoningEffort::Low,
+            ReasoningEffortArg::Medium => api::ReasoningEffort::Medium,
+            ReasoningEffortArg::High => api::ReasoningEffort::High,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -273,8 +299,8 @@ enum Commands {
         /// The query to ask.
         query: String,
         /// Reasoning effort: instant, low, medium, high.
-        #[arg(long)]
-        reasoning_effort: Option<String>,
+        #[arg(long, value_enum)]
+        reasoning_effort: Option<ReasoningEffortArg>,
     },
 
     /// Edit commands (apply, complete, next).
@@ -435,9 +461,11 @@ fn find_mercury_dir() -> Result<PathBuf> {
             return Ok(mercury_dir);
         }
         if !dir.pop() {
-            anyhow::bail!(
+            return Err(CliError::ConfigError(
                 "not a Mercury project (no .mercury/ directory found). Run `mercury init` first."
-            );
+                    .to_string(),
+            )
+            .into());
         }
     }
 }
@@ -1609,7 +1637,7 @@ async fn cmd_fix(
     max_cost: f64,
     noninteractive: bool,
 ) -> Result<()> {
-    let _ = cmd_fix_with_verify_config(
+    let outcome = cmd_fix_with_verify_config(
         config,
         db,
         project_root,
@@ -1623,6 +1651,20 @@ async fn cmd_fix(
         },
     )
     .await?;
+
+    if !outcome.execution_summary.applied || !outcome.execution_summary.final_bundle_verified {
+        return Err(CliError::VerificationFailed(format!(
+            "fix did not produce a verified applied repair (applied={}, final_bundle_verified={}, accepted_steps={}, rejected_steps={}, verification_failures={}, artifacts={})",
+            outcome.execution_summary.applied,
+            outcome.execution_summary.final_bundle_verified,
+            outcome.execution_summary.accepted,
+            outcome.execution_summary.rejected,
+            outcome.execution_summary.verification_failures,
+            outcome.artifact_root.display(),
+        ))
+        .into());
+    }
+
     Ok(())
 }
 
@@ -3420,23 +3462,29 @@ fn set_toml_key(document: &mut DocumentMut, key: &str, item: Item) -> Result<()>
 
 fn update_config_key(config_path: &Path, key: &str, raw_value: &str) -> Result<()> {
     let kind = supported_config_value_kind(key).ok_or_else(|| {
-        anyhow!(
+        CliError::ConfigError(format!(
             "unsupported config key '{key}'. Supported keys: {}",
             supported_config_keys_help()
-        )
+        ))
     })?;
 
-    let content = std::fs::read_to_string(config_path)
-        .with_context(|| format!("failed to read {}", config_path.display()))?;
-    let mut document = content
-        .parse::<DocumentMut>()
-        .with_context(|| format!("failed to parse {}", config_path.display()))?;
-    let item = parse_config_item(raw_value, kind)?;
-    set_toml_key(&mut document, key, item)?;
+    let content = std::fs::read_to_string(config_path).map_err(|err| {
+        CliError::ConfigError(format!("failed to read {}: {err}", config_path.display()))
+    })?;
+    let mut document = content.parse::<DocumentMut>().map_err(|err| {
+        CliError::ConfigError(format!("failed to parse {}: {err}", config_path.display()))
+    })?;
+    let item = parse_config_item(raw_value, kind)
+        .map_err(|err| CliError::ConfigError(format!("{err:#}")))?;
+    set_toml_key(&mut document, key, item)
+        .map_err(|err| CliError::ConfigError(format!("{err:#}")))?;
 
     let rendered = document.to_string();
-    toml::from_str::<MercuryConfig>(&rendered)
-        .with_context(|| format!("updated config would be invalid after setting {key}"))?;
+    toml::from_str::<MercuryConfig>(&rendered).map_err(|err| {
+        CliError::ConfigError(format!(
+            "updated config would be invalid after setting {key}: {err}"
+        ))
+    })?;
     atomic_write_string(config_path, &rendered)?;
     Ok(())
 }
@@ -3624,12 +3672,63 @@ naming_conventions = ""
 // Main
 // ---------------------------------------------------------------------------
 
+fn cli_args_request_json() -> bool {
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+fn render_cli_error(err: &CliError, json: bool) {
+    if json {
+        eprintln!("{}", err.to_json_envelope());
+    } else {
+        eprintln!("Error: {err}");
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt::init();
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return CliExitCode::Success.into();
+            }
 
+            if cli_args_request_json() {
+                let cli_err = CliError::Usage(err.to_string().trim().to_string());
+                render_cli_error(&cli_err, true);
+            } else {
+                let _ = err.print();
+            }
+            return CliExitCode::UsageError.into();
+        }
+    };
+
+    let json = cli.json;
+    match run_cli(cli).await {
+        Ok(()) => CliExitCode::Success.into(),
+        Err(err) => {
+            let cli_err = CliError::from_anyhow(err);
+            render_cli_error(&cli_err, json);
+            cli_err.exit_code().into()
+        }
+    }
+}
+
+async fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Init => cmd_init()?,
 
@@ -3654,7 +3753,7 @@ async fn main() -> Result<()> {
             reasoning_effort,
         } => {
             let (config, db, _root) = load_project()?;
-            let effort = reasoning_effort.as_deref().and_then(parse_reasoning_effort);
+            let effort = reasoning_effort.map(Into::into);
             cmd_ask(&config, &db, &query, effort).await?;
         }
 
@@ -3798,21 +3897,30 @@ async fn main() -> Result<()> {
         Commands::Config { action } => match action {
             ConfigAction::Get { key } => {
                 let mercury_dir = find_mercury_dir()?;
-                let content = std::fs::read_to_string(mercury_dir.join("config.toml"))?;
-                println!("Config key '{key}':");
+                let config_path = mercury_dir.join("config.toml");
+                let content = std::fs::read_to_string(&config_path).map_err(|err| {
+                    CliError::ConfigError(format!(
+                        "failed to read config {}: {err}",
+                        config_path.display()
+                    ))
+                })?;
                 // Simple key lookup in TOML
-                let table: toml::Value = toml::from_str(&content)?;
+                let table: toml::Value = toml::from_str(&content).map_err(|err| {
+                    CliError::ConfigError(format!("failed to parse config.toml: {err}"))
+                })?;
                 let parts: Vec<&str> = key.split('.').collect();
                 let mut current = &table;
                 for part in &parts {
                     match current.get(part) {
                         Some(v) => current = v,
                         None => {
-                            println!("  Key not found: {key}");
-                            return Ok(());
+                            return Err(
+                                CliError::ConfigError(format!("Key not found: {key}")).into()
+                            );
                         }
                     }
                 }
+                println!("Config key '{key}':");
                 println!("  {current}");
             }
             ConfigAction::Set { key, value } => {
@@ -3825,24 +3933,17 @@ async fn main() -> Result<()> {
                 let mercury_dir = find_mercury_dir()?;
                 match MercuryConfig::load(&mercury_dir.join("config.toml")) {
                     Ok(_) => println!("Configuration is valid."),
-                    Err(e) => println!("Configuration error: {e}"),
+                    Err(e) => {
+                        return Err(
+                            CliError::ConfigError(format!("Configuration error: {e:#}")).into()
+                        );
+                    }
                 }
             }
         },
     }
 
     Ok(())
-}
-
-/// Parse a reasoning effort string into the enum.
-fn parse_reasoning_effort(s: &str) -> Option<api::ReasoningEffort> {
-    match s.to_lowercase().as_str() {
-        "instant" => Some(api::ReasoningEffort::Instant),
-        "low" => Some(api::ReasoningEffort::Low),
-        "medium" | "med" => Some(api::ReasoningEffort::Medium),
-        "high" => Some(api::ReasoningEffort::High),
-        _ => None,
-    }
 }
 
 /// Parse "file.rs:42" into (RepoRelativePath, line_number).
@@ -4196,11 +4297,12 @@ async fn verify_and_accept_patch(
         "command_results": verification.command_results,
         "errors": verification.errors,
     });
-    anyhow::bail!(
+    Err(CliError::VerificationFailed(format!(
         "patch rejected by verification for {}\n{}",
         relative_path,
         serde_json::to_string_pretty(&structured)?
-    );
+    ))
+    .into())
 }
 
 #[cfg(test)]

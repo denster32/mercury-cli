@@ -1,6 +1,7 @@
 pub mod api;
 pub mod db;
 pub mod engine;
+pub mod exit_codes;
 pub mod failure_parser;
 pub mod repo;
 pub mod swarm;
