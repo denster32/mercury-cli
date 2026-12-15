@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
@@ -192,6 +193,105 @@ async fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+#[cfg(unix)]
+const VERIFY_TERM_GRACE: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
+fn valid_pgid(pid: Option<u32>) -> Option<libc::pid_t> {
+    let pid = pid?;
+    if pid == 0 {
+        return None;
+    }
+    let pgid = libc::pid_t::try_from(pid).ok()?;
+    if pgid <= 0 {
+        return None;
+    }
+    Some(pgid)
+}
+
+#[cfg(unix)]
+fn send_signal_to_group(pgid: libc::pid_t, sig: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `pgid` is validated to be > 0 and refers to the dedicated
+    // process group created for the verify child via `process_group(0)`.
+    let rc = unsafe { libc::killpg(pgid, sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: libc::pid_t) -> bool {
+    // SAFETY: `pgid` is validated to be > 0; signal 0 only checks existence.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+#[cfg(unix)]
+async fn terminate_process_group(child: &mut Child) {
+    let Some(pgid) = valid_pgid(child.id()) else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return;
+    };
+
+    let _ = send_signal_to_group(pgid, libc::SIGTERM);
+
+    let deadline = tokio::time::Instant::now() + VERIFY_TERM_GRACE;
+    let mut child_reaped = tokio::time::timeout_at(deadline, child.wait())
+        .await
+        .is_ok();
+
+    if child_reaped {
+        while process_group_alive(pgid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    if !child_reaped || process_group_alive(pgid) {
+        let _ = send_signal_to_group(pgid, libc::SIGKILL);
+        if !child_reaped {
+            let _ = child.wait().await;
+            child_reaped = true;
+        }
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while process_group_alive(pgid) && tokio::time::Instant::now() < kill_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    if !child_reaped {
+        let _ = child.wait().await;
+    }
+}
+
+#[cfg(windows)]
+async fn terminate_process_group(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        if pid > 0 {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     let started = Instant::now();
     let mut cmd = if cfg!(windows) {
@@ -207,7 +307,13 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = match cmd.spawn() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
         Err(e) => {
             return VerifyReport {
                 command: command.into(),
@@ -217,33 +323,62 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 output_tail: format!("failed to start: {e}"),
             }
         }
-        Ok(child) => tokio::time::timeout(timeout, child.wait_with_output()).await,
+        Ok(child) => child,
     };
-    let duration_ms = started.elapsed().as_millis() as u64;
-    match out {
-        Err(_) => VerifyReport {
-            command: command.into(),
-            passed: false,
-            exit_code: None,
-            duration_ms,
-            output_tail: format!("timed out after {}s", timeout.as_secs()),
-        },
-        Ok(Err(e)) => VerifyReport {
-            command: command.into(),
-            passed: false,
-            exit_code: None,
-            duration_ms,
-            output_tail: e.to_string(),
-        },
-        Ok(Ok(o)) => {
-            let mut all = String::from_utf8_lossy(&o.stdout).to_string();
-            all.push_str(&String::from_utf8_lossy(&o.stderr));
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Err(_) => {
+            terminate_process_group(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            VerifyReport {
+                command: command.into(),
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_tail: format!("timed out after {}s", timeout.as_secs()),
+            }
+        }
+        Ok(Err(e)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            VerifyReport {
+                command: command.into(),
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_tail: e.to_string(),
+            }
+        }
+        Ok(Ok(status)) => {
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let mut all = String::from_utf8_lossy(&stdout_bytes).to_string();
+            all.push_str(&String::from_utf8_lossy(&stderr_bytes));
             let lines: Vec<&str> = all.lines().collect();
             let tail = lines[lines.len().saturating_sub(40)..].join("\n");
             VerifyReport {
                 command: command.into(),
-                passed: o.status.success(),
-                exit_code: o.status.code(),
+                passed: status.success(),
+                exit_code: status.code(),
                 duration_ms,
                 output_tail: tail,
             }
@@ -341,5 +476,75 @@ mod tests {
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn valid_pgid_rejects_invalid_pids() {
+        assert_eq!(valid_pgid(None), None);
+        assert_eq!(valid_pgid(Some(0)), None);
+        assert_eq!(valid_pgid(Some(u32::MAX)), None);
+        assert_eq!(valid_pgid(Some(4242)), Some(4242));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_timeout_kills_descendant_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let cmd = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let report = run_verify(&cmd, Duration::from_millis(300)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        assert!(report.output_tail.contains("timed out"));
+
+        let pid_str = std::fs::read_to_string(&pid_file)
+            .expect("descendant should have written its PID before timeout");
+        let pid: libc::pid_t = pid_str.trim().parse().expect("valid descendant PID");
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(rc, -1, "descendant process {pid} should be dead");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "expected ESRCH for terminated descendant {pid}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_timeout_sigkills_sigterm_ignoring_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("stubborn.pid");
+        let cmd = format!(
+            "sh -c 'trap \"\" TERM; sleep 30' & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let report = run_verify(&cmd, Duration::from_millis(300)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        assert!(report.output_tail.contains("timed out"));
+
+        let pid_str = std::fs::read_to_string(&pid_file)
+            .expect("stubborn descendant should have written its PID before timeout");
+        let pid: libc::pid_t = pid_str.trim().parse().expect("valid descendant PID");
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_eq!(
+            rc, -1,
+            "SIGTERM-ignoring descendant {pid} should be SIGKILLed"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "expected ESRCH for SIGKILLed descendant {pid}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn verify_timeout_reports_timeout() {
+        let report = run_verify("ping -n 10 127.0.0.1 >nul", Duration::from_millis(300)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        assert!(report.output_tail.contains("timed out"));
     }
 }
