@@ -1882,6 +1882,9 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             ));
                         }
 
+                        initial_failure_outcome.retry_attempts = 1;
+                        initial_failure_outcome.total_tokens = total_tokens;
+                        initial_failure_outcome.total_cost = total_cost;
                         let mut failed_candidates = vec![
                             initial_failure_outcome,
                             verification_candidate_outcome(
@@ -2548,6 +2551,7 @@ fn join_verification_errors(errors: &[String]) -> String {
     errors.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verification_candidate_outcome(
     agent_id: String,
     log_id: i64,
