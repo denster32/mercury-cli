@@ -28,7 +28,8 @@ fn section_between<'a>(content: &'a str, start_marker: &str, end_marker: Option<
 fn release_workflow_scopes_permissions_and_attests_build_provenance() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workflow = fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
-        .expect("release workflow should exist");
+        .expect("release workflow should exist")
+        .replace("\r\n", "\n");
 
     let top_level = section_between(&workflow, "permissions:", Some("\njobs:"));
     assert!(
