@@ -436,6 +436,7 @@ fn hello() {} // PASS"
             mercury2_critique_on_failure: false,
             test_command: "true".into(),
             lint_command: "true".into(),
+            ..VerifyConfig::default()
         },
         None::<NoopMercury2>,
     );

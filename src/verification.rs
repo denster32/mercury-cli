@@ -1767,6 +1767,7 @@ fn leaks_secret() {
                 mercury2_critique_on_failure: true,
                 test_command: "cargo test --quiet".to_string(),
                 lint_command: String::new(),
+                ..VerifyConfig::default()
             },
             "Repair failing tests",
             None,

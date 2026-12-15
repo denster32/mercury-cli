@@ -233,6 +233,7 @@ fn make_verifier() -> Verifier<NoopMercury2> {
             mercury2_critique_on_failure: false,
             test_command: "true".into(),
             lint_command: "true".into(),
+            ..VerifyConfig::default()
         },
         None::<NoopMercury2>,
     )
@@ -253,6 +254,7 @@ fn make_retry_verifier(api: CritiqueMercury2) -> Verifier<CritiqueMercury2> {
             mercury2_critique_on_failure: true,
             test_command: "true".into(),
             lint_command: "true".into(),
+            ..VerifyConfig::default()
         },
         Some(api),
     )

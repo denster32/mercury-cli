@@ -314,6 +314,7 @@ async fn grounded_context_redacts_verifier_commands_and_tool_arguments() {
             mercury2_critique_on_failure: true,
             test_command: "env INCEPTION_API_KEY=grounding-secret cargo test --quiet".to_string(),
             lint_command: String::new(),
+            ..VerifyConfig::default()
         },
         "Repair failing tests",
         None,

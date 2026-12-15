@@ -3863,6 +3863,7 @@ fn build_verify_config(config: &MercuryConfig) -> VerifyConfig {
         mercury2_critique_on_failure: config.verification.mercury2_critique_on_failure,
         test_command: config.verification.test_command.clone(),
         lint_command: config.verification.lint_command.clone(),
+        ..VerifyConfig::default()
     }
 }
 
@@ -4262,6 +4263,7 @@ mod tests {
             mercury2_critique_on_failure: false,
             test_command: "false".to_string(),
             lint_command: "true".to_string(),
+            ..VerifyConfig::default()
         }
     }
 
@@ -4273,6 +4275,7 @@ mod tests {
             mercury2_critique_on_failure: false,
             test_command: "true".to_string(),
             lint_command: "true".to_string(),
+            ..VerifyConfig::default()
         }
     }
 

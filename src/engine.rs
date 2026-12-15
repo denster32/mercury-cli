@@ -297,6 +297,14 @@ impl<E: MercuryEditApi> Patcher<E> {
 // Verifier (Layer 3)
 // ---------------------------------------------------------------------------
 
+/// Default concurrency limit for local verifier subprocesses.
+pub fn default_max_concurrent_verifications() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Verification configuration.
 #[derive(Debug, Clone)]
 pub struct VerifyConfig {
@@ -306,6 +314,7 @@ pub struct VerifyConfig {
     pub mercury2_critique_on_failure: bool,
     pub test_command: String,
     pub lint_command: String,
+    pub max_concurrent_verifications: usize,
 }
 
 impl Default for VerifyConfig {
@@ -317,6 +326,7 @@ impl Default for VerifyConfig {
             mercury2_critique_on_failure: true,
             test_command: "cargo test".to_string(),
             lint_command: "cargo clippy".to_string(),
+            max_concurrent_verifications: default_max_concurrent_verifications(),
         }
     }
 }
@@ -325,14 +335,17 @@ impl Default for VerifyConfig {
 pub struct Verifier<A: Mercury2Api> {
     config: VerifyConfig,
     critique_api: Option<A>,
+    verification_pool: Arc<Semaphore>,
 }
 
 impl<A: Mercury2Api> Verifier<A> {
     /// Create a new Verifier.
     pub fn new(config: VerifyConfig, critique_api: Option<A>) -> Self {
+        let permits = config.max_concurrent_verifications.max(1);
         Self {
             config,
             critique_api,
+            verification_pool: Arc::new(Semaphore::new(permits)),
         }
     }
 
@@ -381,57 +394,15 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         // Write the file before running tests/lint
-        std::fs::write(file_path, patched_content)?;
+        tokio::fs::write(file_path, patched_content).await?;
 
-        // Step 2: run tests
-        if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, project_root) {
-                Ok(output) => {
-                    let failed = !output.success;
-                    let failure_summary = output.failure_summary();
-                    result
-                        .command_results
-                        .push(VerifierCommandResult::from(&output));
-                    if failed {
-                        result.test_ok = false;
-                        result
-                            .errors
-                            .push(format!("tests failed: {failure_summary}"));
-                    }
-                }
-                Err(e) => {
-                    result.test_ok = false;
-                    result.errors.push(format!("test command failed: {e}"));
-                }
-            }
-        }
-
-        // Step 3: run linter
-        if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, project_root) {
-                Ok(output) => {
-                    let failed = !output.success;
-                    let failure_summary = output.failure_summary();
-                    result
-                        .command_results
-                        .push(VerifierCommandResult::from(&output));
-                    if failed {
-                        result.lint_ok = false;
-                        result
-                            .errors
-                            .push(format!("lint failed: {failure_summary}"));
-                    }
-                }
-                Err(e) => {
-                    result.lint_ok = false;
-                    result.errors.push(format!("lint command failed: {e}"));
-                }
-            }
-        }
+        // Steps 2 & 3: run tests and linter (concurrently when both are enabled)
+        self.run_verification_checks(project_root, false, &mut result)
+            .await;
 
         // Step 4: Mercury 2 critique on failure
         if allow_critique && !result.is_ok() && self.config.mercury2_critique_on_failure {
@@ -483,53 +454,8 @@ impl<A: Mercury2Api> Verifier<A> {
             }
         }
 
-        if self.config.test_after_write {
-            match self.run_command(&self.config.test_command, workspace_root) {
-                Ok(output) => {
-                    let failed = !output.success;
-                    let failure_summary = output.failure_summary();
-                    result
-                        .command_results
-                        .push(VerifierCommandResult::from(&output));
-                    if failed {
-                        result.test_ok = false;
-                        result
-                            .errors
-                            .push(format!("tests failed in workspace: {failure_summary}"));
-                    }
-                }
-                Err(err) => {
-                    result.test_ok = false;
-                    result
-                        .errors
-                        .push(format!("test command failed in workspace: {err}"));
-                }
-            }
-        }
-
-        if self.config.lint_after_write {
-            match self.run_command(&self.config.lint_command, workspace_root) {
-                Ok(output) => {
-                    let failed = !output.success;
-                    let failure_summary = output.failure_summary();
-                    result
-                        .command_results
-                        .push(VerifierCommandResult::from(&output));
-                    if failed {
-                        result.lint_ok = false;
-                        result
-                            .errors
-                            .push(format!("lint failed in workspace: {failure_summary}"));
-                    }
-                }
-                Err(err) => {
-                    result.lint_ok = false;
-                    result
-                        .errors
-                        .push(format!("lint command failed in workspace: {err}"));
-                }
-            }
-        }
+        self.run_verification_checks(workspace_root, true, &mut result)
+            .await;
 
         if !result.is_ok() && self.config.mercury2_critique_on_failure {
             if let Some(ref api) = self.critique_api {
@@ -561,7 +487,121 @@ impl<A: Mercury2Api> Verifier<A> {
         }
     }
 
-    fn run_command(&self, cmd: &str, working_dir: &Path) -> Result<CommandOutput, EngineError> {
+    async fn run_verification_checks(
+        &self,
+        working_dir: &Path,
+        in_workspace: bool,
+        result: &mut VerifyResult,
+    ) {
+        let (test_target_dir, lint_target_dir) = self.concurrent_cargo_target_dirs(working_dir);
+        let (test_outcome, lint_outcome) = tokio::join!(
+            async {
+                if self.config.test_after_write {
+                    Some(
+                        self.run_command(
+                            &self.config.test_command,
+                            working_dir,
+                            test_target_dir.as_deref(),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
+            async {
+                if self.config.lint_after_write {
+                    Some(
+                        self.run_command(
+                            &self.config.lint_command,
+                            working_dir,
+                            lint_target_dir.as_deref(),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
+        );
+
+        let context_suffix = if in_workspace { " in workspace" } else { "" };
+
+        // Assemble results deterministically: test first, then lint.
+        if let Some(outcome) = test_outcome {
+            match outcome {
+                Ok(output) => {
+                    let failed = !output.success;
+                    let failure_summary = output.failure_summary();
+                    result
+                        .command_results
+                        .push(VerifierCommandResult::from(&output));
+                    if failed {
+                        result.test_ok = false;
+                        result
+                            .errors
+                            .push(format!("tests failed{context_suffix}: {failure_summary}"));
+                    }
+                }
+                Err(err) => {
+                    result.test_ok = false;
+                    result
+                        .errors
+                        .push(format!("test command failed{context_suffix}: {err}"));
+                }
+            }
+        }
+
+        if let Some(outcome) = lint_outcome {
+            match outcome {
+                Ok(output) => {
+                    let failed = !output.success;
+                    let failure_summary = output.failure_summary();
+                    result
+                        .command_results
+                        .push(VerifierCommandResult::from(&output));
+                    if failed {
+                        result.lint_ok = false;
+                        result
+                            .errors
+                            .push(format!("lint failed{context_suffix}: {failure_summary}"));
+                    }
+                }
+                Err(err) => {
+                    result.lint_ok = false;
+                    result
+                        .errors
+                        .push(format!("lint command failed{context_suffix}: {err}"));
+                }
+            }
+        }
+    }
+
+    fn concurrent_cargo_target_dirs(
+        &self,
+        working_dir: &Path,
+    ) -> (Option<PathBuf>, Option<PathBuf>) {
+        if !(self.config.test_after_write && self.config.lint_after_write) {
+            return (None, None);
+        }
+        if is_cargo_verifier_command(&self.config.test_command)
+            && is_cargo_verifier_command(&self.config.lint_command)
+        {
+            (
+                Some(working_dir.join("target").join("mercury-test")),
+                Some(working_dir.join("target").join("mercury-lint")),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    async fn run_command(
+        &self,
+        cmd: &str,
+        working_dir: &Path,
+        cargo_target_dir: Option<&Path>,
+    ) -> Result<CommandOutput, EngineError> {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return Err(EngineError::VerificationFailed {
@@ -575,9 +615,28 @@ impl<A: Mercury2Api> Verifier<A> {
         }
 
         let command_parts = parse_command_parts(trimmed);
-        let mut command = build_allowlisted_verifier_command(&command_parts, working_dir)
+        let mut std_command = build_allowlisted_verifier_command(&command_parts, working_dir)
             .map_err(|reason| EngineError::VerificationFailed { reason })?;
-        let output = command.output()?;
+
+        if let Some(target_dir) = cargo_target_dir {
+            let has_explicit_target_dir = std_command
+                .get_envs()
+                .any(|(key, _)| key == std::ffi::OsStr::new("CARGO_TARGET_DIR"));
+            if !has_explicit_target_dir {
+                std_command.env("CARGO_TARGET_DIR", target_dir);
+            }
+        }
+
+        let mut command = tokio::process::Command::from(std_command);
+        command.kill_on_drop(true);
+
+        let _permit = self.verification_pool.acquire().await.map_err(|err| {
+            EngineError::VerificationFailed {
+                reason: format!("verification pool closed: {err}"),
+            }
+        })?;
+        let output = command.output().await?;
+        drop(_permit);
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1072,7 +1131,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     }
 
     let final_workspace = run_root.join("final-bundle");
-    prepare_workspace(project_root, &final_workspace, &accepted_snapshot)?;
+    prepare_workspace(project_root, &final_workspace, &accepted_snapshot).await?;
     let final_verify = verifier
         .verify_workspace(&accepted_snapshot, &final_workspace)
         .await?;
@@ -1080,7 +1139,7 @@ pub async fn execute_plan_steps<E: MercuryEditApi, A: Mercury2Api>(
     summary.final_verification = Some(final_verify.clone());
 
     let original_workspace = run_root.join("original-bundle");
-    prepare_workspace(project_root, &original_workspace, &HashMap::new())?;
+    prepare_workspace(project_root, &original_workspace, &HashMap::new()).await?;
     write_bundle_diff(&run_root, &original_workspace, &final_workspace)?;
 
     if final_verify.is_ok() {
@@ -1742,7 +1801,7 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
         }
 
         let attempt_one_root = sandbox_root.join("attempt-1");
-        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot)?;
+        prepare_workspace(project_root, &attempt_one_root, accepted_snapshot).await?;
         let attempt_one_file = indexed_step
             .step
             .file_path
@@ -1853,7 +1912,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         }
 
                         let attempt_two_root = sandbox_root.join("attempt-2");
-                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)?;
+                        prepare_workspace(project_root, &attempt_two_root, accepted_snapshot)
+                            .await?;
                         let attempt_two_file = indexed_step
                             .step
                             .file_path
@@ -1950,12 +2010,35 @@ fn create_run_root(project_root: &Path) -> Result<PathBuf, EngineError> {
     Ok(run_root)
 }
 
-fn prepare_workspace(
+fn is_cargo_verifier_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let parts = parse_command_parts(trimmed);
+    matches!(
+        classify_verifier_command(&parts),
+        VerifierCommandKind::CargoTest
+            | VerifierCommandKind::CargoClippy
+            | VerifierCommandKind::CargoCheck
+    )
+}
+
+async fn prepare_workspace(
     project_root: &Path,
     workspace_root: &Path,
     accepted_states: &HashMap<RepoRelativePath, String>,
 ) -> Result<(), EngineError> {
-    prepare_repair_workspace(project_root, workspace_root, accepted_states)?;
+    let project_root = project_root.to_path_buf();
+    let workspace_root = workspace_root.to_path_buf();
+    let accepted_states = accepted_states.clone();
+    tokio::task::spawn_blocking(move || {
+        prepare_repair_workspace(&project_root, &workspace_root, &accepted_states)
+    })
+    .await
+    .map_err(|err| EngineError::VerificationFailed {
+        reason: format!("workspace preparation task failed: {err}"),
+    })??;
     Ok(())
 }
 
@@ -2965,8 +3048,8 @@ mod tests {
         assert!(!fail.is_ok());
     }
 
-    #[test]
-    fn test_run_command_rejects_shell_composition() {
+    #[tokio::test]
+    async fn test_run_command_rejects_shell_composition() {
         let verifier = Verifier::new(
             VerifyConfig {
                 parse_before_write: false,
@@ -2975,12 +3058,16 @@ mod tests {
                 mercury2_critique_on_failure: false,
                 test_command: "true".to_string(),
                 lint_command: "true".to_string(),
+                ..VerifyConfig::default()
             },
             None::<MockPlannerApi>,
         );
         let temp = tempfile::tempdir().unwrap();
 
-        let err = match verifier.run_command("printf '%s' 'hello shell' | cat", temp.path()) {
+        let err = match verifier
+            .run_command("printf '%s' 'hello shell' | cat", temp.path(), None)
+            .await
+        {
             Ok(output) => panic!(
                 "expected shell-composition rejection, got success={} command={}",
                 output.success, output.command
@@ -3028,6 +3115,7 @@ mod tests {
                 mercury2_critique_on_failure: false,
                 test_command,
                 lint_command: "true".to_string(),
+                ..VerifyConfig::default()
             },
             None::<MockPlannerApi>,
         );
@@ -3286,5 +3374,371 @@ mod tests {
         assert!(unique
             .iter()
             .any(|candidate| candidate.agent_id == "agent-unique"));
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, script: &str) {
+        fs::write(path, script).unwrap();
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_verifier_concurrency_pool_overlaps_and_bounds_active_subprocesses() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(state_dir.join("current"), "0\n").unwrap();
+        fs::write(state_dir.join("max_active"), "0\n").unwrap();
+
+        let cargo_script = bin_dir.join("cargo");
+        write_executable_script(
+            &cargo_script,
+            &format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "STATE_DIR=\"{state_dir}\"\n",
+                    "acquire_lock() {{ while ! mkdir \"$STATE_DIR/lock\" 2>/dev/null; do sleep 0.005; done; }}\n",
+                    "release_lock() {{ rmdir \"$STATE_DIR/lock\"; }}\n",
+                    "acquire_lock\n",
+                    "cur=$(cat \"$STATE_DIR/current\")\n",
+                    "cur=$((cur + 1))\n",
+                    "echo \"$cur\" > \"$STATE_DIR/current\"\n",
+                    "max=$(cat \"$STATE_DIR/max_active\")\n",
+                    "if [ \"$cur\" -gt \"$max\" ]; then echo \"$cur\" > \"$STATE_DIR/max_active\"; fi\n",
+                    "release_lock\n",
+                    "sleep 0.15\n",
+                    "acquire_lock\n",
+                    "cur=$(cat \"$STATE_DIR/current\")\n",
+                    "cur=$((cur - 1))\n",
+                    "echo \"$cur\" > \"$STATE_DIR/current\"\n",
+                    "release_lock\n",
+                    "exit 0\n"
+                ),
+                state_dir = state_dir.display()
+            ),
+        );
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let combined_path = format!("{}:{existing_path}", bin_dir.display());
+        let test_command = format!("PATH={combined_path} cargo test");
+
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: false,
+                test_after_write: true,
+                lint_after_write: false,
+                mercury2_critique_on_failure: false,
+                test_command,
+                lint_command: "cargo clippy".to_string(),
+                max_concurrent_verifications: 2,
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let results = stream::iter((0..6).map(|index| {
+            let verifier = &verifier;
+            let candidate_root = temp.path().join(format!("candidate-{index}"));
+            async move {
+                let file_path = candidate_root.join("src/lib.rs");
+                verifier
+                    .verify(&file_path, "pub fn ok() {}\n", &candidate_root)
+                    .await
+            }
+        }))
+        .buffer_unordered(6)
+        .collect::<Vec<_>>()
+        .await;
+
+        assert_eq!(results.len(), 6);
+        for result in results {
+            assert!(result.unwrap().is_ok());
+        }
+
+        let peak_active: usize = fs::read_to_string(state_dir.join("max_active"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            peak_active, 2,
+            "expected candidates to overlap up to max_concurrent_verifications=2, observed peak={peak_active}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_verifier_single_permit_does_not_deadlock_with_test_and_lint() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let cargo_script = bin_dir.join("cargo");
+        write_executable_script(&cargo_script, "#!/bin/sh\nexit 0\n");
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let combined_path = format!("{}:{existing_path}", bin_dir.display());
+        let test_command = format!("PATH={combined_path} cargo test");
+        let lint_command = format!("PATH={combined_path} cargo clippy");
+
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: true,
+                test_after_write: true,
+                lint_after_write: true,
+                mercury2_critique_on_failure: false,
+                test_command: test_command.clone(),
+                lint_command: lint_command.clone(),
+                max_concurrent_verifications: 1,
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let verify_result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verifier.verify(
+                &temp.path().join("src/lib.rs"),
+                "pub fn ok() {}\n",
+                temp.path(),
+            ),
+        )
+        .await
+        .expect("verify with max_concurrent_verifications=1 must not deadlock")
+        .unwrap();
+
+        assert!(verify_result.is_ok());
+        assert_eq!(verify_result.command_results.len(), 2);
+        assert_eq!(verify_result.command_results[0].command, test_command);
+        assert_eq!(verify_result.command_results[1].command, lint_command);
+
+        let mut accepted = HashMap::new();
+        accepted.insert(
+            RepoRelativePath::new("src/lib.rs").unwrap(),
+            "pub fn ok() {}\n".to_string(),
+        );
+        let workspace_result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verifier.verify_workspace(&accepted, temp.path()),
+        )
+        .await
+        .expect("verify_workspace with max_concurrent_verifications=1 must not deadlock")
+        .unwrap();
+
+        assert!(workspace_result.is_ok());
+        assert_eq!(workspace_result.command_results.len(), 2);
+        assert_eq!(workspace_result.command_results[0].command, test_command);
+        assert_eq!(workspace_result.command_results[1].command, lint_command);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_verifier_concurrent_test_and_lint_overlap_and_deterministic_ordering() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        let state_dir = temp.path().join("state");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let cargo_script = bin_dir.join("cargo");
+        write_executable_script(
+            &cargo_script,
+            &format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "STATE_DIR=\"{state_dir}\"\n",
+                    "if [ \"$1\" = \"test\" ]; then\n",
+                    "  touch \"$STATE_DIR/test_started\"\n",
+                    "  i=0\n",
+                    "  while [ ! -f \"$STATE_DIR/lint_started\" ] && [ \"$i\" -lt 200 ]; do\n",
+                    "    sleep 0.01\n",
+                    "    i=$((i + 1))\n",
+                    "  done\n",
+                    "  if [ -f \"$STATE_DIR/lint_started\" ]; then\n",
+                    "    touch \"$STATE_DIR/overlap_detected\"\n",
+                    "  fi\n",
+                    "  sleep 0.08\n",
+                    "  printf 'test failure marker\\n' >&2\n",
+                    "  exit 1\n",
+                    "else\n",
+                    "  touch \"$STATE_DIR/lint_started\"\n",
+                    "  printf 'lint failure marker\\n' >&2\n",
+                    "  exit 1\n",
+                    "fi\n"
+                ),
+                state_dir = state_dir.display()
+            ),
+        );
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let combined_path = format!("{}:{existing_path}", bin_dir.display());
+        let test_command = format!("PATH={combined_path} cargo test");
+        let lint_command = format!("PATH={combined_path} cargo clippy");
+
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: false,
+                test_after_write: true,
+                lint_after_write: true,
+                mercury2_critique_on_failure: false,
+                test_command: test_command.clone(),
+                lint_command: lint_command.clone(),
+                max_concurrent_verifications: 2,
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let verify_result = verifier
+            .verify(
+                &temp.path().join("src/lib.rs"),
+                "pub fn ok() {}\n",
+                temp.path(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            state_dir.join("overlap_detected").exists(),
+            "expected test_command and lint_command to overlap concurrently"
+        );
+        assert!(!verify_result.test_ok);
+        assert!(!verify_result.lint_ok);
+        assert_eq!(verify_result.command_results.len(), 2);
+        assert_eq!(verify_result.command_results[0].command, test_command);
+        assert_eq!(verify_result.command_results[1].command, lint_command);
+        assert_eq!(verify_result.errors.len(), 2);
+        assert!(
+            verify_result.errors[0].starts_with("tests failed:"),
+            "expected test error first, got: {:?}",
+            verify_result.errors
+        );
+        assert!(
+            verify_result.errors[1].starts_with("lint failed:"),
+            "expected lint error second, got: {:?}",
+            verify_result.errors
+        );
+
+        // Reset markers and verify verify_workspace preserves the same overlap and ordering.
+        let _ = fs::remove_file(state_dir.join("test_started"));
+        let _ = fs::remove_file(state_dir.join("lint_started"));
+        let _ = fs::remove_file(state_dir.join("overlap_detected"));
+
+        let workspace_result = verifier
+            .verify_workspace(&HashMap::new(), temp.path())
+            .await
+            .unwrap();
+
+        assert!(
+            state_dir.join("overlap_detected").exists(),
+            "expected workspace test_command and lint_command to overlap concurrently"
+        );
+        assert!(!workspace_result.test_ok);
+        assert!(!workspace_result.lint_ok);
+        assert_eq!(workspace_result.command_results.len(), 2);
+        assert_eq!(workspace_result.command_results[0].command, test_command);
+        assert_eq!(workspace_result.command_results[1].command, lint_command);
+        assert_eq!(workspace_result.errors.len(), 2);
+        assert!(
+            workspace_result.errors[0].starts_with("tests failed in workspace:"),
+            "expected workspace test error first, got: {:?}",
+            workspace_result.errors
+        );
+        assert!(
+            workspace_result.errors[1].starts_with("lint failed in workspace:"),
+            "expected workspace lint error second, got: {:?}",
+            workspace_result.errors
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_verifier_assigns_distinct_cargo_target_dirs_and_respects_explicit_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let cargo_script = bin_dir.join("cargo");
+        write_executable_script(
+            &cargo_script,
+            "#!/bin/sh\nprintf 'CARGO_TARGET_DIR=%s\\n' \"$CARGO_TARGET_DIR\"\nexit 0\n",
+        );
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let combined_path = format!("{}:{existing_path}", bin_dir.display());
+
+        // Case 1: No explicit CARGO_TARGET_DIR -> distinct target/mercury-test and target/mercury-lint.
+        let verifier = Verifier::new(
+            VerifyConfig {
+                parse_before_write: false,
+                test_after_write: true,
+                lint_after_write: true,
+                mercury2_critique_on_failure: false,
+                test_command: format!("PATH={combined_path} cargo test"),
+                lint_command: format!("PATH={combined_path} cargo clippy"),
+                max_concurrent_verifications: 2,
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let result = verifier
+            .verify(
+                &temp.path().join("src/lib.rs"),
+                "pub fn ok() {}\n",
+                temp.path(),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.is_ok());
+        let expected_test_target = temp.path().join("target").join("mercury-test");
+        let expected_lint_target = temp.path().join("target").join("mercury-lint");
+        assert_eq!(
+            result.command_results[0].stdout.trim(),
+            format!("CARGO_TARGET_DIR={}", expected_test_target.display())
+        );
+        assert_eq!(
+            result.command_results[1].stdout.trim(),
+            format!("CARGO_TARGET_DIR={}", expected_lint_target.display())
+        );
+
+        // Case 2: Explicit CARGO_TARGET_DIR in test_command must not be overridden.
+        let custom_target = temp.path().join("custom-target");
+        let verifier_explicit = Verifier::new(
+            VerifyConfig {
+                parse_before_write: false,
+                test_after_write: true,
+                lint_after_write: true,
+                mercury2_critique_on_failure: false,
+                test_command: format!(
+                    "PATH={combined_path} CARGO_TARGET_DIR={} cargo test",
+                    custom_target.display()
+                ),
+                lint_command: format!("PATH={combined_path} cargo clippy"),
+                max_concurrent_verifications: 2,
+            },
+            None::<MockPlannerApi>,
+        );
+
+        let result_explicit = verifier_explicit
+            .verify(
+                &temp.path().join("src/lib.rs"),
+                "pub fn ok() {}\n",
+                temp.path(),
+            )
+            .await
+            .unwrap();
+
+        assert!(result_explicit.is_ok());
+        assert_eq!(
+            result_explicit.command_results[0].stdout.trim(),
+            format!("CARGO_TARGET_DIR={}", custom_target.display())
+        );
+        assert_eq!(
+            result_explicit.command_results[1].stdout.trim(),
+            format!("CARGO_TARGET_DIR={}", expected_lint_target.display())
+        );
     }
 }
