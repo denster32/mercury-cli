@@ -27,6 +27,7 @@ use mercury_cli::engine::{
     self, Scheduler, SchedulerConfig, StepExecutionSummary, Verifier, VerifyConfig,
 };
 use mercury_cli::failure_parser::{self, CargoCommandKind};
+use mercury_cli::redaction::Redactor;
 use mercury_cli::repo::{self, RepoRelativePath};
 use mercury_cli::swarm;
 use mercury_cli::thermal::{self, render_heatmap_to_string};
@@ -457,25 +458,6 @@ fn load_project() -> Result<(MercuryConfig, ThermalDb, PathBuf)> {
 }
 
 const VERIFIER_ALLOWLIST_OVERRIDE_ENV: &str = "MERCURY_ALLOW_UNSAFE_VERIFIER_COMMANDS";
-const SENSITIVE_ENV_VARS: &[&str] = &[
-    "INCEPTION_API_KEY",
-    "MERCURY_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
-const SENSITIVE_MARKERS: &[&str] = &[
-    "token",
-    "api_key",
-    "apikey",
-    "authorization",
-    "password",
-    "secret",
-];
 const SANDBOX_POLICY: &str = "repo_isolated_worktree_copy";
 const EXECUTION_SANDBOX_ENFORCED: bool = false;
 
@@ -545,83 +527,37 @@ fn enforce_verifier_allowlist(verify_config: &VerifyConfig) -> Result<()> {
     )
 }
 
-fn redact_secrets(text: &str) -> String {
-    let mut redacted = text.to_string();
-
-    for key in SENSITIVE_ENV_VARS {
-        if let Ok(value) = env::var(key) {
-            let trimmed = value.trim();
-            if trimmed.len() >= 4 && redacted.contains(trimmed) {
-                redacted = redacted.replace(trimmed, &format!("[REDACTED:{}]", key));
-            }
-        }
-    }
-
-    let mut sanitized_lines = Vec::new();
-    for line in redacted.lines() {
-        let lowercase = line.to_ascii_lowercase();
-        if SENSITIVE_MARKERS
-            .iter()
-            .any(|marker| lowercase.contains(marker))
-        {
-            if let Some((prefix, _)) = line.split_once('=') {
-                sanitized_lines.push(format!("{prefix}=[REDACTED]"));
-                continue;
-            }
-            if let Some((prefix, _)) = line.split_once(':') {
-                sanitized_lines.push(format!("{prefix}: [REDACTED]"));
-                continue;
-            }
-        }
-        sanitized_lines.push(line.to_string());
-    }
-
-    let mut joined = sanitized_lines.join("\n");
-    if text.ends_with('\n') && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
-}
-
-fn redact_json_value(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact_secrets(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_value).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| (key, redact_json_value(value)))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
-fn event_payload(event: &str, details: Value) -> Value {
+fn event_payload(event: &str, details: Value, redactor: &Redactor) -> Value {
     serde_json::json!({
         "timestamp": Utc::now().to_rfc3339(),
         "event": event,
-        "details": redact_json_value(details),
+        "details": redactor.redact_json_value(details),
     })
 }
 
-fn emit_runtime_event(noninteractive: bool, event: &str, details: Value) {
+fn emit_runtime_event(noninteractive: bool, event: &str, details: Value, redactor: &Redactor) {
     if !noninteractive {
         return;
     }
 
-    let payload = event_payload(event, details);
+    let payload = event_payload(event, details, redactor);
     match serde_json::to_string(&payload) {
         Ok(line) => println!("{line}"),
         Err(err) => eprintln!("failed to serialize runtime event {event}: {err}"),
     }
 }
 
-fn write_audit_event(artifact_root: &Path, event: &str, details: serde_json::Value) -> Result<()> {
+fn write_audit_event(
+    artifact_root: &Path,
+    event: &str,
+    details: serde_json::Value,
+    redactor: &Redactor,
+) -> Result<()> {
     let path = artifact_root.join("audit.log");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let payload = event_payload(event, details);
+    let payload = event_payload(event, details, redactor);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     serde_json::to_writer(&mut file, &payload)?;
     file.write_all(b"\n")?;
@@ -1197,7 +1133,11 @@ fn emit_live_status_events(
         match render_mode {
             LiveRenderMode::Terminal => push_live_event_line(buffer, format_live_event_line(event)),
             LiveRenderMode::JsonStream => {
-                match serde_json::to_string(&event_payload(event.event, event.details.clone())) {
+                match serde_json::to_string(&event_payload(
+                    event.event,
+                    event.details.clone(),
+                    &Redactor::new(),
+                )) {
                     Ok(line) => println!("{line}"),
                     Err(err) => eprintln!(
                         "failed to serialize live status event {}: {err}",
@@ -1651,19 +1591,20 @@ async fn cmd_fix_with_verify_config(
     } = request;
     let started_at = Utc::now();
     let started = Instant::now();
+    let redactor = Redactor::with_api_key_env(Some(&config.api.api_key_env));
     let artifact_root = create_run_artifact_root(project_root)?;
-    let description_redacted = redact_secrets(description);
+    let description_redacted = redactor.redact_text(description);
     let start_security = security_runtime_context(noninteractive, None);
     let benchmark_verifier = FixBenchmarkVerifier {
         parse_before_write: verify_config.parse_before_write,
         test_after_write: verify_config.test_after_write,
         lint_after_write: verify_config.lint_after_write,
-        test_command: redact_secrets(&verify_config.test_command),
-        lint_command: redact_secrets(&verify_config.lint_command),
+        test_command: redactor.redact_text(&verify_config.test_command),
+        lint_command: redactor.redact_text(&verify_config.lint_command),
     };
 
     if let Err(err) = enforce_verifier_allowlist(&verify_config) {
-        let error = redact_secrets(&err.to_string());
+        let error = redactor.redact_text(&err.to_string());
         let finished_at = Utc::now();
         let duration_ms = started.elapsed().as_millis() as u64;
         let _ = write_fix_failure_artifacts(
@@ -1677,6 +1618,7 @@ async fn cmd_fix_with_verify_config(
             "rejected_allowlist",
             &benchmark_verifier,
             &start_security,
+            &redactor,
         );
         let _ = write_audit_event(
             &artifact_root,
@@ -1686,6 +1628,7 @@ async fn cmd_fix_with_verify_config(
                 "error": error,
                 "security": start_security.clone(),
             }),
+            &redactor,
         );
         emit_runtime_event(
             noninteractive,
@@ -1696,6 +1639,7 @@ async fn cmd_fix_with_verify_config(
                 "error": error,
                 "security": start_security.clone(),
             }),
+            &redactor,
         );
         return Err(err);
     }
@@ -1709,6 +1653,7 @@ async fn cmd_fix_with_verify_config(
             "artifact_root": artifact_root.display().to_string(),
             "security": start_security.clone(),
         }),
+        &redactor,
     )?;
     emit_runtime_event(
         noninteractive,
@@ -1720,6 +1665,7 @@ async fn cmd_fix_with_verify_config(
             "artifact_root": artifact_root.display().to_string(),
             "security": start_security.clone(),
         }),
+        &redactor,
     );
 
     if !noninteractive {
@@ -1742,6 +1688,7 @@ async fn cmd_fix_with_verify_config(
                 "stage": "index_repository",
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("[1/7] Indexing repository...");
@@ -1759,6 +1706,7 @@ async fn cmd_fix_with_verify_config(
                 "stage": "plan_repair",
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("[2/7] Planning with Mercury 2...");
@@ -1771,17 +1719,19 @@ async fn cmd_fix_with_verify_config(
                 config.scheduler.retry_limit,
                 config.scheduler.backoff_base_ms,
             );
-        let grounded_context = verification::gather_grounded_repair_context(
+        let grounded_context = verification::gather_grounded_repair_context_with_redactor(
             &grounding_client,
             project_root,
             &verify_config,
             description,
             parsed_failure,
+            &redactor,
         )
         .await?;
         write_json_artifact(
             &artifact_root.join("grounded-context.json"),
             &grounded_context,
+            &redactor,
         )?;
 
         let planner_description = format!("{description}\n\n{}", grounded_context.planner_brief());
@@ -1820,6 +1770,7 @@ async fn cmd_fix_with_verify_config(
                 "estimated_tokens": plan.estimated_tokens,
                 "security": start_security.clone(),
             }),
+            &redactor,
         )?;
         emit_runtime_event(
             noninteractive,
@@ -1830,6 +1781,7 @@ async fn cmd_fix_with_verify_config(
                 "estimated_tokens": plan.estimated_tokens,
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
 
         // Run initial merge
@@ -1847,6 +1799,7 @@ async fn cmd_fix_with_verify_config(
                 "stage": "scaffold_cool_zones",
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("[3/7] Scaffolding cool zones...");
@@ -1864,6 +1817,7 @@ async fn cmd_fix_with_verify_config(
                 "stage": "resolve_hot_zones",
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("[4/7] Resolving hot zones...");
@@ -1881,6 +1835,7 @@ async fn cmd_fix_with_verify_config(
                 "stage": "patch_and_verify",
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("[5/7] Patching and verifying plan steps...");
@@ -1906,7 +1861,8 @@ async fn cmd_fix_with_verify_config(
             } else {
                 None
             },
-        );
+        )
+        .with_redactor(redactor.clone());
         let execution_summary: StepExecutionSummary = engine::execute_plan_steps(
             &plan,
             &patcher,
@@ -1930,6 +1886,7 @@ async fn cmd_fix_with_verify_config(
                 "final_bundle_verified": execution_summary.final_bundle_verified,
                 "security": final_security.clone(),
             }),
+            &redactor,
         )?;
         emit_runtime_event(
             noninteractive,
@@ -1943,6 +1900,7 @@ async fn cmd_fix_with_verify_config(
                 "artifact_root": artifact_root.display().to_string(),
                 "security": final_security.clone(),
             }),
+            &redactor,
         );
 
         // Step 7: Anneal + report
@@ -1953,6 +1911,7 @@ async fn cmd_fix_with_verify_config(
                 "stage": "anneal_and_report",
                 "artifact_root": artifact_root.display().to_string(),
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("[6/7] Annealing...");
@@ -1986,24 +1945,38 @@ async fn cmd_fix_with_verify_config(
 
         let finished_at = Utc::now();
         let duration_ms = started.elapsed().as_millis() as u64;
-        write_json_artifact(&artifact_root.join("plan.json"), &plan)?;
-        write_json_artifact(&artifact_root.join("assessments.json"), &assessments)?;
+        write_json_artifact(&artifact_root.join("plan.json"), &plan, &redactor)?;
+        write_json_artifact(
+            &artifact_root.join("assessments.json"),
+            &assessments,
+            &redactor,
+        )?;
         write_json_artifact(
             &artifact_root.join("execution-summary.json"),
             &execution_summary,
+            &redactor,
         )?;
         if let Some(final_verification) = execution_summary.final_verification.as_ref() {
             write_json_artifact(
                 &artifact_root.join("final-verification.json"),
                 final_verification,
+                &redactor,
             )?;
         }
         let agent_logs = db.get_agent_logs()?;
-        write_json_artifact(&artifact_root.join("agent-logs.json"), &agent_logs)?;
-        write_json_artifact(&artifact_root.join("thermal-aggregates.json"), &aggregates)?;
+        write_json_artifact(
+            &artifact_root.join("agent-logs.json"),
+            &agent_logs,
+            &redactor,
+        )?;
+        write_json_artifact(
+            &artifact_root.join("thermal-aggregates.json"),
+            &aggregates,
+            &redactor,
+        )?;
         let swarm_state = db.get_swarm_state()?;
         if let Some(state) = swarm_state.as_ref() {
-            write_json_artifact(&artifact_root.join("swarm-state.json"), &state)?;
+            write_json_artifact(&artifact_root.join("swarm-state.json"), &state, &redactor)?;
         }
         let grounding_tool_calls = grounded_context
             .rounds
@@ -2039,7 +2012,7 @@ async fn cmd_fix_with_verify_config(
             budget_remaining_usd,
             security: final_security.clone(),
         };
-        write_json_artifact(&artifact_root.join("metadata.json"), &metadata)?;
+        write_json_artifact(&artifact_root.join("metadata.json"), &metadata, &redactor)?;
         let diff_patch_path = artifact_root.join("diff.patch");
         if let Some(run_root) = execution_summary.run_root.as_ref() {
             copy_if_exists(&run_root.join("accepted.patch"), &diff_patch_path)?;
@@ -2094,7 +2067,11 @@ async fn cmd_fix_with_verify_config(
             verifier: benchmark_verifier.clone(),
             security: final_security.clone(),
         };
-        write_json_artifact(&artifact_root.join("benchmark-run.json"), &benchmark_run)?;
+        write_json_artifact(
+            &artifact_root.join("benchmark-run.json"),
+            &benchmark_run,
+            &redactor,
+        )?;
 
         let mut summary_artifacts = BTreeMap::new();
         summary_artifacts.insert(
@@ -2136,6 +2113,7 @@ async fn cmd_fix_with_verify_config(
             &benchmark_run,
             &agent_logs,
             summary_artifacts,
+            &redactor,
         )?;
         write_audit_event(
             &artifact_root,
@@ -2147,6 +2125,7 @@ async fn cmd_fix_with_verify_config(
                 "artifact_root": artifact_root.display().to_string(),
                 "security": final_security.clone(),
             }),
+            &redactor,
         )?;
         emit_runtime_event(
             noninteractive,
@@ -2158,6 +2137,7 @@ async fn cmd_fix_with_verify_config(
                 "artifact_root": artifact_root.display().to_string(),
                 "security": final_security,
             }),
+            &redactor,
         );
         if !noninteractive {
             println!("Artifacts written to {}", artifact_root.display());
@@ -2177,7 +2157,7 @@ async fn cmd_fix_with_verify_config(
         Err(err) => {
             let finished_at = Utc::now();
             let duration_ms = started.elapsed().as_millis() as u64;
-            let error = redact_secrets(&err.to_string());
+            let error = redactor.redact_text(&err.to_string());
             let _ = write_fix_failure_artifacts(
                 &artifact_root,
                 &description_redacted,
@@ -2189,6 +2169,7 @@ async fn cmd_fix_with_verify_config(
                 "fix_failed",
                 &benchmark_verifier,
                 &start_security,
+                &redactor,
             );
             let _ = write_audit_event(
                 &artifact_root,
@@ -2199,6 +2180,7 @@ async fn cmd_fix_with_verify_config(
                     "artifact_root": artifact_root.display().to_string(),
                     "security": start_security.clone(),
                 }),
+                &redactor,
             );
             emit_runtime_event(
                 noninteractive,
@@ -2209,6 +2191,7 @@ async fn cmd_fix_with_verify_config(
                     "artifact_root": artifact_root.display().to_string(),
                     "security": start_security.clone(),
                 }),
+                &redactor,
             );
             Err(err)
         }
@@ -2223,10 +2206,11 @@ async fn cmd_watch(
     repair: bool,
     noninteractive: bool,
 ) -> Result<()> {
+    let redactor = Redactor::with_api_key_env(Some(&config.api.api_key_env));
     let watch_parts = verification::parse_allowlisted_verifier_parts(command)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
     let normalized_watch_command = watch_parts.join(" ");
-    let watch_command = redact_secrets(&normalized_watch_command);
+    let watch_command = redactor.redact_text(&normalized_watch_command);
     let continuous_mode = !noninteractive;
     emit_runtime_event(
         noninteractive,
@@ -2238,6 +2222,7 @@ async fn cmd_watch(
             "repair_supported": classify_rust_repair_command(&normalized_watch_command).is_some(),
             "security": security_runtime_context(noninteractive, None),
         }),
+        &redactor,
     );
     if !noninteractive {
         println!("Watching: {watch_command}");
@@ -2263,6 +2248,7 @@ async fn cmd_watch(
                     "command": watch_command,
                     "cycle": cycle,
                 }),
+                &redactor,
             );
             if !noninteractive {
                 println!("Waiting for repository changes...");
@@ -2277,6 +2263,7 @@ async fn cmd_watch(
                     "command": watch_command,
                     "cycle": cycle,
                 }),
+                &redactor,
             );
             if !noninteractive {
                 println!("Change detected. Re-running watch cycle.\n");
@@ -2292,7 +2279,7 @@ async fn cmd_watch(
             noninteractive,
         )
         .await?;
-        print_watch_cycle_result(&outcome, noninteractive);
+        print_watch_cycle_result(&outcome, noninteractive, &redactor);
 
         if !continuous_mode {
             let success = watch_decision_succeeded(&outcome.record.decision);
@@ -2307,6 +2294,7 @@ async fn cmd_watch(
                     "artifact_root": outcome.artifact_root.display().to_string(),
                     "success": success,
                 }),
+                &redactor,
             );
             if success {
                 return Ok(());
@@ -2335,9 +2323,10 @@ async fn execute_watch_cycle(
 ) -> Result<WatchCycleOutcome> {
     let started_at = Utc::now();
     let started = Instant::now();
+    let redactor = Redactor::with_api_key_env(Some(&config.api.api_key_env));
     let artifact_root = create_run_artifact_root(project_root)?;
     let command_display = command_parts.join(" ");
-    let command_display_redacted = redact_secrets(&command_display);
+    let command_display_redacted = redactor.redact_text(&command_display);
     let watch_security = security_runtime_context(noninteractive, None);
 
     emit_runtime_event(
@@ -2349,12 +2338,13 @@ async fn execute_watch_cycle(
             "repair_requested": repair,
             "security": watch_security.clone(),
         }),
+        &redactor,
     );
     if !noninteractive {
         println!("Running watch command...");
     }
-    let initial_run = run_watch_command(command_parts, project_root)?;
-    replay_watch_command_output("initial", &initial_run, noninteractive);
+    let initial_run = run_watch_command(command_parts, project_root, &redactor)?;
+    replay_watch_command_output("initial", &initial_run, noninteractive, &redactor);
     write_audit_event(
         &artifact_root,
         "watch_cycle_initial_run",
@@ -2366,6 +2356,7 @@ async fn execute_watch_cycle(
             "parsed_failure": initial_run.parsed_failure,
             "security": watch_security.clone(),
         }),
+        &redactor,
     )?;
     emit_runtime_event(
         noninteractive,
@@ -2378,6 +2369,7 @@ async fn execute_watch_cycle(
             "artifact_root": artifact_root.display().to_string(),
             "parsed_failure": initial_run.parsed_failure,
         }),
+        &redactor,
     );
 
     let mut decision = "passed_without_repair".to_string();
@@ -2389,15 +2381,17 @@ async fn execute_watch_cycle(
             decision = "failed_without_repair".to_string();
         } else if let Some(target) = classify_rust_repair_command(&command_display) {
             let verify_config = build_watch_verify_config(config, &target);
-            let description = build_watch_repair_description(&command_display, &initial_run);
+            let description =
+                build_watch_repair_description(&command_display, &initial_run, &redactor);
             emit_runtime_event(
                 noninteractive,
                 "watch_cycle_repair_started",
                 serde_json::json!({
                     "command": command_display_redacted,
-                    "target_verifier_command": redact_secrets(&target.verifier_command),
+                    "target_verifier_command": redactor.redact_text(&target.verifier_command),
                     "artifact_root": artifact_root.display().to_string(),
                 }),
+                &redactor,
             );
             if !noninteractive {
                 println!(
@@ -2423,7 +2417,7 @@ async fn execute_watch_cycle(
                 Ok(outcome) => {
                     repair_record = Some(WatchRepairRecord {
                         supported: true,
-                        verifier_command: Some(redact_secrets(&target.verifier_command)),
+                        verifier_command: Some(redactor.redact_text(&target.verifier_command)),
                         fix_artifact_root: Some(outcome.artifact_root.display().to_string()),
                         sandbox_run_root: outcome
                             .execution_summary
@@ -2478,7 +2472,7 @@ async fn execute_watch_cycle(
                         &artifact_root,
                         "watch_cycle_repair_completed",
                         serde_json::json!({
-                            "target_verifier_command": redact_secrets(&target.verifier_command),
+                            "target_verifier_command": redactor.redact_text(&target.verifier_command),
                             "fix_artifact_root": outcome.artifact_root.display().to_string(),
                             "sandbox_run_root": outcome
                                 .execution_summary
@@ -2492,12 +2486,13 @@ async fn execute_watch_cycle(
                             "final_bundle_verified": outcome.execution_summary.final_bundle_verified,
                             "security": repair_security.clone(),
                         }),
+                        &redactor,
                     )?;
                     emit_runtime_event(
                         noninteractive,
                         "watch_cycle_repair_completed",
                         serde_json::json!({
-                            "target_verifier_command": redact_secrets(&target.verifier_command),
+                            "target_verifier_command": redactor.redact_text(&target.verifier_command),
                             "fix_artifact_root": outcome.artifact_root.display().to_string(),
                             "sandbox_run_root": outcome
                                 .execution_summary
@@ -2512,6 +2507,7 @@ async fn execute_watch_cycle(
                             "artifact_root": artifact_root.display().to_string(),
                             "security": repair_security,
                         }),
+                        &redactor,
                     );
 
                     if !noninteractive {
@@ -2528,6 +2524,7 @@ async fn execute_watch_cycle(
                             "command": command_display_redacted,
                             "artifact_root": artifact_root.display().to_string(),
                         }),
+                        &redactor,
                     )?;
                     emit_runtime_event(
                         noninteractive,
@@ -2536,9 +2533,10 @@ async fn execute_watch_cycle(
                             "command": command_display_redacted,
                             "artifact_root": artifact_root.display().to_string(),
                         }),
+                        &redactor,
                     );
-                    let rerun = run_watch_command(command_parts, project_root)?;
-                    replay_watch_command_output("confirmation", &rerun, noninteractive);
+                    let rerun = run_watch_command(command_parts, project_root, &redactor)?;
+                    replay_watch_command_output("confirmation", &rerun, noninteractive, &redactor);
                     let rerun_success = rerun.success;
                     confirmation_run = Some(rerun);
                     decision = if rerun_success {
@@ -2552,7 +2550,7 @@ async fn execute_watch_cycle(
                 Err(err) => {
                     repair_record = Some(WatchRepairRecord {
                         supported: true,
-                        verifier_command: Some(redact_secrets(&target.verifier_command)),
+                        verifier_command: Some(redactor.redact_text(&target.verifier_command)),
                         fix_artifact_root: None,
                         sandbox_run_root: None,
                         accepted_steps: 0,
@@ -2560,7 +2558,7 @@ async fn execute_watch_cycle(
                         verification_failures: 0,
                         final_bundle_verified: false,
                         applied: false,
-                        error: Some(redact_secrets(&err.to_string())),
+                        error: Some(redactor.redact_text(&err.to_string())),
                     });
                     decision = "repair_flow_failed".to_string();
                 }
@@ -2599,9 +2597,9 @@ async fn execute_watch_cycle(
         duration_ms: started.elapsed().as_millis() as u64,
     };
 
-    write_watch_output_artifacts(&artifact_root, &record)?;
-    write_json_artifact(&artifact_root.join("watch.json"), &record)?;
-    write_watch_summary_index(&artifact_root, &record)?;
+    write_watch_output_artifacts(&artifact_root, &record, &redactor)?;
+    write_json_artifact(&artifact_root.join("watch.json"), &record, &redactor)?;
+    write_watch_summary_index(&artifact_root, &record, &redactor)?;
     write_audit_event(
         &artifact_root,
         "watch_cycle_completed",
@@ -2611,6 +2609,7 @@ async fn execute_watch_cycle(
             "repair_requested": record.repair_requested,
             "security": watch_security,
         }),
+        &redactor,
     )?;
     emit_runtime_event(
         noninteractive,
@@ -2622,6 +2621,7 @@ async fn execute_watch_cycle(
             "repair_requested": record.repair_requested,
             "security": record.security.clone(),
         }),
+        &redactor,
     );
 
     Ok(WatchCycleOutcome {
@@ -3017,6 +3017,7 @@ fn write_fix_summary_index(
     benchmark: &FixBenchmarkRun,
     agent_logs: &[db::AgentLogEntry],
     artifacts: BTreeMap<String, String>,
+    redactor: &Redactor,
 ) -> Result<()> {
     let summary = FixArtifactSummaryIndex {
         run_kind: "fix",
@@ -3046,7 +3047,11 @@ fn write_fix_summary_index(
         winning_candidates: artifact_winning_candidates(agent_logs),
         artifacts,
     };
-    write_json_artifact(&artifact_root.join("summary-index.json"), &summary)
+    write_json_artifact(
+        &artifact_root.join("summary-index.json"),
+        &summary,
+        redactor,
+    )
 }
 
 fn watch_summary_headline(decision: &str) -> &'static str {
@@ -3072,7 +3077,11 @@ fn watch_phase_summary(result: &WatchCommandResult) -> WatchCommandPhaseSummary 
     }
 }
 
-fn write_watch_summary_index(artifact_root: &Path, record: &WatchRunRecord) -> Result<()> {
+fn write_watch_summary_index(
+    artifact_root: &Path,
+    record: &WatchRunRecord,
+    redactor: &Redactor,
+) -> Result<()> {
     let mut artifacts = BTreeMap::new();
     artifacts.insert("watch_record".to_string(), "watch.json".to_string());
     artifacts.insert(
@@ -3162,7 +3171,11 @@ fn write_watch_summary_index(artifact_root: &Path, record: &WatchRunRecord) -> R
             }),
         artifacts,
     };
-    write_json_artifact(&artifact_root.join("summary-index.json"), &summary)
+    write_json_artifact(
+        &artifact_root.join("summary-index.json"),
+        &summary,
+        redactor,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3177,6 +3190,7 @@ fn write_fix_failure_artifacts(
     outcome: &str,
     verifier: &FixBenchmarkVerifier,
     security: &SecurityRuntimeContext,
+    redactor: &Redactor,
 ) -> Result<()> {
     let metadata = FixRunMetadata {
         description: description.to_string(),
@@ -3199,7 +3213,7 @@ fn write_fix_failure_artifacts(
         budget_remaining_usd: max_cost,
         security: security.clone(),
     };
-    write_json_artifact(&artifact_root.join("metadata.json"), &metadata)?;
+    write_json_artifact(&artifact_root.join("metadata.json"), &metadata, redactor)?;
 
     let benchmark = FixBenchmarkRun {
         schema_version: FIX_BENCHMARK_RUN_SCHEMA_NAME.to_string(),
@@ -3244,7 +3258,11 @@ fn write_fix_failure_artifacts(
         },
         security: security.clone(),
     };
-    write_json_artifact(&artifact_root.join("benchmark-run.json"), &benchmark)?;
+    write_json_artifact(
+        &artifact_root.join("benchmark-run.json"),
+        &benchmark,
+        redactor,
+    )?;
 
     let mut artifacts = BTreeMap::new();
     artifacts.insert("metadata".to_string(), "metadata.json".to_string());
@@ -3253,7 +3271,14 @@ fn write_fix_failure_artifacts(
         "benchmark-run.json".to_string(),
     );
     artifacts.insert("audit_log".to_string(), "audit.log".to_string());
-    write_fix_summary_index(artifact_root, &metadata, &benchmark, &[], artifacts)?;
+    write_fix_summary_index(
+        artifact_root,
+        &metadata,
+        &benchmark,
+        &[],
+        artifacts,
+        redactor,
+    )?;
     Ok(())
 }
 
@@ -3508,11 +3533,13 @@ fn build_next_edit_cli_context(
     })
 }
 
-fn write_json_artifact<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+fn write_json_artifact<T: Serialize>(path: &Path, value: &T, redactor: &Redactor) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(value)?)?;
+    let serialized = serde_json::to_value(value)?;
+    let redacted = redactor.redact_json_value(serialized);
+    std::fs::write(path, serde_json::to_vec_pretty(&redacted)?)?;
     Ok(())
 }
 
@@ -3711,7 +3738,8 @@ async fn main() -> Result<()> {
                             } else {
                                 None
                             },
-                        );
+                        )
+                        .with_api_key_env(&config.api.api_key_env);
                         verify_and_accept_patch(&verifier, &relative_path, &patched, &project_root)
                             .await?;
                         println!("Patched {relative_path}");
@@ -3903,8 +3931,12 @@ fn classify_rust_repair_command(command: &str) -> Option<RustRepairTarget> {
     })
 }
 
-fn build_watch_repair_description(command: &str, result: &WatchCommandResult) -> String {
-    let command = redact_secrets(command);
+fn build_watch_repair_description(
+    command: &str,
+    result: &WatchCommandResult,
+    redactor: &Redactor,
+) -> String {
+    let command = redactor.redact_text(command);
     let mut description = format!(
         "Repair the repository so the Rust verifier command `{command}` succeeds.\nExit code: {}.\nFocus only on the changes needed to make that command pass.\n",
         result
@@ -3960,7 +3992,11 @@ fn truncate_watch_output(output: &str, max_chars: usize) -> String {
     format!("{truncated}\n...[truncated]")
 }
 
-fn run_watch_command(command_parts: &[String], working_dir: &Path) -> Result<WatchCommandResult> {
+fn run_watch_command(
+    command_parts: &[String],
+    working_dir: &Path,
+    redactor: &Redactor,
+) -> Result<WatchCommandResult> {
     let mut process = verification::build_allowlisted_verifier_command(command_parts, working_dir)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
     let output = process
@@ -3973,12 +4009,13 @@ fn run_watch_command(command_parts: &[String], working_dir: &Path) -> Result<Wat
         None
     } else {
         parse_supported_watch_failure(command_parts, &stdout_raw, &stderr_raw)
+            .map(|report| redactor.redact_parsed_failure_report(report))
     };
-    let stdout = redact_secrets(&stdout_raw);
-    let stderr = redact_secrets(&stderr_raw);
+    let stdout = redactor.redact_text(&stdout_raw);
+    let stderr = redactor.redact_text(&stderr_raw);
 
     Ok(WatchCommandResult {
-        command: redact_secrets(&command_parts.join(" ")),
+        command: redactor.redact_text(&command_parts.join(" ")),
         success: output.status.success(),
         exit_code: output.status.code(),
         stdout,
@@ -4004,7 +4041,12 @@ fn parse_supported_watch_failure(
     ))
 }
 
-fn replay_watch_command_output(label: &str, result: &WatchCommandResult, noninteractive: bool) {
+fn replay_watch_command_output(
+    label: &str,
+    result: &WatchCommandResult,
+    noninteractive: bool,
+    redactor: &Redactor,
+) {
     let status = result
         .exit_code
         .map(|code| code.to_string())
@@ -4024,6 +4066,7 @@ fn replay_watch_command_output(label: &str, result: &WatchCommandResult, noninte
                 "stderr_preview": truncate_watch_output(&result.stderr, 1000),
                 "parsed_failure": result.parsed_failure,
             }),
+            redactor,
         );
         return;
     }
@@ -4040,7 +4083,11 @@ fn replay_watch_command_output(label: &str, result: &WatchCommandResult, noninte
     }
 }
 
-fn print_watch_cycle_result(outcome: &WatchCycleOutcome, noninteractive: bool) {
+fn print_watch_cycle_result(
+    outcome: &WatchCycleOutcome,
+    noninteractive: bool,
+    redactor: &Redactor,
+) {
     if noninteractive {
         emit_runtime_event(
             true,
@@ -4050,6 +4097,7 @@ fn print_watch_cycle_result(outcome: &WatchCycleOutcome, noninteractive: bool) {
                 "artifact_root": outcome.artifact_root.display().to_string(),
                 "repair": outcome.record.repair.clone(),
             }),
+            redactor,
         );
         return;
     }
@@ -4072,7 +4120,11 @@ fn watch_decision_succeeded(decision: &str) -> bool {
     matches!(decision, "passed_without_repair" | "repaired_and_verified")
 }
 
-fn write_watch_output_artifacts(artifact_root: &Path, record: &WatchRunRecord) -> Result<()> {
+fn write_watch_output_artifacts(
+    artifact_root: &Path,
+    record: &WatchRunRecord,
+    redactor: &Redactor,
+) -> Result<()> {
     atomic_write_string(
         &artifact_root.join("initial.stdout.txt"),
         &record.initial_run.stdout,
@@ -4082,7 +4134,11 @@ fn write_watch_output_artifacts(artifact_root: &Path, record: &WatchRunRecord) -
         &record.initial_run.stderr,
     )?;
     if let Some(parsed_failure) = record.initial_run.parsed_failure.as_ref() {
-        write_json_artifact(&artifact_root.join("initial.failure.json"), parsed_failure)?;
+        write_json_artifact(
+            &artifact_root.join("initial.failure.json"),
+            parsed_failure,
+            redactor,
+        )?;
     }
     if let Some(confirmation) = record.confirmation_run.as_ref() {
         atomic_write_string(
@@ -4097,6 +4153,7 @@ fn write_watch_output_artifacts(artifact_root: &Path, record: &WatchRunRecord) -
             write_json_artifact(
                 &artifact_root.join("confirmation.failure.json"),
                 parsed_failure,
+                redactor,
             )?;
         }
     }
@@ -4841,8 +4898,9 @@ mod tests {
 
     #[test]
     fn redact_secrets_scrubs_marker_lines() {
+        let redactor = Redactor::new();
         let input = "Authorization: Bearer abcdef\napi_key=12345\nnormal=value\n";
-        let output = redact_secrets(input);
+        let output = redactor.redact_text(input);
         assert!(output.contains("Authorization: [REDACTED]"));
         assert!(output.contains("api_key=[REDACTED]"));
         assert!(output.contains("normal=value"));
@@ -4850,6 +4908,7 @@ mod tests {
 
     #[test]
     fn event_payload_redacts_nested_values() {
+        let redactor = Redactor::new();
         let payload = event_payload(
             "test_event",
             serde_json::json!({
@@ -4862,6 +4921,7 @@ mod tests {
                     "password: hunter2",
                 ],
             }),
+            &redactor,
         );
 
         let details = &payload["details"];
@@ -4872,7 +4932,7 @@ mod tests {
         );
         assert_eq!(
             details["nested"]["api_key"],
-            Value::String("api_key=[REDACTED]".to_string())
+            Value::String("[REDACTED]".to_string())
         );
         assert_eq!(
             details["items"][1],

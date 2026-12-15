@@ -166,12 +166,138 @@ jobs:
           def git_output(args: list[str], cwd: Path) -> str:
               return subprocess.check_output(args, cwd=str(cwd), text=True).strip()
 
+          SENSITIVE_ENV_VARS = (
+              "INCEPTION_API_KEY",
+              "MERCURY_API_KEY",
+              "OPENAI_API_KEY",
+              "ANTHROPIC_API_KEY",
+              "GITHUB_TOKEN",
+              "GH_TOKEN",
+              "AWS_ACCESS_KEY_ID",
+              "AWS_SECRET_ACCESS_KEY",
+              "AWS_SESSION_TOKEN",
+          )
+          SENSITIVE_MARKERS = (
+              "token",
+              "api_key",
+              "apikey",
+              "authorization",
+              "password",
+              "secret",
+          )
+          SENSITIVE_KEY_SUFFIXES = (
+              "_token",
+              "_api_key",
+              "_apikey",
+              "_password",
+              "_secret",
+              "-token",
+              "-api-key",
+              "-apikey",
+              "-password",
+              "-secret",
+          )
+          AUTH_SCHEMES = {"bearer", "basic", "token"}
+
+          def is_sensitive_key(key: str) -> bool:
+              normalized = key.strip().lower()
+              if not normalized:
+                  return False
+              if any(candidate.lower() == normalized for candidate in SENSITIVE_ENV_VARS):
+                  return True
+              if any(normalized == marker or normalized == f"{marker}_value" for marker in SENSITIVE_MARKERS):
+                  return True
+              return any(normalized.endswith(suffix) for suffix in SENSITIVE_KEY_SUFFIXES)
+
+          def redact_sensitive_token(token: str) -> tuple[str, bool, bool]:
+              if "=" in token:
+                  key, _ = token.split("=", 1)
+                  if is_sensitive_key(key):
+                      return f"{key}=[REDACTED]", False, False
+              if ":" in token:
+                  key, rest = token.split(":", 1)
+                  if is_sensitive_key(key):
+                      if rest == "":
+                          return f"{key}:", True, key.strip().lower() == "authorization"
+                      return f"{key}:[REDACTED]", False, False
+              return token, False, False
+
+          def redact_sensitive_text(content: str) -> str:
+              redacted = content
+              active_secrets = []
+              for key in SENSITIVE_ENV_VARS:
+                  value = (os.environ.get(key) or "").strip()
+                  if len(value) >= 4:
+                      active_secrets.append((key, value))
+              active_secrets.sort(key=lambda item: len(item[1]), reverse=True)
+              for key, value in active_secrets:
+                  if value in redacted:
+                      redacted = redacted.replace(value, f"[REDACTED:{key}]")
+
+              sanitized_lines = []
+              for line in redacted.splitlines():
+                  parts = re.split(r"(\s+)", line)
+                  out_parts = []
+                  redact_next = False
+                  expect_auth_scheme = False
+                  for part in parts:
+                      if not part or part.isspace():
+                          out_parts.append(part)
+                          continue
+                      if redact_next:
+                          redact_next = False
+                          if expect_auth_scheme and part.strip().lower() in AUTH_SCHEMES:
+                              expect_auth_scheme = False
+                              out_parts.append(part)
+                              redact_next = True
+                              continue
+                          expect_auth_scheme = False
+                          out_parts.append("[REDACTED]")
+                          continue
+                      if part.strip().lower() == "bearer":
+                          out_parts.append(part)
+                          redact_next = True
+                          expect_auth_scheme = False
+                          continue
+                      scrubbed_part, expects_next, is_auth = redact_sensitive_token(part)
+                      out_parts.append(scrubbed_part)
+                      if expects_next:
+                          redact_next = True
+                          expect_auth_scheme = is_auth
+                  sanitized = "".join(out_parts)
+                  if "=" not in line and ":" in sanitized:
+                      prefix, _ = sanitized.split(":", 1)
+                      key = prefix.strip()
+                      if is_sensitive_key(key):
+                          sanitized_lines.append(f"{key}: [REDACTED]")
+                          continue
+                  sanitized_lines.append(sanitized)
+
+              joined = "\n".join(sanitized_lines)
+              if content.endswith("\n") and not joined.endswith("\n"):
+                  joined += "\n"
+              return joined
+
+          def redact_sensitive_value(value: object) -> object:
+              if isinstance(value, str):
+                  return redact_sensitive_text(value)
+              if isinstance(value, list):
+                  return [redact_sensitive_value(item) for item in value]
+              if isinstance(value, dict):
+                  return {
+                      k: "[REDACTED]" if isinstance(k, str) and is_sensitive_key(k) else redact_sensitive_value(v)
+                      for k, v in value.items()
+                  }
+              return value
+
           def write_text(path: Path, content: str) -> None:
               path.parent.mkdir(parents=True, exist_ok=True)
-              path.write_text(content, encoding="utf-8")
+              path.write_text(redact_sensitive_text(content), encoding="utf-8")
 
           def write_json(path: Path, payload: object) -> None:
-              write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+              path.parent.mkdir(parents=True, exist_ok=True)
+              scrubbed = redact_sensitive_value(payload)
+              path.write_text(json.dumps(scrubbed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
           def append_output(name: str, value: str) -> None:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
@@ -466,11 +592,15 @@ jobs:
                   pr_title = pr_title[:117] + "..."
               commit_message = f"mercury: automated repair for {source_sha[:12]}"
 
-              env = os.environ.copy()
+              base_env = os.environ.copy()
+              base_env.pop("INCEPTION_API_KEY", None)
+              base_env.pop("MERCURY_API_KEY", None)
+
+              mercury_env = base_env.copy()
               api_key = (os.environ.get("INCEPTION_API_KEY") or "").strip()
               if api_key:
-                  env["INCEPTION_API_KEY"] = api_key
-                  env.setdefault("MERCURY_API_KEY", api_key)
+                  mercury_env["INCEPTION_API_KEY"] = api_key
+                  mercury_env.setdefault("MERCURY_API_KEY", api_key)
 
               if worktree_dir.exists():
                   shutil.rmtree(worktree_dir)
@@ -478,14 +608,14 @@ jobs:
 
               setup_command = (os.environ.get("SETUP_COMMAND") or "").strip()
               if setup_command:
-                  setup_result = run_bash(setup_command, worktree_dir, env)
+                  setup_result = run_bash(setup_command, worktree_dir, base_env)
                   write_text(logs_dir / "setup.stdout.log", setup_result.stdout)
                   write_text(logs_dir / "setup.stderr.log", setup_result.stderr)
                   if setup_result.returncode != 0:
                       status = "setup_failed"
                       raise RuntimeError(f"setup command failed with exit code {setup_result.returncode}")
 
-              baseline = run_bash(failure_command, worktree_dir, env)
+              baseline = run_bash(failure_command, worktree_dir, base_env)
               write_text(logs_dir / "baseline.stdout.log", baseline.stdout)
               write_text(logs_dir / "baseline.stderr.log", baseline.stderr)
               baseline_reproduced = baseline.returncode != 0
@@ -495,7 +625,7 @@ jobs:
                   status = "missing_api_key"
               else:
                   mercury_bin = repo_root / "target" / "release" / "mercury-cli"
-                  init_result = run_bash(f"{shlex.quote(str(mercury_bin))} init", worktree_dir, env)
+                  init_result = run_bash(f"{shlex.quote(str(mercury_bin))} init", worktree_dir, mercury_env)
                   write_text(logs_dir / "mercury-init.stdout.log", init_result.stdout)
                   write_text(logs_dir / "mercury-init.stderr.log", init_result.stderr)
                   if init_result.returncode != 0:
@@ -515,7 +645,7 @@ jobs:
                       f"--max-agents {shlex.quote(max_agents)} --max-cost {shlex.quote(max_cost)} "
                       "--noninteractive"
                   )
-                  repair = run_bash(repair_cmd, worktree_dir, env)
+                  repair = run_bash(repair_cmd, worktree_dir, mercury_env)
                   write_text(logs_dir / "repair.stdout.log", repair.stdout)
                   write_text(logs_dir / "repair.stderr.log", repair.stderr)
 
@@ -539,7 +669,7 @@ jobs:
                   )
                   applied = bool(metadata.get("applied", execution_summary.get("applied", False)))
 
-                  post_verify = run_bash(failure_command, worktree_dir, env)
+                  post_verify = run_bash(failure_command, worktree_dir, base_env)
                   write_text(logs_dir / "post-repair.stdout.log", post_verify.stdout)
                   write_text(logs_dir / "post-repair.stderr.log", post_verify.stderr)
                   post_verify_exit = post_verify.returncode
@@ -547,7 +677,7 @@ jobs:
                   diff_result = run_bash(
                       f"git diff --binary {shlex.quote(source_sha)} -- . ':(exclude).mercury'",
                       worktree_dir,
-                      env,
+                      base_env,
                   )
                   diff_text = diff_result.stdout
                   diff_bytes = len(diff_text.encode("utf-8"))
@@ -555,10 +685,10 @@ jobs:
                   diff_stat = run_bash(
                       f"git diff --stat {shlex.quote(source_sha)} -- . ':(exclude).mercury'",
                       worktree_dir,
-                      env,
+                      base_env,
                   )
                   write_text(artifact_dir / "repair.diffstat.txt", diff_stat.stdout)
-                  git_status = run_bash("git status --short", worktree_dir, env)
+                  git_status = run_bash("git status --short", worktree_dir, base_env)
                   write_text(artifact_dir / "git-status.txt", git_status.stdout)
 
                   repair_verified = all(

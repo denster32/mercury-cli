@@ -18,6 +18,7 @@ use crate::failure_parser::{
     is_env_assignment, parse_command_parts, parse_verifier_failure, repo_native_tool_surface,
     ParsedFailureReport, RepoNativeTool, VerifierCommandKind,
 };
+use crate::redaction::Redactor;
 use crate::repo::{self, RepoRelativePath};
 
 pub const GROUNDED_REPAIR_CONTEXT_SCHEMA_NAME: &str = "grounded-repair-context-v1";
@@ -31,25 +32,6 @@ pub const ROLLBACK_CANDIDATE_TOOL: &str = "rollback_candidate";
 const MAX_GROUNDING_ROUNDS: usize = 2;
 const MAX_GROUNDING_TOOL_CALLS: usize = 6;
 const MAX_SUMMARY_CHARS: usize = 2400;
-const SENSITIVE_ENV_VARS: &[&str] = &[
-    "INCEPTION_API_KEY",
-    "MERCURY_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
-const SENSITIVE_MARKERS: &[&str] = &[
-    "token",
-    "api_key",
-    "apikey",
-    "authorization",
-    "password",
-    "secret",
-];
 const NONINTERACTIVE_VERIFIER_ENV: &[(&str, &str)] = &[
     ("MERCURY_NONINTERACTIVE", "1"),
     ("NO_COLOR", "1"),
@@ -61,140 +43,6 @@ const NONINTERACTIVE_VERIFIER_ENV: &[(&str, &str)] = &[
     ("TERM", "dumb"),
 ];
 const CI_VERIFIER_ENV: &[(&str, &str)] = &[("CI", "1")];
-
-fn redact_sensitive_text(text: &str) -> String {
-    let mut redacted = text.to_string();
-
-    for key in SENSITIVE_ENV_VARS {
-        if let Ok(value) = env::var(key) {
-            let trimmed = value.trim();
-            if trimmed.len() >= 4 && redacted.contains(trimmed) {
-                redacted = redacted.replace(trimmed, &format!("[REDACTED:{key}]"));
-            }
-        }
-    }
-
-    let mut sanitized_lines = Vec::new();
-    for line in redacted.lines() {
-        let mut sanitized = String::with_capacity(line.len());
-        let mut idx = 0usize;
-        while idx < line.len() {
-            let ch = line[idx..].chars().next().unwrap();
-            if ch.is_whitespace() {
-                sanitized.push(ch);
-                idx += ch.len_utf8();
-                continue;
-            }
-
-            let start = idx;
-            while idx < line.len() {
-                let current = line[idx..].chars().next().unwrap();
-                if current.is_whitespace() {
-                    break;
-                }
-                idx += current.len_utf8();
-            }
-            let token = &line[start..idx];
-            sanitized.push_str(&redact_sensitive_token(token));
-        }
-
-        if !line.contains('=') {
-            if let Some(key) = sensitive_colon_prefix(&sanitized) {
-                sanitized_lines.push(format!("{key}: [REDACTED]"));
-                continue;
-            }
-        }
-        sanitized_lines.push(sanitized);
-    }
-
-    let mut joined = sanitized_lines.join("\n");
-    if text.ends_with('\n') && !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.trim().to_ascii_lowercase();
-    let exact_marker = SENSITIVE_MARKERS
-        .iter()
-        .any(|marker| normalized == *marker || normalized == format!("{}_value", marker));
-    let suffixed_marker = [
-        "_token",
-        "_api_key",
-        "_apikey",
-        "_password",
-        "_secret",
-        "-token",
-        "-api-key",
-        "-apikey",
-        "-password",
-        "-secret",
-    ]
-    .iter()
-    .any(|suffix| normalized.ends_with(suffix));
-
-    SENSITIVE_ENV_VARS
-        .iter()
-        .any(|candidate| candidate.eq_ignore_ascii_case(key))
-        || exact_marker
-        || suffixed_marker
-}
-
-fn redacted_secret_value() -> Value {
-    Value::String("[REDACTED]".to_string())
-}
-
-fn redact_sensitive_token(token: &str) -> String {
-    if let Some((key, _)) = token.split_once('=') {
-        if is_sensitive_key(key) {
-            return format!("{key}=[REDACTED]");
-        }
-    }
-    if let Some((key, _)) = token.split_once(':') {
-        if is_sensitive_key(key) {
-            return format!("{key}:[REDACTED]");
-        }
-    }
-    token.to_string()
-}
-
-fn sensitive_colon_prefix(line: &str) -> Option<&str> {
-    let (prefix, _) = line.split_once(':')?;
-    let key = prefix.trim();
-    if is_sensitive_key(key) {
-        Some(key)
-    } else {
-        None
-    }
-}
-
-fn redact_sensitive_value(value: Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact_sensitive_text(&text)),
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(redact_sensitive_value).collect())
-        }
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(key, value)| {
-                    let value = if is_sensitive_key(&key) {
-                        redacted_secret_value()
-                    } else {
-                        redact_sensitive_value(value)
-                    };
-                    (key, value)
-                })
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
-fn redact_parsed_failure_report(report: ParsedFailureReport) -> ParsedFailureReport {
-    let redacted = redact_sensitive_value(json!(report.clone()));
-    serde_json::from_value(redacted).unwrap_or(report)
-}
 
 fn env_flag_enabled(name: &str) -> bool {
     matches!(
@@ -368,6 +216,7 @@ fn verifier_policy_json(
     project_root: &Path,
     workspace_root: &Path,
     injected_env: &[String],
+    redactor: &Redactor,
 ) -> Value {
     let runtime_mode = verifier_runtime_mode();
     let env_clear = invocation
@@ -382,10 +231,10 @@ fn verifier_policy_json(
                 .env_set
                 .iter()
                 .map(|(key, value)| {
-                    let redacted = if is_sensitive_key(key) {
+                    let redacted = if redactor.is_sensitive_key(key) {
                         "[REDACTED]".to_string()
                     } else {
-                        redact_sensitive_text(value)
+                        redactor.redact_text(value)
                     };
                     (key.clone(), redacted)
                 })
@@ -393,7 +242,7 @@ fn verifier_policy_json(
         })
         .unwrap_or_default();
     let program = invocation
-        .map(|invocation| redact_sensitive_text(&invocation.program))
+        .map(|invocation| redactor.redact_text(&invocation.program))
         .unwrap_or_default();
 
     json!({
@@ -424,13 +273,13 @@ struct VerifierAuditEntry<'a> {
     rejection_reason: Option<&'a str>,
 }
 
-fn verifier_audit_json(entry: VerifierAuditEntry<'_>) -> Value {
+fn verifier_audit_json(entry: VerifierAuditEntry<'_>, redactor: &Redactor) -> Value {
     let runtime_mode = verifier_runtime_mode();
     json!({
         "event": entry.event,
         "tool": entry.tool,
         "decision": entry.decision,
-        "command": redact_sensitive_text(entry.command),
+        "command": redactor.redact_text(entry.command),
         "command_kind": entry.command_kind,
         "exit_code": entry.exit_code,
         "rejection_reason": entry.rejection_reason,
@@ -464,8 +313,9 @@ fn build_tool_error_output(
     error: &str,
     project_root: &Path,
     workspace_root: &Path,
+    redactor: &Redactor,
 ) -> Value {
-    let redacted_error = redact_sensitive_text(error);
+    let redacted_error = redactor.redact_text(error);
     if tool != RUN_TESTS_TOOL {
         return json!({"error": redacted_error});
     }
@@ -501,10 +351,10 @@ fn build_tool_error_output(
 
     json!({
         "error": redacted_error,
-        "command": redact_sensitive_text(&command),
+        "command": redactor.redact_text(&command),
         "command_parts": command_parts
             .iter()
-            .map(|part| redact_sensitive_text(part))
+            .map(|part| redactor.redact_text(part))
             .collect::<Vec<_>>(),
         "kind": command_kind,
         "policy": verifier_policy_json(
@@ -513,6 +363,7 @@ fn build_tool_error_output(
             project_root,
             workspace_root,
             &injected_env,
+            redactor,
         ),
         "audit": verifier_audit_json(VerifierAuditEntry {
             event: "verifier_command_rejected",
@@ -524,7 +375,7 @@ fn build_tool_error_output(
             decision: "rejected",
             exit_code: None,
             rejection_reason: Some(verifier_rejection_reason(error)),
-        }),
+        }, redactor),
     })
 }
 
@@ -649,18 +500,40 @@ pub async fn gather_grounded_repair_context<A: Mercury2Api>(
     description: &str,
     parsed_failure: Option<&ParsedFailureReport>,
 ) -> Result<GroundedRepairContext, VerificationError> {
+    gather_grounded_repair_context_with_redactor(
+        api,
+        project_root,
+        verify_config,
+        description,
+        parsed_failure,
+        &Redactor::new(),
+    )
+    .await
+}
+
+pub async fn gather_grounded_repair_context_with_redactor<A: Mercury2Api>(
+    api: &A,
+    project_root: &Path,
+    verify_config: &VerifyConfig,
+    description: &str,
+    parsed_failure: Option<&ParsedFailureReport>,
+    redactor: &Redactor,
+) -> Result<GroundedRepairContext, VerificationError> {
     let verifier_commands = verifier_commands(verify_config)
         .into_iter()
-        .map(|command| redact_sensitive_text(&command))
+        .map(|command| redactor.redact_text(&command))
         .collect::<Vec<_>>();
     let workspace_root = create_grounding_workspace(project_root)?;
     let _cleanup = CleanupPath(workspace_root.clone());
     repo::copy_filtered_repo_tree(project_root, &workspace_root)?;
 
-    let executor = RepoToolExecutor::new(project_root, &workspace_root);
+    let executor =
+        RepoToolExecutor::new(project_root, &workspace_root).with_redactor(redactor.clone());
     let system_prompt = grounding_system_prompt();
     let tools = mercury_repair_tools();
-    let parsed_failure_owned = parsed_failure.cloned().map(redact_parsed_failure_report);
+    let parsed_failure_owned = parsed_failure
+        .cloned()
+        .map(|report| redactor.redact_parsed_failure_report(report));
     let mut rounds = Vec::new();
     let mut total_usage = ApiUsage::default();
     let mut total_tool_calls = 0usize;
@@ -682,7 +555,7 @@ pub async fn gather_grounded_repair_context<A: Mercury2Api>(
 
         if tool_calls.is_empty() {
             rounds.push(GroundingRound {
-                assistant_text: redact_sensitive_text(&assistant_text),
+                assistant_text: redactor.redact_text(&assistant_text),
                 tool_calls: Vec::new(),
             });
             break;
@@ -710,14 +583,14 @@ pub async fn gather_grounded_repair_context<A: Mercury2Api>(
                 GroundingToolCall {
                     id: call.id,
                     name,
-                    arguments: redact_sensitive_value(arguments),
+                    arguments: redactor.redact_json_value(arguments),
                     result,
                 }
             })
             .collect::<Vec<_>>();
         total_tool_calls += executed_calls.len();
         rounds.push(GroundingRound {
-            assistant_text: redact_sensitive_text(&assistant_text),
+            assistant_text: redactor.redact_text(&assistant_text),
             tool_calls: executed_calls,
         });
 
@@ -748,6 +621,7 @@ pub async fn gather_grounded_repair_context<A: Mercury2Api>(
 pub struct RepoToolExecutor {
     project_root: PathBuf,
     workspace_root: PathBuf,
+    redactor: Redactor,
 }
 
 impl RepoToolExecutor {
@@ -755,7 +629,18 @@ impl RepoToolExecutor {
         Self {
             project_root: project_root.into(),
             workspace_root: workspace_root.into(),
+            redactor: Redactor::new(),
         }
+    }
+
+    pub fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
+    pub fn with_api_key_env(mut self, api_key_env: impl AsRef<str>) -> Self {
+        self.redactor = Redactor::with_api_key_env(Some(api_key_env.as_ref()));
+        self
     }
 
     pub fn execute_tool_call(&self, call: &ToolCall) -> RepoToolResult {
@@ -766,7 +651,7 @@ impl RepoToolExecutor {
                     tool_call_id: Some(call.id.clone()),
                     name: call.function.name.clone(),
                     success: false,
-                    output: redact_sensitive_value(json!({
+                    output: self.redactor.redact_json_value(json!({
                         "error": format!("invalid tool arguments: {err}")
                     })),
                 }
@@ -797,18 +682,19 @@ impl RepoToolExecutor {
                 tool_call_id,
                 name: name.to_string(),
                 success: true,
-                output: redact_sensitive_value(output),
+                output: self.redactor.redact_json_value(output),
             },
             Err(error) => RepoToolResult {
                 tool_call_id,
                 name: name.to_string(),
                 success: false,
-                output: redact_sensitive_value(build_tool_error_output(
+                output: self.redactor.redact_json_value(build_tool_error_output(
                     name,
                     &args,
                     &error,
                     &self.project_root,
                     &self.workspace_root,
+                    &self.redactor,
                 )),
             },
         }
@@ -898,25 +784,26 @@ impl RepoToolExecutor {
         };
 
         Ok(json!({
-            "command": redact_sensitive_text(command),
+            "command": self.redactor.redact_text(command),
             "command_parts": parts
                 .iter()
-                .map(|part| redact_sensitive_text(part))
+                .map(|part| self.redactor.redact_text(part))
                 .collect::<Vec<_>>(),
             "kind": command_kind,
             "success": output.status.success(),
             "exit_code": output.status.code(),
-            "stdout": redact_sensitive_text(&stdout),
-            "stderr": redact_sensitive_text(&stderr),
+            "stdout": self.redactor.redact_text(&stdout),
+            "stderr": self.redactor.redact_text(&stderr),
             "stdout_bytes": output.stdout.len(),
             "stderr_bytes": output.stderr.len(),
-            "parsed_failure": redact_sensitive_value(json!(parsed_failure)),
+            "parsed_failure": self.redactor.redact_json_value(json!(parsed_failure)),
             "policy": verifier_policy_json(
                 Some(&invocation),
                 &invocation.command_kind,
                 &self.project_root,
                 &self.workspace_root,
                 &injected_env,
+                &self.redactor,
             ),
             "audit": verifier_audit_json(VerifierAuditEntry {
                 event: "verifier_command_completed",
@@ -928,7 +815,7 @@ impl RepoToolExecutor {
                 decision,
                 exit_code: output.status.code(),
                 rejection_reason: None,
-            }),
+            }, &self.redactor),
         }))
     }
 

@@ -31,6 +31,7 @@ use crate::failure_parser::{
     classify_verifier_command, parse_command_parts, parse_verifier_failure, ParsedFailureReport,
     VerifierCommandKind,
 };
+use crate::redaction::Redactor;
 use crate::repo::{prepare_repair_workspace, RepoError, RepoRelativePath};
 use crate::swarm::DensityController;
 use crate::thermal::{self, ThermalError};
@@ -325,6 +326,7 @@ impl Default for VerifyConfig {
 pub struct Verifier<A: Mercury2Api> {
     config: VerifyConfig,
     critique_api: Option<A>,
+    redactor: Redactor,
 }
 
 impl<A: Mercury2Api> Verifier<A> {
@@ -333,7 +335,20 @@ impl<A: Mercury2Api> Verifier<A> {
         Self {
             config,
             critique_api,
+            redactor: Redactor::new(),
         }
+    }
+
+    /// Configure a custom redactor for verifier outputs and parsed failure reports.
+    pub fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
+    /// Configure an additional API key environment variable name to redact.
+    pub fn with_api_key_env(mut self, api_key_env: impl AsRef<str>) -> Self {
+        self.redactor = Redactor::with_api_key_env(Some(api_key_env.as_ref()));
+        self
     }
 
     /// Run the full verification pipeline on a patched file.
@@ -579,30 +594,33 @@ impl<A: Mercury2Api> Verifier<A> {
             .map_err(|reason| EngineError::VerificationFailed { reason })?;
         let output = command.output()?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr_raw = String::from_utf8_lossy(&output.stderr).to_string();
         let parsed_failure = if !output.status.success() {
             let kind = classify_verifier_command(&command_parts);
             if matches!(kind, VerifierCommandKind::Unknown) {
                 None
             } else {
-                Some(parse_verifier_failure(
-                    &kind,
-                    &command_parts,
-                    &stdout,
-                    &stderr,
-                ))
+                Some(
+                    self.redactor
+                        .redact_parsed_failure_report(parse_verifier_failure(
+                            &kind,
+                            &command_parts,
+                            &stdout_raw,
+                            &stderr_raw,
+                        )),
+                )
             }
         } else {
             None
         };
 
         Ok(CommandOutput {
-            command: trimmed.to_string(),
+            command: self.redactor.redact_text(trimmed),
             success: output.status.success(),
             exit_code: output.status.code(),
-            stdout,
-            stderr,
+            stdout: self.redactor.redact_text(&stdout_raw),
+            stderr: self.redactor.redact_text(&stderr_raw),
             parsed_failure,
         })
     }
