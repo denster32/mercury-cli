@@ -18,7 +18,8 @@ use mercury::tasks::{self, GenRequest};
 mod exit {
     pub const OK: u8 = 0;
     pub const ERROR: u8 = 1;
-    // 2 is clap's usage error.
+    // 2 is clap's usage error (and interactive TTY stdin error).
+    pub const USAGE: u8 = 2;
     pub const VERIFY_FAILED: u8 = 3;
     pub const PARTIAL: u8 = 4;
 }
@@ -111,6 +112,9 @@ enum Command {
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER)]
         marker: String,
+        /// Read-only reference file to include (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -119,9 +123,8 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL.
     Batch {
         file: Option<PathBuf>,
-        /// Write file changes (default: report diffs only).
-        #[arg(long)]
-        write: bool,
+        #[command(flatten)]
+        apply: ApplyArgs,
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
     Mcp,
@@ -183,14 +186,11 @@ impl Ctx {
                 p.model = m.clone();
                 p.diffusion = config::looks_like_diffusion(m);
             }
-            for (k, v) in &extra {
-                if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
-                    p.extra.insert(k.clone(), tv);
-                }
-            }
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        Ok(Client::new(candidates, ledger))
+        let mut client = Client::new(candidates, ledger);
+        client.extra = extra;
+        Ok(client)
     }
 
     fn concurrency(&self) -> usize {
@@ -220,7 +220,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
             } else if !write {
-                print!("{}", f.diff);
+                if f.changed {
+                    print!("{}", f.diff);
+                } else {
+                    eprintln!("mercury: no change to {}", f.path);
+                }
             } else if f.reverted {
                 eprintln!("mercury: reverted {}", f.path);
             } else if f.written {
@@ -257,7 +261,17 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     if report.verify.as_ref().is_some_and(|v| !v.passed) {
         exit::VERIFY_FAILED
     } else if !report.ok {
-        exit::PARTIAL
+        let any_ok = report.files.iter().any(|f| f.ok);
+        let any_truncated = report.files.iter().any(|f| {
+            f.error
+                .as_deref()
+                .is_some_and(|e| e.contains("finish_reason=length"))
+        });
+        if any_ok || any_truncated {
+            exit::PARTIAL
+        } else {
+            exit::ERROR
+        }
     } else {
         exit::OK
     }
@@ -327,6 +341,10 @@ async fn run(cli: Cli) -> Result<u8> {
             apply,
         } => {
             let instruction = if instruction == "-" {
+                if std::io::stdin().is_terminal() {
+                    eprintln!("mercury: edit -i - needs instruction text on stdin");
+                    return Ok(exit::USAGE);
+                }
                 read_stdin()?
             } else {
                 instruction
@@ -350,6 +368,7 @@ async fn run(cli: Cli) -> Result<u8> {
             file,
             hint,
             marker,
+            context,
             max_tokens,
             apply,
         } => {
@@ -360,38 +379,76 @@ async fn run(cli: Cli) -> Result<u8> {
                     hint,
                 },
             }];
-            run_file_jobs(&ctx, jobs, apply, Vec::new(), max_tokens).await
+            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, max_tokens).await
         }
-        Command::Batch { file, write } => {
+        Command::Batch { file, apply } => {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
-                _ => read_stdin()?,
+                _ => {
+                    if std::io::stdin().is_terminal() {
+                        eprintln!("mercury: batch needs a JSONL file or jobs on stdin");
+                        return Ok(exit::USAGE);
+                    }
+                    read_stdin()?
+                }
             };
             let jobs = batch::parse(&input)?;
             let n = jobs.len();
             let client = ctx.client()?;
+            let write = apply.write || apply.verify.is_some();
             let opts = RunOptions {
                 write,
+                verify: apply.verify,
+                verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
                 ..Default::default()
             };
             let started = std::time::Instant::now();
-            let results = batch::run(&client, jobs, &opts).await;
+            let report = batch::run_with_report(&client, jobs, &opts).await;
             let mut failed = 0;
-            for r in &results {
+            for r in &report.results {
                 if !r["ok"].as_bool().unwrap_or(false) {
                     failed += 1;
                 }
                 println!("{r}");
+            }
+            if let Some(v) = &report.verify {
+                if v.passed {
+                    eprintln!("mercury: verify passed: {}", v.command);
+                } else {
+                    eprintln!(
+                        "mercury: verify FAILED ({}), all changes rolled back:\n{}",
+                        v.command, v.output_tail
+                    );
+                }
             }
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),
                 client.ledger.spent()
             ));
-            Ok(if failed > 0 { exit::PARTIAL } else { exit::OK })
+            let any_ok = report
+                .results
+                .iter()
+                .any(|r| r["ok"].as_bool().unwrap_or(false));
+            let any_truncated = report.results.iter().any(|r| {
+                r["truncated"].as_bool().unwrap_or(false)
+                    || r["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("finish_reason=length"))
+            });
+            let code = if report.verify.as_ref().is_some_and(|v| !v.passed) {
+                exit::VERIFY_FAILED
+            } else if failed == 0 {
+                exit::OK
+            } else if any_ok || any_truncated {
+                exit::PARTIAL
+            } else {
+                exit::ERROR
+            };
+            Ok(code)
         }
         Command::Mcp => {
             let client = ctx.client()?;

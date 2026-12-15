@@ -68,6 +68,12 @@ pub struct FileReport {
     original: Option<String>,
 }
 
+impl FileReport {
+    pub(crate) fn original(&self) -> Option<&str> {
+        self.original.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub command: String,
@@ -141,6 +147,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 original: &original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
+                context: &opts.context,
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             },
@@ -174,7 +181,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
 }
 
 /// Write atomically: temp file in the same directory, then rename.
-async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     let name = path
         .file_name()
@@ -487,6 +494,23 @@ mod tests {
         assert_eq!(valid_pgid(Some(4242)), Some(4242));
     }
 
+    /// A killed descendant can linger as a zombie until init reaps it (slow in
+    /// some containers); treat zombies as dead.
+    #[cfg(unix)]
+    fn pid_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .map(|(_, rest)| !rest.starts_with('Z'))
+                .unwrap_or(true),
+            Err(_) => !cfg!(target_os = "linux"),
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn verify_timeout_kills_descendant_processes() {
@@ -501,13 +525,7 @@ mod tests {
         let pid_str = std::fs::read_to_string(&pid_file)
             .expect("descendant should have written its PID before timeout");
         let pid: libc::pid_t = pid_str.trim().parse().expect("valid descendant PID");
-        let rc = unsafe { libc::kill(pid, 0) };
-        assert_eq!(rc, -1, "descendant process {pid} should be dead");
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH),
-            "expected ESRCH for terminated descendant {pid}"
-        );
+        assert!(!pid_alive(pid), "descendant process {pid} should be dead");
     }
 
     #[cfg(unix)]
@@ -527,15 +545,9 @@ mod tests {
         let pid_str = std::fs::read_to_string(&pid_file)
             .expect("stubborn descendant should have written its PID before timeout");
         let pid: libc::pid_t = pid_str.trim().parse().expect("valid descendant PID");
-        let rc = unsafe { libc::kill(pid, 0) };
-        assert_eq!(
-            rc, -1,
+        assert!(
+            !pid_alive(pid),
             "SIGTERM-ignoring descendant {pid} should be SIGKILLed"
-        );
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH),
-            "expected ESRCH for SIGKILLed descendant {pid}"
         );
     }
 

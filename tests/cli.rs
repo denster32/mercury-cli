@@ -569,3 +569,295 @@ fn providers_lists_presets() {
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
 }
+
+#[test]
+fn fill_supports_context_and_verify_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "def add(a, b):\n    # MERCURY:FILL return the sum\n";
+    std::fs::write(dir.path().join("m.py"), original).unwrap();
+    std::fs::write(dir.path().join("ref.py"), "CONST = 42\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```python\nreturn a + b + CONST\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "m.py",
+            "-c",
+            "ref.py",
+            "--max-tokens",
+            "321",
+            "--verify",
+            "exit 7",
+        ])
+        .assert()
+        .code(3);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("m.py")).unwrap(),
+        original
+    );
+    let req = stub.last();
+    assert_eq!(req["max_tokens"], 321);
+    let prompt = user_prompt(&req);
+    assert!(prompt.contains("Reference file `ref.py`"));
+    assert!(prompt.contains("CONST = 42"));
+}
+
+#[test]
+fn batch_forwards_temperature_context_and_max_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ctx.txt"), "CTX_MARKER\n").unwrap();
+    std::fs::write(dir.path().join("e.txt"), "old\n").unwrap();
+    std::fs::write(dir.path().join("f.txt"), "before\n# MERCURY:FILL\nafter\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"g","op":"gen","prompt":"hi","context":["ctx.txt"],"max_tokens":123}
+{"id":"e","op":"edit","file":"e.txt","instruction":"x","context":["ctx.txt"],"temperature":0.7}
+{"id":"f","op":"fill","file":"f.txt","context":["ctx.txt"],"max_tokens":256}"#;
+    mercury(dir.path(), &cfg)
+        .args(["-j", "1", "-t", "0.4", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success();
+
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    // Gen job: inherits global temperature 0.4, uses per-job max_tokens 123 and context
+    assert!((reqs[0]["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-5);
+    assert_eq!(reqs[0]["max_tokens"], 123);
+    assert!(user_prompt(&reqs[0]).contains("CTX_MARKER"));
+    // Edit job: overrides temperature to 0.7 and includes context
+    assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-5);
+    assert!(user_prompt(&reqs[1]).contains("CTX_MARKER"));
+    // Fill job: inherits global temperature 0.4, uses per-job max_tokens 256 and context
+    assert!((reqs[2]["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-5);
+    assert_eq!(reqs[2]["max_tokens"], 256);
+    assert!(user_prompt(&reqs[2]).contains("CTX_MARKER"));
+}
+
+#[test]
+fn batch_verify_rolls_back_all_written_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig-a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig-b\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nbroken\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"a","op":"edit","file":"a.txt","instruction":"x"}
+{"id":"b","op":"edit","file":"b.txt","instruction":"x"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", "--verify", "exit 7"])
+        .write_stdin(jobs)
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig-a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "orig-b\n"
+    );
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["written"], false);
+    assert_eq!(lines[0]["reverted"], true);
+    assert_eq!(lines[1]["written"], false);
+    assert_eq!(lines[1]["reverted"], true);
+}
+
+#[test]
+fn mcp_supports_fill_generate_and_batch_options_and_verify_implies_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let fill_orig = "fn f() {\n    // MERCURY:FILL body\n}\n";
+    std::fs::write(dir.path().join("f.rs"), fill_orig).unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig\n").unwrap();
+    std::fs::write(dir.path().join("ctx.rs"), "const K: i32 = 9;\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet x = K;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"f.rs","context_files":["ctx.rs"],"max_tokens":111,"verify":"exit 7"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi","max_tokens":77}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"b","op":"edit","file":"b.txt","instruction":"x"}],"verify":"exit 7"}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+
+    // Schema checks
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let fill_props = &tools[1]["inputSchema"]["properties"];
+    assert!(fill_props.get("verify").is_some());
+    assert!(fill_props.get("context_files").is_some());
+    assert!(fill_props.get("max_tokens").is_some());
+    assert!(tools[2]["inputSchema"]["properties"]
+        .get("max_tokens")
+        .is_some());
+    assert!(tools[3]["inputSchema"]["properties"]
+        .get("verify")
+        .is_some());
+
+    // mercury_fill: verify implied write, failed verify rolled back f.rs
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["verify"]["passed"],
+        false
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("f.rs")).unwrap(),
+        fill_orig
+    );
+
+    // mercury_generate: ok and max_tokens forwarded
+    assert_eq!(replies[2]["result"]["isError"], false);
+
+    // mercury_batch: verify implied write, failed verify rolled back b.txt
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["verify"]["passed"],
+        false
+    );
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["results"][0]["reverted"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "orig\n"
+    );
+
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0]["max_tokens"], 111);
+    assert!(user_prompt(&reqs[0]).contains("const K: i32 = 9;"));
+    assert_eq!(reqs[1]["max_tokens"], 77);
+}
+
+#[test]
+fn extra_preserves_null_and_nested_json_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "hi",
+            "--extra",
+            "seed=null",
+            "--extra",
+            r#"nested={"a":null,"b":[1,null]}"#,
+        ])
+        .assert()
+        .success();
+    let req = stub.last();
+    assert_eq!(req.get("seed"), Some(&Value::Null));
+    assert_eq!(req["nested"], json!({"a": null, "b": [1, null]}));
+}
+
+#[test]
+fn exit_codes_distinguish_total_failure_from_partial_and_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (400, json!({"error": "bad"})));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Total non-truncation failure on edit -> exit 1
+    mercury(dir.path(), &cfg)
+        .args(["edit", "missing.txt", "-i", "x"])
+        .assert()
+        .code(1);
+
+    // Total non-truncation failure on batch -> exit 1
+    mercury(dir.path(), &cfg)
+        .args(["batch"])
+        .write_stdin(r#"{"id":"m","op":"edit","file":"missing.txt","instruction":"x"}"#)
+        .assert()
+        .code(1);
+
+    // Truncation on single batch gen job -> exit 4
+    let trunc_stub = Stub::start(|_, _| {
+        let mut r = reply("half");
+        r["choices"][0]["finish_reason"] = json!("length");
+        (200, r)
+    });
+    let trunc_cfg = stub_config(dir.path(), &trunc_stub.url);
+    mercury(dir.path(), &trunc_cfg)
+        .args(["batch"])
+        .write_stdin(r#"{"id":"g","op":"gen","prompt":"hi"}"#)
+        .assert()
+        .code(4);
+}
+
+#[test]
+fn preview_unchanged_file_prints_notice_to_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("same.rs"), "fn same() {}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn same() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "same.rs", "-i", "no-op"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicates::str::contains("mercury: no change to same.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_tty_stdin_exits_with_code_2() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let cfg = write_config(dir.path(), "");
+    let bin = assert_cmd::cargo::cargo_bin!("mercury");
+
+    let run_with_pty = |args: &[&str]| -> i32 {
+        let script = r#"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    p = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(slave)
+    try:
+        rc = p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        rc = 124
+    sys.exit(rc)
+finally:
+    os.close(master)
+"#;
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(bin)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .expect("python3 required for pty test");
+        status.code().unwrap_or(-1)
+    };
+
+    assert_eq!(run_with_pty(&["edit", "a.txt", "-i", "-"]), 2);
+    assert_eq!(run_with_pty(&["batch"]), 2);
+    assert_eq!(run_with_pty(&["batch", "-"]), 2);
+}

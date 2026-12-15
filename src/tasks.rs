@@ -358,6 +358,7 @@ pub struct FillRequest<'a> {
     pub original: &'a str,
     pub marker: &'a str,
     pub hint: Option<&'a str>,
+    pub context: &'a [(String, String)],
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
 }
@@ -400,10 +401,11 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
+    let ctx = context_block(req.context);
     let prefix = lines[..idx].join("\n");
     let suffix = lines[idx + 1..].join("\n");
     let mut user = format!(
-        "File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
+        "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
          Code AFTER the hole:\n```{lang}\n{suffix}\n```\n\n\
          The hole is at indentation {:?}.",
         indent
@@ -689,6 +691,7 @@ mod tests {
                 original: "fn f() {\r\n    // MERCURY:FILL\r\n}\r\n",
                 marker: DEFAULT_FILL_MARKER,
                 hint: None,
+                context: &[],
                 temperature: None,
                 max_tokens: None,
             },
