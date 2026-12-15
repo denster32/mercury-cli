@@ -2250,7 +2250,7 @@ async fn cmd_watch(
         println!("Press Ctrl-C to stop.\n");
     }
 
-    let mut snapshot = capture_repo_watch_snapshot(project_root)?;
+    let mut snapshot = capture_repo_watch_snapshot_async(project_root).await?;
     let mut cycle = 0usize;
 
     loop {
@@ -2318,7 +2318,7 @@ async fn cmd_watch(
             );
         }
 
-        snapshot = capture_repo_watch_snapshot(project_root)?;
+        snapshot = capture_repo_watch_snapshot_async(project_root).await?;
         if !noninteractive {
             println!();
         }
@@ -2353,7 +2353,7 @@ async fn execute_watch_cycle(
     if !noninteractive {
         println!("Running watch command...");
     }
-    let initial_run = run_watch_command(command_parts, project_root)?;
+    let initial_run = run_watch_command(command_parts, project_root).await?;
     replay_watch_command_output("initial", &initial_run, noninteractive);
     write_audit_event(
         &artifact_root,
@@ -2537,7 +2537,7 @@ async fn execute_watch_cycle(
                             "artifact_root": artifact_root.display().to_string(),
                         }),
                     );
-                    let rerun = run_watch_command(command_parts, project_root)?;
+                    let rerun = run_watch_command(command_parts, project_root).await?;
                     replay_watch_command_output("confirmation", &rerun, noninteractive);
                     let rerun_success = rerun.success;
                     confirmation_run = Some(rerun);
@@ -3960,11 +3960,16 @@ fn truncate_watch_output(output: &str, max_chars: usize) -> String {
     format!("{truncated}\n...[truncated]")
 }
 
-fn run_watch_command(command_parts: &[String], working_dir: &Path) -> Result<WatchCommandResult> {
-    let mut process = verification::build_allowlisted_verifier_command(command_parts, working_dir)
+async fn run_watch_command(
+    command_parts: &[String],
+    working_dir: &Path,
+) -> Result<WatchCommandResult> {
+    let std_process = verification::build_allowlisted_verifier_command(command_parts, working_dir)
         .map_err(|err| anyhow::anyhow!("watch command rejected: {err}"))?;
+    let mut process = tokio::process::Command::from(std_process);
     let output = process
         .output()
+        .await
         .context("failed to execute watch command")?;
 
     let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
@@ -4130,14 +4135,19 @@ fn capture_repo_watch_snapshot(project_root: &Path) -> Result<RepoWatchSnapshot>
     Ok(RepoWatchSnapshot(files))
 }
 
+async fn capture_repo_watch_snapshot_async(project_root: &Path) -> Result<RepoWatchSnapshot> {
+    let root = project_root.to_path_buf();
+    tokio::task::spawn_blocking(move || capture_repo_watch_snapshot(&root))
+        .await
+        .context("watch snapshot task failed")?
+}
+
 fn should_skip_watch_path(relative: &Path) -> bool {
+    if repo::should_skip_common_directory(relative) {
+        return true;
+    }
     let relative = relative.to_string_lossy();
-    relative == ".git"
-        || relative.starts_with(".git/")
-        || relative == "target"
-        || relative.starts_with("target/")
-        || relative == ".mercury"
-        || relative.starts_with(".mercury/")
+    relative == ".mercury" || relative.starts_with(".mercury/")
 }
 
 async fn wait_for_repo_change(
@@ -4145,13 +4155,17 @@ async fn wait_for_repo_change(
     baseline: &mut RepoWatchSnapshot,
 ) -> Result<bool> {
     loop {
+        let poll_future = async {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            capture_repo_watch_snapshot_async(project_root).await
+        };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 println!("Stopping watch.");
                 return Ok(false);
             }
-            _ = tokio::time::sleep(Duration::from_millis(750)) => {
-                let current = capture_repo_watch_snapshot(project_root)?;
+            snapshot_result = poll_future => {
+                let current = snapshot_result?;
                 if &current != baseline {
                     *baseline = current;
                     return Ok(true);
@@ -4818,6 +4832,107 @@ mod tests {
         let after = capture_repo_watch_snapshot(temp.path()).unwrap();
 
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn should_skip_watch_path_skips_root_and_nested_dependency_and_build_dirs() {
+        for skipped in [
+            ".git",
+            ".git/HEAD",
+            "target/debug/bin",
+            ".mercury",
+            ".mercury/runs/watch.json",
+            "node_modules",
+            "node_modules/pkg/index.js",
+            "packages/web/node_modules/pkg/index.js",
+            ".venv",
+            ".venv/lib/python/site.py",
+            "services/api/.venv/lib/mod.py",
+            "dist",
+            "packages/web/dist/app.js",
+            "build",
+            "crates/core/build/out.o",
+        ] {
+            assert!(
+                should_skip_watch_path(Path::new(skipped)),
+                "expected watch filter to skip {skipped}"
+            );
+        }
+
+        for kept in [
+            "src/main.rs",
+            "packages/web/src/index.ts",
+            "services/api/main.py",
+            "builder/mod.rs",
+        ] {
+            assert!(
+                !should_skip_watch_path(Path::new(kept)),
+                "expected watch filter to keep {kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_repo_watch_snapshot_ignores_nested_node_modules_and_venv_changes() {
+        let temp = tempdir().unwrap();
+        let src = temp.path().join("packages/web/src");
+        let nested_nm = temp.path().join("packages/web/node_modules/dep");
+        let nested_venv = temp.path().join("services/api/.venv/lib");
+        let nested_dist = temp.path().join("packages/web/dist");
+        let nested_build = temp.path().join("services/api/build");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&nested_nm).unwrap();
+        std::fs::create_dir_all(&nested_venv).unwrap();
+        std::fs::create_dir_all(&nested_dist).unwrap();
+        std::fs::create_dir_all(&nested_build).unwrap();
+
+        std::fs::write(src.join("index.ts"), "export const v = 1;\n").unwrap();
+        std::fs::write(nested_nm.join("index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(nested_venv.join("mod.py"), "x = 1\n").unwrap();
+        std::fs::write(nested_dist.join("bundle.js"), "console.log(1);\n").unwrap();
+        std::fs::write(nested_build.join("out.txt"), "v1\n").unwrap();
+
+        let before = capture_repo_watch_snapshot(temp.path()).unwrap();
+
+        // Edits inside nested dependency/build folders must not alter the snapshot.
+        std::fs::write(nested_nm.join("index.js"), "module.exports = 222;\n").unwrap();
+        std::fs::write(nested_venv.join("mod.py"), "x = 222\n").unwrap();
+        std::fs::write(nested_dist.join("bundle.js"), "console.log(222);\n").unwrap();
+        std::fs::write(nested_build.join("out.txt"), "v222\n").unwrap();
+        let after_ignored = capture_repo_watch_snapshot(temp.path()).unwrap();
+        assert_eq!(before, after_ignored);
+
+        // Editing a tracked source file must change the snapshot.
+        std::fs::write(src.join("index.ts"), "export const v = 2000;\n").unwrap();
+        let after_source_edit = capture_repo_watch_snapshot(temp.path()).unwrap();
+        assert_ne!(before, after_source_edit);
+    }
+
+    #[tokio::test]
+    async fn capture_repo_watch_snapshot_async_offloads_to_blocking_pool() {
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(temp.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let sync_snapshot = capture_repo_watch_snapshot(temp.path()).unwrap();
+        let async_snapshot = capture_repo_watch_snapshot_async(temp.path())
+            .await
+            .unwrap();
+        assert_eq!(sync_snapshot, async_snapshot);
+    }
+
+    #[tokio::test]
+    async fn run_watch_command_executes_allowlisted_command_asynchronously() {
+        let temp = tempdir().unwrap();
+        let parts = vec![
+            "cargo".to_string(),
+            "check".to_string(),
+            "--help".to_string(),
+        ];
+        let result = run_watch_command(&parts, temp.path()).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.stdout.contains("Check a local package"));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! inside Mercury 2's context window while still giving the model a useful
 //! structural overview of the code it is about to edit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::Component;
@@ -169,7 +169,15 @@ fn looks_like_windows_absolute_path(path: &str) -> bool {
 
 fn resolve_repo_relative_path(root: &Path, relative: &Path, raw: &str) -> Result<PathBuf> {
     let root = fs::canonicalize(root)?;
-    let mut current = root.clone();
+    resolve_repo_relative_path_under_canonical_root(&root, relative, raw)
+}
+
+fn resolve_repo_relative_path_under_canonical_root(
+    root: &Path,
+    relative: &Path,
+    raw: &str,
+) -> Result<PathBuf> {
+    let mut current = root.to_path_buf();
     let mut components = relative.components().peekable();
 
     while let Some(component) = components.next() {
@@ -184,7 +192,7 @@ fn resolve_repo_relative_path(root: &Path, relative: &Path, raw: &str) -> Result
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
                     let target = fs::canonicalize(&next)?;
-                    if !target.starts_with(&root) {
+                    if !target.starts_with(root) {
                         return Err(invalid_repo_relative_path(
                             raw,
                             "symlink escapes the repository root",
@@ -208,7 +216,7 @@ fn resolve_repo_relative_path(root: &Path, relative: &Path, raw: &str) -> Result
         }
     }
 
-    if !current.starts_with(&root) {
+    if !current.starts_with(root) {
         return Err(invalid_repo_relative_path(
             raw,
             "path resolves outside the repository root",
@@ -507,6 +515,7 @@ where
     walk_repo_tree_from(
         project_root,
         &canonical_root,
+        &canonical_root,
         None,
         &should_skip,
         &mut active_dirs,
@@ -517,16 +526,53 @@ where
 /// Copy a filtered repository snapshot while validating every traversed path.
 pub fn copy_filtered_repo_tree(project_root: &Path, destination_root: &Path) -> Result<()> {
     fs::create_dir_all(destination_root)?;
+    let canonical_destination = fs::canonicalize(destination_root)?;
+    let mut validated_dirs = HashSet::new();
+    validated_dirs.insert(canonical_destination.clone());
+
     walk_repo_tree(
         project_root,
         should_skip_workspace_copy,
         &mut |relative, source_path, metadata| {
-            let destination_path = relative.resolve_under(destination_root)?;
+            let candidate = canonical_destination.join(relative.as_path());
+            let parent_is_validated = candidate
+                .parent()
+                .is_some_and(|parent| validated_dirs.contains(parent));
+
+            let destination_path = if parent_is_validated {
+                match fs::symlink_metadata(&candidate) {
+                    Ok(dest_meta) if dest_meta.file_type().is_symlink() => {
+                        let target = fs::canonicalize(&candidate)?;
+                        if !target.starts_with(&canonical_destination) {
+                            return Err(invalid_repo_relative_path(
+                                relative.as_str(),
+                                "symlink escapes the repository root",
+                            ));
+                        }
+                        target
+                    }
+                    Ok(_) => candidate.clone(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => candidate.clone(),
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                resolve_repo_relative_path_under_canonical_root(
+                    &canonical_destination,
+                    relative.as_path(),
+                    relative.as_str(),
+                )?
+            };
+
             if metadata.is_dir() {
                 fs::create_dir_all(&destination_path)?;
+                if destination_path == candidate {
+                    validated_dirs.insert(destination_path);
+                }
             } else if metadata.is_file() {
-                if let Some(parent) = destination_path.parent() {
-                    fs::create_dir_all(parent)?;
+                if !parent_is_validated {
+                    if let Some(parent) = destination_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
                 }
                 fs::copy(source_path, &destination_path)?;
             }
@@ -538,6 +584,7 @@ pub fn copy_filtered_repo_tree(project_root: &Path, destination_root: &Path) -> 
 fn walk_repo_tree_from<F, S>(
     display_root: &Path,
     canonical_root: &Path,
+    current_dir: &Path,
     parent_relative: Option<&RepoRelativePath>,
     should_skip: &S,
     active_dirs: &mut Vec<PathBuf>,
@@ -547,35 +594,45 @@ where
     F: FnMut(&RepoRelativePath, &Path, &fs::Metadata) -> Result<()>,
     S: Fn(&RepoRelativePath) -> bool,
 {
-    let current_dir = match parent_relative {
-        Some(relative) => relative.resolve_under(canonical_root)?,
-        None => canonical_root.to_path_buf(),
-    };
-
-    for entry in fs::read_dir(&current_dir)? {
+    for entry in fs::read_dir(current_dir)? {
         let entry = entry?;
-        let relative = child_repo_relative_path(parent_relative, &entry.file_name())?;
+        let file_name = entry.file_name();
+        let relative = child_repo_relative_path(parent_relative, &file_name)?;
         if should_skip(&relative) {
             continue;
         }
 
-        let resolved = relative.resolve_under(canonical_root)?;
+        let child_path = current_dir.join(&file_name);
+        let symlink_meta = fs::symlink_metadata(&child_path)?;
+        let (resolved_path, metadata, is_symlink) = if symlink_meta.file_type().is_symlink() {
+            let target = fs::canonicalize(&child_path)?;
+            if !target.starts_with(canonical_root) {
+                return Err(invalid_repo_relative_path(
+                    relative.as_str(),
+                    "symlink escapes the repository root",
+                ));
+            }
+            let target_meta = fs::metadata(&target)?;
+            (target, target_meta, true)
+        } else {
+            (child_path, symlink_meta, false)
+        };
+
         let display_path = display_root.join(relative.as_path());
-        let metadata = fs::metadata(&resolved)?;
         visitor(&relative, &display_path, &metadata)?;
 
         if metadata.is_dir() {
-            let canonical_dir = fs::canonicalize(&resolved)?;
-            if active_dirs.contains(&canonical_dir) {
+            if is_symlink && active_dirs.contains(&resolved_path) {
                 return Err(invalid_repo_relative_path(
                     relative.as_str(),
                     "symlink cycle detected",
                 ));
             }
-            active_dirs.push(canonical_dir);
+            active_dirs.push(resolved_path.clone());
             walk_repo_tree_from(
                 display_root,
                 canonical_root,
+                &resolved_path,
                 Some(&relative),
                 should_skip,
                 active_dirs,
@@ -599,13 +656,29 @@ fn child_repo_relative_path(
     RepoRelativePath::new(child.to_string_lossy())
 }
 
+const SHARED_SKIP_DIRECTORIES: &[&str] =
+    &[".git", "target", "node_modules", ".venv", "dist", "build"];
+
+/// Returns `true` when any path component matches a shared excluded directory
+/// (`.git`, `target`, `node_modules`, `.venv`, `dist`, or `build`).
+pub fn should_skip_common_directory(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name)
+                if name
+                    .to_str()
+                    .is_some_and(|segment| SHARED_SKIP_DIRECTORIES.contains(&segment))
+        )
+    })
+}
+
 fn should_skip_workspace_copy(relative: &RepoRelativePath) -> bool {
+    if should_skip_common_directory(relative.as_path()) {
+        return true;
+    }
     let relative = relative.as_str();
-    relative == ".git"
-        || relative.starts_with(".git/")
-        || relative == "target"
-        || relative.starts_with("target/")
-        || relative == ".mercury/worktrees"
+    relative == ".mercury/worktrees"
         || relative.starts_with(".mercury/worktrees/")
         || relative == ".mercury/runs"
         || relative.starts_with(".mercury/runs/")
@@ -1454,13 +1527,11 @@ fn symbol_kind_order(kind: &SymbolKind) -> u8 {
 }
 
 fn should_skip_directory(relative: &RepoRelativePath) -> bool {
+    if should_skip_common_directory(relative.as_path()) {
+        return true;
+    }
     let relative = relative.as_str();
-    relative == ".git"
-        || relative.starts_with(".git/")
-        || relative == "target"
-        || relative.starts_with("target/")
-        || relative == ".mercury"
-        || relative.starts_with(".mercury/")
+    relative == ".mercury" || relative.starts_with(".mercury/")
 }
 
 /// Internal helper that recursively visits source files under `dir` keyed by
@@ -2364,6 +2435,122 @@ const ViewModel = class InternalViewModel {};
         assert!(err
             .to_string()
             .contains("symlink escapes the repository root"));
+    }
+
+    #[test]
+    fn test_shared_skip_filters_skip_root_and_nested_dependency_and_build_dirs() {
+        for skipped in [
+            ".git",
+            ".git/config",
+            "target",
+            "target/debug/app",
+            "node_modules",
+            "node_modules/pkg/index.js",
+            "packages/web/node_modules",
+            "packages/web/node_modules/pkg/index.js",
+            ".venv",
+            ".venv/lib/python/site.py",
+            "services/api/.venv/bin/python",
+            "dist",
+            "packages/web/dist/bundle.js",
+            "build",
+            "crates/app/build/output.o",
+        ] {
+            let rel = RepoRelativePath::new(skipped).unwrap();
+            assert!(
+                should_skip_common_directory(rel.as_path()),
+                "expected shared helper to skip {skipped}"
+            );
+            assert!(
+                should_skip_workspace_copy(&rel),
+                "expected workspace copy to skip {skipped}"
+            );
+            assert!(
+                should_skip_directory(&rel),
+                "expected indexing directory filter to skip {skipped}"
+            );
+        }
+
+        // Verify .mercury semantics are preserved across filters.
+        let mercury_root = RepoRelativePath::new(".mercury").unwrap();
+        let mercury_config = RepoRelativePath::new(".mercury/config.toml").unwrap();
+        let mercury_runs = RepoRelativePath::new(".mercury/runs/run-1.json").unwrap();
+        let mercury_worktrees = RepoRelativePath::new(".mercury/worktrees/c1/src").unwrap();
+
+        assert!(!should_skip_common_directory(mercury_root.as_path()));
+        assert!(should_skip_directory(&mercury_root));
+        assert!(should_skip_directory(&mercury_config));
+        assert!(should_skip_directory(&mercury_runs));
+        assert!(should_skip_directory(&mercury_worktrees));
+
+        assert!(!should_skip_workspace_copy(&mercury_root));
+        assert!(!should_skip_workspace_copy(&mercury_config));
+        assert!(should_skip_workspace_copy(&mercury_runs));
+        assert!(should_skip_workspace_copy(&mercury_worktrees));
+
+        // Verify normal source paths are not skipped.
+        for kept in [
+            "src/main.rs",
+            "packages/web/src/index.ts",
+            "services/api/app.py",
+            "builder/config.rs",
+            "distributed/mod.rs",
+        ] {
+            let rel = RepoRelativePath::new(kept).unwrap();
+            assert!(!should_skip_common_directory(rel.as_path()));
+            assert!(!should_skip_workspace_copy(&rel));
+            assert!(!should_skip_directory(&rel));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_walk_repo_tree_rejects_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("a").join("b");
+        fs::create_dir_all(&nested).expect("mkdir nested");
+        symlink(dir.path().join("a"), nested.join("loop")).expect("create cycle symlink");
+
+        let err = walk_repo_tree(dir.path(), |_| false, &mut |_, _, _| Ok(()))
+            .expect_err("symlink cycle should fail");
+        assert!(matches!(err, RepoError::InvalidRepoRelativePath { .. }));
+        assert!(err.to_string().contains("symlink cycle detected"));
+    }
+
+    #[test]
+    fn test_copy_filtered_repo_tree_skips_nested_dependency_and_build_dirs() {
+        let src = tempfile::tempdir().expect("src tempdir");
+        let dst = tempfile::tempdir().expect("dst tempdir");
+
+        fs::create_dir_all(src.path().join("src")).unwrap();
+        fs::write(src.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(src.path().join("packages/web/node_modules/pkg")).unwrap();
+        fs::write(
+            src.path().join("packages/web/node_modules/pkg/index.js"),
+            "export {};\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src.path().join("services/api/.venv/lib")).unwrap();
+        fs::write(src.path().join("services/api/.venv/lib/mod.py"), "x = 1\n").unwrap();
+        fs::create_dir_all(src.path().join("packages/web/dist")).unwrap();
+        fs::write(src.path().join("packages/web/dist/app.js"), "// built\n").unwrap();
+        fs::create_dir_all(src.path().join("build")).unwrap();
+        fs::write(src.path().join("build/out.txt"), "artifact\n").unwrap();
+        fs::create_dir_all(src.path().join(".mercury/runs")).unwrap();
+        fs::write(src.path().join(".mercury/config.toml"), "ok = true\n").unwrap();
+        fs::write(src.path().join(".mercury/runs/run.json"), "{}\n").unwrap();
+
+        copy_filtered_repo_tree(src.path(), dst.path()).expect("copy filtered repo");
+
+        assert!(dst.path().join("src/main.rs").exists());
+        assert!(dst.path().join(".mercury/config.toml").exists());
+        assert!(!dst.path().join(".mercury/runs").exists());
+        assert!(!dst.path().join("packages/web/node_modules").exists());
+        assert!(!dst.path().join("services/api/.venv").exists());
+        assert!(!dst.path().join("packages/web/dist").exists());
+        assert!(!dst.path().join("build").exists());
     }
 
     fn init_git_repo(path: &Path) {
