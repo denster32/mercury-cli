@@ -3097,6 +3097,7 @@ fn workflow_secret_block(workflow: &str, secret: &str) -> String {
 }
 
 fn workflow_top_level_permissions_block(workflow: &str) -> String {
+    let workflow = workflow.replace("\r\n", "\n");
     let jobs_start = workflow
         .find("\njobs:\n")
         .unwrap_or_else(|| panic!("workflow should contain top-level `jobs:`"));
@@ -3119,6 +3120,7 @@ fn workflow_top_level_permissions_block(workflow: &str) -> String {
 }
 
 fn workflow_job_block(workflow: &str, job_name: &str) -> String {
+    let workflow = workflow.replace("\r\n", "\n");
     let jobs_anchor = "\njobs:\n";
     let jobs_start = workflow
         .find(jobs_anchor)
@@ -3147,6 +3149,7 @@ fn workflow_job_block(workflow: &str, job_name: &str) -> String {
 }
 
 fn workflow_job_permissions_block(job_block: &str) -> Option<String> {
+    let job_block = job_block.replace("\r\n", "\n");
     let anchor = "\n    permissions:\n";
     let start = job_block.find(anchor)?;
     let body_start = start + anchor.len();
