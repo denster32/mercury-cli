@@ -24,41 +24,103 @@ receive the code before and after a hole and write only the code that belongs in
 matching the surrounding indentation and style. Output only that code in a single fenced \
 code block, with no explanation and without repeating the surrounding code.";
 
-/// Extract model output from a fenced code block. Uses the first opening fence
-/// and the *last* closing fence so files that themselves contain fences survive.
-/// Text without fences is returned trimmed of surrounding blank lines.
+fn parse_fence(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let info = trimmed[ticks..].trim();
+    if info.contains('`') {
+        return None;
+    }
+    Some((ticks, info))
+}
+
+/// Extract model output from the first complete fenced code block, tracking
+/// opening backtick count and nested fence depth so files that themselves
+/// contain fences survive. Text without fences is returned trimmed of
+/// surrounding blank lines.
 pub fn extract_code(raw: &str) -> String {
     let text = strip_think(raw);
     let lines: Vec<&str> = text.lines().collect();
-    let open = lines.iter().position(|l| l.trim_start().starts_with("```"));
-    let close = lines.iter().rposition(|l| l.trim() == "```");
-    match (open, close) {
-        (Some(o), Some(c)) if c > o => lines[o + 1..c].join("\n"),
-        (Some(o), _) => lines[o + 1..].join("\n"),
-        _ => text.trim_matches('\n').to_string(),
+    let Some((open_idx, open_ticks)) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| parse_fence(l).map(|(ticks, _)| (i, ticks)))
+    else {
+        return text.trim_matches(['\r', '\n']).to_string();
+    };
+
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (i, line) in lines.iter().enumerate().skip(open_idx + 1) {
+        if let Some((ticks, info)) = parse_fence(line) {
+            if !info.is_empty() {
+                depth += 1;
+            } else if depth > 1 {
+                depth -= 1;
+            } else if ticks >= open_ticks {
+                close_idx = Some(i);
+                break;
+            }
+        }
+    }
+
+    match close_idx {
+        Some(c) => lines[open_idx + 1..c].join("\n"),
+        None => lines[open_idx + 1..].join("\n"),
     }
 }
 
 /// Some reasoning models wrap thoughts in <think>…</think>; never treat those as output.
 fn strip_think(raw: &str) -> String {
-    match (raw.find("<think>"), raw.find("</think>")) {
-        (Some(s), Some(e)) if e > s => format!("{}{}", &raw[..s], &raw[e + "</think>".len()..]),
-        _ => raw.to_string(),
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        match after_open.find("</think>") {
+            Some(end) => {
+                rest = &after_open[end + "</think>".len()..];
+            }
+            None => return out,
+        }
     }
+    out.push_str(rest);
+    out
 }
 
 fn fence_lang(path: &Path) -> &str {
     path.extension().and_then(|e| e.to_str()).unwrap_or("")
 }
 
-/// Keep the original file's trailing-newline convention.
+fn detect_line_ending(original: &str) -> &'static str {
+    if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn normalize_line_endings(text: &str, eol: &str) -> String {
+    let lf = text.replace("\r\n", "\n");
+    if eol == "\n" {
+        lf
+    } else {
+        lf.replace('\n', eol)
+    }
+}
+
+/// Keep the original file's trailing-newline and line-ending convention.
 fn match_trailing_newline(original: &str, mut new: String) -> String {
+    let eol = detect_line_ending(original);
     let had = original.ends_with('\n');
-    while new.ends_with('\n') {
+    while new.ends_with(['\r', '\n']) {
         new.pop();
     }
     if had {
-        new.push('\n');
+        new.push_str(eol);
     }
     new
 }
@@ -217,7 +279,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
             format!(
                 "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
                  Return the entire updated file.",
-                req.original.trim_end_matches('\n'),
+                req.original.trim_end_matches(['\r', '\n']),
                 req.instruction
             ),
             None,
@@ -267,6 +329,8 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     if body.trim().is_empty() && !req.original.trim().is_empty() && splice.is_none() {
         bail!("{display}: model returned an empty file; refusing to apply");
     }
+    let eol = detect_line_ending(req.original);
+    let body = normalize_line_endings(&body, eol);
     let new_content = match splice {
         None => match_trailing_newline(req.original, body),
         Some((before, after)) => {
@@ -275,7 +339,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
                 parts.push(body);
             }
             parts.extend(after.iter().map(|s| s.to_string()));
-            match_trailing_newline(req.original, parts.join("\n"))
+            match_trailing_newline(req.original, parts.join(eol))
         }
     };
     Ok(EditOutcome {
@@ -359,12 +423,13 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     if filled.trim().is_empty() {
         return Err(anyhow!("{display}: model returned an empty fill"));
     }
-    let filled = reindent(&filled, &indent);
+    let eol = detect_line_ending(req.original);
+    let filled = normalize_line_endings(&reindent(&filled, &indent), eol);
     let mut parts: Vec<String> = lines[..idx].iter().map(|s| s.to_string()).collect();
     parts.push(filled.clone());
     parts.extend(lines[idx + 1..].iter().map(|s| s.to_string()));
     Ok(FillOutcome {
-        new_content: match_trailing_newline(req.original, parts.join("\n")),
+        new_content: match_trailing_newline(req.original, parts.join(eol)),
         filled,
         line: idx + 1,
         meta: Meta::from(&c),
@@ -451,5 +516,172 @@ mod tests {
     fn diff_has_headers() {
         let d = unified_diff("x.rs", "a\n", "b\n");
         assert!(d.contains("--- a/x.rs") && d.contains("+b"));
+    }
+
+    #[test]
+    fn strip_think_removes_multiple_and_unclosed_blocks() {
+        assert_eq!(
+            strip_think("<think>a</think>hello<think>b</think> world"),
+            "hello world"
+        );
+        assert_eq!(strip_think("before<think>unclosed tail"), "before");
+        assert_eq!(strip_think("<think>one</think>keep<think>two"), "keep");
+    }
+
+    #[test]
+    fn extract_code_stops_at_first_complete_fence() {
+        let raw = "Here:\n```rust\nfn first() {}\n```\nExample:\n```sh\ncargo test\n```";
+        assert_eq!(extract_code(raw), "fn first() {}");
+    }
+
+    #[test]
+    fn extract_code_handles_four_tick_outer_and_unclosed_fence() {
+        let nested = "````md\n```\nplain\n```\n````\nTrailing:\n```\nother\n```";
+        assert_eq!(extract_code(nested), "```\nplain\n```");
+
+        let unclosed = "```rust\nfn a() {}\nfn b() {}";
+        assert_eq!(extract_code(unclosed), "fn a() {}\nfn b() {}");
+    }
+
+    #[test]
+    fn trailing_newline_preserves_crlf() {
+        assert_eq!(match_trailing_newline("a\r\n", "b".into()), "b\r\n");
+        assert_eq!(match_trailing_newline("a\r\n", "b\r\n\r\n".into()), "b\r\n");
+        assert_eq!(match_trailing_newline("a\r\nb", "c\r\n".into()), "c");
+    }
+
+    async fn mock_client(
+        reply_text: &'static str,
+    ) -> (
+        Client,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = recorded.clone();
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            recorded_srv.lock().unwrap().push(req);
+            let resp = serde_json::json!({
+                "model": "stub",
+                "choices": [{ "message": { "role": "assistant", "content": reply_text }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            stream.write_all(http.as_bytes()).await.unwrap();
+        });
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            timeout_secs: None,
+            request_usage_cost: false,
+        };
+        (
+            Client::new(vec![("stub".into(), provider)], Ledger::new(None)),
+            recorded,
+        )
+    }
+
+    #[tokio::test]
+    async fn edit_preserves_crlf_whole_file_and_range() {
+        let (client, recorded) = mock_client("```rs\nline1\nline2_new\nline3\n```").await;
+        let out = edit(
+            &client,
+            &EditRequest {
+                path: Path::new("test.rs"),
+                original: "line1\r\nline2\r\nline3\r\n",
+                instruction: "update",
+                range: None,
+                context: &[],
+                temperature: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.new_content, "line1\r\nline2_new\r\nline3\r\n");
+        let prompt = recorded.lock().unwrap()[0]["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            !prompt.contains("line3\r\n```"),
+            "prompt had trailing CR: {prompt:?}"
+        );
+
+        let (client, _) = mock_client("```rs\nline2_a\nline2_b\n```").await;
+        let out = edit(
+            &client,
+            &EditRequest {
+                path: Path::new("test.rs"),
+                original: "line1\r\nline2\r\nline3\r\n",
+                instruction: "update line 2",
+                range: Some(LineRange { start: 2, end: 2 }),
+                context: &[],
+                temperature: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.new_content, "line1\r\nline2_a\r\nline2_b\r\nline3\r\n");
+    }
+
+    #[tokio::test]
+    async fn fill_preserves_crlf() {
+        let (client, _) = mock_client("```rs\nlet a = 1;\nlet b = 2;\n```").await;
+        let out = fill(
+            &client,
+            &FillRequest {
+                path: Path::new("test.rs"),
+                original: "fn f() {\r\n    // MERCURY:FILL\r\n}\r\n",
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out.new_content,
+            "fn f() {\r\n    let a = 1;\r\n    let b = 2;\r\n}\r\n"
+        );
+        assert_eq!(out.filled, "    let a = 1;\r\n    let b = 2;");
     }
 }
