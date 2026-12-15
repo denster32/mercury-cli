@@ -1,6 +1,6 @@
 [package]
 name = "mercury-cli"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 edition = "2021"
 rust-version = "1.85"
 description = "Fast, cheap code-generation worker for AI agents, backed by diffusion LLMs (local or hosted) with OpenAI-compatible fallbacks"

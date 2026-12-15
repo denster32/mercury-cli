@@ -44,7 +44,7 @@ Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `r
 
 ## Exit codes
 
-`0` ok · `1` error · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed or output was truncated (nothing truncated is ever written).
+`0` ok · `1` error (or every batch job failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed or output was truncated (nothing truncated is ever written).
 
 ## Always
 

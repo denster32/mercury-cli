@@ -92,7 +92,7 @@ Global flags work with every command: `--provider`, `--model`, `--json`, `-q`, `
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Error (config, provider, I/O) |
+| 1 | Error (config, provider, I/O), or every batch job failed |
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |

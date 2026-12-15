@@ -40,6 +40,10 @@ cargo +1.85 check --locked --all-targets --all-features
 - A failed `--verify` restores every file it touched.
 - `--json` output and exit codes are a contract with agents. Change them deliberately and record it in `CHANGELOG.md`.
 
+## Automated contributors
+
+Bots and coding agents should read [AGENTS.md](AGENTS.md) first. It lists what is in and out of scope and the current roadmap.
+
 ## Releases
 
 1. Bump `Cargo.toml` and update `CHANGELOG.md`.
