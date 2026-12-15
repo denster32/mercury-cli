@@ -229,7 +229,7 @@ The repo includes three manifest-driven eval assets:
 
 What that means today:
 
-- the Rust baseline and TypeScript harnesses exercise reproducible red-state checks (`evals/v0/run.py`, `evals/v1_typescript/run.py`)
+- the Rust baseline and TypeScript harnesses exercise reproducible red-state checks via the unified CLI (`evals/run.py --suite v0`, `evals/run.py --suite v1_typescript`); the per-suite scripts (`evals/v0/run.py`, `evals/v1_typescript/run.py`) remain supported forwarding shims
 - the Tier 0 and Tier 2 manifests provide diagnostic slices so benchmark reporting can break out trivial repairs versus harder or unsupported classes without changing the public beta claim
 - the Tier 1 manifest narrows public Rust repair claims to solvable compile, test, and lint failures
 - the repo has the raw ingredients for a benchmark loop that can explain misses, not just total outcomes

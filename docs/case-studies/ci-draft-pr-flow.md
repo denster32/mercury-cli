@@ -126,11 +126,11 @@ For the manual path, archive:
 - `.mercury/runs/<run-id>/swarm-state.json` when present
 - `.mercury/runs/<run-id>/audit.log`
 
-If eval corpus checks are part of the branch gate, include:
+If eval corpus checks are part of the branch gate, include (the per-suite `evals/v0/run.py` and `evals/v1_typescript/run.py` scripts remain supported forwarding shims):
 
 ```bash
-python3 evals/v0/run.py --output-dir evals/v0/reports/ci
-python3 evals/v1_typescript/run.py --output-dir evals/v1_typescript/reports/ci
+python3 evals/run.py --suite v0 --output-dir evals/v0/reports/ci
+python3 evals/run.py --suite v1_typescript --output-dir evals/v1_typescript/reports/ci
 ```
 
 ## Step 4: Promote a Verified Repair Into Draft PR

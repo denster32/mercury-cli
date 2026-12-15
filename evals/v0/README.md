@@ -8,16 +8,17 @@ Contents:
 - `tier1-manifest.json`: 35-case Tier 1 Rust repair beta manifest derived from the canonical corpus
 - `tier2-manifest.json`: 15-case Tier 2 Rust diagnostic manifest derived from the canonical corpus
 - `cases/*`: 10 canonical red fixture crates reused across 50 logical case ids
-- `run.py`: manifest-driven baseline runner that validates selected cases and emits a report bundle
+- `run.py`: thin forwarding shim that delegates to the unified `evals/run.py --suite v0` runner
 - `reports/.gitkeep`: checked-in scaffold for CI artifact output
 
-Usage:
-- `python3 evals/v0/run.py --list`
-- `python3 evals/v0/run.py --list-json --stage lint --limit 2`
-- `python3 evals/v0/run.py --tag kind:variant --limit 5`
-- `python3 evals/v0/run.py --case rust_type_mismatch --output-dir evals/v0/reports/local`
-- `python3 evals/v0/run.py --case rust_type_mismatch_v5 --output-dir evals/v0/reports/local`
-- `python3 evals/v0/run.py --output-dir evals/v0/reports/ci`
+Usage (canonical unified CLI; `python3 evals/v0/run.py ...` remains a supported forwarding shim):
+- `python3 evals/run.py --suite v0 --list`
+- `python3 evals/run.py --suite v0 --list-json --stage lint --limit 2`
+- `python3 evals/run.py --suite v0 --tag kind:variant --limit 5`
+- `python3 evals/run.py --suite v0 --case rust_type_mismatch --output-dir evals/v0/reports/local`
+- `python3 evals/run.py --suite v0 --case rust_type_mismatch_v5 --output-dir evals/v0/reports/local`
+- `python3 evals/run.py --suite v0 --output-dir evals/v0/reports/ci`
+- Both `--timeout <seconds>` and `--timeout-seconds <seconds>` are accepted as timeout override aliases.
 
 Corpus shape:
 - 50 manifest case ids across parse, compile, test, and lint failure stages
@@ -40,6 +41,11 @@ Run bundle layout:
 - `run-<timestamp>/cases/<case-id>/stdout.txt`
 - `run-<timestamp>/cases/<case-id>/stderr.txt`
 - `_cargo-target/` for Cargo build output during the run
+
+Unified report schema notes for downstream `v0` consumers:
+- `report.json` uses `by_failure_stage` (with `{cases, baseline_ok, baseline_failed}` counts per stage) instead of the legacy `by_stage` count map, and uses the same `{cases, baseline_ok, baseline_failed}` structure for `by_failure_class` alongside a `timing` object.
+- `selection.json` (and `report.json["selection"]`) uses `limit` instead of `requested_limit`, and adds `selected_unique_fixture_paths` and `selected_fixture_path_reuse`.
+- `environment.json` emits the unified keys `repo_root`, `harness_root`, `cwd`, `platform`, and `python_version`.
 
 Current scope:
 - baseline mode only

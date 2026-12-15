@@ -5,15 +5,16 @@ This harness is the TypeScript scoped-support eval lane for the current `1.0.0-b
 Contents:
 - `manifest.json`: canonical 50-case TypeScript baseline corpus contract
 - `cases/*`: 10 canonical failing fixtures reused across 50 logical case ids
-- `run.py`: manifest-driven baseline runner that validates expected-red command behavior and emits a report bundle
+- `run.py`: thin forwarding shim that delegates to the unified `evals/run.py --suite v1_typescript` runner
 - `reports/.gitkeep`: checked-in scaffold for CI/local artifact output
 
-Usage:
-- `python3 evals/v1_typescript/run.py --list`
-- `python3 evals/v1_typescript/run.py --list-json --stage lint --limit 2`
-- `python3 evals/v1_typescript/run.py --tag language:typescript --limit 5`
-- `python3 evals/v1_typescript/run.py --case ts_type_mismatch --output-dir evals/v1_typescript/reports/local`
-- `python3 evals/v1_typescript/run.py --output-dir evals/v1_typescript/reports/ci`
+Usage (canonical unified CLI; `python3 evals/v1_typescript/run.py ...` remains a supported forwarding shim):
+- `python3 evals/run.py --suite v1_typescript --list`
+- `python3 evals/run.py --suite v1_typescript --list-json --stage lint --limit 2`
+- `python3 evals/run.py --suite v1_typescript --tag language:typescript --limit 5`
+- `python3 evals/run.py --suite v1_typescript --case ts_type_mismatch --output-dir evals/v1_typescript/reports/local`
+- `python3 evals/run.py --suite v1_typescript --output-dir evals/v1_typescript/reports/ci`
+- Both `--timeout <seconds>` and `--timeout-seconds <seconds>` are accepted as timeout override aliases.
 
 Corpus shape:
 - 50 manifest case ids across parse, compile, test, and lint failure stages
