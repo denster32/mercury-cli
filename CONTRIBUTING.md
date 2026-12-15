@@ -18,6 +18,7 @@ No API key is needed for the test suite: `tests/cli.rs` runs the real binary aga
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo +1.82 check --locked --all-targets --all-features
 ```
 
 ## Layout
