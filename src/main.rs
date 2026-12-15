@@ -6,29 +6,29 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
+use thiserror::Error;
 
 use mercury::batch;
 use mercury::config::{self, Config};
+use mercury::contract::{
+    exit_code, BatchRequestSpec, EditRequestSpec, FillRequestSpec, GenRequestSpec, TaskOverrides,
+    DEFAULT_VERIFY_TIMEOUT_SECS,
+};
 use mercury::mcp;
-use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
+use mercury::ops::{self, RunOptions, RunReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
-use mercury::tasks::{self, GenRequest};
+use mercury::tasks;
 
-/// Exit codes are part of the agent-facing contract.
-mod exit {
-    pub const OK: u8 = 0;
-    pub const ERROR: u8 = 1;
-    // 2 is clap's usage error.
-    pub const VERIFY_FAILED: u8 = 3;
-    pub const PARTIAL: u8 = 4;
-}
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct UsageError(String);
 
 #[derive(Parser)]
 #[command(
     name = "mercury",
     version,
     about = "Fast, cheap code-generation worker for AI agents (diffusion LLMs first, any OpenAI-compatible API as fallback)",
-    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed\n\
+    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 partial failure or truncated\n\
 Docs: https://github.com/denster32/mercury-cli#readme"
 )]
 struct Cli {
@@ -100,6 +100,8 @@ enum Command {
         /// Read-only reference file to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -111,6 +113,9 @@ enum Command {
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER)]
         marker: String,
+        /// Read-only reference file to include (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -119,9 +124,8 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL.
     Batch {
         file: Option<PathBuf>,
-        /// Write file changes (default: report diffs only).
-        #[arg(long)]
-        write: bool,
+        #[command(flatten)]
+        apply: ApplyArgs,
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
     Mcp,
@@ -147,8 +151,18 @@ struct ApplyArgs {
     #[arg(long)]
     verify: Option<String>,
     /// Seconds before the verify command is killed.
-    #[arg(long, default_value_t = 600)]
+    #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
     verify_timeout: u64,
+}
+
+impl ApplyArgs {
+    fn into_policy(self) -> mercury::contract::ApplyPolicy {
+        mercury::contract::ApplyPolicy {
+            write: self.write,
+            verify: self.verify,
+            verify_timeout: Some(self.verify_timeout),
+        }
+    }
 }
 
 fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
@@ -157,13 +171,31 @@ fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
         let (k, v) = item
             .split_once('=')
             .with_context(|| format!("--extra expects KEY=VALUE, got `{item}`"))?;
-        let value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()));
-        map.insert(k.trim().to_string(), value);
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("--extra expects a non-empty KEY in `{item}`");
+        }
+        let trimmed = v.trim();
+        let value = match serde_json::from_str::<Value>(trimmed) {
+            Ok(parsed) => parsed,
+            Err(e)
+                if trimmed.starts_with('{')
+                    || trimmed.starts_with('[')
+                    || trimmed.starts_with('"') =>
+            {
+                bail!("--extra `{key}` has invalid JSON value `{v}`: {e}");
+            }
+            Err(_) => Value::String(v.to_string()),
+        };
+        map.insert(key.to_string(), value);
     }
     Ok(map)
 }
 
-fn read_stdin() -> Result<String> {
+fn read_stdin_non_interactive(usage_msg: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        return Err(UsageError(usage_msg.to_string()).into());
+    }
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s)?;
     Ok(s)
@@ -183,14 +215,18 @@ impl Ctx {
                 p.model = m.clone();
                 p.diffusion = config::looks_like_diffusion(m);
             }
-            for (k, v) in &extra {
-                if let Ok(tv) = serde_json::from_value::<toml::Value>(v.clone()) {
-                    p.extra.insert(k.clone(), tv);
-                }
-            }
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        Ok(Client::new(candidates, ledger))
+        Ok(Client::new(candidates, ledger).with_extra(extra))
+    }
+
+    fn base_options(&self) -> RunOptions {
+        RunOptions {
+            concurrency: self.concurrency(),
+            temperature: self.g.temperature,
+            verify_timeout: Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
+            ..Default::default()
+        }
     }
 
     fn concurrency(&self) -> usize {
@@ -220,7 +256,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
             } else if !write {
-                print!("{}", f.diff);
+                if f.changed {
+                    print!("{}", f.diff);
+                } else {
+                    eprintln!("mercury: no change to {}", f.path);
+                }
             } else if f.reverted {
                 eprintln!("mercury: reverted {}", f.path);
             } else if f.written {
@@ -254,13 +294,7 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             fmt_cost(report.usage.cost_usd),
         ));
     }
-    if report.verify.as_ref().is_some_and(|v| !v.passed) {
-        exit::VERIFY_FAILED
-    } else if !report.ok {
-        exit::PARTIAL
-    } else {
-        exit::OK
-    }
+    report.exit_code()
 }
 
 async fn run(cli: Cli) -> Result<u8> {
@@ -276,25 +310,23 @@ async fn run(cli: Cli) -> Result<u8> {
             max_tokens,
         } => {
             let prompt = match prompt.as_deref() {
-                None | Some("-") => read_stdin()?,
+                None | Some("-") => {
+                    read_stdin_non_interactive("gen needs a PROMPT argument or text on stdin")?
+                }
                 Some(p) => p.to_string(),
             };
-            if prompt.trim().is_empty() {
-                bail!("empty prompt");
-            }
             let client = ctx.client()?;
-            let r = tasks::generate(
-                &client,
-                &GenRequest {
-                    prompt,
-                    system,
-                    context: ops::read_context(&context)?,
-                    code_only: code,
+            let spec = GenRequestSpec {
+                prompt,
+                system,
+                code_only: code,
+                overrides: TaskOverrides {
+                    context_files: context,
                     max_tokens,
                     temperature: ctx.g.temperature,
                 },
-            )
-            .await?;
+            };
+            let r = ops::dispatch_generate(&client, &spec, &ctx.base_options()).await?;
             if ctx.g.json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -315,90 +347,108 @@ async fn run(cli: Cli) -> Result<u8> {
             ));
             if r.truncated {
                 eprintln!("mercury: warning: output hit max_tokens and was cut off");
-                return Ok(exit::PARTIAL);
+                return Ok(exit_code::PARTIAL);
             }
-            Ok(exit::OK)
+            Ok(exit_code::OK)
         }
         Command::Edit {
             files,
             instruction,
             lines,
             context,
+            max_tokens,
             apply,
         } => {
             let instruction = if instruction == "-" {
-                read_stdin()?
+                read_stdin_non_interactive("edit -i - needs an instruction on stdin")?
             } else {
                 instruction
             };
-            if lines.is_some() && files.len() > 1 {
-                bail!("--lines applies to a single file");
-            }
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: instruction.clone(),
-                        lines: lines.clone(),
-                    },
-                })
-                .collect();
-            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, None).await
+            let policy = apply.into_policy();
+            let write = policy.effective_write();
+            let spec = EditRequestSpec {
+                files,
+                instruction,
+                lines,
+                overrides: TaskOverrides {
+                    context_files: context,
+                    max_tokens,
+                    temperature: ctx.g.temperature,
+                },
+                apply: policy,
+            };
+            let client = ctx.client()?;
+            let report = ops::dispatch_edit(&client, &spec, &ctx.base_options()).await?;
+            Ok(print_report(&ctx, &report, write))
         }
         Command::Fill {
             file,
             hint,
             marker,
+            context,
             max_tokens,
             apply,
         } => {
-            let jobs = vec![FileJob {
-                path: file,
-                task: FileTask::Fill {
-                    marker: Some(marker),
-                    hint,
+            let policy = apply.into_policy();
+            let write = policy.effective_write();
+            let spec = FillRequestSpec {
+                file,
+                marker: Some(marker),
+                hint,
+                overrides: TaskOverrides {
+                    context_files: context,
+                    max_tokens,
+                    temperature: ctx.g.temperature,
                 },
-            }];
-            run_file_jobs(&ctx, jobs, apply, Vec::new(), max_tokens).await
+                apply: policy,
+            };
+            let client = ctx.client()?;
+            let report = ops::dispatch_fill(&client, &spec, &ctx.base_options()).await?;
+            Ok(print_report(&ctx, &report, write))
         }
-        Command::Batch { file, write } => {
+        Command::Batch { file, apply } => {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
-                _ => read_stdin()?,
+                _ => read_stdin_non_interactive("batch needs a FILE argument or JSONL on stdin")?,
             };
             let jobs = batch::parse(&input)?;
             let n = jobs.len();
             let client = ctx.client()?;
-            let opts = RunOptions {
-                write,
-                concurrency: ctx.concurrency(),
-                temperature: ctx.g.temperature,
-                ..Default::default()
+            let spec = BatchRequestSpec {
+                jobs,
+                apply: apply.into_policy(),
             };
             let started = std::time::Instant::now();
-            let results = batch::run(&client, jobs, &opts).await;
-            let mut failed = 0;
-            for r in &results {
-                if !r["ok"].as_bool().unwrap_or(false) {
-                    failed += 1;
-                }
+            let report = batch::dispatch_batch(&client, spec, &ctx.base_options()).await;
+            let failed = n.saturating_sub(report.succeeded);
+            for r in &report.results {
                 println!("{r}");
+            }
+            if let Some(v) = &report.verify {
+                println!("{}", json!({ "ok": report.ok, "verify": v }));
+                if v.passed {
+                    eprintln!("mercury: verify passed: {}", v.command);
+                } else {
+                    eprintln!(
+                        "mercury: verify FAILED ({}), all changes rolled back:\n{}",
+                        v.command, v.output_tail
+                    );
+                }
             }
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),
                 client.ledger.spent()
             ));
-            Ok(if failed > 0 { exit::PARTIAL } else { exit::OK })
+            Ok(report.exit_code())
         }
         Command::Mcp => {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
             base.temperature = ctx.g.temperature;
             mcp::serve(client, base).await?;
-            Ok(exit::OK)
+            Ok(exit_code::OK)
         }
         Command::Providers => {
             let rows: Vec<Value> = ctx
@@ -450,7 +500,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     );
                 }
             }
-            Ok(exit::OK)
+            Ok(exit_code::OK)
         }
         Command::Doctor => doctor(&ctx).await,
         Command::Init { global, force } => {
@@ -470,31 +520,9 @@ async fn run(cli: Cli) -> Result<u8> {
             }
             std::fs::write(&path, config::STARTER_CONFIG)?;
             println!("wrote {}", path.display());
-            Ok(exit::OK)
+            Ok(exit_code::OK)
         }
     }
-}
-
-async fn run_file_jobs(
-    ctx: &Ctx,
-    jobs: Vec<FileJob>,
-    apply: ApplyArgs,
-    context: Vec<(String, String)>,
-    max_tokens: Option<u32>,
-) -> Result<u8> {
-    let write = apply.write || apply.verify.is_some();
-    let client = ctx.client()?;
-    let opts = RunOptions {
-        write,
-        verify: apply.verify,
-        verify_timeout: Duration::from_secs(apply.verify_timeout),
-        concurrency: ctx.concurrency(),
-        context,
-        temperature: ctx.g.temperature,
-        max_tokens,
-    };
-    let report = ops::run_jobs(&client, &jobs, &opts).await;
-    Ok(print_report(ctx, &report, write))
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
@@ -572,7 +600,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     } else if !any_ok {
         println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
     }
-    Ok(if any_ok { exit::OK } else { exit::ERROR })
+    Ok(if any_ok {
+        exit_code::OK
+    } else {
+        exit_code::ERROR
+    })
 }
 
 fn println_if(cond: bool, s: &str) {
@@ -584,20 +616,24 @@ fn println_if(cond: bool, s: &str) {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    if matches!(cli.command, Command::Gen { prompt: None, .. }) && std::io::stdin().is_terminal() {
-        eprintln!("mercury: gen needs a PROMPT argument or text on stdin");
-        return ExitCode::from(2);
-    }
     let json = cli.global.json;
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
+            let is_usage = e.downcast_ref::<UsageError>().is_some();
+            let code = if is_usage {
+                exit_code::USAGE
+            } else {
+                exit_code::ERROR
+            };
             if json {
                 println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
+            } else if is_usage {
+                eprintln!("mercury: {e:#}");
             } else {
                 eprintln!("mercury: error: {e:#}");
             }
-            ExitCode::from(exit::ERROR)
+            ExitCode::from(code)
         }
     }
 }

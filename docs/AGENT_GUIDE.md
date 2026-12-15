@@ -23,10 +23,10 @@ mercury edit path/a.rs path/b.rs -i "<precise instruction>"
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q"
 
 # 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
-mercury fill path/file.py --write
+mercury fill path/file.py -c path/types.py --max-tokens 1024 --verify "pytest -q"
 
-# 4. Many independent jobs at once
-mercury batch jobs.jsonl --write --json
+# 4. Many independent jobs at once (per-job context/context_files, max_tokens, temperature supported)
+mercury batch jobs.jsonl --verify "cargo check -q"
 
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs
@@ -34,17 +34,19 @@ mercury gen --code "..." -c path/for/context.rs
 
 Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
 
+The MCP server (`mercury mcp`) exposes the same contract across `mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`: `context_files`, `max_tokens`, and `temperature` on every task, plus `write`, `verify`, and `verify_timeout` on file and batch tools (`verify` always implies `write: true`).
+
 ## Writing good instructions
 
 - Be explicit about names, signatures and the exact transformation. "Rename `fetch_user` to `get_user`, including call sites and doc comments" beats "clean up naming".
 - Say what must not change. "Do not change public signatures."
-- Pass type definitions or interfaces as read-only context with `-c file`.
+- Pass type definitions or interfaces as read-only context with `-c file` (works on `edit`, `fill`, and `gen`, and as `context` / `context_files` in batch and MCP).
 - For large files, target a region with `--lines` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered.
 - One instruction per call. Split unrelated changes into a batch.
 
 ## Exit codes
 
-`0` ok · `1` error · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed or output was truncated (nothing truncated is ever written).
+`0` ok · `1` error (config, provider, I/O, or every job failed without truncation) · `2` usage (including interactive TTY stdin) · `3` `--verify` failed and everything was rolled back · `4` partial failure or output was truncated (nothing truncated is ever written).
 
 ## Always
 

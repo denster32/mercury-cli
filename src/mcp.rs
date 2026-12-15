@@ -6,17 +6,18 @@
 //! claude mcp add mercury -- mercury mcp
 //! ```
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::batch;
-use crate::ops::{self, FileJob, FileTask, RunOptions};
+use crate::contract::{
+    BatchRequestSpec, EditRequestSpec, FillRequestSpec, GenRequestSpec, DEFAULT_VERIFY_TIMEOUT_SECS,
+};
+use crate::ops::{self, RunOptions};
 use crate::provider::Client;
-use crate::tasks::{self, GenRequest};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -29,7 +30,7 @@ fn tool_list() -> Value {
     well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
     converting styles, adding docs/tests) where you already know what to do and want it done fast \
     and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails.",
+    write and roll back all files automatically if it fails (verify implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -37,8 +38,11 @@ fn tool_list() -> Value {
                     "instruction": {"type": "string", "description": "Precise description of the change."},
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "max_tokens": {"type": "integer", "minimum": 1, "description": "Optional maximum completion tokens."},
+                    "temperature": {"type": "number", "description": "Optional sampling temperature."},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file."}
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
+                    "verify_timeout": {"type": "integer", "minimum": 1, "default": 600, "description": "Seconds before the verify command is killed."}
                 },
                 "required": ["files", "instruction"]
             }
@@ -47,14 +51,20 @@ fn tool_list() -> Value {
             "name": "mercury_fill",
             "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
     followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context.",
+    should go; the worker writes the code for that line using the surrounding file as context. \
+    Set write=true to apply; add verify to write and roll back automatically if it fails (verify implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {"type": "string"},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "write": {"type": "boolean", "default": false}
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "max_tokens": {"type": "integer", "minimum": 1, "description": "Optional maximum completion tokens."},
+                    "temperature": {"type": "number", "description": "Optional sampling temperature."},
+                    "write": {"type": "boolean", "default": false},
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
+                    "verify_timeout": {"type": "integer", "minimum": 1, "default": 600, "description": "Seconds before the verify command is killed."}
                 },
                 "required": ["file"]
             }
@@ -69,7 +79,9 @@ fn tool_list() -> Value {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}},
-                    "code_only": {"type": "boolean", "default": false}
+                    "code_only": {"type": "boolean", "default": false},
+                    "max_tokens": {"type": "integer", "minimum": 1, "description": "Optional maximum completion tokens."},
+                    "temperature": {"type": "number", "description": "Optional sampling temperature."}
                 },
                 "required": ["prompt"]
             }
@@ -78,33 +90,21 @@ fn tool_list() -> Value {
             "name": "mercury_batch",
             "description": "Run many independent edit/fill/gen jobs concurrently. Each job is an \
     object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
-    {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
+    {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}, and may include \
+    per-job context_files (or context), max_tokens, and temperature. Add verify to write and \
+    roll back every written file if the check fails (verify implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "jobs": {"type": "array", "items": {"type": "object"}},
-                    "write": {"type": "boolean", "default": false}
+                    "write": {"type": "boolean", "default": false},
+                    "verify": {"type": "string", "description": "Shell command run once after writing; non-zero exit reverts every written file. Implies write=true."},
+                    "verify_timeout": {"type": "integer", "minimum": 1, "default": 600, "description": "Seconds before the verify command is killed."}
                 },
                 "required": ["jobs"]
             }
         }
     ])
-}
-
-fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str)
-}
-
-fn paths_arg(args: &Value, key: &str) -> Vec<PathBuf> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 async fn call_tool(
@@ -113,87 +113,32 @@ async fn call_tool(
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
-    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false);
     match name {
         "mercury_edit" => {
-            let instruction = str_arg(args, "instruction")
-                .ok_or_else(|| anyhow::anyhow!("`instruction` is required"))?;
-            let files = paths_arg(args, "files");
-            if files.is_empty() {
-                anyhow::bail!("`files` must list at least one path");
-            }
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: instruction.to_string(),
-                        lines: str_arg(args, "lines").map(String::from),
-                    },
-                })
-                .collect();
-            let opts = RunOptions {
-                write,
-                verify: str_arg(args, "verify").map(String::from),
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
-                ..base.clone()
-            };
-            let report = ops::run_jobs(client, &jobs, &opts).await;
+            let spec: EditRequestSpec = serde_json::from_value(args.clone())
+                .context("invalid arguments for `mercury_edit`")?;
+            let report = ops::dispatch_edit(client, &spec, base).await?;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
-            let file =
-                str_arg(args, "file").ok_or_else(|| anyhow::anyhow!("`file` is required"))?;
-            let job = FileJob {
-                path: PathBuf::from(file),
-                task: FileTask::Fill {
-                    marker: str_arg(args, "marker").map(String::from),
-                    hint: str_arg(args, "hint").map(String::from),
-                },
-            };
-            let opts = RunOptions {
-                write,
-                ..base.clone()
-            };
-            let report = ops::run_jobs(client, &[job], &opts).await;
+            let spec: FillRequestSpec = serde_json::from_value(args.clone())
+                .context("invalid arguments for `mercury_fill`")?;
+            let report = ops::dispatch_fill(client, &spec, base).await?;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_generate" => {
-            let prompt =
-                str_arg(args, "prompt").ok_or_else(|| anyhow::anyhow!("`prompt` is required"))?;
-            let req = GenRequest {
-                prompt: prompt.to_string(),
-                system: str_arg(args, "system").map(String::from),
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
-                code_only: args
-                    .get("code_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                max_tokens: base.max_tokens,
-                temperature: base.temperature,
-            };
-            let r = tasks::generate(client, &req).await?;
+            let spec: GenRequestSpec = serde_json::from_value(args.clone())
+                .context("invalid arguments for `mercury_generate`")?;
+            let r = ops::dispatch_generate(client, &spec, base).await?;
             let ok = !r.truncated;
             Ok((serde_json::to_value(&r)?, ok))
         }
         "mercury_batch" => {
-            let jobs = args
-                .get("jobs")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow::anyhow!("`jobs` must be an array"))?;
-            let jsonl = jobs
-                .iter()
-                .map(|j| j.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let parsed = batch::parse(&jsonl)?;
-            let opts = RunOptions {
-                write,
-                ..base.clone()
-            };
-            let results = batch::run(client, parsed, &opts).await;
-            let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
-            Ok((json!({ "results": results }), ok))
+            let spec: BatchRequestSpec = serde_json::from_value(args.clone())
+                .context("invalid arguments for `mercury_batch`")?;
+            let report = batch::dispatch_batch(client, spec, base).await;
+            let ok = report.ok;
+            Ok((serde_json::to_value(&report)?, ok))
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }
@@ -274,7 +219,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
 pub fn default_options(concurrency: usize) -> RunOptions {
     RunOptions {
         concurrency,
-        verify_timeout: Duration::from_secs(600),
+        verify_timeout: Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
         ..Default::default()
     }
 }

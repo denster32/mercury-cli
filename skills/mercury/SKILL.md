@@ -12,12 +12,12 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Preview an edit (no writes): `mercury edit FILES... -i "precise instruction"`
 - Apply with rollback safety: `mercury edit FILES... -i "..." --verify "<fast check, e.g. cargo check -q / tsc --noEmit / pytest -q -x>"`
 - Rewrite just a region: `mercury edit FILE --lines START:END -i "..." --write`
-- Read-only context: add `-c path/to/types.rs` (repeatable)
-- Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write`
-- Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line) and run `mercury batch jobs.jsonl --write`
-- Generate text/code: `mercury gen --code "..."`
+- Read-only context: add `-c path/to/types.rs` (repeatable on `edit`, `fill`, and `gen`)
+- Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE -c types.rs --max-tokens 1024 --verify "<fast check>"`
+- Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"...","context":["types.rs"],"max_tokens":1024,"temperature":0.0}` per line; `context_files` also accepted) and run `mercury batch jobs.jsonl --verify "<fast check>"`
+- Generate text/code: `mercury gen --code "..." -c types.rs`
 
-Add `--json` for a structured report. Exit codes: 0 ok, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Add `--json` for a structured report. Exit codes: `0` ok, `1` error (or every job failed without truncation), `2` usage (including interactive TTY stdin), `3` `--verify` failed (all changes rolled back), `4` partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

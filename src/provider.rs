@@ -167,6 +167,8 @@ pub struct Client {
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
+    /// CLI/session-level extra JSON request-body fields merged over `provider.extra`.
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -242,7 +244,13 @@ impl Client {
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
+            extra: serde_json::Map::new(),
         }
+    }
+
+    pub fn with_extra(mut self, extra: serde_json::Map<String, Value>) -> Self {
+        self.extra = extra;
+        self
     }
 
     pub fn candidates(&self) -> &[(String, Provider)] {
@@ -275,6 +283,15 @@ impl Client {
     }
 
     pub fn build_body(provider: &Provider, messages: &[Message], opts: &ChatOptions) -> Value {
+        Self::build_body_with_extra(provider, messages, opts, &serde_json::Map::new())
+    }
+
+    pub fn build_body_with_extra(
+        provider: &Provider,
+        messages: &[Message],
+        opts: &ChatOptions,
+        client_extra: &serde_json::Map<String, Value>,
+    ) -> Value {
         let mut body = json!({
             "model": provider.model,
             "messages": messages,
@@ -296,6 +313,9 @@ impl Client {
         for (k, v) in &provider.extra {
             obj.insert(k.clone(), toml_to_json(v));
         }
+        for (k, v) in client_extra {
+            obj.insert(k.clone(), v.clone());
+        }
         for (k, v) in &opts.extra {
             obj.insert(k.clone(), v.clone());
         }
@@ -313,7 +333,7 @@ impl Client {
             "{}/chat/completions",
             provider.base_url.trim_end_matches('/')
         );
-        let body = Self::build_body(provider, messages, opts);
+        let body = Self::build_body_with_extra(provider, messages, opts, &self.extra);
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
@@ -458,6 +478,27 @@ mod tests {
         assert_eq!(body["steps"], 64);
         assert_eq!(body["max_tokens"], 10);
         assert_eq!(body["usage"]["include"], true);
+    }
+
+    #[test]
+    fn body_merges_client_json_extra_including_null_and_nested() {
+        let mut client_extra = serde_json::Map::new();
+        client_extra.insert("steps".into(), json!(48));
+        client_extra.insert("nullable".into(), Value::Null);
+        client_extra.insert("nested".into(), json!({ "a": null, "b": [1, "two"] }));
+        let mut opts = ChatOptions::default();
+        opts.extra.insert("per_call".into(), json!(true));
+        let body = Client::build_body_with_extra(
+            &provider(),
+            &[Message::user("hi")],
+            &opts,
+            &client_extra,
+        );
+        assert_eq!(body["steps"], 48);
+        assert_eq!(body["nullable"], Value::Null);
+        assert_eq!(body["nested"]["a"], Value::Null);
+        assert_eq!(body["nested"]["b"], json!([1, "two"]));
+        assert_eq!(body["per_call"], true);
     }
 
     #[test]
