@@ -1752,34 +1752,35 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             .await?;
 
         if verify.is_ok() {
-            return Ok(verification_candidate_outcome(
+            return Ok(verification_candidate_outcome(VerificationOutcomeInput {
                 agent_id,
                 log_id,
-                attempt_one_root,
-                primary_source,
+                sandbox_root: attempt_one_root,
+                source: primary_source,
                 candidate,
-                0,
+                retry_attempts: 0,
                 total_tokens,
                 total_cost,
-                &verify,
-                latest_state,
-            ));
+                verify: &verify,
+                baseline: latest_state,
+            }));
         }
 
         if candidate_index == 0 {
             if let Some(critique) = verify.critique.as_deref() {
-                let mut initial_failure_outcome = verification_candidate_outcome(
-                    agent_id.clone(),
-                    log_id,
-                    attempt_one_root.clone(),
-                    primary_source,
-                    candidate.clone(),
-                    0,
-                    total_tokens,
-                    total_cost,
-                    &verify,
-                    latest_state,
-                );
+                let mut initial_failure_outcome =
+                    verification_candidate_outcome(VerificationOutcomeInput {
+                        agent_id: agent_id.clone(),
+                        log_id,
+                        sandbox_root: attempt_one_root.clone(),
+                        source: primary_source,
+                        candidate: candidate.clone(),
+                        retry_attempts: 0,
+                        total_tokens,
+                        total_cost,
+                        verify: &verify,
+                        baseline: latest_state,
+                    });
                 let retry_failures =
                     select_verification_failures_for_step(&indexed_step.step.file_path, &verify)
                         .or(step_failures.clone());
@@ -1868,40 +1869,44 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             .await?;
 
                         if retry_verify.is_ok() {
-                            return Ok(verification_candidate_outcome(
+                            return Ok(verification_candidate_outcome(VerificationOutcomeInput {
                                 agent_id,
                                 log_id,
-                                attempt_two_root,
-                                candidate_source(candidate_index, true, false),
-                                retry_candidate,
-                                1,
+                                sandbox_root: attempt_two_root,
+                                source: candidate_source(candidate_index, true, false),
+                                candidate: retry_candidate,
+                                retry_attempts: 1,
                                 total_tokens,
                                 total_cost,
-                                &retry_verify,
-                                latest_state,
-                            ));
+                                verify: &retry_verify,
+                                baseline: latest_state,
+                            }));
                         }
 
                         let mut failed_candidates = vec![
                             initial_failure_outcome,
-                            verification_candidate_outcome(
+                            verification_candidate_outcome(VerificationOutcomeInput {
                                 agent_id,
                                 log_id,
-                                attempt_two_root,
-                                candidate_source(candidate_index, true, false),
-                                retry_candidate,
-                                1,
+                                sandbox_root: attempt_two_root,
+                                source: candidate_source(candidate_index, true, false),
+                                candidate: retry_candidate,
+                                retry_attempts: 1,
                                 total_tokens,
                                 total_cost,
-                                &retry_verify,
-                                latest_state,
-                            ),
+                                verify: &retry_verify,
+                                baseline: latest_state,
+                            }),
                         ];
                         rank_candidate_outcomes(&mut failed_candidates);
-                        return Ok(failed_candidates
+                        let mut best_failed = failed_candidates
                             .into_iter()
                             .next()
-                            .expect("failed verification candidates should be present"));
+                            .expect("failed verification candidates should be present");
+                        best_failed.retry_attempts = 1;
+                        best_failed.total_tokens = total_tokens;
+                        best_failed.total_cost = total_cost;
+                        return Ok(best_failed);
                     }
                     Err(err) => {
                         initial_failure_outcome.retry_attempts = 1;
@@ -1917,18 +1922,18 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
             }
         }
 
-        Ok(verification_candidate_outcome(
+        Ok(verification_candidate_outcome(VerificationOutcomeInput {
             agent_id,
             log_id,
-            attempt_one_root,
-            primary_source,
+            sandbox_root: attempt_one_root,
+            source: primary_source,
             candidate,
-            0,
+            retry_attempts: 0,
             total_tokens,
             total_cost,
-            &verify,
-            latest_state,
-        ))
+            verify: &verify,
+            baseline: latest_state,
+        }))
     }
     .await;
 
@@ -2548,7 +2553,7 @@ fn join_verification_errors(errors: &[String]) -> String {
     errors.join("\n")
 }
 
-fn verification_candidate_outcome(
+struct VerificationOutcomeInput<'a> {
     agent_id: String,
     log_id: i64,
     sandbox_root: PathBuf,
@@ -2557,26 +2562,28 @@ fn verification_candidate_outcome(
     retry_attempts: usize,
     total_tokens: i64,
     total_cost: f64,
-    verify: &VerifyResult,
-    baseline: &str,
-) -> CandidateOutcome {
-    let verification_signal = VerificationSignal::from_verify(verify);
+    verify: &'a VerifyResult,
+    baseline: &'a str,
+}
+
+fn verification_candidate_outcome(input: VerificationOutcomeInput<'_>) -> CandidateOutcome {
+    let verification_signal = VerificationSignal::from_verify(input.verify);
     let verified = verification_signal.is_ok();
     CandidateOutcome {
-        agent_id,
-        log_id,
-        sandbox_root,
-        source,
-        candidate: Some(candidate.clone()),
-        retry_attempts,
-        total_tokens,
-        total_cost,
+        agent_id: input.agent_id,
+        log_id: input.log_id,
+        sandbox_root: input.sandbox_root,
+        source: input.source,
+        candidate: Some(input.candidate.clone()),
+        retry_attempts: input.retry_attempts,
+        total_tokens: input.total_tokens,
+        total_cost: input.total_cost,
         verification_signal: Some(verification_signal),
-        verification_errors: verify.errors.clone(),
-        state_hash: Some(content_hash(&candidate)),
-        change_footprint: change_footprint(baseline, &candidate),
+        verification_errors: input.verify.errors.clone(),
+        state_hash: Some(content_hash(&input.candidate)),
+        change_footprint: change_footprint(input.baseline, &input.candidate),
         failure_stage: (!verified).then_some(CandidateFailureStage::Verification),
-        reason: (!verified).then(|| join_verification_errors(&verify.errors)),
+        reason: (!verified).then(|| join_verification_errors(&input.verify.errors)),
     }
 }
 
