@@ -484,7 +484,8 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_edit",
             "mercury_fill",
             "mercury_generate",
-            "mercury_batch"
+            "mercury_batch",
+            "mercury_recover"
         ]
     );
     assert_eq!(replies[2]["result"]["isError"], false);
@@ -530,4 +531,319 @@ fn providers_lists_presets() {
         .map(|p| p["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
+}
+
+#[test]
+fn edit_rejects_duplicate_canonical_paths_before_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig-a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig-b\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nmutated\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .args(["edit", "a.txt", "./a.txt", "b.txt", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("duplicate target path"));
+
+    assert_eq!(stub.count(), 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig-a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "orig-b\n"
+    );
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("a.txt"), dir.path().join("link_a.txt"))
+            .unwrap();
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+            .args(["edit", "a.txt", "link_a.txt", "-i", "x", "--write"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("duplicate target path"));
+        assert_eq!(stub.count(), 0);
+    }
+}
+
+#[test]
+fn batch_rejects_duplicate_canonical_paths_before_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig-a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig-b\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nmutated\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let jobs = r#"{"id":"1","op":"edit","file":"a.txt","instruction":"x"}
+{"id":"2","op":"edit","file":"./a.txt","instruction":"y"}
+{"id":"3","op":"edit","file":"b.txt","instruction":"z"}"#;
+
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .args(["batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|l| l["ok"] == false));
+    assert!(lines[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate target path"));
+    assert_eq!(stub.count(), 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig-a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "orig-b\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_failure_retains_journal_exits_1_and_recovers_via_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = tempfile::tempdir().unwrap();
+    let sub_ok = dir.path().join("sub_ok");
+    let sub_fail = dir.path().join("sub_fail");
+    std::fs::create_dir(&sub_ok).unwrap();
+    std::fs::create_dir(&sub_fail).unwrap();
+    std::fs::write(sub_ok.join("a.txt"), "orig-a\n").unwrap();
+    std::fs::write(sub_fail.join("b.txt"), "orig-b\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nbroken\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // JSON mode: verify fails and locks sub_fail so rollback of sub_fail/b.txt fails.
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .args([
+            "--json",
+            "edit",
+            "sub_ok/a.txt",
+            "sub_fail/b.txt",
+            "-i",
+            "break",
+            "--verify",
+            "chmod 0555 sub_fail && exit 7",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["transaction"]["rollback_incomplete"], true);
+    let tx_id = report["transaction"]["id"].as_str().unwrap().to_string();
+    assert!(tx_id.starts_with("tx-"));
+    assert_eq!(
+        report["transaction"]["unreverted_files"],
+        json!(["sub_fail/b.txt"])
+    );
+    assert_eq!(
+        report["transaction"]["recovery_command"],
+        format!("mercury recover {tx_id}")
+    );
+
+    // sub_ok/a.txt was reverted; sub_fail/b.txt still has the un-reverted write.
+    assert_eq!(
+        std::fs::read_to_string(sub_ok.join("a.txt")).unwrap(),
+        "orig-a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sub_fail.join("b.txt")).unwrap(),
+        "broken\n"
+    );
+
+    // Journal is retained on disk outside the working tree.
+    let retained_dir = journal_dir.path().join(&tx_id);
+    assert!(retained_dir.is_dir());
+    assert!(retained_dir.join("manifest.json").is_file());
+
+    // `mercury recover --list` surfaces the retained transaction.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .args(["recover", "--list"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(&tx_id));
+
+    // Restore permissions and run `mercury recover <tx-id>`.
+    std::fs::set_permissions(&sub_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .args(["recover", &tx_id])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("recovered transaction"));
+
+    // Remaining file is restored and the journal is cleaned up.
+    assert_eq!(
+        std::fs::read_to_string(sub_fail.join("b.txt")).unwrap(),
+        "orig-b\n"
+    );
+    assert!(!retained_dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_failure_human_output_reports_unreverted_path_and_tx_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = tempfile::tempdir().unwrap();
+    let sub_fail = dir.path().join("sub_fail");
+    std::fs::create_dir(&sub_fail).unwrap();
+    std::fs::write(sub_fail.join("b.txt"), "orig-b\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nbroken\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .args([
+            "edit",
+            "sub_fail/b.txt",
+            "-i",
+            "break",
+            "--verify",
+            "chmod 0555 sub_fail && exit 7",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("rollback INCOMPLETE"));
+    assert!(stderr.contains("sub_fail/b.txt"));
+    assert!(stderr.contains("mercury recover tx-"));
+    assert!(!stderr.contains("all changes rolled back"));
+
+    // Clean up permissions so tempdir drop succeeds.
+    std::fs::set_permissions(&sub_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_rollback_failure_reports_transaction_and_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal_dir = tempfile::tempdir().unwrap();
+    let sub_ok = dir.path().join("sub_ok");
+    let sub_fail = dir.path().join("sub_fail");
+    std::fs::create_dir(&sub_ok).unwrap();
+    std::fs::create_dir(&sub_fail).unwrap();
+    std::fs::write(sub_ok.join("a.txt"), "orig-a\n").unwrap();
+    std::fs::write(sub_fail.join("b.txt"), "orig-b\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nbroken\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let call_edit = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": {
+                "files": ["sub_ok/a.txt", "sub_fail/b.txt"],
+                "instruction": "break",
+                "write": true,
+                "verify": "chmod 0555 sub_fail && exit 7"
+            }
+        }
+    });
+
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .arg("mcp")
+        .write_stdin(format!("{call_edit}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let reply_val: Value = serde_json::from_str(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply_val["result"]["isError"], true);
+    let sc = &reply_val["result"]["structuredContent"];
+    assert_eq!(sc["transaction"]["rollback_incomplete"], true);
+    assert_eq!(
+        sc["transaction"]["unreverted_files"],
+        json!(["sub_fail/b.txt"])
+    );
+    let tx_id = sc["transaction"]["id"].as_str().unwrap().to_string();
+
+    // Fix permissions and replay rollback via MCP `mercury_recover`.
+    std::fs::set_permissions(&sub_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let call_recover = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_recover",
+            "arguments": { "tx_id": tx_id }
+        }
+    });
+
+    let out2 = mercury(dir.path(), &cfg)
+        .env("MERCURY_JOURNAL_DIR", journal_dir.path())
+        .arg("mcp")
+        .write_stdin(format!("{call_recover}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let reply2: Value = serde_json::from_str(
+        String::from_utf8(out2.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply2["result"]["isError"], false);
+    assert_eq!(reply2["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        reply2["result"]["structuredContent"]["journal_cleaned"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(sub_fail.join("b.txt")).unwrap(),
+        "orig-b\n"
+    );
+    assert!(!journal_dir.path().join(&tx_id).exists());
 }

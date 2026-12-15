@@ -13,6 +13,7 @@ use mercury::mcp;
 use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
+use mercury::tx;
 
 /// Exit codes are part of the agent-facing contract.
 mod exit {
@@ -125,6 +126,15 @@ enum Command {
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
     Mcp,
+    /// Replay pending rollbacks from a retained transaction journal, or list retained journals.
+    Recover {
+        /// Transaction ID to recover (omit when passing --list).
+        #[arg(required_unless_present = "list")]
+        tx_id: Option<String>,
+        /// List all retained transaction journals instead of recovering one.
+        #[arg(long)]
+        list: bool,
+    },
     /// Check configuration and ping each provider.
     Doctor,
     /// List configured providers.
@@ -210,32 +220,70 @@ fn fmt_cost(c: Option<f64>) -> String {
 }
 
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+    let rollback_incomplete = report
+        .transaction
+        .as_ref()
+        .is_some_and(|t| t.rollback_incomplete);
+
     if ctx.g.json {
         println!(
             "{}",
             serde_json::to_string_pretty(report).unwrap_or_default()
         );
     } else {
-        for f in &report.files {
-            if let Some(e) = &f.error {
-                eprintln!("mercury: error: {e}");
-            } else if !write {
-                print!("{}", f.diff);
-            } else if f.reverted {
-                eprintln!("mercury: reverted {}", f.path);
-            } else if f.written {
-                eprintln!("mercury: wrote {}", f.path);
-            } else if !f.changed {
-                eprintln!("mercury: no change to {}", f.path);
+        if let Some(err) = &report.error {
+            eprintln!("mercury: error: {err}");
+        } else {
+            for f in &report.files {
+                if let Some(re) = &f.revert_error {
+                    eprintln!("mercury: FAILED to revert {}: {re}", f.path);
+                } else if let Some(e) = &f.error {
+                    eprintln!("mercury: error: {e}");
+                } else if !write {
+                    print!("{}", f.diff);
+                } else if f.reverted {
+                    eprintln!("mercury: reverted {}", f.path);
+                } else if f.written {
+                    eprintln!("mercury: wrote {}", f.path);
+                } else if !f.changed {
+                    eprintln!("mercury: no change to {}", f.path);
+                }
             }
         }
         if let Some(v) = &report.verify {
             if v.passed {
                 eprintln!("mercury: verify passed: {}", v.command);
+            } else if let Some(tx) = report
+                .transaction
+                .as_ref()
+                .filter(|t| t.rollback_incomplete)
+            {
+                eprintln!(
+                    "mercury: verify FAILED ({}), rollback INCOMPLETE (transaction {}):\n{}",
+                    v.command, tx.id, v.output_tail
+                );
+                eprintln!(
+                    "mercury: un-reverted file(s): {}",
+                    tx.unreverted_files.join(", ")
+                );
+                if let Some(cmd) = &tx.recovery_command {
+                    eprintln!("mercury: journal retained; run `{cmd}` after fixing the error");
+                }
             } else {
                 eprintln!(
                     "mercury: verify FAILED ({}), all changes rolled back:\n{}",
                     v.command, v.output_tail
+                );
+            }
+        } else if let Some(tx) = report
+            .transaction
+            .as_ref()
+            .filter(|t| t.recovery_command.is_some())
+        {
+            if let Some(cmd) = &tx.recovery_command {
+                eprintln!(
+                    "mercury: partial write failure (transaction {}); run `{cmd}` to restore original files",
+                    tx.id
                 );
             }
         }
@@ -254,7 +302,9 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             fmt_cost(report.usage.cost_usd),
         ));
     }
-    if report.verify.as_ref().is_some_and(|v| !v.passed) {
+    if rollback_incomplete || report.error.is_some() {
+        exit::ERROR
+    } else if report.verify.as_ref().is_some_and(|v| !v.passed) {
         exit::VERIFY_FAILED
     } else if !report.ok {
         exit::PARTIAL
@@ -399,6 +449,60 @@ async fn run(cli: Cli) -> Result<u8> {
             base.temperature = ctx.g.temperature;
             mcp::serve(client, base).await?;
             Ok(exit::OK)
+        }
+        Command::Recover { tx_id, list } => {
+            if list {
+                let txs = tx::list_transactions()?;
+                if ctx.g.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "transactions": txs }))?
+                    );
+                } else if txs.is_empty() {
+                    println!("no retained transaction journals");
+                } else {
+                    for t in txs {
+                        println!(
+                            "{}  {:?}  {} file(s)  pending: {}",
+                            t.tx_id,
+                            t.status,
+                            t.total_files,
+                            if t.unreverted_files.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                t.unreverted_files.join(", ")
+                            }
+                        );
+                    }
+                }
+                return Ok(exit::OK);
+            }
+            let id = tx_id.context("transaction ID is required unless --list is passed")?;
+            let report = tx::recover_transaction(&id).await?;
+            if ctx.g.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for f in &report.files {
+                    if f.reverted {
+                        eprintln!("mercury: reverted {}", f.path);
+                    } else if let Some(e) = &f.error {
+                        eprintln!("mercury: FAILED to revert {}: {e}", f.path);
+                    }
+                }
+                if report.ok {
+                    eprintln!(
+                        "mercury: recovered transaction {}; journal cleaned up",
+                        report.tx_id
+                    );
+                } else {
+                    eprintln!(
+                        "mercury: recovery INCOMPLETE for transaction {}; remaining: {}",
+                        report.tx_id,
+                        report.unreverted_files.join(", ")
+                    );
+                }
+            }
+            Ok(if report.ok { exit::OK } else { exit::ERROR })
         }
         Command::Providers => {
             let rows: Vec<Value> = ctx

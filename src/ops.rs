@@ -13,6 +13,7 @@ use tokio::process::Command;
 
 use crate::provider::{Client, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
+use crate::tx::{self, Transaction, TransactionReport};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -55,6 +56,8 @@ pub struct FileReport {
     pub written: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revert_error: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,8 +66,6 @@ pub struct FileReport {
     pub meta: Option<Meta>,
     #[serde(skip)]
     pub new_content: Option<String>,
-    #[serde(skip)]
-    original: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +84,10 @@ pub struct RunReport {
     pub files: Vec<FileReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<TransactionReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub usage: Usage,
     pub wall_ms: u64,
 }
@@ -100,11 +105,11 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         changed: false,
         written: false,
         reverted: false,
+        revert_error: None,
         diff: String::new(),
         error: Some(err.to_string()),
         meta: None,
         new_content: None,
-        original: None,
     }
 }
 
@@ -163,33 +168,19 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 changed,
                 written: false,
                 reverted: false,
+                revert_error: None,
                 error: None,
                 meta: Some(meta),
                 new_content: Some(new_content),
-                original: Some(original),
             }
         }
     }
 }
 
-/// Write atomically: temp file in the same directory, then rename.
-async fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let name = path
-        .file_name()
-        .context("path has no file name")?
-        .to_string_lossy();
-    let tmp = dir
-        .map(Path::to_path_buf)
-        .unwrap_or_default()
-        .join(format!(".{name}.mercury-tmp"));
-    tokio::fs::write(&tmp, content).await?;
-    if let Ok(meta) = tokio::fs::metadata(path).await {
-        let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
-    }
-    tokio::fs::rename(&tmp, path)
-        .await
-        .with_context(|| format!("writing {}", path.display()))
+/// Write atomically: resolve symlinks, unique temp file in resolved target's
+/// parent directory, preserve permissions, rename, and clean up on error.
+pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    tx::write_atomic(path, content).await
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
@@ -251,10 +242,31 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     }
 }
 
-/// Run every job concurrently, then (if asked) write all changes, verify once,
-/// and roll every write back on verification failure.
+/// Run every job concurrently, then (if asked) back up originals to a durable
+/// transaction journal, write all changes atomically, verify once, and roll
+/// every write back from the journal on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
+
+    // Validate and deduplicate canonical target paths before issuing any writes
+    // (or LLM calls when writing).
+    if opts.write {
+        let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+        if let Err(e) = tx::check_duplicate_targets(&paths).await {
+            let msg = format!("{e:#}");
+            let files = jobs.iter().map(|j| failed(&j.path, &msg)).collect();
+            return RunReport {
+                ok: false,
+                files,
+                verify: None,
+                transaction: None,
+                error: Some(msg),
+                usage: Usage::default(),
+                wall_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    }
+
     let mut files: Vec<FileReport> = stream::iter(jobs.iter())
         .map(|job| run_one(client, job, opts))
         .buffered(opts.concurrency.max(1))
@@ -269,39 +281,137 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     }
 
     let mut verify = None;
+    let mut transaction = None;
+    let mut tx_error = None;
+
     if opts.write {
-        for f in files.iter_mut().filter(|f| f.ok && f.changed) {
-            let content = f.new_content.as_deref().unwrap_or_default();
-            match write_atomic(Path::new(&f.path), content).await {
-                Ok(()) => f.written = true,
-                Err(e) => {
-                    f.ok = false;
-                    f.error = Some(format!("{e:#}"));
+        let changed_indices: Vec<usize> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.ok && f.changed)
+            .map(|(i, _)| i)
+            .collect();
+
+        if !changed_indices.is_empty() {
+            let mut targets = Vec::with_capacity(changed_indices.len());
+            let mut resolve_err = None;
+            for &idx in &changed_indices {
+                let orig = PathBuf::from(&files[idx].path);
+                match tokio::fs::canonicalize(&orig).await {
+                    Ok(canon) => targets.push((orig, canon)),
+                    Err(e) => {
+                        resolve_err = Some(format!("resolving {}: {e}", orig.display()));
+                        break;
+                    }
                 }
             }
-        }
-        if let Some(cmd) = &opts.verify {
-            if files.iter().any(|f| f.written) {
-                let report = run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    for f in files.iter_mut().filter(|f| f.written) {
-                        let original = f.original.as_deref().unwrap_or_default();
-                        if write_atomic(Path::new(&f.path), original).await.is_ok() {
-                            f.written = false;
-                            f.reverted = true;
+
+            if let Some(msg) = resolve_err {
+                for &idx in &changed_indices {
+                    files[idx].ok = false;
+                    files[idx].error = Some(msg.clone());
+                }
+                tx_error = Some(msg);
+            } else {
+                match Transaction::begin(&targets).await {
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        for &idx in &changed_indices {
+                            files[idx].ok = false;
+                            files[idx].error = Some(msg.clone());
+                        }
+                        tx_error = Some(msg);
+                    }
+                    Ok(mut tx) => {
+                        if let Err(e) = tx.mark_applying().await {
+                            let msg = format!("{e:#}");
+                            tx.cleanup().await;
+                            for &idx in &changed_indices {
+                                files[idx].ok = false;
+                                files[idx].error = Some(msg.clone());
+                            }
+                            tx_error = Some(msg);
+                        } else {
+                            let mut all_writes_ok = true;
+                            for (entry_idx, &file_idx) in changed_indices.iter().enumerate() {
+                                let content =
+                                    files[file_idx].new_content.as_deref().unwrap_or_default();
+                                match tx.write_entry(entry_idx, content).await {
+                                    Ok(()) => files[file_idx].written = true,
+                                    Err(e) => {
+                                        all_writes_ok = false;
+                                        files[file_idx].ok = false;
+                                        files[file_idx].error = Some(format!("{e:#}"));
+                                    }
+                                }
+                            }
+
+                            let any_written = files.iter().any(|f| f.written);
+                            if let Some(cmd) = &opts.verify {
+                                if any_written {
+                                    let report = run_verify(cmd, opts.verify_timeout).await;
+                                    if !report.passed {
+                                        let outcomes = tx.rollback().await;
+                                        for (entry_idx, res) in outcomes {
+                                            let file_idx = changed_indices[entry_idx];
+                                            match res {
+                                                Ok(()) => {
+                                                    files[file_idx].written = false;
+                                                    files[file_idx].reverted = true;
+                                                }
+                                                Err(err_msg) => {
+                                                    files[file_idx].written = true;
+                                                    files[file_idx].reverted = false;
+                                                    files[file_idx].ok = false;
+                                                    files[file_idx].revert_error =
+                                                        Some(err_msg.clone());
+                                                    files[file_idx].error =
+                                                        Some(format!("rollback failed: {err_msg}"));
+                                                }
+                                            }
+                                        }
+                                        let tx_report = tx.report();
+                                        if !tx_report.rollback_incomplete {
+                                            tx.cleanup().await;
+                                        }
+                                        transaction = Some(tx_report);
+                                    } else {
+                                        if all_writes_ok {
+                                            tx.commit_and_cleanup().await;
+                                        }
+                                        transaction = Some(tx.report());
+                                    }
+                                    verify = Some(report);
+                                } else {
+                                    tx.cleanup().await;
+                                }
+                            } else if all_writes_ok {
+                                tx.commit_and_cleanup().await;
+                                transaction = Some(tx.report());
+                            } else if !any_written {
+                                tx.cleanup().await;
+                            } else {
+                                // Retain journal for partial write failure so written files can be recovered.
+                                transaction = Some(tx.report());
+                            }
                         }
                     }
                 }
-                verify = Some(report);
             }
         }
     }
 
-    let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let rollback_incomplete = transaction.as_ref().is_some_and(|t| t.rollback_incomplete);
+    let ok = tx_error.is_none()
+        && !rollback_incomplete
+        && files.iter().all(|f| f.ok)
+        && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
         files,
         verify,
+        transaction,
+        error: tx_error,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
     }

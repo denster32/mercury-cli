@@ -17,6 +17,7 @@ use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
+use crate::tx;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -87,6 +88,19 @@ fn tool_list() -> Value {
                 },
                 "required": ["jobs"]
             }
+        },
+        {
+            "name": "mercury_recover",
+            "description": "Replay pending rollbacks from a retained transaction journal after an \
+    incomplete rollback or interrupted run. Restores remaining files from their durable backups \
+    and cleans up the journal once every file reverts cleanly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tx_id": {"type": "string", "description": "Transaction ID reported by an incomplete rollback."}
+                },
+                "required": ["tx_id"]
+            }
         }
     ])
 }
@@ -132,9 +146,10 @@ async fn call_tool(
                     },
                 })
                 .collect();
+            let verify = str_arg(args, "verify").map(String::from);
             let opts = RunOptions {
-                write,
-                verify: str_arg(args, "verify").map(String::from),
+                write: write || verify.is_some(),
+                verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 ..base.clone()
             };
@@ -194,6 +209,12 @@ async fn call_tool(
             let results = batch::run(client, parsed, &opts).await;
             let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
             Ok((json!({ "results": results }), ok))
+        }
+        "mercury_recover" => {
+            let tx_id =
+                str_arg(args, "tx_id").ok_or_else(|| anyhow::anyhow!("`tx_id` is required"))?;
+            let report = tx::recover_transaction(tx_id).await?;
+            Ok((serde_json::to_value(&report)?, report.ok))
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }
