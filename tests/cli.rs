@@ -488,7 +488,7 @@ fn spend_cap_stops_new_requests() {
             "x",
         ])
         .assert()
-        .code(4)
+        .code(1) // every job refused: total failure
         .stderr(predicates::str::contains("spend limit"));
     assert_eq!(stub.count(), 0);
 
