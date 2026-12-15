@@ -6,16 +6,19 @@ usage() {
 Install Mercury CLI from a GitHub release asset.
 
 Usage:
-  install.sh [--version <tag-or-version>] [--bin-dir <dir>] [--repo <owner/name>]
+  install.sh [--version <tag-or-version>] [--bin-dir <dir>] [--repo <owner/name>] [--verify-provenance]
 
 Examples:
   install.sh --version v1.0.0-beta.1
   install.sh --version 1.0.0 --bin-dir "$HOME/.local/bin"
+  install.sh --version v1.0.0-beta.1 --verify-provenance
 
 Notes:
   - Omitting --version installs the latest non-prerelease GitHub release.
   - Explicit prerelease installs require --version (for example v1.0.0-beta.1).
   - Official archives currently exist only for macOS arm64 and Linux x86_64.
+  - Every downloaded archive is verified against its published .sha256 checksum before extraction.
+  - Passing --verify-provenance additionally verifies GitHub build provenance using gh attestation verify.
 EOF
 }
 
@@ -111,6 +114,68 @@ download_release_asset() {
   exit 1
 }
 
+verify_archive_checksum() {
+  local archive_path="$1"
+  local checksum_path="$2"
+  local expected_filename="$3"
+
+  python3 - "$archive_path" "$checksum_path" "$expected_filename" <<'PY'
+import hashlib
+import hmac
+import re
+import sys
+from pathlib import Path
+
+archive_path = Path(sys.argv[1])
+checksum_path = Path(sys.argv[2])
+expected_filename = sys.argv[3]
+
+try:
+    raw = checksum_path.read_text(encoding="utf-8")
+except UnicodeDecodeError as exc:
+    raise SystemExit(f"invalid UTF-8 in checksum file {checksum_path.name}: {exc}")
+
+lines = [line for line in raw.splitlines() if line.strip()]
+if len(lines) != 1:
+    raise SystemExit(
+        f"invalid SHA-256 checksum format in {checksum_path.name}: expected a single '<hex>  <filename>' line"
+    )
+
+match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+)", lines[0])
+if not match:
+    raise SystemExit(
+        f"invalid SHA-256 checksum format in {checksum_path.name}: expected '<64-hex>  <filename>'"
+    )
+
+expected_digest, recorded_filename = match.group(1).lower(), match.group(2)
+if recorded_filename != expected_filename:
+    raise SystemExit(
+        f"SHA-256 checksum filename mismatch: expected '{expected_filename}', found '{recorded_filename}'"
+    )
+
+hasher = hashlib.sha256()
+with archive_path.open("rb") as handle:
+    for chunk in iter(lambda: handle.read(65536), b""):
+        hasher.update(chunk)
+actual_digest = hasher.hexdigest().lower()
+
+if not hmac.compare_digest(actual_digest, expected_digest):
+    raise SystemExit(
+        f"SHA-256 checksum mismatch for {expected_filename}: expected {expected_digest}, got {actual_digest}"
+    )
+PY
+}
+
+verify_archive_provenance() {
+  local archive_path="$1"
+  local repo="$2"
+
+  if ! gh attestation verify "$archive_path" --repo "$repo"; then
+    echo "GitHub build provenance verification failed for $(basename "$archive_path") (repo: $repo)" >&2
+    exit 1
+  fi
+}
+
 install_binary() {
   local extracted_root="$1"
   local bin_dir="$2"
@@ -139,6 +204,7 @@ main() {
   local repo="denster32/mercury-cli"
   local bin_dir="${HOME}/.local/bin"
   local requested_version=""
+  local verify_provenance="false"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -166,6 +232,10 @@ main() {
         repo="$2"
         shift 2
         ;;
+      --verify-provenance)
+        verify_provenance="true"
+        shift
+        ;;
       --help|-h)
         usage
         exit 0
@@ -181,6 +251,9 @@ main() {
   require_command tar
   require_command install
   require_command python3
+  if [[ "$verify_provenance" == "true" ]]; then
+    require_command gh
+  fi
 
   local tag
   if [[ -n "$requested_version" ]]; then
@@ -193,16 +266,28 @@ main() {
   local archive_target
   archive_target="$(detect_archive_target)"
   local archive_name="mercury-${version}-${archive_target}.tar.gz"
+  local checksum_name="${archive_name}.sha256"
   local asset_url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
+  local checksum_url="https://github.com/${repo}/releases/download/${tag}/${checksum_name}"
 
-  local temp_dir
-  temp_dir="$(mktemp -d)"
-  trap 'rm -rf "$temp_dir"' EXIT
+  TEMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TEMP_DIR:-}"' EXIT
 
-  local archive_path="$temp_dir/$archive_name"
+  local archive_path="$TEMP_DIR/$archive_name"
+  local checksum_path="$TEMP_DIR/$checksum_name"
   download_release_asset "$asset_url" "$archive_path"
-  tar -xzf "$archive_path" -C "$temp_dir"
-  install_binary "$temp_dir/mercury-${version}-${archive_target}" "$bin_dir"
+  if ! download_release_asset "$checksum_url" "$checksum_path"; then
+    echo "failed to download release checksum: $checksum_url" >&2
+    exit 1
+  fi
+
+  verify_archive_checksum "$archive_path" "$checksum_path" "$archive_name"
+  if [[ "$verify_provenance" == "true" ]]; then
+    verify_archive_provenance "$archive_path" "$repo"
+  fi
+
+  tar -xzf "$archive_path" -C "$TEMP_DIR"
+  install_binary "$TEMP_DIR/mercury-${version}-${archive_target}" "$bin_dir"
 
   cat <<EOF
 

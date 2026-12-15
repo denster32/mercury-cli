@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -79,6 +79,10 @@ jobs:
   build-and-release:
     name: Build and release (${{ matrix.label }})
     needs: tier1-release-gate
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -182,6 +186,17 @@ jobs:
           path: |
             ${{ steps.benchmark_bundle.outputs.archive }}
             ${{ steps.benchmark_bundle.outputs.archive }}.sha256
+
+      - name: Attest release archive provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.package.outputs.archive }}
+
+      - name: Attest benchmark bundle provenance
+        if: steps.benchmark_bundle.outputs.archive != ''
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.benchmark_bundle.outputs.archive }}
 
       - name: Publish release assets
         uses: softprops/action-gh-release@v2

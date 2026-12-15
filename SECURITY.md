@@ -49,3 +49,15 @@ High-priority issues include:
 - command execution beyond documented verification surfaces
 - acceptance of unverified or schema-invalid model output
 - compromised release artifacts or incorrect checksum publication
+
+## Release integrity verification
+
+Official release archives and benchmark bundles publish accompanying `.sha256` checksum files and signed GitHub Actions build provenance attestations (`actions/attest-build-provenance`).
+
+- `scripts/install.sh` automatically downloads and verifies the `.sha256` checksum before extracting any archive, aborting without modifying `--bin-dir` if the checksum is missing, malformed, or mismatched.
+- For cryptographic provenance verification during installation (requires GitHub CLI `gh`), pass `--verify-provenance` to `scripts/install.sh`.
+- To verify a downloaded release archive or benchmark bundle manually, run:
+
+```bash
+gh attestation verify <archive>.tar.gz --repo denster32/mercury-cli
+```

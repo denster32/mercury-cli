@@ -20,6 +20,18 @@ curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/
 
 If you omit `--version`, the installer resolves the latest non-prerelease GitHub release. Use an explicit version whenever you want the current beta surface instead of the latest stable tag.
 
+`scripts/install.sh` automatically downloads each archive's published `.sha256` file and verifies its SHA-256 digest before extracting or installing anything. To also verify signed GitHub Actions SLSA build provenance attestations (requires GitHub CLI `gh`), pass `--verify-provenance`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/install.sh | bash -s -- --version v1.0.0-beta.1 --verify-provenance
+```
+
+You can also verify a manually downloaded release archive or benchmark bundle directly with:
+
+```bash
+gh attestation verify mercury-<version>-<target>.tar.gz --repo denster32/mercury-cli
+```
+
 ### From source
 
 ```bash
