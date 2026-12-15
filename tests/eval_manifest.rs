@@ -1385,7 +1385,7 @@ fn find_workflow_run_block_interpolations(workflow: &str) -> Vec<(usize, String)
         {
             (Some(rest), indent)
         } else if let Some(rest) = trimmed_start.strip_prefix("- run:") {
-            (Some(rest), indent)
+            (Some(rest), indent + 2)
         } else {
             (None, indent)
         };
@@ -1489,6 +1489,13 @@ jobs:
         env:
           INPUT_VAL: ${{ inputs.safe }}
         run: echo \"$INPUT_VAL\"
+      - run: echo \"$INPUT_VAL\"
+        env:
+          INPUT_VAL: ${{ inputs.safe_trailing }}
+      - run: |
+          echo \"$INPUT_VAL\"
+        env:
+          INPUT_VAL: ${{ inputs.safe_multiline_trailing }}
       - name: Inline unsafe
         run: echo \"${{ inputs.inline }}\"
       - run: echo \"${{ inputs.list_item }}\"

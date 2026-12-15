@@ -190,6 +190,8 @@ jobs:
 
       - name: Publish benchmark summaries
         run: |
-          find evals/repair_benchmark/reports -name summary.md -print -exec cat {} \; >> "$GITHUB_STEP_SUMMARY"
-          echo >> "$GITHUB_STEP_SUMMARY"
-          echo "Public benchmark report: docs/benchmarks/rust-v0-repair-benchmark.md" >> "$GITHUB_STEP_SUMMARY"
+          {
+            find evals/repair_benchmark/reports -name summary.md -print -exec cat {} \;
+            echo
+            echo "Public benchmark report: docs/benchmarks/rust-v0-repair-benchmark.md"
+          } >> "$GITHUB_STEP_SUMMARY"
