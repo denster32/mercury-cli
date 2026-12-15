@@ -1907,6 +1907,8 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                         if let Some(reason) = unsafe_candidate_reason(&candidate, &retry_candidate)
                         {
                             initial_failure_outcome.retry_attempts = 1;
+                            initial_failure_outcome.total_tokens = total_tokens;
+                            initial_failure_outcome.total_cost = total_cost;
                             let mut combined_reason =
                                 initial_failure_outcome.reason.take().unwrap_or_else(|| {
                                     "verification failed without structured errors".to_string()
@@ -1948,6 +1950,9 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             ));
                         }
 
+                        initial_failure_outcome.retry_attempts = 1;
+                        initial_failure_outcome.total_tokens = total_tokens;
+                        initial_failure_outcome.total_cost = total_cost;
                         let mut failed_candidates = vec![
                             initial_failure_outcome,
                             verification_candidate_outcome(
