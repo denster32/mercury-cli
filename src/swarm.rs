@@ -893,8 +893,7 @@ impl Spawner {
 
         // Phase 3: monitor agents (1 per monitor_ratio execution agents)
         let execution_count = agents.len();
-        if self.config.monitor_ratio > 0 {
-            let monitor_count = execution_count / self.config.monitor_ratio;
+        if let Some(monitor_count) = execution_count.checked_div(self.config.monitor_ratio) {
             for i in 0..monitor_count {
                 agents.push(Agent::new_monitor(i, constitutional_prompt));
             }
