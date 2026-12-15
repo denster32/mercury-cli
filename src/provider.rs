@@ -9,6 +9,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 use crate::config::Provider;
 
@@ -31,6 +32,10 @@ pub enum ProviderError {
     Malformed { provider: String, detail: String },
     #[error("spend limit reached: ${spent:.4} of ${limit:.4} used")]
     Budget { spent: f64, limit: f64 },
+    #[error(
+        "spend limit (${limit:.4}) cannot be enforced for provider `{provider}`: no token prices or server-reported cost available"
+    )]
+    UnpricedBudget { provider: String, limit: f64 },
 }
 
 impl ProviderError {
@@ -47,7 +52,7 @@ impl ProviderError {
                     || *status == 429
                     || *status >= 500
             }
-            ProviderError::Budget { .. } => false,
+            ProviderError::Budget { .. } | ProviderError::UnpricedBudget { .. } => false,
         }
     }
 }
@@ -126,11 +131,12 @@ impl Completion {
     }
 }
 
-/// Lock-free USD spend counter shared by every request in one invocation.
+/// Shared USD spend counter for one invocation, with an async gate when capped.
 #[derive(Debug, Default)]
 pub struct Ledger {
     micro_usd: AtomicU64,
     pub limit_usd: Option<f64>,
+    gate: Mutex<()>,
 }
 
 impl Ledger {
@@ -138,6 +144,7 @@ impl Ledger {
         Arc::new(Self {
             micro_usd: AtomicU64::new(0),
             limit_usd,
+            gate: Mutex::new(()),
         })
     }
     pub fn spent(&self) -> f64 {
@@ -255,10 +262,26 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Completion, ProviderError> {
+        let _guard = if self.ledger.limit_usd.is_some() {
+            Some(self.ledger.gate.lock().await)
+        } else {
+            None
+        };
         let mut failed = Vec::new();
         let mut last_err = None;
         for (name, provider) in &self.candidates {
             self.ledger.check()?;
+            if let Some(limit) = self.ledger.limit_usd {
+                if provider.price_in_per_mtok.is_none()
+                    && provider.price_out_per_mtok.is_none()
+                    && !provider.request_usage_cost
+                {
+                    return Err(ProviderError::UnpricedBudget {
+                        provider: name.clone(),
+                        limit,
+                    });
+                }
+            }
             match self.chat_one(name, provider, messages, opts).await {
                 Ok(mut c) => {
                     c.fell_back_from = failed;
@@ -412,6 +435,11 @@ impl Client {
         };
         if let Some(c) = usage.cost_usd {
             self.ledger.record(c);
+        } else if let Some(limit) = self.ledger.limit_usd {
+            return Err(ProviderError::UnpricedBudget {
+                provider: name.into(),
+                limit,
+            });
         }
         Ok(Completion {
             text,
@@ -487,5 +515,201 @@ mod tests {
     #[test]
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("héllo", 2), "h…");
+    }
+
+    #[test]
+    fn unpriced_budget_is_not_transport() {
+        let e = ProviderError::UnpricedBudget {
+            provider: "custom".into(),
+            limit: 0.5,
+        };
+        assert!(!e.is_transport());
+    }
+
+    struct TestServer {
+        url: String,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn spawn_test_server(
+        delay: Duration,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        body_json: Value,
+    ) -> TestServer {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let reqs = requests.clone();
+        let cur = in_flight.clone();
+        let max = max_in_flight.clone();
+        let payload = body_json.to_string();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let reqs = reqs.clone();
+                let cur = cur.clone();
+                let max = max.clone();
+                let barrier = barrier.clone();
+                let payload = payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                    let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(active, Ordering::SeqCst);
+                    if let Some(b) = barrier {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), b.wait()).await;
+                    }
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        TestServer {
+            url,
+            requests,
+            max_in_flight,
+        }
+    }
+
+    fn priced_provider(url: &str) -> Provider {
+        Provider {
+            base_url: url.into(),
+            model: "m".into(),
+            api_key_env: None,
+            diffusion: false,
+            price_in_per_mtok: Some(1.0),
+            price_out_per_mtok: Some(2.0),
+            extra: BTreeMap::new(),
+            timeout_secs: Some(5),
+            request_usage_cost: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn capped_requests_serialize_and_stop_at_limit() {
+        let server = spawn_test_server(
+            Duration::from_millis(25),
+            None,
+            json!({
+                "model": "m",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+            }),
+        )
+        .await;
+        // Each request costs $0.0002; cap at $0.0001 stops after the first call.
+        let client = Client::new(
+            vec![("p".into(), priced_provider(&server.url))],
+            Ledger::new(Some(0.0001)),
+        );
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let results = futures::future::join_all((0..4).map(|_| client.chat(&msgs, &opts))).await;
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let budget_err_count = results
+            .iter()
+            .filter(|r| matches!(r, Err(ProviderError::Budget { .. })))
+            .count();
+        assert_eq!(ok_count, 1);
+        assert_eq!(budget_err_count, 3);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(server.max_in_flight.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn uncapped_requests_run_concurrently() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let server = spawn_test_server(
+            Duration::ZERO,
+            Some(barrier),
+            json!({
+                "model": "m",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            }),
+        )
+        .await;
+        let client = Client::new(
+            vec![("p".into(), priced_provider(&server.url))],
+            Ledger::new(None),
+        );
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let results = futures::future::join_all((0..2).map(|_| client.chat(&msgs, &opts))).await;
+        assert!(results.iter().all(|r| r.is_ok()));
+        assert_eq!(server.max_in_flight.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn capped_rejects_unpriced_provider_before_dispatch() {
+        let server = spawn_test_server(
+            Duration::ZERO,
+            None,
+            json!({
+                "model": "m",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }]
+            }),
+        )
+        .await;
+        let mut p = priced_provider(&server.url);
+        p.price_in_per_mtok = None;
+        p.price_out_per_mtok = None;
+        p.request_usage_cost = false;
+        let client = Client::new(vec![("custom".into(), p)], Ledger::new(Some(0.50)));
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::UnpricedBudget { ref provider, .. } if provider == "custom"
+        ));
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn capped_rejects_missing_usage_cost_in_response() {
+        let server = spawn_test_server(
+            Duration::ZERO,
+            None,
+            json!({
+                "model": "m",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+            }),
+        )
+        .await;
+        let mut p = priced_provider(&server.url);
+        p.price_in_per_mtok = None;
+        p.price_out_per_mtok = None;
+        p.request_usage_cost = true;
+        let client = Client::new(vec![("custom".into(), p)], Ledger::new(Some(0.50)));
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::UnpricedBudget { ref provider, .. } if provider == "custom"
+        ));
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
     }
 }

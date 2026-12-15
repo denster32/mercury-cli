@@ -3,8 +3,10 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use assert_cmd::Command;
 use serde_json::{json, Value};
@@ -14,55 +16,95 @@ type Handler = dyn Fn(&Value, usize) -> (u16, Value) + Send + Sync;
 struct Stub {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    max_in_flight: Arc<AtomicUsize>,
 }
 
 impl Stub {
     fn start(handler: impl Fn(&Value, usize) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        Self::start_inner(false, handler)
+    }
+
+    fn start_concurrent(
+        handler: impl Fn(&Value, usize) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_inner(true, handler)
+    }
+
+    fn start_inner(
+        concurrent: bool,
+        handler: impl Fn(&Value, usize) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
         let reqs = requests.clone();
+        let cur = in_flight.clone();
+        let max = max_in_flight.clone();
         let handler: Arc<Handler> = Arc::new(handler);
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
+                let Ok(stream) = stream else { continue };
+                let reqs = reqs.clone();
+                let cur = cur.clone();
+                let max = max.clone();
+                let handler = handler.clone();
+                let handle_conn = move |mut stream: std::net::TcpStream| {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
                     }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(v) = lower.strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).ok();
-                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let n = {
-                    let mut r = reqs.lock().unwrap();
-                    r.push(req.clone());
-                    r.len()
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).ok();
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(active, Ordering::SeqCst);
+                    let n = {
+                        let mut r = reqs.lock().unwrap();
+                        r.push(req.clone());
+                        r.len()
+                    };
+                    let (status, resp) = handler(&req, n);
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
                 };
-                let (status, resp) = handler(&req, n);
-                let text = resp.to_string();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                    text.len()
-                );
+                if concurrent {
+                    thread::spawn(move || handle_conn(stream));
+                } else {
+                    handle_conn(stream);
+                }
             }
         });
-        Self { url, requests }
+        Self {
+            url,
+            requests,
+            max_in_flight,
+        }
     }
 
     fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
     }
 
     fn last(&self) -> Value {
@@ -530,4 +572,179 @@ fn providers_lists_presets() {
         .map(|p| p["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["local", "openrouter", "zenmux"]);
+}
+
+#[test]
+fn spend_cap_serializes_parallel_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..4 {
+        std::fs::write(dir.path().join(format!("f{n}.txt")), "x\n").unwrap();
+    }
+    let stub = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(25));
+        (200, reply("```\ny\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    // Even with -j 4, the cap serializes requests and stops after the first call ($0.0002 >= $0.0001).
+    mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "4",
+            "--max-cost",
+            "0.0001",
+            "edit",
+            "f0.txt",
+            "f1.txt",
+            "f2.txt",
+            "f3.txt",
+            "-i",
+            "x",
+        ])
+        .assert()
+        .code(4)
+        .stderr(predicates::str::contains("spend limit"));
+    assert_eq!(stub.count(), 1);
+    assert_eq!(stub.max_in_flight(), 1);
+
+    // With a higher cap, all 4 files succeed while still executing one request at a time.
+    let stub_all = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(25));
+        (200, reply("```\ny\n```"))
+    });
+    let cfg_all = stub_config(dir.path(), &stub_all.url);
+    mercury(dir.path(), &cfg_all)
+        .args([
+            "-j",
+            "4",
+            "--max-cost",
+            "0.01",
+            "edit",
+            "f0.txt",
+            "f1.txt",
+            "f2.txt",
+            "f3.txt",
+            "-i",
+            "x",
+        ])
+        .assert()
+        .success();
+    assert_eq!(stub_all.count(), 4);
+    assert_eq!(stub_all.max_in_flight(), 1);
+}
+
+#[test]
+fn spend_cap_serializes_parallel_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(25));
+        (200, reply("ok"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"0","op":"gen","prompt":"p0"}
+{"id":"1","op":"gen","prompt":"p1"}
+{"id":"2","op":"gen","prompt":"p2"}
+{"id":"3","op":"gen","prompt":"p3"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "--max-cost", "0.0001", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    let ok_count = lines.iter().filter(|l| l["ok"] == true).count();
+    let cap_err_count = lines
+        .iter()
+        .filter(|l| {
+            l["ok"] == false
+                && l["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("spend limit"))
+        })
+        .count();
+    assert_eq!(ok_count, 1);
+    assert_eq!(cap_err_count, 3);
+    assert_eq!(stub.count(), 1);
+    assert_eq!(stub.max_in_flight(), 1);
+
+    // With a higher cap, all 4 jobs succeed while still serialized.
+    let stub_all = Stub::start_concurrent(|_, _| {
+        thread::sleep(Duration::from_millis(25));
+        (200, reply("ok"))
+    });
+    let cfg_all = stub_config(dir.path(), &stub_all.url);
+    mercury(dir.path(), &cfg_all)
+        .args(["-j", "4", "--max-cost", "0.01", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success();
+    assert_eq!(stub_all.count(), 4);
+    assert_eq!(stub_all.max_in_flight(), 1);
+}
+
+#[test]
+fn spend_cap_rejects_unpriced_provider_in_edit_and_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nb\n```")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "unpriced"
+fallback = ["unpriced"]
+[providers.unpriced]
+base_url = "{}"
+model = "custom"
+"#,
+            stub.url
+        ),
+    );
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "edit", "a.txt", "-i", "x"])
+        .assert()
+        .code(4)
+        .stderr(predicates::str::contains("cannot be enforced"));
+    assert_eq!(stub.count(), 0);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "batch"])
+        .write_stdin(r#"{"id":"g","op":"gen","prompt":"hi"}"#)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let line: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(line["ok"], false);
+    assert!(line["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be enforced"));
+    assert_eq!(stub.count(), 0);
+
+    // Provider with request_usage_cost = true but no token prices fails if server omits usage.cost.
+    let cfg_usage = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "usage_only"
+fallback = ["usage_only"]
+max_cost_usd = 0.50
+[providers.usage_only]
+base_url = "{}"
+model = "custom"
+request_usage_cost = true
+"#,
+            stub.url
+        ),
+    );
+    mercury(dir.path(), &cfg_usage)
+        .args(["edit", "a.txt", "-i", "x"])
+        .assert()
+        .code(4)
+        .stderr(predicates::str::contains("cannot be enforced"));
+    assert_eq!(stub.count(), 1);
 }
