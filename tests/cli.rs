@@ -1717,3 +1717,151 @@ fn write_through_symlink_keeps_the_link() {
         "new\n"
     );
 }
+
+#[test]
+fn doctor_probes_providers_concurrently_in_alphabetical_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let make_delayed_stub = |status: u16, body: Value| {
+        let in_flight = in_flight.clone();
+        let max_in_flight = max_in_flight.clone();
+        Stub::start(move |_, _| {
+            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(250));
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            (status, body.clone())
+        })
+    };
+
+    let stub_alpha = make_delayed_stub(200, reply("ok"));
+    let stub_beta = make_delayed_stub(500, json!({"error": "upstream down"}));
+    let stub_local = make_delayed_stub(200, reply("ok"));
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "alpha"
+fallback = ["alpha", "beta"]
+
+[providers.beta]
+base_url = "{beta}"
+model = "beta-model"
+
+[providers.alpha]
+base_url = "{alpha}"
+model = "alpha-model"
+
+[providers.local]
+base_url = "{local}"
+model = "local-model"
+"#,
+            alpha = stub_alpha.url,
+            beta = stub_beta.url,
+            local = stub_local.url,
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        3,
+        "all 3 ready providers should be probed concurrently"
+    );
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    let names: Vec<&str> = providers
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    let statuses: Vec<&str> = providers
+        .iter()
+        .map(|p| p["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "beta", "local", "openrouter", "zenmux"]);
+    assert_eq!(
+        statuses,
+        ["ok", "error", "ok", "missing_key", "missing_key"]
+    );
+    assert_eq!(providers[0]["reply"], "ok");
+    assert!(providers[0]["latency_ms"].as_u64().is_some());
+    assert_eq!(providers[2]["reply"], "ok");
+    assert!(providers[1]["detail"].as_str().is_some());
+    assert_eq!(providers[3]["detail"], "set $OPENROUTER_API_KEY");
+    assert_eq!(providers[4]["detail"], "set $ZENMUX_API_KEY");
+
+    // Plain-text output also preserves alphabetical order.
+    let plain = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .arg("doctor")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(plain.stdout).unwrap();
+    let row_names: Vec<&str> = stdout
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(
+        row_names,
+        ["alpha", "beta", "local", "openrouter", "zenmux"]
+    );
+}
+
+#[test]
+fn doctor_exits_with_error_when_no_provider_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub_local = Stub::start(|_, _| (503, json!({"error": "unavailable"})));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"[providers.local]
+base_url = "{local}"
+model = "local-model"
+"#,
+            local = stub_local.url,
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "doctor"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let statuses: Vec<&str> = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["error", "missing_key", "missing_key"]);
+
+    mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stdout(predicates::str::contains("No provider answered."));
+}

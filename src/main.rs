@@ -599,58 +599,68 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    let mut any_ok = false;
-    for (name, p) in targets {
-        let mut provider = p.clone();
-        if let Some(m) = &ctx.g.model {
-            provider.model = m.clone();
-            provider.diffusion = config::looks_like_diffusion(m);
-        }
-        let mut row = json!({
-            "name": name,
-            "model": provider.model,
-            "base_url": provider.base_url,
-            "diffusion": provider.diffusion
-        });
-        if !ctx.cfg.is_provider_ready(name) {
-            if name == "local" && !ctx.cfg.is_local_configured() {
-                row["status"] = json!("not_configured");
-                row["detail"] = json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
+    // Probe every target concurrently: wall time is the slowest probe, not the sum.
+    let probes = targets.into_iter().map(|(name, p)| {
+        let auto = &auto;
+        async move {
+            let mut provider = p.clone();
+            if let Some(m) = &ctx.g.model {
+                provider.model = m.clone();
+                provider.diffusion = config::looks_like_diffusion(m);
+            }
+            let mut row = json!({
+                "name": name,
+                "model": provider.model,
+                "base_url": provider.base_url,
+                "diffusion": provider.diffusion
+            });
+            let mut ok = false;
+            if !ctx.cfg.is_provider_ready(name) {
+                if name == "local" && !ctx.cfg.is_local_configured() {
+                    row["status"] = json!("not_configured");
+                    row["detail"] =
+                        json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
+                } else {
+                    row["status"] = json!("missing_key");
+                    row["detail"] = json!(format!(
+                        "set ${}",
+                        provider.api_key_env.as_deref().unwrap_or("")
+                    ));
+                }
             } else {
-                row["status"] = json!("missing_key");
-                row["detail"] = json!(format!(
-                    "set ${}",
-                    provider.api_key_env.as_deref().unwrap_or("")
-                ));
-            }
-        } else {
-            provider.timeout_secs = Some(20);
-            let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-            client.max_retries = 0;
-            let opts = ChatOptions {
-                max_tokens: Some(8),
-                temperature: Some(0.0),
-                ..Default::default()
-            };
-            match client
-                .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                .await
-            {
-                Ok(c) => {
-                    any_ok = true;
-                    row["status"] = json!("ok");
-                    row["latency_ms"] = json!(c.latency_ms);
-                    row["reply"] = json!(c.text.trim());
-                }
-                Err(e) => {
-                    row["status"] = json!("error");
-                    row["detail"] = json!(e.to_string());
+                provider.timeout_secs = Some(20);
+                let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
+                client.max_retries = 0;
+                let opts = ChatOptions {
+                    max_tokens: Some(8),
+                    temperature: Some(0.0),
+                    ..Default::default()
+                };
+                match client
+                    .chat(&[Message::user("Reply with the single word: ok")], &opts)
+                    .await
+                {
+                    Ok(c) => {
+                        ok = true;
+                        row["status"] = json!("ok");
+                        row["latency_ms"] = json!(c.latency_ms);
+                        row["reply"] = json!(c.text.trim());
+                    }
+                    Err(e) => {
+                        row["status"] = json!("error");
+                        row["detail"] = json!(e.to_string());
+                    }
                 }
             }
+            row["in_auto"] = json!(auto
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+            (name, row, ok)
         }
-        row["in_auto"] = json!(auto
-            .as_ref()
-            .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+    });
+    let mut any_ok = false;
+    for (name, row, ok) in futures::future::join_all(probes).await {
+        any_ok |= ok;
         if !ctx.g.json {
             println!(
                 "{:<12} {:<14} {}{}",
