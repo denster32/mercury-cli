@@ -1958,10 +1958,14 @@ async fn execute_candidate_variant<E: MercuryEditApi, A: Mercury2Api>(
                             ),
                         ];
                         rank_candidate_outcomes(&mut failed_candidates);
-                        return Ok(failed_candidates
+                        let mut best = failed_candidates
                             .into_iter()
                             .next()
-                            .expect("failed verification candidates should be present"));
+                            .expect("failed verification candidates should be present");
+                        best.retry_attempts = 1;
+                        best.total_tokens = total_tokens;
+                        best.total_cost = total_cost;
+                        return Ok(best);
                     }
                     Err(err) => {
                         initial_failure_outcome.retry_attempts = 1;
@@ -2860,7 +2864,9 @@ mod tests {
     use crate::api::{ApiUsage, PLANNER_RESPONSE_SCHEMA_NAME};
     use crate::failure_parser::{CargoCommandKind, FailureStage};
     use serde_json::Value;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     struct MockPlannerApi {
@@ -3082,6 +3088,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_verify_captures_structured_cargo_failures() {
         let temp = tempfile::tempdir().unwrap();
