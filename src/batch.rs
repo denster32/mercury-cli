@@ -394,6 +394,7 @@ mod tests {
             price_in_per_mtok: None,
             price_out_per_mtok: None,
             extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: false,
         };

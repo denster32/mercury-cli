@@ -32,6 +32,8 @@ mercury batch jobs.jsonl --verify "cargo check -q"
 mercury gen --code "..." -c path/for/context.rs
 ```
 
+If the config defines sampler profiles (`mercury providers` lists them), `--profile fast` is a cheap first draft and `--profile careful` a slower, more accurate one.
+
 Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
 
 ## Writing good instructions

@@ -10,6 +10,8 @@ Hardening pass that pulls in the best of the first round of automated (Stitch) p
 
 ### Added
 
+- `mercury gen --stream` prints text as it arrives (SSE). Fallback to the next provider only happens before the first token, so output is never duplicated. `<think>` blocks are filtered even when a tag is split across chunks. Servers that ignore `stream` still work. Usage and cost are still reported.
+- Sampler profiles: `[providers.NAME.profiles.PROFILE]` bundles of request fields (e.g. diffusion `steps`), selected with `--profile` or `MERCURY_PROFILE`. `mercury providers` lists them.
 - `mercury batch --write/--verify/--verify-timeout`: batch file jobs can be applied with the same all-or-nothing rollback as `edit`. Batch jobs accept per-job `context`, `max_tokens` and `temperature` for every op.
 - `mercury fill -c/--context` for read-only context files.
 - The MCP server dispatches tool calls concurrently. Each call gets its own spend ledger, and `verify` implies `write`, matching the CLI.

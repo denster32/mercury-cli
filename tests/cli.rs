@@ -51,6 +51,21 @@ impl Stub {
                     r.len()
                 };
                 let (status, resp) = handler(&req, n);
+                if let Some(events) = resp.get("__sse").and_then(Value::as_array) {
+                    // Server-sent events: one `data:` line per event, then [DONE].
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+                    );
+                    for ev in events {
+                        let _ = write!(stream, "data: {ev}\n\n");
+                        let _ = stream.flush();
+                    }
+                    if resp.get("__no_done").is_none() {
+                        let _ = write!(stream, "data: [DONE]\n\n");
+                    }
+                    continue;
+                }
                 let text = resp.to_string();
                 let _ = write!(
                     stream,
@@ -169,7 +184,8 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .arg(config)
         .env_remove("MERCURY_PROVIDER")
         .env_remove("MERCURY_MODEL")
-        .env_remove("MERCURY_LOCAL_URL");
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_PROFILE");
     cmd
 }
 
@@ -2060,4 +2076,256 @@ api_key_env = "MERCURY_TEST_STUB_KEY"
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("HTTP 401"));
     assert!(text.contains("MERCURY_TEST_STUB_KEY"));
+}
+
+// ---------------------------------------------------------------- gen --stream
+
+fn sse(deltas: &[&str], finish: &str) -> Value {
+    let mut events: Vec<Value> = deltas
+        .iter()
+        .map(|d| json!({ "model": "stub-dllm", "choices": [{ "delta": { "content": d } }] }))
+        .collect();
+    events.push(json!({ "choices": [{ "delta": {}, "finish_reason": finish }] }));
+    events
+        .push(json!({ "choices": [], "usage": { "prompt_tokens": 100, "completion_tokens": 50 } }));
+    json!({ "__sse": events })
+}
+
+fn two_provider_config(dir: &Path, first: &str, second: &str) -> PathBuf {
+    write_config(
+        dir,
+        &format!(
+            r#"default = "auto"
+fallback = ["first", "second"]
+[providers.first]
+base_url = "{first}"
+model = "m1"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+[providers.second]
+base_url = "{second}"
+model = "m2"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#
+        ),
+    )
+}
+
+#[test]
+fn gen_stream_prints_deltas_strips_think_and_reports_cost() {
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            sse(&["<thi", "nk>plan</think>\n", "Hello", ", world"], "stop"),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "say hi"])
+        .assert()
+        .success()
+        .stdout("Hello, world\n")
+        .stderr(predicates::str::contains("50 out tok"))
+        .stderr(predicates::str::contains("$0.0002"));
+    let req = stub.last();
+    assert_eq!(req["stream"], true);
+    assert_eq!(req["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn gen_stream_handles_servers_that_ignore_stream() {
+    let stub = Stub::start(|_, _| (200, reply("whole answer")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("whole answer\n");
+}
+
+#[test]
+fn gen_stream_falls_back_before_first_token_only() {
+    // Before any text: the next provider takes over.
+    let down = Stub::start(|_, _| (503, json!({ "error": "down" })));
+    let up = Stub::start(|_, _| (200, sse(&["from second"], "stop")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_config(dir.path(), &down.url, &up.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("from second\n");
+
+    // After text was printed: the error is reported and nothing is retried elsewhere.
+    let broken = Stub::start(|_, _| {
+        (
+            200,
+            json!({ "__sse": [
+                { "choices": [{ "delta": { "content": "partial" } }] },
+                { "error": { "message": "upstream overloaded" } }
+            ] }),
+        )
+    });
+    let spare = Stub::start(|_, _| (200, sse(&["spare"], "stop")));
+    let cfg = two_provider_config(dir.path(), &broken.url, &spare.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(1)
+        .stdout("partial\n")
+        .stderr(predicates::str::contains("upstream overloaded"));
+    assert_eq!(spare.requests.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn gen_stream_truncation_exits_partial() {
+    let stub = Stub::start(|_, _| (200, sse(&["cut off"], "length")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(4)
+        .stdout("cut off\n");
+}
+
+#[test]
+fn gen_stream_survives_missing_done_marker() {
+    let stub = Stub::start(|_, _| {
+        let mut v = sse(&["no done"], "stop");
+        v["__no_done"] = json!(true);
+        (200, v)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("no done\n");
+}
+
+#[test]
+fn gen_stream_rejects_json_and_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), "http://127.0.0.1:9/v1");
+    mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "--stream", "q"])
+        .assert()
+        .code(2)
+        .stdout(predicates::str::contains("\"ok\":false"));
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "--code", "q"])
+        .assert()
+        .code(2);
+}
+
+// ---------------------------------------------------------------- --profile
+
+fn profile_config(dir: &Path, first: &str, second: &str) -> PathBuf {
+    write_config(
+        dir,
+        &format!(
+            r#"default = "auto"
+fallback = ["dllm", "plain"]
+[providers.dllm]
+base_url = "{first}"
+model = "llada"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+extra = {{ steps = 32, threshold = 0.9 }}
+[providers.dllm.profiles.fast]
+steps = 8
+block_length = 4
+[providers.plain]
+base_url = "{second}"
+model = "ar"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#
+        ),
+    )
+}
+
+#[test]
+fn profile_overrides_extra_and_cli_extra_wins() {
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), &stub.url, "http://127.0.0.1:9/v1");
+    mercury(dir.path(), &cfg)
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success();
+    let req = stub.last();
+    assert_eq!(req["steps"], 8);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["threshold"], 0.9);
+
+    // Same via the environment, and --extra still has the last word.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_PROFILE", "fast")
+        .args(["--extra", "steps=12", "gen", "q"])
+        .assert()
+        .success();
+    let req = stub.last();
+    assert_eq!(req["steps"], 12);
+    assert_eq!(req["block_length"], 4);
+}
+
+#[test]
+fn profile_is_skipped_on_providers_that_do_not_define_it() {
+    let down = Stub::start(|_, _| (503, json!({ "error": "down" })));
+    let plain = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), &down.url, &plain.url);
+    mercury(dir.path(), &cfg)
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success()
+        .stdout("ok\n");
+    let req = plain.last();
+    assert!(req.get("steps").is_none());
+    assert!(req.get("block_length").is_none());
+}
+
+#[test]
+fn unknown_profile_is_an_error_that_lists_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), "http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    mercury(dir.path(), &cfg)
+        .args(["--profile", "turbo", "gen", "q"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unknown profile `turbo`"))
+        .stderr(predicates::str::contains("dllm.fast"));
+}
+
+#[test]
+fn providers_lists_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), "http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let dllm = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "dllm")
+        .unwrap();
+    assert_eq!(dllm["profiles"], json!(["fast"]));
+    mercury(dir.path(), &cfg)
+        .arg("providers")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("profiles: fast"));
 }

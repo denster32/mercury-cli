@@ -207,7 +207,7 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
-pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
+fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
     for (path, body) in &req.context {
         user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
@@ -226,6 +226,11 @@ pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
         temperature: req.temperature,
         ..Default::default()
     };
+    (messages, opts)
+}
+
+pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
+    let (messages, opts) = gen_messages(req);
     let c = client.chat(&messages, &opts).await?;
     let output = if req.code_only {
         extract_code(&c.text)
@@ -237,6 +242,108 @@ pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
         truncated: c.truncated(),
         meta: Meta::from(&c),
     })
+}
+
+/// Stream a generation: `<think>` blocks are filtered out and leading
+/// whitespace is dropped before text reaches `sink`. `output` in the result
+/// holds the same text that was streamed.
+pub async fn generate_stream(
+    client: &Client,
+    req: &GenRequest,
+    sink: &mut (dyn FnMut(&str) + Send),
+) -> Result<GenResult> {
+    let (messages, opts) = gen_messages(req);
+    let mut filter = ThinkFilter::default();
+    let mut output = String::new();
+    let c = {
+        let mut forward = |delta: &str| {
+            let visible = filter.push(delta);
+            if !visible.is_empty() {
+                output.push_str(&visible);
+                sink(&visible);
+            }
+        };
+        client.chat_stream(&messages, &opts, &mut forward).await?
+    };
+    let rest = filter.finish();
+    if !rest.is_empty() {
+        output.push_str(&rest);
+        sink(&rest);
+    }
+    Ok(GenResult {
+        output,
+        truncated: c.truncated(),
+        meta: Meta::from(&c),
+    })
+}
+
+/// Incremental `<think>…</think>` remover for streamed text. Tags may be
+/// split across deltas; an unclosed block hides the rest of the stream,
+/// matching [`strip_think`]. Leading whitespace of the visible text is dropped.
+#[derive(Default)]
+pub struct ThinkFilter {
+    pending: String,
+    in_think: bool,
+    started: bool,
+}
+
+impl ThinkFilter {
+    const OPEN: &'static str = "<think>";
+    const CLOSE: &'static str = "</think>";
+
+    /// Feed a delta; returns the text that is now safe to show.
+    pub fn push(&mut self, delta: &str) -> String {
+        self.pending.push_str(delta);
+        let mut out = String::new();
+        loop {
+            let tag = if self.in_think {
+                Self::CLOSE
+            } else {
+                Self::OPEN
+            };
+            if let Some(pos) = self.pending.find(tag) {
+                if !self.in_think {
+                    out.push_str(&self.pending[..pos]);
+                }
+                self.pending.drain(..pos + tag.len());
+                self.in_think = !self.in_think;
+                continue;
+            }
+            // Hold back a suffix that could be the start of `tag`.
+            let keep = (1..tag.len())
+                .rev()
+                .find(|&k| self.pending.ends_with(&tag[..k]))
+                .unwrap_or(0);
+            let cut = self.pending.len() - keep;
+            if !self.in_think {
+                out.push_str(&self.pending[..cut]);
+            }
+            self.pending.drain(..cut);
+            break;
+        }
+        self.visible(out)
+    }
+
+    /// Flush whatever is held back at the end of the stream.
+    pub fn finish(&mut self) -> String {
+        let rest = std::mem::take(&mut self.pending);
+        if self.in_think {
+            String::new()
+        } else {
+            self.visible(rest)
+        }
+    }
+
+    fn visible(&mut self, text: String) -> String {
+        if self.started {
+            return text;
+        }
+        let trimmed = text.trim_start();
+        if !trimmed.is_empty() {
+            self.started = true;
+        }
+        trimmed.to_string()
+    }
 }
 
 // ---------------------------------------------------------------- edit
@@ -537,6 +644,45 @@ mod tests {
         assert_eq!(completion_budget(&"a".repeat(100_000), 1024), 32_000);
     }
 
+    fn run_filter(chunks: &[&str]) -> String {
+        let mut f = ThinkFilter::default();
+        let mut out: String = chunks.iter().map(|c| f.push(c)).collect();
+        out.push_str(&f.finish());
+        out
+    }
+
+    #[test]
+    fn think_filter_matches_strip_think_across_split_tags() {
+        let cases = [
+            "<think>a</think>hello<think>b</think> world",
+            "before<think>unclosed tail",
+            "<think>one</think>keep<think>two",
+            "no tags at all, a < b and c <th d",
+            "\n\n<think>x</think>\n  answer\n",
+        ];
+        for case in cases {
+            let expected = strip_think(case).trim_start().to_string();
+            // Feed it one char at a time and in two halves.
+            let chars: Vec<String> = case.chars().map(String::from).collect();
+            let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+            assert_eq!(run_filter(&refs), expected, "char-split {case:?}");
+            let mid = case.len() / 2;
+            if case.is_char_boundary(mid) {
+                assert_eq!(
+                    run_filter(&[&case[..mid], &case[mid..]]),
+                    expected,
+                    "halves {case:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn think_filter_releases_partial_tag_text_at_end() {
+        assert_eq!(run_filter(&["value <thi"]), "value <thi");
+        assert_eq!(run_filter(&["é<", "think>x</thi", "nk>ü"]), "éü");
+    }
+
     #[test]
     fn strip_think_removes_multiple_and_unclosed_blocks() {
         assert_eq!(
@@ -629,6 +775,7 @@ mod tests {
             price_in_per_mtok: None,
             price_out_per_mtok: None,
             extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: false,
         };

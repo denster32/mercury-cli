@@ -24,13 +24,12 @@ A small, fast worker CLI that *other* agents call to do well-specified code edit
 
 In rough priority order. Take one item per PR.
 
-1. **Streaming for `gen`**: `--stream` prints tokens as they arrive (SSE `stream: true`). No change to the default, non-streaming path.
-2. **Diffusion sampler presets**: named `extra` bundles in config (e.g. `[provider.local.profiles.fast] steps = 16`), selected with `--profile`.
-3. **`edit --regex`/`--symbol` targeting**: select the region by a regex or a function name instead of line numbers. Plain text search only, no tree-sitter.
-4. **Prompt caching hints**: send identical context files first, so provider-side prefix caches hit across a batch.
-5. **`mercury bench`**: a tiny built-in latency/cost/quality probe against the configured providers, printed as a table or JSON.
-6. **Windows CI job**: build and test on `windows-latest`. Verify already has a `taskkill /T` path that needs coverage.
-7. **Docs**: worked examples in `docs/AGENT_GUIDE.md` for Codex and Cursor MCP setup.
+1. **`edit --regex`/`--symbol` targeting**: select the region by a regex or a function name instead of line numbers. Plain text search only, no tree-sitter.
+2. **Prompt caching hints**: send identical context files first, so provider-side prefix caches hit across a batch.
+3. **`mercury bench`**: a tiny built-in latency/cost/quality probe against the configured providers, printed as a table or JSON.
+4. **Streaming over MCP**: forward `gen --stream` deltas as MCP progress notifications, for clients that show them.
+5. **Per-job `profile` in batch and MCP**: let a batch line or MCP call pick a sampler profile.
+6. **Docs**: worked examples in `docs/AGENT_GUIDE.md` for Codex and Cursor MCP setup.
 
 ## Out of scope
 

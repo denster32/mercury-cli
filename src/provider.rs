@@ -270,6 +270,9 @@ impl ProviderError {
     }
 }
 
+/// Receives text deltas as a streamed completion arrives.
+pub type DeltaSink<'a> = &'a mut (dyn FnMut(&str) + Send);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub role: String,
@@ -534,6 +537,28 @@ struct WireMessage {
 }
 
 #[derive(Deserialize)]
+struct StreamEvent {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: Option<WireMessage>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct WireUsage {
     #[serde(default)]
     prompt_tokens: u64,
@@ -726,6 +751,30 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Completion, ProviderError> {
+        self.chat_inner(messages, opts, None).await
+    }
+
+    /// Like [`Client::chat`], but streams the reply (`stream: true`) and hands
+    /// each text delta to `sink` as it arrives. Fallback to the next provider
+    /// only happens before the first delta; once text has been emitted, a
+    /// failure is returned as-is so output is never duplicated. Providers that
+    /// ignore `stream` and answer with plain JSON are handled: the whole text
+    /// is delivered to `sink` at once.
+    pub async fn chat_stream(
+        &self,
+        messages: &[Message],
+        opts: &ChatOptions,
+        sink: DeltaSink<'_>,
+    ) -> Result<Completion, ProviderError> {
+        self.chat_inner(messages, opts, Some(sink)).await
+    }
+
+    async fn chat_inner(
+        &self,
+        messages: &[Message],
+        opts: &ChatOptions,
+        mut sink: Option<DeltaSink<'_>>,
+    ) -> Result<Completion, ProviderError> {
         let skip = self.cooldown_skip_mask();
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
@@ -744,16 +793,35 @@ impl Client {
                 } else {
                     None
                 };
-            match self
-                .chat_one(name, provider, messages, opts, reservation)
-                .await
-            {
+            let mut emitted = false;
+            let result = match sink.as_deref_mut() {
+                Some(outer) => {
+                    let mut track = |delta: &str| {
+                        emitted = true;
+                        outer(delta);
+                    };
+                    self.chat_one(
+                        name,
+                        provider,
+                        messages,
+                        opts,
+                        reservation,
+                        Some(&mut track),
+                    )
+                    .await
+                }
+                None => {
+                    self.chat_one(name, provider, messages, opts, reservation, None)
+                        .await
+                }
+            };
+            match result {
                 Ok(mut c) => {
                     self.clear_cooldown(idx);
                     c.fell_back_from = passed_over;
                     return Ok(c);
                 }
-                Err(e) if e.is_transport() => {
+                Err(e) if e.is_transport() && !emitted => {
                     self.record_cooldown(idx);
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
@@ -803,6 +871,7 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
+        mut sink: Option<DeltaSink<'_>>,
     ) -> Result<Completion, ProviderError> {
         let url = format!(
             "{}/chat/completions",
@@ -817,6 +886,11 @@ impl Client {
             merged.extra = extra;
             Self::build_body(provider, messages, &merged)
         };
+        let mut body = body;
+        if sink.is_some() {
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
@@ -846,13 +920,29 @@ impl Client {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if resp.status().is_success() {
+                        let is_sse = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.contains("text/event-stream"));
+                        if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
+                            return self
+                                .read_stream(name, provider, resp, started, reservation, sink)
+                                .await;
+                        }
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
                             base_url: provider.base_url.clone(),
                             detail: collapse_whitespace(&e.to_string()),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        return self.parse(name, provider, &bytes, latency_ms, reservation);
+                        let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
+                        if let Some(sink) = sink.as_deref_mut() {
+                            if !c.text.is_empty() {
+                                sink(&c.text);
+                            }
+                        }
+                        return Ok(c);
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
@@ -912,7 +1002,128 @@ impl Client {
             .and_then(|m| m.content)
             .or(choice.text)
             .unwrap_or_default();
-        let usage = match wire.usage {
+        self.finish(
+            name,
+            provider,
+            text,
+            choice.finish_reason,
+            wire.usage,
+            wire.model,
+            latency_ms,
+            reservation,
+        )
+    }
+
+    /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
+    async fn read_stream(
+        &self,
+        name: &str,
+        provider: &Provider,
+        mut resp: reqwest::Response,
+        started: Instant,
+        reservation: Option<Reservation<'_>>,
+        sink: DeltaSink<'_>,
+    ) -> Result<Completion, ProviderError> {
+        let malformed = |detail: String| ProviderError::Malformed {
+            provider: name.into(),
+            base_url: provider.base_url.clone(),
+            detail,
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut text = String::new();
+        let mut finish_reason = None;
+        let mut usage = None;
+        let mut model = None;
+        let mut done = false;
+        while !done {
+            let chunk = resp.chunk().await.map_err(|e| {
+                malformed(format!(
+                    "stream interrupted: {}",
+                    collapse_whitespace(&e.to_string())
+                ))
+            })?;
+            let at_eof = chunk.is_none();
+            if let Some(chunk) = chunk {
+                buf.extend_from_slice(&chunk);
+            } else if !buf.is_empty() {
+                buf.push(b'\n');
+            }
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw);
+                let Some(data) = line.trim().strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                let ev: StreamEvent = serde_json::from_str(data).map_err(|e| {
+                    malformed(format!(
+                        "bad stream event ({e}): {}",
+                        truncate(&collapse_whitespace(data), 120)
+                    ))
+                })?;
+                if let Some(err) = ev.error {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err.to_string());
+                    return Err(malformed(format!(
+                        "stream error: {}",
+                        truncate(&collapse_whitespace(&msg), 160)
+                    )));
+                }
+                if ev.model.is_some() {
+                    model = ev.model;
+                }
+                if ev.usage.is_some() {
+                    usage = ev.usage;
+                }
+                for choice in ev.choices {
+                    let delta = choice.delta.and_then(|d| d.content).or(choice.text);
+                    if let Some(delta) = delta.filter(|d| !d.is_empty()) {
+                        sink(&delta);
+                        text.push_str(&delta);
+                    }
+                    if choice.finish_reason.is_some() {
+                        finish_reason = choice.finish_reason;
+                    }
+                }
+            }
+            done |= at_eof;
+        }
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.finish(
+            name,
+            provider,
+            text,
+            finish_reason,
+            usage,
+            model,
+            latency_ms,
+            reservation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        name: &str,
+        provider: &Provider,
+        text: String,
+        finish_reason: Option<String>,
+        usage: Option<WireUsage>,
+        model: Option<String>,
+        latency_ms: u64,
+        reservation: Option<Reservation<'_>>,
+    ) -> Result<Completion, ProviderError> {
+        let usage = match usage {
             Some(u) => Usage {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
@@ -934,9 +1145,9 @@ impl Client {
         }
         Ok(Completion {
             text,
-            finish_reason: choice.finish_reason,
+            finish_reason,
             provider: name.into(),
-            model: wire.model.unwrap_or_else(|| provider.model.clone()),
+            model: model.unwrap_or_else(|| provider.model.clone()),
             diffusion: provider.diffusion,
             usage,
             latency_ms,
@@ -962,6 +1173,7 @@ mod tests {
             price_in_per_mtok: None,
             price_out_per_mtok: None,
             extra,
+            profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: true,
         }
@@ -1217,6 +1429,7 @@ mod tests {
             price_in_per_mtok: None,
             price_out_per_mtok: None,
             extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             timeout_secs: Some(5),
             request_usage_cost: false,
         }

@@ -67,6 +67,7 @@ mercury fill app.py --hint "validate the payload and raise ValueError" -c types.
 mercury gen "20 realistic JSON user fixtures with name, email, signup_date" > fixtures.json
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs
+mercury gen --stream "explain this stack trace" < trace.txt       # print tokens as they arrive
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line.
 mercury batch jobs.jsonl --write
@@ -125,6 +126,11 @@ model = "inclusionAI/LLaDA2.1-mini"
 diffusion = true
 extra = { steps = 32 }                    # merged into every request body
 
+[providers.local.profiles.fast]           # pick with --profile fast (or MERCURY_PROFILE)
+steps = 16
+[providers.local.profiles.careful]
+steps = 64
+
 [providers.fast]                          # add any OpenAI-compatible endpoint
 base_url = "https://openrouter.ai/api/v1"
 model = "qwen/qwen3.7-flash"
@@ -132,7 +138,9 @@ api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # ask OpenRouter to report the real cost
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`.
+
+Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
 `auto` skips providers whose API key isn't set, and only includes `local` once you've configured it or set `MERCURY_LOCAL_URL`. If a provider is unreachable, returns 5xx/429, or rejects the key, the request moves on to the next one, and the JSON output records it in `fell_back_from`.
 
