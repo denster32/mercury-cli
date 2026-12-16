@@ -67,6 +67,7 @@ mercury fill app.py --hint "validate the payload and raise ValueError" -c types.
 mercury gen "20 realistic JSON user fixtures with name, email, signup_date" > fixtures.json
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs
+mercury gen --stream "explain this stack trace" < trace.txt       # print tokens as they arrive
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line.
 mercury batch jobs.jsonl --write

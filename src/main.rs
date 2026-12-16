@@ -87,6 +87,9 @@ enum Command {
         code: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Print text as it arrives (SSE). Not combinable with --code or --json.
+        #[arg(long, conflicts_with = "code")]
+        stream: bool,
     },
     /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
     Edit {
@@ -288,6 +291,7 @@ async fn run(cli: Cli) -> Result<u8> {
             system,
             code,
             max_tokens,
+            stream,
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
@@ -297,21 +301,34 @@ async fn run(cli: Cli) -> Result<u8> {
                 bail!("empty prompt");
             }
             let client = ctx.client()?;
-            let r = tasks::generate(
-                &client,
-                &GenRequest {
-                    prompt,
-                    system,
-                    context: ops::read_context(&context)?,
-                    code_only: code,
-                    max_tokens,
-                    temperature: ctx.g.temperature,
-                },
-            )
-            .await?;
+            let req = GenRequest {
+                prompt,
+                system,
+                context: ops::read_context(&context)?,
+                code_only: code,
+                max_tokens,
+                temperature: ctx.g.temperature,
+            };
+            let r = if stream {
+                let mut ends_with_newline = true;
+                let mut print = |delta: &str| {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(delta.as_bytes());
+                    let _ = out.flush();
+                    ends_with_newline = delta.ends_with('\n');
+                };
+                let r = tasks::generate_stream(&client, &req, &mut print).await;
+                // Finish the last line (also after a mid-stream error).
+                if !ends_with_newline {
+                    println!();
+                }
+                r?
+            } else {
+                tasks::generate(&client, &req).await?
+            };
             if ctx.g.json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
-            } else {
+            } else if !stream {
                 println!("{}", r.output);
             }
             ctx.stats(&format!(
@@ -711,23 +728,26 @@ where
     false
 }
 
-fn handle_missing_gen_prompt(
+fn check_gen_usage(
     command: &Command,
     stdin_is_terminal: bool,
     json: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
-    if matches!(command, Command::Gen { prompt: None, .. }) && stdin_is_terminal {
-        let msg = "gen needs a PROMPT argument or text on stdin";
-        if json {
-            let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
-        } else {
-            let _ = writeln!(stderr, "mercury: {msg}");
-        }
-        return Some(exit::USAGE);
+    let msg = if matches!(command, Command::Gen { stream: true, .. }) && json {
+        "gen --stream prints plain text; it cannot be combined with --json"
+    } else if matches!(command, Command::Gen { prompt: None, .. }) && stdin_is_terminal {
+        "gen needs a PROMPT argument or text on stdin"
+    } else {
+        return None;
+    };
+    if json {
+        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+    } else {
+        let _ = writeln!(stderr, "mercury: {msg}");
     }
-    None
+    Some(exit::USAGE)
 }
 
 #[tokio::main]
@@ -748,7 +768,7 @@ async fn main() -> ExitCode {
             err.exit();
         }
     };
-    if let Some(code) = handle_missing_gen_prompt(
+    if let Some(code) = check_gen_usage(
         &cli.command,
         std::io::stdin().is_terminal(),
         cli.global.json,
@@ -794,10 +814,11 @@ mod tests {
             system: None,
             code: false,
             max_tokens: None,
+            stream: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = handle_missing_gen_prompt(&cmd, true, true, &mut stdout, &mut stderr);
+        let code = check_gen_usage(&cmd, true, true, &mut stdout, &mut stderr);
         assert_eq!(code, Some(exit::USAGE));
         assert!(stderr.is_empty());
         let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -813,10 +834,11 @@ mod tests {
             system: None,
             code: false,
             max_tokens: None,
+            stream: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let code = handle_missing_gen_prompt(&cmd, true, false, &mut stdout, &mut stderr);
+        let code = check_gen_usage(&cmd, true, false, &mut stdout, &mut stderr);
         assert_eq!(code, Some(exit::USAGE));
         assert!(stdout.is_empty());
         assert_eq!(
@@ -833,6 +855,7 @@ mod tests {
             system: None,
             code: false,
             max_tokens: None,
+            stream: false,
         };
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
@@ -840,19 +863,20 @@ mod tests {
             system: None,
             code: false,
             max_tokens: None,
+            stream: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            handle_missing_gen_prompt(&no_prompt, false, true, &mut stdout, &mut stderr),
+            check_gen_usage(&no_prompt, false, true, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            handle_missing_gen_prompt(&with_prompt, true, true, &mut stdout, &mut stderr),
+            check_gen_usage(&with_prompt, true, true, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            handle_missing_gen_prompt(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            check_gen_usage(&Command::Providers, true, true, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
