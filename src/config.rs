@@ -906,4 +906,52 @@ base_url = "http://127.0.0.1:30000/v1"
         assert_eq!(cfg.providers["local"].status(), ProviderStatus::Ready);
         assert!(cfg.providers["local"].enabled);
     }
+
+    #[test]
+    fn starter_config_does_not_enable_local() {
+        let file: ConfigFile = toml::from_str(STARTER_CONFIG).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        if env::var("MERCURY_LOCAL_URL").is_err() {
+            assert!(!cfg.providers["local"].enabled);
+            assert!(!cfg.providers["local"].is_ready());
+        }
+    }
+
+    #[test]
+    fn fallback_mentioning_local_does_not_configure_local() {
+        let file: ConfigFile =
+            toml::from_str(r#"fallback = ["local", "zenmux", "openrouter"]"#).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        if env::var("MERCURY_LOCAL_URL").is_err() {
+            assert!(!cfg.providers["local"].enabled);
+        }
+    }
+
+    #[test]
+    fn preset_override_same_model_backfills_pricing() {
+        let toml_str = r#"
+[providers.zenmux]
+base_url = "https://zenmux.ai/api/v1"
+model = "inclusionai/llada2.1-flash"
+api_key_env = "ZENMUX_API_KEY"
+diffusion = true
+
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-v4-flash"
+api_key_env = "OPENROUTER_API_KEY"
+"#;
+        let file: ConfigFile = toml::from_str(toml_str).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        let zenmux = &cfg.providers["zenmux"];
+        assert_eq!(zenmux.price_in_per_mtok, Some(0.28));
+        assert_eq!(zenmux.price_out_per_mtok, Some(2.85));
+        let cost = zenmux.estimate_cost(1_000_000, 1_000_000).unwrap();
+        assert!((cost - 3.13).abs() < 1e-9);
+
+        let openrouter = &cfg.providers["openrouter"];
+        assert_eq!(openrouter.price_in_per_mtok, Some(0.09));
+        assert_eq!(openrouter.price_out_per_mtok, Some(0.18));
+        assert!(openrouter.request_usage_cost);
+    }
 }
