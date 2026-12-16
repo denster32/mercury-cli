@@ -18,6 +18,7 @@ No API key is needed for the test suite: `tests/cli.rs` runs the real binary aga
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo +1.85 check --locked --all-targets --all-features
 ```
 
 ## Layout
@@ -38,6 +39,10 @@ cargo test
 - Truncated (`finish_reason=length`) or empty output is never applied.
 - A failed `--verify` restores every file it touched.
 - `--json` output and exit codes are a contract with agents. Change them deliberately and record it in `CHANGELOG.md`.
+
+## Automated contributors
+
+Bots and coding agents should read [AGENTS.md](AGENTS.md) first. It lists what is in and out of scope and the current roadmap.
 
 ## Releases
 

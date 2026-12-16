@@ -1,11 +1,9 @@
 //! OpenAI-compatible chat client with timeouts, jittered retries, `Retry-After`
 //! support, provider fallback and a shared spend ledger.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -30,29 +28,214 @@ fn format_budget_error(scope: BudgetScope, spent: f64, limit: f64) -> String {
     }
 }
 
+/// Plain-language category for network/connection failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectKind {
+    Timeout,
+    Dns,
+    Tls,
+    Refused,
+    Other,
+}
+
+impl ConnectKind {
+    pub fn from_reqwest(err: &reqwest::Error) -> Self {
+        if err.is_timeout() {
+            return Self::Timeout;
+        }
+        // Walk the error source chain to distinguish TLS, DNS, and refused connections.
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        let mut saw_refused = false;
+        while let Some(e) = cur {
+            if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                    saw_refused = true;
+                } else if io_err.kind() == std::io::ErrorKind::TimedOut {
+                    return Self::Timeout;
+                }
+            }
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("tls")
+                || msg.contains("ssl")
+                || msg.contains("certificate")
+                || msg.contains("handshake")
+                || msg.contains("rustls")
+                || msg.contains("webpki")
+            {
+                return Self::Tls;
+            }
+            if msg.contains("dns")
+                || msg.contains("failed to lookup address")
+                || msg.contains("no such host")
+                || msg.contains("name or service not known")
+                || msg.contains("nodename nor servname")
+                || msg.contains("temporary failure in name resolution")
+            {
+                return Self::Dns;
+            }
+            if msg.contains("connection refused") {
+                saw_refused = true;
+            }
+            cur = e.source();
+        }
+        if saw_refused || err.is_connect() {
+            Self::Refused
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProviderError {
-    #[error("could not reach {provider} at {url}: {source}")]
+    #[error("{provider}: {}", fmt_connect(provider, url, *kind))]
     Connect {
         provider: String,
         url: String,
-        #[source]
-        source: reqwest::Error,
+        model: String,
+        api_key_env: Option<String>,
+        kind: ConnectKind,
     },
-    #[error("{provider} returned HTTP {status}: {body}")]
+    #[error("{provider}: {}", fmt_http(provider, *status, body, base_url, model, api_key_env.as_deref()))]
     Http {
         provider: String,
         status: u16,
         body: String,
+        base_url: String,
+        model: String,
+        api_key_env: Option<String>,
     },
-    #[error("{provider} returned an unreadable response: {detail}")]
-    Malformed { provider: String, detail: String },
+    #[error("{provider}: {}", fmt_malformed(base_url, detail))]
+    Malformed {
+        provider: String,
+        base_url: String,
+        detail: String,
+    },
     #[error("{}", format_budget_error(*scope, *spent, *limit))]
     Budget {
         scope: BudgetScope,
         spent: f64,
         limit: f64,
     },
+    #[error("cannot enforce spend limit for provider `{provider}`: token pricing or usage cost is unavailable")]
+    UnpricedBudget { provider: String },
+    #[error("{}", fmt_all_failed(attempts))]
+    AllFailed {
+        attempts: Vec<(String, ProviderError)>,
+    },
+}
+
+fn is_local_endpoint(provider: &str, url: &str) -> bool {
+    if provider == "local" {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]")
+        || lower.contains("://0.0.0.0")
+}
+
+fn display_endpoint(url: &str) -> &str {
+    url.strip_suffix("/chat/completions").unwrap_or(url)
+}
+
+fn fmt_connect(provider: &str, url: &str, kind: ConnectKind) -> String {
+    let endpoint = display_endpoint(url);
+    let local = is_local_endpoint(provider, url);
+    match kind {
+        ConnectKind::Refused if local => format!(
+            "could not connect to {endpoint} (connection refused). Start the local server or check MERCURY_LOCAL_URL."
+        ),
+        ConnectKind::Refused => format!(
+            "could not connect to {endpoint} (connection refused). Check base_url and server availability."
+        ),
+        ConnectKind::Timeout if local => format!(
+            "timed out reaching {endpoint}. Check that the local server is healthy or raise timeout_secs."
+        ),
+        ConnectKind::Timeout => format!(
+            "timed out reaching {endpoint}. Retry, check network connectivity, or raise timeout_secs."
+        ),
+        ConnectKind::Dns if local => format!(
+            "could not resolve host for {endpoint} (DNS error). Check MERCURY_LOCAL_URL or base_url."
+        ),
+        ConnectKind::Dns => format!(
+            "could not resolve host for {endpoint} (DNS error). Check base_url and network DNS."
+        ),
+        ConnectKind::Tls => format!(
+            "TLS handshake failed for {endpoint}. Check base_url, system clock, and CA certificates."
+        ),
+        ConnectKind::Other if local => format!(
+            "network error reaching {endpoint}. Start the local server or check MERCURY_LOCAL_URL."
+        ),
+        ConnectKind::Other => format!(
+            "network error reaching {endpoint}. Check network connectivity and base_url."
+        ),
+    }
+}
+
+fn fmt_http(
+    provider: &str,
+    status: u16,
+    body: &str,
+    base_url: &str,
+    model: &str,
+    api_key_env: Option<&str>,
+) -> String {
+    let detail = body.trim().trim_end_matches('.');
+    let suffix = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    };
+    match status {
+        401 | 403 => {
+            let hint = match api_key_env {
+                Some(env_name) => format!("Check ${env_name}."),
+                None => format!("Configure api_key_env for {provider}."),
+            };
+            format!("authentication failed (HTTP {status}){suffix}. {hint}")
+        }
+        402 => format!(
+            "account lacks credits or billing access (HTTP 402){suffix}. Top up your {provider} account or switch providers."
+        ),
+        404 => format!(
+            "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
+        ),
+        429 => format!(
+            "rate-limited the request (HTTP 429){suffix}. Retry shortly, lower -j, or add a fallback provider."
+        ),
+        408 => format!(
+            "upstream request timed out (HTTP 408){suffix}. Retry or check {provider} health."
+        ),
+        500..=599 => format!(
+            "upstream service failed (HTTP {status}){suffix}. Retry or check {provider} health."
+        ),
+        400 => format!(
+            "rejected the request (HTTP 400){suffix}. Check prompt size or `extra` fields."
+        ),
+        _ => format!(
+            "returned HTTP {status}{suffix}. Check provider config or run `mercury doctor`."
+        ),
+    }
+}
+
+fn fmt_malformed(base_url: &str, detail: &str) -> String {
+    let d = detail.trim().trim_end_matches('.');
+    format!(
+        "returned an unreadable response ({d}). Check base_url `{base_url}` or run `mercury doctor`."
+    )
+}
+
+fn fmt_all_failed(attempts: &[(String, ProviderError)]) -> String {
+    let mut out = format!("all {} providers failed:", attempts.len());
+    for (name, err) in attempts {
+        out.push_str("\n  - ");
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(&err.detail_message());
+    }
+    out
 }
 
 impl ProviderError {
@@ -69,7 +252,42 @@ impl ProviderError {
                     || *status == 429
                     || *status >= 500
             }
-            ProviderError::Budget { .. } => false,
+            ProviderError::Budget { .. }
+            | ProviderError::UnpricedBudget { .. }
+            | ProviderError::AllFailed { .. } => false,
+        }
+    }
+
+    /// Cause and recovery hint without a leading `{provider}: ` prefix.
+    fn detail_message(&self) -> String {
+        match self {
+            ProviderError::Connect {
+                provider,
+                url,
+                kind,
+                ..
+            } => fmt_connect(provider, url, *kind),
+            ProviderError::Http {
+                provider,
+                status,
+                body,
+                base_url,
+                model,
+                api_key_env,
+            } => fmt_http(
+                provider,
+                *status,
+                body,
+                base_url,
+                model,
+                api_key_env.as_deref(),
+            ),
+            ProviderError::Malformed {
+                base_url, detail, ..
+            } => fmt_malformed(base_url, detail),
+            ProviderError::Budget { .. }
+            | ProviderError::UnpricedBudget { .. }
+            | ProviderError::AllFailed { .. } => self.to_string(),
         }
     }
 }
@@ -148,11 +366,71 @@ impl Completion {
     }
 }
 
-/// Lock-free USD spend counter shared by every request in one invocation or
-/// linked to an optional parent session ledger.
+#[derive(Debug, Default)]
+struct LedgerState {
+    spent_micro_usd: u64,
+    reserved_micro_usd: u64,
+}
+
+fn usd_to_micro(usd: f64) -> u64 {
+    if usd.is_finite() && usd > 0.0 {
+        (usd * 1e6).round() as u64
+    } else {
+        0
+    }
+}
+
+fn estimated_to_micro(usd: f64) -> u64 {
+    if usd.is_nan() || (usd.is_infinite() && usd.is_sign_positive()) {
+        u64::MAX
+    } else if usd > 0.0 {
+        ((usd * 1e6).round() as u64).max(1)
+    } else {
+        0
+    }
+}
+
+/// RAII guard for an in-flight USD budget reservation (with optional parent session reservation).
+///
+/// Calling [`Reservation::commit`] releases the reserved amount and records
+/// actual spend. Dropping without committing releases the reservation.
+#[derive(Debug)]
+pub struct Reservation<'a> {
+    ledger: &'a Ledger,
+    reserved_micro_usd: u64,
+    parent: Option<Box<Reservation<'a>>>,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    pub fn commit(mut self, actual_usd: f64) {
+        self.committed = true;
+        let actual = usd_to_micro(actual_usd);
+        if self.reserved_micro_usd > 0 || actual > 0 {
+            let mut s = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.reserved_micro_usd = s.reserved_micro_usd.saturating_sub(self.reserved_micro_usd);
+            s.spent_micro_usd = s.spent_micro_usd.saturating_add(actual);
+        }
+        if let Some(parent) = self.parent.take() {
+            parent.commit(actual_usd);
+        }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.reserved_micro_usd > 0 {
+            let mut s = self.ledger.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.reserved_micro_usd = s.reserved_micro_usd.saturating_sub(self.reserved_micro_usd);
+        }
+    }
+}
+
+/// Shared USD spend tracker with in-flight budget reservations for one invocation
+/// or linked to an optional parent session ledger.
 #[derive(Debug, Default)]
 pub struct Ledger {
-    micro_usd: AtomicU64,
+    state: Mutex<LedgerState>,
     pub limit_usd: Option<f64>,
     pub scope: BudgetScope,
     parent: Option<Arc<Ledger>>,
@@ -161,7 +439,7 @@ pub struct Ledger {
 impl Ledger {
     pub fn new(limit_usd: Option<f64>) -> Arc<Self> {
         Arc::new(Self {
-            micro_usd: AtomicU64::new(0),
+            state: Mutex::new(LedgerState::default()),
             limit_usd,
             scope: BudgetScope::Call,
             parent: None,
@@ -170,7 +448,7 @@ impl Ledger {
 
     pub fn new_session(limit_usd: Option<f64>) -> Arc<Self> {
         Arc::new(Self {
-            micro_usd: AtomicU64::new(0),
+            state: Mutex::new(LedgerState::default()),
             limit_usd,
             scope: BudgetScope::Session,
             parent: None,
@@ -179,15 +457,31 @@ impl Ledger {
 
     pub fn with_parent(limit_usd: Option<f64>, parent: Arc<Ledger>) -> Arc<Self> {
         Arc::new(Self {
-            micro_usd: AtomicU64::new(0),
+            state: Mutex::new(LedgerState::default()),
             limit_usd,
             scope: BudgetScope::Call,
             parent: Some(parent),
         })
     }
 
+    pub fn has_limit(&self) -> bool {
+        self.limit_usd.is_some() || self.parent.as_ref().is_some_and(|p| p.has_limit())
+    }
+
     pub fn spent(&self) -> f64 {
-        self.micro_usd.load(Ordering::Relaxed) as f64 / 1e6
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .spent_micro_usd as f64
+            / 1e6
+    }
+
+    pub fn reserved(&self) -> f64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved_micro_usd as f64
+            / 1e6
     }
 
     pub fn remaining(&self) -> Option<f64> {
@@ -195,9 +489,11 @@ impl Ledger {
     }
 
     pub fn record(&self, usd: f64) {
-        if usd > 0.0 {
-            self.micro_usd
-                .fetch_add((usd * 1e6).round() as u64, Ordering::Relaxed);
+        let add = usd_to_micro(usd);
+        if add > 0 {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.spent_micro_usd = s.spent_micro_usd.saturating_add(add);
+            drop(s);
             if let Some(parent) = &self.parent {
                 parent.record(usd);
             }
@@ -208,16 +504,73 @@ impl Ledger {
         if let Some(parent) = &self.parent {
             parent.check()?;
         }
-        match self.limit_usd {
-            Some(limit) if self.spent() >= limit => Err(ProviderError::Budget {
-                scope: self.scope,
-                spent: self.spent(),
-                limit,
-            }),
-            _ => Ok(()),
+        let Some(limit) = self.limit_usd else {
+            return Ok(());
+        };
+        if limit.is_infinite() && limit.is_sign_positive() {
+            return Ok(());
         }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        let limit_micro = usd_to_micro(limit);
+        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+            return Err(ProviderError::Budget {
+                scope: self.scope,
+                spent: used as f64 / 1e6,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn reserve(&self, estimated_usd: f64) -> Result<Reservation<'_>, ProviderError> {
+        let parent_res = match &self.parent {
+            Some(parent) => Some(Box::new(parent.reserve(estimated_usd)?)),
+            None => None,
+        };
+        let Some(limit) = self.limit_usd else {
+            return Ok(Reservation {
+                ledger: self,
+                reserved_micro_usd: 0,
+                parent: parent_res,
+                committed: false,
+            });
+        };
+        if limit.is_infinite() && limit.is_sign_positive() {
+            return Ok(Reservation {
+                ledger: self,
+                reserved_micro_usd: 0,
+                parent: parent_res,
+                committed: false,
+            });
+        }
+        let limit_micro = usd_to_micro(limit);
+        let est_micro = estimated_to_micro(estimated_usd);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if limit.is_nan()
+            || limit <= 0.0
+            || used >= limit_micro
+            || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
+        {
+            return Err(ProviderError::Budget {
+                scope: self.scope,
+                spent: used as f64 / 1e6,
+                limit,
+            });
+        }
+        s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
+        Ok(Reservation {
+            ledger: self,
+            reserved_micro_usd: est_micro,
+            parent: parent_res,
+            committed: false,
+        })
     }
 }
+
+/// Default duration to skip a provider after a transport failure.
+pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Client {
@@ -226,6 +579,9 @@ pub struct Client {
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
+    pub extra: serde_json::Map<String, Value>,
+    pub cooldown: Duration,
+    cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +644,69 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_html(s: &str) -> bool {
+    let prefix = s.trim_start();
+    let sample = &prefix[..prefix.len().min(256)];
+    let lower = sample.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.contains("<html")
+        || lower.contains("<head>")
+        || lower.contains("<body")
+}
+
+fn extract_html_title(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let after_open = lower[start..].find('>')? + start + 1;
+    let end = lower[after_open..].find("</title>")? + after_open;
+    let title = collapse_whitespace(&s[after_open..end]);
+    (!title.is_empty()).then_some(title)
+}
+
+fn extract_json_error(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let msg = v
+        .get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+        })
+        .or_else(|| v.get("message").and_then(Value::as_str))
+        .or_else(|| v.get("detail").and_then(Value::as_str))?;
+    let cleaned = collapse_whitespace(msg);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn redact_secret(text: String, secret: Option<&str>) -> String {
+    match secret {
+        Some(k) if k.len() >= 4 => text.replace(k, "[REDACTED]"),
+        _ => text,
+    }
+}
+
+/// Extract a concise, single-line summary from an upstream HTTP error body,
+/// stripping JSON envelopes and HTML pages and redacting any echoed API key.
+fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let summary = if let Some(msg) = extract_json_error(trimmed) {
+        msg
+    } else if looks_like_html(trimmed) {
+        extract_html_title(trimmed).unwrap_or_else(|| "HTML error page".to_string())
+    } else {
+        collapse_whitespace(trimmed)
+    };
+    truncate(&redact_secret(summary, secret), 160)
+}
+
 impl Client {
     pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
         let http = reqwest::Client::builder()
@@ -295,12 +714,16 @@ impl Client {
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building HTTP client");
+        let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         Self {
             http,
             candidates,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
+            extra: serde_json::Map::new(),
+            cooldown: DEFAULT_COOLDOWN,
+            cooldowns,
         }
     }
 
@@ -308,7 +731,27 @@ impl Client {
         &self.candidates
     }
 
-    /// Clone this client with a fresh spend ledger (reusing the HTTP pool and provider list).
+    /// Estimate worst-case USD cost for a request before dispatch.
+    /// Returns `None` when the provider has no configured token prices.
+    fn estimate_request_cost(
+        provider: &Provider,
+        messages: &[Message],
+        opts: &ChatOptions,
+    ) -> Option<f64> {
+        let input_bytes: usize = messages
+            .iter()
+            .map(|m| m.role.len() + m.content.len())
+            .sum();
+        let prompt_tokens = ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4;
+        let completion_tokens = opts.max_tokens.unwrap_or_else(|| {
+            // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
+            let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
+            est.clamp(1024, 32_000)
+        }) as u64;
+        provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    /// Clone this client with a fresh spend ledger (reusing the HTTP pool, provider list, and cooldowns).
     pub fn with_ledger(&self, ledger: Arc<Ledger>) -> Self {
         Self {
             http: self.http.clone(),
@@ -316,6 +759,46 @@ impl Client {
             ledger,
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
+            extra: self.extra.clone(),
+            cooldown: self.cooldown,
+            cooldowns: self.cooldowns.clone(),
+        }
+    }
+
+    /// Clone this client with a fresh spend ledger preserving `limit_usd`.
+    pub fn with_fresh_ledger(&self) -> Self {
+        self.with_ledger(Ledger::new(self.ledger.limit_usd))
+    }
+
+    fn cooldown_skip_mask(&self) -> Vec<bool> {
+        if self.candidates.len() <= 1 {
+            return vec![false; self.candidates.len()];
+        }
+        let now = Instant::now();
+        let slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let flags: Vec<bool> = slots
+            .iter()
+            .map(|until| until.is_some_and(|t| t > now))
+            .collect();
+        if flags.iter().all(|&s| s) {
+            vec![false; self.candidates.len()]
+        } else {
+            flags
+        }
+    }
+
+    fn record_cooldown(&self, idx: usize) {
+        let until = Instant::now() + self.cooldown;
+        let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(until);
+        }
+    }
+
+    fn clear_cooldown(&self, idx: usize) {
+        let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = None;
         }
     }
 
@@ -325,23 +808,46 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Result<Completion, ProviderError> {
-        let mut failed = Vec::new();
-        let mut last_err = None;
-        for (name, provider) in &self.candidates {
-            self.ledger.check()?;
-            match self.chat_one(name, provider, messages, opts).await {
+        let skip = self.cooldown_skip_mask();
+        let mut passed_over: Vec<String> = Vec::new();
+        let mut failed: Vec<(String, ProviderError)> = Vec::new();
+        for (idx, (name, provider)) in self.candidates.iter().enumerate() {
+            if skip[idx] {
+                passed_over.push(name.clone());
+                continue;
+            }
+            let reservation =
+                if self.ledger.has_limit() {
+                    let estimated = Self::estimate_request_cost(provider, messages, opts)
+                        .ok_or_else(|| ProviderError::UnpricedBudget {
+                            provider: name.clone(),
+                        })?;
+                    Some(self.ledger.reserve(estimated)?)
+                } else {
+                    None
+                };
+            match self
+                .chat_one(name, provider, messages, opts, reservation)
+                .await
+            {
                 Ok(mut c) => {
-                    c.fell_back_from = failed;
+                    self.clear_cooldown(idx);
+                    c.fell_back_from = passed_over;
                     return Ok(c);
                 }
                 Err(e) if e.is_transport() => {
-                    failed.push(name.clone());
-                    last_err = Some(e);
+                    self.record_cooldown(idx);
+                    passed_over.push(name.clone());
+                    failed.push((name.clone(), e));
                 }
                 Err(e) => return Err(e),
             }
         }
-        Err(last_err.expect("at least one candidate provider"))
+        match failed.len() {
+            0 => unreachable!("at least one candidate provider is always attempted"),
+            1 => Err(failed.pop().expect("one failure").1),
+            _ => Err(ProviderError::AllFailed { attempts: failed }),
+        }
     }
 
     pub fn build_body(provider: &Provider, messages: &[Message], opts: &ChatOptions) -> Value {
@@ -378,33 +884,44 @@ impl Client {
         provider: &Provider,
         messages: &[Message],
         opts: &ChatOptions,
+        reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
         let url = format!(
             "{}/chat/completions",
             provider.base_url.trim_end_matches('/')
         );
-        let body = Self::build_body(provider, messages, opts);
+        let body = if self.extra.is_empty() {
+            Self::build_body(provider, messages, opts)
+        } else {
+            let mut merged = opts.clone();
+            let mut extra = self.extra.clone();
+            extra.extend(opts.extra.clone());
+            merged.extra = extra;
+            Self::build_body(provider, messages, &merged)
+        };
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
             let started = Instant::now();
             let mut req = self.http.post(&url).timeout(timeout).json(&body);
-            if let Some(key) = provider.api_key() {
+            let api_key = provider.api_key();
+            if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
             let result = req.send().await;
             let (err, wait) = match result {
                 Err(e) => {
+                    let fast_fail = e.is_connect();
                     let err = ProviderError::Connect {
                         provider: name.into(),
                         url: url.clone(),
-                        source: e,
+                        model: provider.model.clone(),
+                        api_key_env: provider.api_key_env.clone(),
+                        kind: ConnectKind::from_reqwest(&e),
                     };
                     // A refused connection will not heal in a few hundred ms; fail over fast.
-                    if let ProviderError::Connect { source, .. } = &err {
-                        if source.is_connect() {
-                            return Err(err);
-                        }
+                    if fast_fail {
+                        return Err(err);
                     }
                     (err, None)
                 }
@@ -413,17 +930,21 @@ impl Client {
                     if resp.status().is_success() {
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
-                            detail: e.to_string(),
+                            base_url: provider.base_url.clone(),
+                            detail: collapse_whitespace(&e.to_string()),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        return self.parse(name, provider, &bytes, latency_ms);
+                        return self.parse(name, provider, &bytes, latency_ms, reservation);
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
                     let err = ProviderError::Http {
                         provider: name.into(),
                         status,
-                        body: truncate(text.trim(), 400),
+                        body: summarize_http_body(&text, api_key.as_deref()),
+                        base_url: provider.base_url.clone(),
+                        model: provider.model.clone(),
+                        api_key_env: provider.api_key_env.clone(),
                     };
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
@@ -436,7 +957,7 @@ impl Client {
             }
             attempt += 1;
             let backoff = self.base_backoff_ms * 2u64.pow(attempt - 1);
-            let jitter = rand::thread_rng().gen_range(0..=backoff / 2 + 1);
+            let jitter = rand::random_range(0..=backoff / 2 + 1);
             let delay = wait.unwrap_or(Duration::from_millis(backoff + jitter));
             tokio::time::sleep(delay).await;
         }
@@ -448,13 +969,15 @@ impl Client {
         provider: &Provider,
         bytes: &[u8],
         latency_ms: u64,
+        reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
         let wire: WireResponse =
             serde_json::from_slice(bytes).map_err(|e| ProviderError::Malformed {
                 provider: name.into(),
+                base_url: provider.base_url.clone(),
                 detail: format!(
                     "{e}; body starts: {}",
-                    truncate(&String::from_utf8_lossy(bytes), 200)
+                    truncate(&collapse_whitespace(&String::from_utf8_lossy(bytes)), 120)
                 ),
             })?;
         let choice = wire
@@ -463,6 +986,7 @@ impl Client {
             .next()
             .ok_or_else(|| ProviderError::Malformed {
                 provider: name.into(),
+                base_url: provider.base_url.clone(),
                 detail: "no choices in response".into(),
             })?;
         let text = choice
@@ -480,8 +1004,15 @@ impl Client {
             },
             None => Usage::default(),
         };
-        if let Some(c) = usage.cost_usd {
-            self.ledger.record(c);
+        match (reservation, usage.cost_usd) {
+            (Some(res), Some(c)) => res.commit(c),
+            (Some(_), None) => {
+                return Err(ProviderError::UnpricedBudget {
+                    provider: name.into(),
+                });
+            }
+            (None, Some(c)) => self.ledger.record(c),
+            (None, None) => {}
         }
         Ok(Completion {
             text,
@@ -500,6 +1031,7 @@ impl Client {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn provider() -> Provider {
         let mut extra = BTreeMap::new();
@@ -534,7 +1066,19 @@ mod tests {
     fn ledger_enforces_limit() {
         let l = Ledger::new(Some(0.01));
         assert!(l.check().is_ok());
-        l.record(0.02);
+        let r = l.reserve(0.006).unwrap();
+        assert!((l.reserved() - 0.006).abs() < 1e-9);
+        assert!(matches!(
+            l.reserve(0.005),
+            Err(ProviderError::Budget {
+                scope: BudgetScope::Call,
+                ..
+            })
+        ));
+        r.commit(0.004);
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+        assert!((l.spent() - 0.004).abs() < 1e-9);
+        l.record(0.006);
         let err = l.check().unwrap_err();
         assert!(matches!(
             err,
@@ -544,6 +1088,13 @@ mod tests {
             }
         ));
         assert!(err.to_string().contains("per-call spend limit"));
+        assert!(matches!(
+            l.reserve(0.001),
+            Err(ProviderError::Budget {
+                scope: BudgetScope::Call,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -577,23 +1128,589 @@ mod tests {
     }
 
     #[test]
+    fn ledger_reservation_releases_on_drop() {
+        let l = Ledger::new(Some(0.01));
+        {
+            let _r = l.reserve(0.008).unwrap();
+            assert!((l.reserved() - 0.008).abs() < 1e-9);
+            assert!(matches!(
+                l.reserve(0.005),
+                Err(ProviderError::Budget { .. })
+            ));
+        }
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+        let r = l.reserve(0.005).unwrap();
+        r.commit(0.005);
+        assert!((l.spent() - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ledger_concurrent_reservations_never_exceed_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let l = Ledger::new(Some(0.01));
+        let threads = 16;
+        let start = Barrier::new(threads);
+        let hold = Barrier::new(threads);
+        let acquired = AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let l = &l;
+                let start = &start;
+                let hold = &hold;
+                let acquired = &acquired;
+                s.spawn(move || {
+                    start.wait();
+                    let guard = l.reserve(0.003).ok();
+                    if guard.is_some() {
+                        acquired.fetch_add(1, Ordering::Relaxed);
+                    }
+                    hold.wait();
+                    drop(guard);
+                });
+            }
+        });
+
+        assert_eq!(acquired.load(Ordering::Relaxed), 3);
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn unpriced_provider_rejected_under_budget_cap() {
+        let client = Client::new(vec![("custom".into(), provider())], Ledger::new(Some(1.0)));
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::UnpricedBudget { ref provider } if provider == "custom"
+        ));
+        assert!(!err.is_transport());
+    }
+
+    #[test]
+    fn parse_rejects_missing_usage_cost_under_budget_cap() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(1.0);
+        p.price_out_per_mtok = Some(2.0);
+        let ledger = Ledger::new(Some(1.0));
+        let res = ledger.reserve(0.01).unwrap();
+        let client = Client::new(vec![("p".into(), p.clone())], ledger.clone());
+        let body = br#"{"choices":[{"message":{"content":"hi"}}]}"#;
+        let err = client.parse("p", &p, body, 10, Some(res)).unwrap_err();
+        assert!(matches!(err, ProviderError::UnpricedBudget { .. }));
+        assert!((ledger.reserved() - 0.0).abs() < 1e-9);
+        assert!((ledger.spent() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_priced_provider_allowed_under_budget_cap() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(0.0);
+        let est =
+            Client::estimate_request_cost(&p, &[Message::user("hi")], &ChatOptions::default())
+                .unwrap();
+        assert!((est - 0.0).abs() < 1e-12);
+        let l = Ledger::new(Some(0.01));
+        let r = l.reserve(est).unwrap();
+        assert!((l.reserved() - 0.0).abs() < 1e-9);
+        r.commit(0.0);
+        assert!((l.spent() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_request_cost_uses_fallback_when_max_tokens_unset() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(1.0);
+        let est =
+            Client::estimate_request_cost(&p, &[Message::user("hi")], &ChatOptions::default())
+                .unwrap();
+        // Floor completion budget is 1024 tokens at $1/Mtok = $0.001024.
+        assert!((est - 0.001024).abs() < 1e-9);
+    }
+
+    #[test]
+    fn client_with_fresh_ledger_resets_spend_and_preserves_limit() {
+        let ledger = Ledger::new(Some(0.05));
+        ledger.record(0.04);
+        let client = Client::new(vec![("p".into(), provider())], ledger);
+        let fresh = client.with_fresh_ledger();
+        assert_eq!(fresh.ledger.limit_usd, Some(0.05));
+        assert_eq!(fresh.ledger.spent(), 0.0);
+        assert!(fresh.ledger.check().is_ok());
+        assert_eq!(fresh.candidates().len(), 1);
+        assert_eq!(fresh.max_retries, client.max_retries);
+        assert_eq!(fresh.base_backoff_ms, client.base_backoff_ms);
+        // Recording on the fresh ledger does not affect the original.
+        fresh.ledger.record(0.02);
+        assert!((client.ledger.spent() - 0.04).abs() < 1e-9);
+        assert!((fresh.ledger.spent() - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
     fn transport_classification() {
         let e = ProviderError::Http {
             provider: "p".into(),
             status: 400,
             body: String::new(),
+            base_url: "http://x/v1".into(),
+            model: "m".into(),
+            api_key_env: None,
         };
         assert!(!e.is_transport());
         let e = ProviderError::Http {
             provider: "p".into(),
             status: 503,
             body: String::new(),
+            base_url: "http://x/v1".into(),
+            model: "m".into(),
+            api_key_env: None,
         };
         assert!(e.is_transport());
+        let e = ProviderError::UnpricedBudget {
+            provider: "p".into(),
+        };
+        assert!(!e.is_transport());
     }
 
     #[test]
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("héllo", 2), "h…");
+    }
+
+    struct MiniStub {
+        url: String,
+        hits: Arc<AtomicU64>,
+    }
+
+    impl MiniStub {
+        fn start(handler: impl Fn(u64) -> (u16, Value) + Send + Sync + 'static) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let hits = Arc::new(AtomicU64::new(0));
+            let hits_bg = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body);
+                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (status, resp) = handler(n);
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                }
+            });
+            Self { url, hits }
+        }
+
+        fn count(&self) -> u64 {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    fn stub_provider(url: &str) -> Provider {
+        Provider {
+            base_url: url.into(),
+            model: "m".into(),
+            api_key_env: None,
+            diffusion: false,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            timeout_secs: Some(5),
+            request_usage_cost: false,
+        }
+    }
+
+    fn ok_body(text: &str) -> Value {
+        json!({
+            "model": "m",
+            "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+        })
+    }
+
+    #[tokio::test]
+    async fn expired_cooldown_retries_recovered_primary() {
+        let primary = MiniStub::start(|n| {
+            if n == 1 {
+                (503, json!({"error": "down"}))
+            } else {
+                (200, ok_body("from primary"))
+            }
+        });
+        let secondary = MiniStub::start(|_| (200, ok_body("from secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), stub_provider(&primary.url)),
+                ("secondary".into(), stub_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_millis(50);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // First call fails on primary and falls back to secondary.
+        let c1 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c1.provider, "secondary");
+        assert_eq!(c1.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 1);
+        assert_eq!(secondary.count(), 1);
+
+        // Second call via cloned Client during cooldown skips primary completely.
+        let cloned = client.clone();
+        let c2 = cloned.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c2.provider, "secondary");
+        assert_eq!(c2.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 1);
+        assert_eq!(secondary.count(), 2);
+
+        // After cooldown expires, Client retries and returns to the recovered primary.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let c3 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c3.provider, "primary");
+        assert!(c3.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 2);
+
+        // Subsequent calls continue using primary with cleared cooldown.
+        let c4 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c4.provider, "primary");
+        assert!(c4.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn all_candidates_in_cooldown_still_attempts_and_returns_error() {
+        let p1 = MiniStub::start(|_| (503, json!({"error": "p1 down"})));
+        let p2 = MiniStub::start(|_| (503, json!({"error": "p2 down"})));
+
+        let mut client = Client::new(
+            vec![
+                ("p1".into(), stub_provider(&p1.url)),
+                ("p2".into(), stub_provider(&p2.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // First call puts both candidates in cooldown.
+        let err1 = client.chat(&msgs, &opts).await.unwrap_err();
+        assert!(matches!(&err1, ProviderError::AllFailed { attempts } if attempts.len() == 2));
+        assert_eq!(p1.count(), 1);
+        assert_eq!(p2.count(), 1);
+
+        // Second call with all candidates in cooldown ignores filtering and tries both.
+        let err2 = client.chat(&msgs, &opts).await.unwrap_err();
+        assert!(matches!(&err2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
+        assert_eq!(p1.count(), 2);
+        assert_eq!(p2.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn non_transport_error_does_not_trigger_cooldown() {
+        let primary = MiniStub::start(|n| {
+            if n == 1 {
+                (400, json!({"error": "bad request"}))
+            } else {
+                (200, ok_body("ok"))
+            }
+        });
+        let secondary = MiniStub::start(|_| (200, ok_body("secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), stub_provider(&primary.url)),
+                ("secondary".into(), stub_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        let err = client.chat(&msgs, &opts).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 400, .. }));
+        assert_eq!(primary.count(), 1);
+        assert_eq!(secondary.count(), 0);
+
+        // Next call still hits primary because 400 did not cool it down.
+        let c = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c.provider, "primary");
+        assert!(c.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 0);
+    }
+
+    #[test]
+    fn summarize_http_body_extracts_json_and_strips_html_and_redacts_secrets() {
+        assert_eq!(
+            summarize_http_body(
+                r#"{"error":{"message":"Invalid API key: sk-secret-9999","type":"auth"}}"#,
+                Some("sk-secret-9999")
+            ),
+            "Invalid API key: [REDACTED]"
+        );
+        assert_eq!(summarize_http_body(r#"{"error":"busy"}"#, None), "busy");
+        assert_eq!(
+            summarize_http_body(r#"{"message":"Rate limit\n  exceeded"}"#, None),
+            "Rate limit exceeded"
+        );
+        assert_eq!(
+            summarize_http_body(
+                "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>",
+                None
+            ),
+            "502 Bad Gateway"
+        );
+        assert_eq!(
+            summarize_http_body("<html><body><p>Oops</p></body></html>", None),
+            "HTML error page"
+        );
+        assert_eq!(
+            summarize_http_body("  plain\n\ttext   body  ", None),
+            "plain text body"
+        );
+        assert_eq!(summarize_http_body("   ", None), "");
+    }
+
+    #[test]
+    fn http_status_display_includes_plain_cause_and_hint() {
+        let mk = |status: u16, body: &str| {
+            ProviderError::Http {
+                provider: "zenmux".into(),
+                status,
+                body: body.into(),
+                base_url: "https://zenmux.ai/api/v1".into(),
+                model: "inclusionai/llada2.1-flash".into(),
+                api_key_env: Some("ZENMUX_API_KEY".into()),
+            }
+            .to_string()
+        };
+
+        let s401 = mk(401, "Invalid API key");
+        assert!(s401.contains("HTTP 401"));
+        assert!(s401.contains("authentication failed"));
+        assert!(s401.contains("ZENMUX_API_KEY"));
+        assert!(s401.contains("Invalid API key"));
+
+        let s403 = mk(403, "Forbidden");
+        assert!(s403.contains("HTTP 403"));
+        assert!(s403.contains("ZENMUX_API_KEY"));
+
+        let s402 = mk(402, "Insufficient credits");
+        assert!(s402.contains("HTTP 402"));
+        assert!(s402.contains("credits") || s402.contains("billing"));
+
+        let s404 = mk(404, "No such model");
+        assert!(s404.contains("HTTP 404"));
+        assert!(s404.contains("inclusionai/llada2.1-flash"));
+        assert!(s404.contains("https://zenmux.ai/api/v1"));
+
+        let s429 = mk(429, "Too many requests");
+        assert!(s429.contains("HTTP 429"));
+        assert!(s429.contains("-j"));
+        assert!(s429.contains("fallback"));
+
+        let s408 = mk(408, "");
+        assert!(s408.contains("HTTP 408"));
+        assert!(s408.contains("timed out"));
+
+        let s503 = mk(503, "Overloaded");
+        assert!(s503.contains("HTTP 503"));
+        assert!(s503.contains("Retry"));
+
+        let s400 = mk(400, "context too long");
+        assert!(s400.contains("HTTP 400"));
+        assert!(s400.contains("prompt size"));
+        assert!(s400.contains("extra"));
+    }
+
+    #[test]
+    fn connect_malformed_and_budget_display_include_hints() {
+        let local_refused = ProviderError::Connect {
+            provider: "local".into(),
+            url: "http://127.0.0.1:30000/v1/chat/completions".into(),
+            model: "m".into(),
+            api_key_env: None,
+            kind: ConnectKind::Refused,
+        }
+        .to_string();
+        assert!(local_refused.contains("connection refused"));
+        assert!(local_refused.contains("MERCURY_LOCAL_URL"));
+        assert!(!local_refused.contains("/chat/completions"));
+
+        let dns = ProviderError::Connect {
+            provider: "zenmux".into(),
+            url: "https://zenmux.ai/api/v1/chat/completions".into(),
+            model: "m".into(),
+            api_key_env: Some("ZENMUX_API_KEY".into()),
+            kind: ConnectKind::Dns,
+        }
+        .to_string();
+        assert!(dns.contains("DNS"));
+        assert!(dns.contains("base_url"));
+
+        let tls = ProviderError::Connect {
+            provider: "zenmux".into(),
+            url: "https://zenmux.ai/api/v1/chat/completions".into(),
+            model: "m".into(),
+            api_key_env: Some("ZENMUX_API_KEY".into()),
+            kind: ConnectKind::Tls,
+        }
+        .to_string();
+        assert!(tls.contains("TLS"));
+        assert!(tls.contains("certificates"));
+
+        let timeout = ProviderError::Connect {
+            provider: "zenmux".into(),
+            url: "https://zenmux.ai/api/v1/chat/completions".into(),
+            model: "m".into(),
+            api_key_env: Some("ZENMUX_API_KEY".into()),
+            kind: ConnectKind::Timeout,
+        }
+        .to_string();
+        assert!(timeout.contains("timed out"));
+        assert!(timeout.contains("timeout_secs"));
+
+        let malformed = ProviderError::Malformed {
+            provider: "zenmux".into(),
+            base_url: "https://zenmux.ai/api/v1".into(),
+            detail: "no choices in response".into(),
+        }
+        .to_string();
+        assert!(malformed.contains("base_url"));
+        assert!(malformed.contains("mercury doctor"));
+
+        let budget = ProviderError::Budget {
+            scope: BudgetScope::Call,
+            spent: 0.50,
+            limit: 0.50,
+        }
+        .to_string();
+        assert!(budget.contains("spend limit"));
+        assert!(budget.contains("--max-cost"));
+        assert!(budget.contains("max_cost_usd"));
+    }
+
+    #[test]
+    fn all_failed_lists_every_attempt_in_order_without_duplicate_prefix() {
+        let err = ProviderError::AllFailed {
+            attempts: vec![
+                (
+                    "local".into(),
+                    ProviderError::Connect {
+                        provider: "local".into(),
+                        url: "http://127.0.0.1:30000/v1/chat/completions".into(),
+                        model: "m".into(),
+                        api_key_env: None,
+                        kind: ConnectKind::Refused,
+                    },
+                ),
+                (
+                    "zenmux".into(),
+                    ProviderError::Http {
+                        provider: "zenmux".into(),
+                        status: 401,
+                        body: "Invalid key".into(),
+                        base_url: "https://zenmux.ai/api/v1".into(),
+                        model: "m".into(),
+                        api_key_env: Some("ZENMUX_API_KEY".into()),
+                    },
+                ),
+            ],
+        };
+        let msg = err.to_string();
+        assert!(msg.starts_with("all 2 providers failed:"));
+        let local_pos = msg.find("- local: ").expect("local line");
+        let zenmux_pos = msg.find("- zenmux: ").expect("zenmux line");
+        assert!(local_pos < zenmux_pos);
+        assert!(!msg.contains("- zenmux: zenmux:"));
+        assert!(msg.contains("MERCURY_LOCAL_URL"));
+        assert!(msg.contains("ZENMUX_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn chat_returns_direct_error_for_single_provider_and_all_failed_for_multiple() {
+        let dead1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url1 = format!("http://{}/v1", dead1.local_addr().unwrap());
+        drop(dead1);
+
+        let dead2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url2 = format!("http://{}/v1", dead2.local_addr().unwrap());
+        drop(dead2);
+
+        let mut p1 = provider();
+        p1.base_url = url1;
+        let mut p2 = provider();
+        p2.base_url = url2;
+
+        let mut single = Client::new(vec![("local".into(), p1.clone())], Ledger::new(None));
+        single.max_retries = 0;
+        let err = single
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::Connect {
+                kind: ConnectKind::Refused,
+                ..
+            }
+        ));
+
+        let mut multi = Client::new(
+            vec![("local".into(), p1), ("backup".into(), p2)],
+            Ledger::new(None),
+        );
+        multi.max_retries = 0;
+        let err = multi
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        match err {
+            ProviderError::AllFailed { attempts } => {
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts[0].0, "local");
+                assert_eq!(attempts[1].0, "backup");
+            }
+            other => panic!("expected AllFailed, got {other:?}"),
+        }
     }
 }

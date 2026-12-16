@@ -103,7 +103,7 @@ pub struct Config {
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
-    /// The user configured the `local` provider (or listed it in `fallback`).
+    /// The user configured the `local` provider.
     #[serde(skip)]
     pub local_configured: bool,
 }
@@ -270,13 +270,24 @@ impl Config {
     }
 
     pub fn from_file(file: ConfigFile, sources: Vec<PathBuf>) -> Result<Self> {
-        let local_configured = file.providers.contains_key("local")
-            || file
-                .fallback
-                .as_ref()
-                .is_some_and(|fb| fb.iter().any(|n| n == "local"));
+        let local_configured = file.providers.contains_key("local");
         let mut providers = presets();
-        providers.extend(file.providers);
+        for (name, mut provider) in file.providers {
+            if let Some(preset) = providers.get(&name) {
+                if provider.model == preset.model {
+                    if provider.price_in_per_mtok.is_none() {
+                        provider.price_in_per_mtok = preset.price_in_per_mtok;
+                    }
+                    if provider.price_out_per_mtok.is_none() {
+                        provider.price_out_per_mtok = preset.price_out_per_mtok;
+                    }
+                    if !provider.request_usage_cost {
+                        provider.request_usage_cost = preset.request_usage_cost;
+                    }
+                }
+            }
+            providers.insert(name, provider);
+        }
 
         let default = env::var("MERCURY_PROVIDER")
             .ok()
@@ -301,6 +312,20 @@ impl Config {
         })
     }
 
+    pub fn is_local_configured(&self) -> bool {
+        self.local_configured || env::var("MERCURY_LOCAL_URL").is_ok()
+    }
+
+    pub fn is_provider_ready(&self, name: &str) -> bool {
+        let Some(p) = self.providers.get(name) else {
+            return false;
+        };
+        if name == "local" && !self.is_local_configured() {
+            return false;
+        }
+        p.is_ready()
+    }
+
     /// Providers to try, in order, for a request. A named provider is tried alone;
     /// `auto` yields every ready provider in fallback order. The `local` preset
     /// is only included in `auto` when the user opted in (config or env), so a
@@ -321,7 +346,7 @@ impl Config {
             return Ok(vec![(name.to_string(), p.clone())]);
         }
 
-        let local_opt_in = self.local_configured || env::var("MERCURY_LOCAL_URL").is_ok();
+        let local_opt_in = self.is_local_configured();
 
         let list: Vec<_> = self
             .fallback
@@ -348,7 +373,7 @@ pub const STARTER_CONFIG: &str = r#"# Mercury config. Every provider is an OpenA
 # Provider used when --provider is not given. "auto" tries `fallback` in order,
 # skipping providers whose API key env var is unset.
 default = "auto"
-fallback = ["local", "zenmux", "openrouter"]
+# fallback = ["local", "zenmux", "openrouter"]
 
 # Parallel requests for multi-file edits and `mercury batch`.
 concurrency = 8
@@ -362,10 +387,10 @@ concurrency = 8
 # Local diffusion LLM served by SGLang:
 #   python -m sglang.launch_server --model-path inclusionAI/LLaDA2.1-mini \
 #     --dllm-algorithm LowConfidence --port 30000
-[providers.local]
-base_url = "http://127.0.0.1:30000/v1"
-model = "inclusionAI/LLaDA2.1-mini"
-diffusion = true
+# [providers.local]
+# base_url = "http://127.0.0.1:30000/v1"
+# model = "inclusionAI/LLaDA2.1-mini"
+# diffusion = true
 
 # Hosted diffusion LLM.
 # [providers.zenmux]
@@ -373,6 +398,8 @@ diffusion = true
 # model = "inclusionai/llada2.1-flash"
 # api_key_env = "ZENMUX_API_KEY"
 # diffusion = true
+# price_in_per_mtok = 0.28
+# price_out_per_mtok = 2.85
 
 # Any other OpenAI-compatible endpoint works the same way:
 # [providers.fast]
@@ -450,5 +477,82 @@ mod tests {
         let merged = Config::from_file(base, vec![]).unwrap();
         assert_eq!(merged.max_cost_usd, Some(0.50));
         assert_eq!(merged.max_session_cost_usd, Some(2.50));
+    }
+
+    #[test]
+    fn starter_config_does_not_enable_local() {
+        let file: ConfigFile = toml::from_str(STARTER_CONFIG).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        assert!(!cfg.local_configured);
+        if env::var("MERCURY_LOCAL_URL").is_err() {
+            assert!(!cfg.is_provider_ready("local"));
+        }
+    }
+
+    #[test]
+    fn fallback_mentioning_local_does_not_configure_local() {
+        let file: ConfigFile =
+            toml::from_str(r#"fallback = ["local", "zenmux", "openrouter"]"#).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        assert!(!cfg.local_configured);
+    }
+
+    #[test]
+    fn preset_override_same_model_backfills_pricing() {
+        let toml_str = r#"
+[providers.zenmux]
+base_url = "https://zenmux.ai/api/v1"
+model = "inclusionai/llada2.1-flash"
+api_key_env = "ZENMUX_API_KEY"
+diffusion = true
+
+[providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-v4-flash"
+api_key_env = "OPENROUTER_API_KEY"
+"#;
+        let file: ConfigFile = toml::from_str(toml_str).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        let zenmux = &cfg.providers["zenmux"];
+        assert_eq!(zenmux.price_in_per_mtok, Some(0.28));
+        assert_eq!(zenmux.price_out_per_mtok, Some(2.85));
+        let cost = zenmux.estimate_cost(1_000_000, 1_000_000).unwrap();
+        assert!((cost - 3.13).abs() < 1e-9);
+
+        let openrouter = &cfg.providers["openrouter"];
+        assert_eq!(openrouter.price_in_per_mtok, Some(0.09));
+        assert_eq!(openrouter.price_out_per_mtok, Some(0.18));
+        assert!(openrouter.request_usage_cost);
+    }
+
+    #[test]
+    fn preset_override_different_model_does_not_backfill_pricing() {
+        let toml_str = r#"
+[providers.zenmux]
+base_url = "https://zenmux.ai/api/v1"
+model = "custom/other-model"
+api_key_env = "ZENMUX_API_KEY"
+diffusion = true
+"#;
+        let file: ConfigFile = toml::from_str(toml_str).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        let zenmux = &cfg.providers["zenmux"];
+        assert_eq!(zenmux.price_in_per_mtok, None);
+        assert_eq!(zenmux.price_out_per_mtok, None);
+        assert_eq!(zenmux.estimate_cost(1_000_000, 1_000_000), None);
+    }
+
+    #[test]
+    fn explicit_local_provider_marks_local_ready() {
+        let toml_str = r#"
+[providers.local]
+base_url = "http://127.0.0.1:30000/v1"
+model = "inclusionAI/LLaDA2.1-mini"
+diffusion = true
+"#;
+        let file: ConfigFile = toml::from_str(toml_str).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        assert!(cfg.local_configured);
+        assert!(cfg.is_provider_ready("local"));
     }
 }
