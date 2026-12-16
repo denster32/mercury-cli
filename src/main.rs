@@ -69,6 +69,10 @@ struct Global {
     /// Useful for diffusion sampler knobs, e.g. --extra steps=32.
     #[arg(long = "extra", global = true, value_name = "KEY=VALUE")]
     extra: Vec<String>,
+    /// Apply a named sampler profile (`[providers.NAME.profiles.PROFILE]`) to
+    /// every provider that defines it; others run with their defaults.
+    #[arg(long, global = true, env = "MERCURY_PROFILE", value_name = "PROFILE")]
+    profile: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -183,6 +187,9 @@ struct Ctx {
 impl Ctx {
     fn client(&self) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
+        if let Some(profile) = self.g.profile.as_deref().filter(|p| !p.is_empty()) {
+            config::apply_profile(&mut candidates, profile)?;
+        }
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
             if let Some(m) = &self.g.model {
@@ -486,6 +493,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
+                        "profiles": p.profiles.keys().collect::<Vec<_>>(),
                         "ready": ctx.cfg.is_provider_ready(name),
                     })
                 })
@@ -526,6 +534,13 @@ async fn run(cli: Cli) -> Result<u8> {
                         r["model"].as_str().unwrap_or(""),
                         r["base_url"].as_str().unwrap_or(""),
                     );
+                    let profiles: Vec<&str> = r["profiles"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if !profiles.is_empty() {
+                        println!("{:<12} profiles: {}", "", profiles.join(", "));
+                    }
                 }
             }
             Ok(exit::OK)

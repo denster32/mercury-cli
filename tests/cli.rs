@@ -184,7 +184,8 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .arg(config)
         .env_remove("MERCURY_PROVIDER")
         .env_remove("MERCURY_MODEL")
-        .env_remove("MERCURY_LOCAL_URL");
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_PROFILE");
     cmd
 }
 
@@ -2220,4 +2221,111 @@ fn gen_stream_rejects_json_and_code() {
         .args(["gen", "--stream", "--code", "q"])
         .assert()
         .code(2);
+}
+
+// ---------------------------------------------------------------- --profile
+
+fn profile_config(dir: &Path, first: &str, second: &str) -> PathBuf {
+    write_config(
+        dir,
+        &format!(
+            r#"default = "auto"
+fallback = ["dllm", "plain"]
+[providers.dllm]
+base_url = "{first}"
+model = "llada"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+extra = {{ steps = 32, threshold = 0.9 }}
+[providers.dllm.profiles.fast]
+steps = 8
+block_length = 4
+[providers.plain]
+base_url = "{second}"
+model = "ar"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#
+        ),
+    )
+}
+
+#[test]
+fn profile_overrides_extra_and_cli_extra_wins() {
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), &stub.url, "http://127.0.0.1:9/v1");
+    mercury(dir.path(), &cfg)
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success();
+    let req = stub.last();
+    assert_eq!(req["steps"], 8);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["threshold"], 0.9);
+
+    // Same via the environment, and --extra still has the last word.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_PROFILE", "fast")
+        .args(["--extra", "steps=12", "gen", "q"])
+        .assert()
+        .success();
+    let req = stub.last();
+    assert_eq!(req["steps"], 12);
+    assert_eq!(req["block_length"], 4);
+}
+
+#[test]
+fn profile_is_skipped_on_providers_that_do_not_define_it() {
+    let down = Stub::start(|_, _| (503, json!({ "error": "down" })));
+    let plain = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), &down.url, &plain.url);
+    mercury(dir.path(), &cfg)
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success()
+        .stdout("ok\n");
+    let req = plain.last();
+    assert!(req.get("steps").is_none());
+    assert!(req.get("block_length").is_none());
+}
+
+#[test]
+fn unknown_profile_is_an_error_that_lists_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), "http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    mercury(dir.path(), &cfg)
+        .args(["--profile", "turbo", "gen", "q"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unknown profile `turbo`"))
+        .stderr(predicates::str::contains("dllm.fast"));
+}
+
+#[test]
+fn providers_lists_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = profile_config(dir.path(), "http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1");
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let dllm = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "dllm")
+        .unwrap();
+    assert_eq!(dllm["profiles"], json!(["fast"]));
+    mercury(dir.path(), &cfg)
+        .arg("providers")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("profiles: fast"));
 }

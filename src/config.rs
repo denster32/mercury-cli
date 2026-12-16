@@ -37,6 +37,11 @@ pub struct Provider {
     /// sampler knobs (`steps`, `block_length`, `threshold`) or OpenRouter routing.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, toml::Value>,
+    /// Named bundles of `extra` fields selected with `--profile NAME`, e.g.
+    /// `[providers.local.profiles.fast] steps = 16`. A profile's fields
+    /// override `extra` on this provider only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, BTreeMap<String, toml::Value>>,
     /// Per-request timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -138,6 +143,7 @@ pub fn presets() -> BTreeMap<String, Provider> {
             price_in_per_mtok: Some(0.0),
             price_out_per_mtok: Some(0.0),
             extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             timeout_secs: Some(300),
             request_usage_cost: false,
         },
@@ -153,6 +159,7 @@ pub fn presets() -> BTreeMap<String, Provider> {
             price_in_per_mtok: Some(0.28),
             price_out_per_mtok: Some(2.85),
             extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: false,
         },
@@ -168,6 +175,7 @@ pub fn presets() -> BTreeMap<String, Provider> {
             price_in_per_mtok: Some(0.09),
             price_out_per_mtok: Some(0.18),
             extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: true,
         },
@@ -358,6 +366,39 @@ impl Config {
     }
 }
 
+/// Merge the named profile's fields into `extra` for every candidate that
+/// defines it. Fails if none of them do, listing the profiles that exist.
+pub fn apply_profile(candidates: &mut [(String, Provider)], profile: &str) -> Result<()> {
+    let mut applied = false;
+    for (_, p) in candidates.iter_mut() {
+        if let Some(fields) = p.profiles.get(profile) {
+            p.extra
+                .extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+            applied = true;
+        }
+    }
+    if !applied {
+        let mut known: Vec<String> = candidates
+            .iter()
+            .flat_map(|(name, p)| p.profiles.keys().map(move |k| format!("{name}.{k}")))
+            .collect();
+        known.sort();
+        let names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
+        if known.is_empty() {
+            bail!(
+                "unknown profile `{profile}`: no profiles are defined for {}",
+                names.join(", ")
+            );
+        }
+        bail!(
+            "unknown profile `{profile}` for {} (defined: {})",
+            names.join(", "),
+            known.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Starter config written by `mercury init`.
 pub const STARTER_CONFIG: &str = r#"# Mercury config. Every provider is an OpenAI-compatible /chat/completions endpoint.
 # Built-in presets: local, zenmux, openrouter. Entries here override or extend them.
@@ -389,6 +430,13 @@ concurrency = 8
 # diffusion = true
 # price_in_per_mtok = 0.28
 # price_out_per_mtok = 2.85
+
+# Sampler profiles: named bundles of extra request fields, picked with
+# `--profile NAME` (or MERCURY_PROFILE). Field names depend on your server.
+# [providers.local.profiles.fast]
+# steps = 16
+# [providers.local.profiles.careful]
+# steps = 64
 
 # Any other OpenAI-compatible endpoint works the same way:
 # [providers.fast]
@@ -444,6 +492,7 @@ mod tests {
                 price_in_per_mtok: None,
                 price_out_per_mtok: None,
                 extra: BTreeMap::new(),
+                profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: false,
             },
