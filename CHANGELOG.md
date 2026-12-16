@@ -4,7 +4,37 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning for tagged releases.
 
-## [2.0.0-alpha.1] - Unreleased
+## [2.0.0-alpha.2] - Unreleased
+
+Hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.
+
+### Added
+
+- `mercury batch --write/--verify/--verify-timeout`: batch file jobs can be applied with the same all-or-nothing rollback as `edit`. Batch jobs accept per-job `context`, `max_tokens` and `temperature` for every op.
+- `mercury fill -c/--context` for read-only context files.
+- The MCP server dispatches tool calls concurrently. Each call gets its own spend ledger, and `verify` implies `write`, matching the CLI.
+- Provider errors now say what went wrong and what to do: connection failures are classified (refused, timeout, DNS, TLS), and HTTP 401/402/403/404/429/5xx carry hints. Upstream bodies are summarized (JSON or HTML) and API keys are redacted. When several providers fail, the error lists each one.
+- A provider that just failed with a transport error is put in a short cooldown, so concurrent jobs stop hammering it.
+- `doctor` probes every provider concurrently, honors `--provider/--model`, and reports the config files it loaded.
+- `--max-cost` reserves an estimated cost before each request, so concurrent jobs cannot overshoot the cap. It fails fast with a clear error if the provider has no pricing.
+- An MSRV (1.85) CI job.
+
+### Changed
+
+- Exit code `1` (instead of `4`) when every batch job failed. `4` still means a partial failure.
+- Usage errors and `init` output use the JSON envelope under `--json`. `-q` also silences the truncation warning.
+- `--verify` commands run in their own process group, and the whole group is killed on timeout. Their output is streamed into a bounded 40-line tail, so a noisy build cannot exhaust memory.
+- The completion budget for `edit --lines` is sized from the selected region, not the whole file.
+- Results are returned in input order at any concurrency.
+- The starter config from `mercury init` no longer assumes a local server is running.
+
+### Fixed
+
+- Edits refuse two jobs that target the same file (after path normalization), instead of letting the last writer win.
+- Atomic writes use unique temp files, fsync, keep file permissions, and write through symlinks instead of replacing them.
+- Code extraction copes with nested fences and with multiple or unclosed `<think>` blocks, and keeps CRLF line endings.
+
+## [2.0.0-alpha.1] - 2026-12-15
 
 The project returns to its original goal: a fast, cheap, diffusion-LLM-backed worker CLI that other AI agents call. The Inception Labs Mercury API is no longer available, so every Inception dependency is gone.
 
