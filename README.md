@@ -17,7 +17,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/install.sh | bash -s -- --version v2.0.0-alpha.1
+curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/install.sh | bash -s -- --version v2.0.0-alpha.2
 ```
 
 Or from source (any platform with Rust 1.85+):

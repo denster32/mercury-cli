@@ -48,5 +48,5 @@ Bots and coding agents should read [AGENTS.md](AGENTS.md) first. It lists what i
 
 1. Bump `Cargo.toml` and update `CHANGELOG.md`.
 2. Confirm CI is green on `main`.
-3. Push a tag `vX.Y.Z` (hyphenated versions publish as prereleases).
+3. Push a tag `vX.Y.Z` (hyphenated versions publish as prereleases). You can also run the Release workflow by hand (Actions → Release → Run workflow) with the version: it creates the tag on `main`.
 4. Smoke-test one archive with `scripts/install.sh --version vX.Y.Z`.

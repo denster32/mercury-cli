@@ -4,9 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning for tagged releases.
 
-## [2.0.0-alpha.2] - Unreleased
+## [Unreleased]
 
-Hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.
+## [2.0.0-alpha.2] - 2026-12-16
+
+Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.
 
 ### Added
 
