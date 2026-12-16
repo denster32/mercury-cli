@@ -7,11 +7,14 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
@@ -30,7 +33,7 @@ fn tool_list() -> Value {
     well-specified, local changes (renames, signature changes, adding fields, boilerplate, \
     converting styles, adding docs/tests) where you already know what to do and want it done fast \
     and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
-    roll back all files automatically if it fails.",
+    roll back all files automatically if it fails (implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -39,7 +42,7 @@ fn tool_list() -> Value {
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file."}
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."}
                 },
                 "required": ["files", "instruction"]
             }
@@ -48,14 +51,19 @@ fn tool_list() -> Value {
             "name": "mercury_fill",
             "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
     followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context.",
+    should go; the worker writes the code for that line using the surrounding file as context. \
+    Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
+    automatically if it fails (implies write=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": {"type": "string"},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "write": {"type": "boolean", "default": false}
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
+                    "write": {"type": "boolean", "default": false},
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."}
                 },
                 "required": ["file"]
             }
@@ -70,7 +78,8 @@ fn tool_list() -> Value {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}},
-                    "code_only": {"type": "boolean", "default": false}
+                    "code_only": {"type": "boolean", "default": false},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."}
                 },
                 "required": ["prompt"]
             }
@@ -84,7 +93,8 @@ fn tool_list() -> Value {
                 "type": "object",
                 "properties": {
                     "jobs": {"type": "array", "items": {"type": "object"}},
-                    "write": {"type": "boolean", "default": false}
+                    "write": {"type": "boolean", "default": false},
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."}
                 },
                 "required": ["jobs"]
             }
@@ -109,6 +119,12 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
+fn u32_arg(args: &Value, key: &str) -> Option<u32> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
 fn paths_arg(args: &Value, key: &str) -> Vec<PathBuf> {
     args.get(key)
         .and_then(Value::as_array)
@@ -127,7 +143,8 @@ async fn call_tool(
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
-    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false);
+    let verify = str_arg(args, "verify").map(String::from);
+    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false) || verify.is_some();
     match name {
         "mercury_edit" => {
             let instruction = str_arg(args, "instruction")
@@ -146,9 +163,8 @@ async fn call_tool(
                     },
                 })
                 .collect();
-            let verify = str_arg(args, "verify").map(String::from);
             let opts = RunOptions {
-                write: write || verify.is_some(),
+                write,
                 verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 ..base.clone()
@@ -168,6 +184,9 @@ async fn call_tool(
             };
             let opts = RunOptions {
                 write,
+                verify,
+                context: ops::read_context(&paths_arg(args, "context_files"))?,
+                max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &[job], &opts).await;
@@ -184,7 +203,7 @@ async fn call_tool(
                     .get("code_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                max_tokens: base.max_tokens,
+                max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 temperature: base.temperature,
             };
             let r = tasks::generate(client, &req).await?;
@@ -204,11 +223,29 @@ async fn call_tool(
             let parsed = batch::parse(&jsonl)?;
             let opts = RunOptions {
                 write,
+                verify,
                 ..base.clone()
             };
-            let results = batch::run(client, parsed, &opts).await;
-            let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
-            Ok((json!({ "results": results }), ok))
+            let report = batch::run_with_report(client, parsed, &opts).await;
+            let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
+            let rollback_incomplete = report
+                .transaction
+                .as_ref()
+                .is_some_and(|t| t.rollback_incomplete);
+            let ok = verify_ok
+                && !rollback_incomplete
+                && report
+                    .results
+                    .iter()
+                    .all(|r| r["ok"].as_bool().unwrap_or(false));
+            let mut body = json!({ "results": report.results });
+            if let Some(v) = report.verify {
+                body["verify"] = serde_json::to_value(v)?;
+            }
+            if let Some(tx) = report.transaction {
+                body["transaction"] = serde_json::to_value(tx)?;
+            }
+            Ok((body, ok))
         }
         "mercury_recover" => {
             let tx_id =
@@ -249,7 +286,8 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(client, base, name, &args).await {
+            let call_client = client.with_fresh_ledger();
+            match call_tool(&call_client, base, name, &args).await {
                 Ok((value, ok)) => response(
                     id,
                     json!({
@@ -271,22 +309,59 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
     })
 }
 
+async fn write_reply(stdout: &Mutex<tokio::io::Stdout>, reply: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(reply)?;
+    bytes.push(b'\n');
+    let mut out = stdout.lock().await;
+    out.write_all(&bytes).await?;
+    out.flush().await?;
+    Ok(())
+}
+
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let client = Arc::new(client);
+    let base = Arc::new(base);
+    let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+
     while let Some(line) = lines.next_line().await? {
+        while let Some(res) = tasks.try_join_next() {
+            res??;
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&client, &base, &msg).await,
-            Err(e) => Some(error(Value::Null, -32700, format!("parse error: {e}"))),
-        };
-        if let Some(r) = reply {
-            stdout.write_all(r.to_string().as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+        match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => {
+                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && msg.get("id").is_some();
+                let client = Arc::clone(&client);
+                let base = Arc::clone(&base);
+                let stdout = Arc::clone(&stdout);
+                let sem = Arc::clone(&sem);
+                tasks.spawn(async move {
+                    let _permit = if is_tool_call {
+                        Some(sem.acquire_owned().await.expect("semaphore open"))
+                    } else {
+                        None
+                    };
+                    if let Some(reply) = handle(&client, &base, &msg).await {
+                        write_reply(&stdout, &reply).await?;
+                    }
+                    Ok::<(), anyhow::Error>(())
+                });
+            }
+            Err(e) => {
+                let reply = error(Value::Null, -32700, format!("parse error: {e}"));
+                write_reply(&stdout, &reply).await?;
+            }
         }
+    }
+
+    while let Some(res) = tasks.join_next().await {
+        res??;
     }
     Ok(())
 }
