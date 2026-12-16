@@ -6,6 +6,7 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -21,6 +22,7 @@ use rmcp::{tool, tool_router, ErrorData as McpError, RoleServer, ServerHandler, 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
 
 use crate::batch;
 use crate::ops::{self, FileJob, FileTask, RunOptions};
@@ -39,13 +41,13 @@ const TOOL_ORDER: &[&str] = &[
     "mercury_batch",
 ];
 
-/// Shared write/verify options for file-mutating tools (`mercury_edit`, `mercury_fill`).
+/// Shared write/verify options for file-mutating tools (`mercury_edit`, `mercury_fill`, `mercury_batch`).
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ApplyParams {
     /// Write changes to disk (default: false; implied when `verify` is set).
     #[serde(default)]
     pub write: bool,
-    /// Shell command run after writing; non-zero exit reverts every file.
+    /// Shell command run after writing; non-zero exit reverts every file. Implies write=true.
     #[serde(default)]
     pub verify: Option<String>,
 }
@@ -115,9 +117,8 @@ pub struct GenerateParams {
 pub struct BatchParams {
     /// List of edit/fill/gen job objects to run concurrently.
     pub jobs: Vec<Map<String, Value>>,
-    /// Write file changes to disk (default: false).
-    #[serde(default)]
-    pub write: bool,
+    #[serde(flatten)]
+    pub apply: ApplyParams,
 }
 
 fn structured_result(value: Value, ok: bool) -> CallToolResult {
@@ -139,15 +140,18 @@ fn tool_error(err: impl std::fmt::Display) -> CallToolResult {
 pub struct MercuryServer {
     client: Client,
     base: RunOptions,
+    sem: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl MercuryServer {
     pub fn new(client: Client, base: RunOptions) -> Self {
+        let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
         Self {
             client,
             base,
+            sem,
             tool_router: Self::tool_router(),
         }
     }
@@ -279,13 +283,26 @@ object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
             Err(e) => return tool_error(format!("{e:#}")),
         };
         let opts = RunOptions {
-            write: params.write,
+            write: params.apply.should_write(),
+            verify: params.apply.verify,
             ..self.base.clone()
         };
         let client = self.client.with_fresh_ledger();
-        let results = batch::run(&client, parsed, &opts).await;
-        let ok = results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
-        structured_result(json!({ "results": results }), ok)
+        let report = batch::run_with_report(&client, parsed, &opts).await;
+        let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
+        let ok = verify_ok
+            && report
+                .results
+                .iter()
+                .all(|r| r["ok"].as_bool().unwrap_or(false));
+        let mut body = json!({ "results": report.results });
+        if let Some(v) = report.verify {
+            match serde_json::to_value(v) {
+                Ok(val) => body["verify"] = val,
+                Err(e) => return tool_error(e),
+            }
+        }
+        structured_result(body, ok)
     }
 }
 
@@ -301,6 +318,7 @@ impl ServerHandler for MercuryServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        let _permit = self.sem.acquire().await.expect("semaphore open");
         let tcc = ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
     }
@@ -415,7 +433,7 @@ mod tests {
             .get("mercury_batch")
             .expect("mercury_batch registered");
         let batch_props = batch.input_schema["properties"].as_object().unwrap();
-        for key in ["jobs", "write"] {
+        for key in ["jobs", "write", "verify"] {
             assert!(batch_props.contains_key(key), "mercury_batch missing {key}");
         }
     }
