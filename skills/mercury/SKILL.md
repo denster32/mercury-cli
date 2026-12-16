@@ -17,7 +17,7 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"...","context":["types.rs"],"max_tokens":1024,"temperature":0.0}` per line; `context_files` also accepted) and run `mercury batch jobs.jsonl --verify "<fast check>"`
 - Generate text/code: `mercury gen --code "..." -c types.rs`
 
-Add `--json` for a structured report. Exit codes: `0` ok, `1` error (or every job failed without truncation), `2` usage (including interactive TTY stdin), `3` `--verify` failed (all changes rolled back), `4` partial failure or truncated output (truncated output is never written).
+Add `--json` for a structured report (preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged). Exit codes: `0` ok, `1` error (or every job failed without truncation), `2` usage (including interactive TTY stdin), `3` `--verify` failed (all changes rolled back), `4` partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

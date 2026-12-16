@@ -8,12 +8,11 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures::stream::{self, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -227,13 +226,55 @@ pub async fn dispatch_batch(
 /// atomically, run `opts.verify` once after writes, and revert every written
 /// file if verification fails.
 pub async fn run(client: &Client, jobs: Vec<BatchJobSpec>, opts: &RunOptions) -> BatchReport {
-    let mut outcomes: Vec<JobOutcome> = stream::iter(jobs.into_iter().enumerate())
-        .map(|(idx, spec)| run_one_job(client, idx, spec, opts))
-        .buffered(opts.concurrency.max(1))
-        .collect()
-        .await;
-
     let write = opts.write || opts.verify.is_some();
+    // Two jobs writing the same file would race; refuse the later duplicates.
+    let mut dup_iter = if write {
+        ops::duplicate_targets(jobs.iter().filter_map(|j| match &j.task {
+            BatchTask::Edit(e) => Some(e.file.as_path()),
+            BatchTask::Fill(f) => Some(f.file.as_path()),
+            BatchTask::Gen(_) => None,
+        }))
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let dups: Vec<Option<ops::DuplicateTargetError>> = jobs
+        .iter()
+        .map(|j| match &j.task {
+            BatchTask::Edit(_) | BatchTask::Fill(_) => dup_iter.next().flatten(),
+            BatchTask::Gen(_) => None,
+        })
+        .collect();
+
+    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order(
+        jobs.into_iter().enumerate().zip(dups),
+        opts.concurrency,
+        |((idx, spec), dup)| async move {
+            if let Some(err) = dup {
+                let id = spec.id.unwrap_or_else(|| json!(idx));
+                let path = match &spec.task {
+                    BatchTask::Edit(e) => e.file.display().to_string(),
+                    BatchTask::Fill(f) => f.file.display().to_string(),
+                    BatchTask::Gen(_) => String::new(),
+                };
+                return JobOutcome::Gen {
+                    ok: false,
+                    truncated: false,
+                    value: json!({
+                        "id": id,
+                        "path": path,
+                        "ok": false,
+                        "changed": false,
+                        "written": false,
+                        "error": err.to_string(),
+                    }),
+                };
+            }
+            run_one_job(client, idx, spec, opts).await
+        },
+    )
+    .await;
+
     let mut originals: HashMap<PathBuf, String> = HashMap::new();
     let mut any_written = false;
 
@@ -274,15 +315,15 @@ pub async fn run(client: &Client, jobs: Vec<BatchJobSpec>, opts: &RunOptions) ->
                 };
                 let report = ops::run_verify(cmd, timeout).await;
                 if !report.passed {
-                    let mut reverted_paths = HashMap::new();
+                    let mut reverted_paths = HashSet::new();
                     for (path, original) in &originals {
                         if ops::write_atomic(path, original).await.is_ok() {
-                            reverted_paths.insert(path.clone(), true);
+                            reverted_paths.insert(path.clone());
                         }
                     }
                     for outcome in &mut outcomes {
                         if let JobOutcome::File { report: f, .. } = outcome {
-                            if f.written && reverted_paths.contains_key(Path::new(&f.path)) {
+                            if f.written && reverted_paths.contains(Path::new(&f.path)) {
                                 f.written = false;
                                 f.reverted = true;
                             }
@@ -399,5 +440,93 @@ mod tests {
             }
             _ => panic!("expected gen"),
         }
+    }
+
+    #[tokio::test]
+    async fn run_merges_opts_fallbacks_for_gen_jobs() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = recorded.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                recorded_srv.lock().unwrap().push(req);
+                let resp = json!({
+                    "model": "stub",
+                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                stream.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            timeout_secs: None,
+            request_usage_cost: false,
+        };
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+
+        let jobs = parse(
+            "{\"id\":\"fallback\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
+             {\"id\":\"override\",\"op\":\"gen\",\"prompt\":\"p2\",\"temperature\":0.9,\"max_tokens\":128}",
+        )
+        .unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            temperature: Some(0.2),
+            max_tokens: Some(256),
+            ..Default::default()
+        };
+
+        let report = run(&client, jobs, &opts).await;
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0]["ok"], true);
+        assert_eq!(report.results[1]["ok"], true);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!((reqs[0]["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+        assert_eq!(reqs[0]["max_tokens"], 256);
+        assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-5);
+        assert_eq!(reqs[1]["max_tokens"], 128);
     }
 }
