@@ -12,13 +12,13 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Preview an edit (no writes): `mercury edit FILES... -i "precise instruction"`
 - Apply with rollback safety: `mercury edit FILES... -i "..." --verify "<fast check, e.g. cargo check -q / tsc --noEmit / pytest -q -x>"`
 - Rewrite just a region: `mercury edit FILE --lines START:END -i "..." --write`
-- Read-only context: add `-c path/to/types.rs` (repeatable on `edit`, `fill`, and `gen`)
-- Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --verify "<fast check>"`
-- Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line) and run `mercury batch jobs.jsonl --verify "<fast check>"`
+- Read-only context: add `-c path/to/types.rs` (repeatable, works on `edit`, `fill`, and `gen`)
+- Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
+- Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context_files`/`context`, `max_tokens`, `temperature`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`)
 - Generate text/code: `mercury gen --code "..."`
 - Inspect schemas: `mercury schema` prints the generated JSON Schema for batch jobs and MCP tools
 
-Add `--json` for a structured report. Exit codes: 0 ok, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Add `--json` for a structured report (preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged). Exit codes: 0 ok, 1 error, 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

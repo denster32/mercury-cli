@@ -1,4 +1,5 @@
-use std::io::{IsTerminal, Read};
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -208,7 +209,7 @@ impl Ctx {
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
-        client.default_extra = extra;
+        client.extra = extra;
         Ok(client)
     }
 
@@ -280,9 +281,14 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     if report.verify.as_ref().is_some_and(|v| !v.passed) {
         exit::VERIFY_FAILED
     } else if !report.ok {
-        let any_succeeded = report.files.iter().any(|f| f.ok);
-        let any_truncated = report.files.iter().any(|f| f.truncated);
-        if any_succeeded || any_truncated {
+        let any_ok = report.files.iter().any(|f| f.ok);
+        let any_truncated = report.files.iter().any(|f| {
+            f.truncated
+                || f.error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("finish_reason=length"))
+        });
+        if any_ok || any_truncated {
             exit::PARTIAL
         } else {
             exit::ERROR
@@ -357,7 +363,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 fmt_cost(r.meta.usage.cost_usd),
             ));
             if r.truncated {
-                eprintln!("mercury: warning: output hit max_tokens and was cut off");
+                ctx.stats("warning: output hit max_tokens and was cut off");
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
@@ -371,6 +377,10 @@ async fn run(cli: Cli) -> Result<u8> {
             apply,
         } => {
             let instruction = if instruction == "-" {
+                if std::io::stdin().is_terminal() {
+                    eprintln!("mercury: edit -i - needs instruction text on stdin");
+                    return Ok(exit::USAGE);
+                }
                 read_stdin()?
             } else {
                 instruction
@@ -411,7 +421,13 @@ async fn run(cli: Cli) -> Result<u8> {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
-                _ => read_stdin()?,
+                _ => {
+                    if std::io::stdin().is_terminal() {
+                        eprintln!("mercury: batch needs a JSONL file or jobs on stdin");
+                        return Ok(exit::USAGE);
+                    }
+                    read_stdin()?
+                }
             };
             let jobs = batch::parse(&input)?;
             let n = jobs.len();
@@ -426,18 +442,11 @@ async fn run(cli: Cli) -> Result<u8> {
                 ..Default::default()
             };
             let started = std::time::Instant::now();
-            let report = batch::run(&client, jobs, &opts).await;
+            let report = batch::run_with_report(&client, jobs, &opts).await;
             let mut failed = 0usize;
-            let mut succeeded = 0usize;
-            let mut any_truncated = false;
             for r in &report.results {
-                if r["ok"].as_bool().unwrap_or(false) {
-                    succeeded += 1;
-                } else {
+                if !r["ok"].as_bool().unwrap_or(false) {
                     failed += 1;
-                }
-                if r["truncated"].as_bool().unwrap_or(false) {
-                    any_truncated = true;
                 }
                 println!("{r}");
             }
@@ -456,17 +465,26 @@ async fn run(cli: Cli) -> Result<u8> {
                 started.elapsed().as_secs_f64(),
                 client.ledger.spent()
             ));
-            Ok(if report.verify.as_ref().is_some_and(|v| !v.passed) {
+            let any_ok = report
+                .results
+                .iter()
+                .any(|r| r["ok"].as_bool().unwrap_or(false));
+            let any_truncated = report.results.iter().any(|r| {
+                r["truncated"].as_bool().unwrap_or(false)
+                    || r["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("finish_reason=length"))
+            });
+            let code = if report.verify.as_ref().is_some_and(|v| !v.passed) {
                 exit::VERIFY_FAILED
-            } else if failed > 0 {
-                if succeeded > 0 || any_truncated {
-                    exit::PARTIAL
-                } else {
-                    exit::ERROR
-                }
-            } else {
+            } else if failed == 0 {
                 exit::OK
-            })
+            } else if any_ok || any_truncated {
+                exit::PARTIAL
+            } else {
+                exit::ERROR
+            };
+            Ok(code)
         }
         Command::Schema { .. } => unreachable!("handled before config load"),
         Command::Mcp => {
@@ -488,7 +506,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
-                        "ready": p.is_ready(),
+                        "ready": ctx.cfg.is_provider_ready(name),
                     })
                 })
                 .collect();
@@ -508,14 +526,18 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.fallback.join(" → ")
                 );
                 for r in rows {
+                    let name = r["name"].as_str().unwrap_or("");
+                    let status = if r["ready"].as_bool() == Some(true) {
+                        "ready"
+                    } else if name == "local" && !ctx.cfg.is_local_configured() {
+                        "not configured"
+                    } else {
+                        "no key"
+                    };
                     println!(
-                        "{:<12} {:<6} {:<10} {}  ({})",
-                        r["name"].as_str().unwrap_or(""),
-                        if r["ready"].as_bool() == Some(true) {
-                            "ready"
-                        } else {
-                            "no key"
-                        },
+                        "{:<12} {:<14} {:<10} {}  ({})",
+                        name,
+                        status,
                         if r["diffusion"].as_bool() == Some(true) {
                             "diffusion"
                         } else {
@@ -545,7 +567,17 @@ async fn run(cli: Cli) -> Result<u8> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&path, config::STARTER_CONFIG)?;
-            println!("wrote {}", path.display());
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                    }))?
+                );
+            } else {
+                println!("wrote {}", path.display());
+            }
             Ok(exit::OK)
         }
     }
@@ -574,62 +606,101 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
+    let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
+        Some(name) if name != "auto" => {
+            let (k, p) =
+                ctx.cfg.providers.get_key_value(name).with_context(|| {
+                    format!("unknown provider `{name}` (see `mercury providers`)")
+                })?;
+            vec![(k, p)]
+        }
+        _ => ctx.cfg.providers.iter().collect(),
+    };
+
+    let config_files: Vec<String> = ctx
+        .cfg
+        .sources
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     let mut rows = Vec::new();
     println_if(
         !ctx.g.json,
         &format!(
             "config files: {}",
-            if ctx.cfg.sources.is_empty() {
+            if config_files.is_empty() {
                 "(none, using built-in presets)".to_string()
             } else {
-                ctx.cfg
-                    .sources
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                config_files.join(", ")
             }
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    let mut any_ok = false;
-    for (name, p) in &ctx.cfg.providers {
-        let mut row = json!({ "name": name, "model": p.model, "base_url": p.base_url, "diffusion": p.diffusion });
-        if !p.is_ready() {
-            row["status"] = json!("missing_key");
-            row["detail"] = json!(format!("set ${}", p.api_key_env.as_deref().unwrap_or("")));
-        } else {
+    // Probe every target concurrently: wall time is the slowest probe, not the sum.
+    let probes = targets.into_iter().map(|(name, p)| {
+        let auto = &auto;
+        async move {
             let mut provider = p.clone();
-            provider.timeout_secs = Some(20);
-            let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-            client.max_retries = 0;
-            let opts = ChatOptions {
-                max_tokens: Some(8),
-                temperature: Some(0.0),
-                ..Default::default()
-            };
-            match client
-                .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                .await
-            {
-                Ok(c) => {
-                    any_ok = true;
-                    row["status"] = json!("ok");
-                    row["latency_ms"] = json!(c.latency_ms);
-                    row["reply"] = json!(c.text.trim());
+            if let Some(m) = &ctx.g.model {
+                provider.model = m.clone();
+                provider.diffusion = config::looks_like_diffusion(m);
+            }
+            let mut row = json!({
+                "name": name,
+                "model": provider.model,
+                "base_url": provider.base_url,
+                "diffusion": provider.diffusion
+            });
+            let mut ok = false;
+            if !ctx.cfg.is_provider_ready(name) {
+                if name == "local" && !ctx.cfg.is_local_configured() {
+                    row["status"] = json!("not_configured");
+                    row["detail"] =
+                        json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
+                } else {
+                    row["status"] = json!("missing_key");
+                    row["detail"] = json!(format!(
+                        "set ${}",
+                        provider.api_key_env.as_deref().unwrap_or("")
+                    ));
                 }
-                Err(e) => {
-                    row["status"] = json!("error");
-                    row["detail"] = json!(e.to_string());
+            } else {
+                provider.timeout_secs = Some(20);
+                let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
+                client.max_retries = 0;
+                let opts = ChatOptions {
+                    max_tokens: Some(8),
+                    temperature: Some(0.0),
+                    ..Default::default()
+                };
+                match client
+                    .chat(&[Message::user("Reply with the single word: ok")], &opts)
+                    .await
+                {
+                    Ok(c) => {
+                        ok = true;
+                        row["status"] = json!("ok");
+                        row["latency_ms"] = json!(c.latency_ms);
+                        row["reply"] = json!(c.text.trim());
+                    }
+                    Err(e) => {
+                        row["status"] = json!("error");
+                        row["detail"] = json!(e.to_string());
+                    }
                 }
             }
+            row["in_auto"] = json!(auto
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+            (name, row, ok)
         }
-        row["in_auto"] = json!(auto
-            .as_ref()
-            .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+    });
+    let mut any_ok = false;
+    for (name, row, ok) in futures::future::join_all(probes).await {
+        any_ok |= ok;
         if !ctx.g.json {
             println!(
-                "{:<12} {:<12} {}{}",
+                "{:<12} {:<14} {}{}",
                 name,
                 row["status"].as_str().unwrap_or(""),
                 row.get("latency_ms")
@@ -643,7 +714,10 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     if ctx.g.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "providers": rows }))?
+            serde_json::to_string_pretty(&json!({
+                "config_files": config_files,
+                "providers": rows
+            }))?
         );
     } else if !any_ok {
         println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
@@ -672,20 +746,71 @@ fn tty_stdin_error(cmd: &Command) -> Option<&'static str> {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let json = cli.global.json;
-    if std::io::stdin().is_terminal() {
-        if let Some(msg) = tty_stdin_error(&cli.command) {
-            if json {
-                println!("{}", json!({ "ok": false, "error": msg }));
-            } else {
-                eprintln!("mercury: {msg}");
-            }
-            return ExitCode::from(exit::USAGE);
+fn has_json_flag<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    for arg in args.into_iter().skip(1) {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
         }
     }
+    false
+}
+
+fn handle_missing_gen_prompt(
+    command: &Command,
+    stdin_is_terminal: bool,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Option<u8> {
+    if stdin_is_terminal {
+        if let Some(msg) = tty_stdin_error(command) {
+            if json {
+                let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+            } else {
+                let _ = writeln!(stderr, "mercury: {msg}");
+            }
+            return Some(exit::USAGE);
+        }
+    }
+    None
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            if has_json_flag(std::env::args_os()) {
+                println!(
+                    "{}",
+                    json!({ "ok": false, "error": err.to_string().trim() })
+                );
+                return ExitCode::from(exit::USAGE);
+            }
+            err.exit();
+        }
+    };
+    if let Some(code) = handle_missing_gen_prompt(
+        &cli.command,
+        std::io::stdin().is_terminal(),
+        cli.global.json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ) {
+        return ExitCode::from(code);
+    }
+    let json = cli.global.json;
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -787,5 +912,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn has_json_flag_detects_flag_before_double_dash() {
+        assert!(has_json_flag(["mercury", "--json", "gen"]));
+        assert!(has_json_flag(["mercury", "edit", "--json"]));
+        assert!(has_json_flag(["mercury", "--json", "--", "arg"]));
+        assert!(!has_json_flag(["mercury", "gen", "--", "--json"]));
+        assert!(!has_json_flag(["mercury", "--bogus", "--", "--json"]));
+        assert!(!has_json_flag(["--json", "gen"]));
+        assert!(!has_json_flag(["mercury", "gen", "hi"]));
+    }
+
+    #[test]
+    fn missing_gen_prompt_formats_json_when_tty_and_json_enabled() {
+        let cmd = Command::Gen {
+            prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = handle_missing_gen_prompt(&cmd, true, true, &mut stdout, &mut stderr);
+        assert_eq!(code, Some(exit::USAGE));
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "gen needs a PROMPT argument or text on stdin");
+    }
+
+    #[test]
+    fn missing_gen_prompt_formats_plain_stderr_when_json_disabled() {
+        let cmd = Command::Gen {
+            prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = handle_missing_gen_prompt(&cmd, true, false, &mut stdout, &mut stderr);
+        assert_eq!(code, Some(exit::USAGE));
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: gen needs a PROMPT argument or text on stdin\n"
+        );
+    }
+
+    #[test]
+    fn missing_gen_prompt_allows_non_tty_or_explicit_prompt() {
+        let no_prompt = Command::Gen {
+            prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let with_prompt = Command::Gen {
+            prompt: Some("hi".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            handle_missing_gen_prompt(&no_prompt, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            handle_missing_gen_prompt(&with_prompt, true, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            handle_missing_gen_prompt(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 }

@@ -20,7 +20,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 curl -fsSL https://raw.githubusercontent.com/denster32/mercury-cli/main/scripts/install.sh | bash -s -- --version v2.0.0-alpha.1
 ```
 
-Or from source (any platform with Rust 1.82+):
+Or from source (any platform with Rust 1.85+):
 
 ```bash
 cargo install --git https://github.com/denster32/mercury-cli
@@ -97,7 +97,7 @@ Run `mercury schema` (or `mercury schema batch-job`) to inspect the exact JSON S
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Error (config, provider, I/O) |
+| 1 | Error (config, provider, I/O), or every batch job failed |
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |
