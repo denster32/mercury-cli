@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -54,6 +54,7 @@ enum ColorChoice {
 }
 
 #[derive(Args, Clone)]
+#[command(next_help_heading = "Global Options")]
 struct Global {
     /// Provider name (local, zenmux, openrouter, or one from config). Default: config, else auto.
     #[arg(short, long, global = true, env = "MERCURY_PROVIDER")]
@@ -61,7 +62,7 @@ struct Global {
     /// Override the provider's model id.
     #[arg(short, long, global = true, env = "MERCURY_MODEL")]
     model: Option<String>,
-    /// Use this config file instead of the global + project config.
+    /// Use this config file instead of the global + project config (for `init`, write to this path).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Emit machine-readable JSON on stdout.
@@ -189,10 +190,12 @@ enum Command {
     },
     /// List configured providers.
     Providers,
-    /// Write a starter config (./.mercury.toml, or the global config with --global).
+    /// Write a starter config (./.mercury.toml, --config PATH, or the global config with --global).
     Init {
+        /// Write to the global user config (~/.config/mercury/config.toml) instead of ./.mercury.toml.
         #[arg(long)]
         global: bool,
+        /// Overwrite the target config file if it already exists.
         #[arg(long)]
         force: bool,
     },
@@ -462,8 +465,36 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
-fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
-    let path = if global {
+fn cli_command() -> clap::Command {
+    let mut cmd = Cli::command();
+    let hidden_dry_run = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "dry_run")
+        .expect("global --dry-run arg must exist")
+        .clone()
+        .hide(true);
+    let hidden_json = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "json")
+        .expect("global --json arg must exist")
+        .clone()
+        .hide(true);
+    for name in ["init", "providers", "doctor", "mcp", "completions", "bench"] {
+        cmd = cmd.mut_subcommand(name, |sub| sub.arg(hidden_dry_run.clone()));
+    }
+    cmd.mut_subcommand("completions", |sub| sub.arg(hidden_json.clone()))
+}
+
+fn run_init(
+    global: bool,
+    force: bool,
+    config_path: Option<PathBuf>,
+    json: bool,
+    quiet: bool,
+) -> Result<u8> {
+    let path = if let Some(path) = config_path {
+        path
+    } else if global {
         config::global_config_path().context("cannot locate a home directory")?
     } else {
         PathBuf::from(config::PROJECT_CONFIG_NAME)
@@ -488,20 +519,29 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
         );
     } else {
         println!("wrote {}", path.display());
+        if !quiet {
+            println!(
+                "\nNext steps:\n  1. Set a provider key or local server URL (or uncomment a provider in {}):\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
+                path.display()
+            );
+        }
     }
     Ok(exit::OK)
 }
 
 async fn run(cli: Cli) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force } => return run_init(global, force, cli.global.json),
-        Command::Completions { shell } => {
-            clap_complete::generate(
-                shell,
-                &mut Cli::command(),
-                "mercury",
-                &mut std::io::stdout(),
+        Command::Init { global, force } => {
+            return run_init(
+                global,
+                force,
+                cli.global.config,
+                cli.global.json,
+                cli.global.quiet,
             );
+        }
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut cli_command(), "mercury", &mut std::io::stdout());
             return Ok(exit::OK);
         }
         _ => {}
@@ -1148,10 +1188,14 @@ fn check_usage(
     command: &Command,
     stdin_is_terminal: bool,
     json: bool,
+    has_config: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
     let msg = match command {
+        Command::Init { global: true, .. } if has_config => {
+            "init cannot combine --config with --global"
+        }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
@@ -1214,7 +1258,10 @@ fn handle_run_error(
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match cli_command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
@@ -1244,6 +1291,7 @@ async fn main() -> ExitCode {
         &cli.command,
         std::io::stdin().is_terminal(),
         cli.global.json,
+        cli.global.config.is_some(),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ) {
@@ -1301,7 +1349,7 @@ mod tests {
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, true, &mut stdout, &mut stderr);
+            let code = check_usage(&cmd, true, true, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stderr.is_empty());
             let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -1325,7 +1373,7 @@ mod tests {
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, false, &mut stdout, &mut stderr);
+            let code = check_usage(&cmd, true, false, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stdout.is_empty());
             assert_eq!(
@@ -1370,19 +1418,26 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&no_prompt, false, true, &mut stdout, &mut stderr),
+            check_usage(&no_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&dash_prompt, false, true, &mut stdout, &mut stderr),
+            check_usage(&dash_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&with_prompt, true, true, &mut stdout, &mut stderr),
+            check_usage(&with_prompt, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            check_usage(
+                &Command::Providers,
+                true,
+                true,
+                false,
+                &mut stdout,
+                &mut stderr
+            ),
             None
         );
         assert!(stdout.is_empty());
@@ -1404,7 +1459,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1414,7 +1469,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -1426,7 +1481,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1449,7 +1504,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1459,7 +1514,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -1471,7 +1526,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1494,7 +1549,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&multi, false, true, &mut stdout, &mut stderr),
+            check_usage(&multi, false, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1504,7 +1559,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&multi, false, false, &mut stdout, &mut stderr),
+            check_usage(&multi, false, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -1527,7 +1582,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&single, false, true, &mut stdout, &mut stderr),
+            check_usage(&single, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1545,7 +1600,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+                check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stderr.is_empty());
@@ -1555,7 +1610,7 @@ mod tests {
 
             stdout.clear();
             assert_eq!(
-                check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+                check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stdout.is_empty());
@@ -1567,7 +1622,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+                check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
                 None
             );
             assert!(stdout.is_empty());
@@ -1582,7 +1637,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&with_file, true, true, &mut stdout, &mut stderr),
+            check_usage(&with_file, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1702,6 +1757,7 @@ mod tests {
                 &Command::Bench { runs: 0 },
                 false,
                 true,
+                false,
                 &mut stdout,
                 &mut stderr
             ),
@@ -1716,6 +1772,7 @@ mod tests {
         assert_eq!(
             check_usage(
                 &Command::Bench { runs: 0 },
+                false,
                 false,
                 false,
                 &mut stdout,
@@ -1733,6 +1790,7 @@ mod tests {
                 &Command::Bench { runs: 1 },
                 false,
                 true,
+                false,
                 &mut stdout,
                 &mut stderr
             ),
@@ -1835,7 +1893,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1849,11 +1907,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&cmd, false, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1986,7 +2044,7 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, true, &mut stdout, &mut stderr),
+                    check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stderr.is_empty());
@@ -1996,7 +2054,7 @@ mod tests {
 
                 stdout.clear();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, false, &mut stdout, &mut stderr),
+                    check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stdout.is_empty());
@@ -2054,5 +2112,49 @@ mod tests {
         assert_eq!(v["truncated"], true);
         assert!(v.get("output_path").is_none());
         assert!(v.get("written").is_none());
+    }
+
+    #[test]
+    fn init_rejects_config_combined_with_global() {
+        let cmd = Command::Init {
+            global: true,
+            force: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "init cannot combine --config with --global");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(&cmd, false, false, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: init cannot combine --config with --global\n"
+        );
+
+        let local_init = Command::Init {
+            global: false,
+            force: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&local_init, false, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            None
+        );
     }
 }
