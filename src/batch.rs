@@ -9,7 +9,7 @@
 //! Each output line is the result for one job, in input order.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -249,14 +249,19 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             if !written_indices.is_empty() {
                 let report = ops::run_verify(cmd, opts.verify_timeout).await;
                 if !report.passed {
+                    let to_revert: Vec<(&Path, &str)> = originals
+                        .iter()
+                        .map(|(path, original)| (path.as_path(), original.as_str()))
+                        .collect();
+                    let revert_results = ops::write_atomic_many(&to_revert, opts.concurrency).await;
                     let mut reverted_paths = HashSet::new();
-                    for (path, original) in &originals {
-                        if ops::write_atomic(path, original).await.is_ok() {
-                            reverted_paths.insert(path.clone());
+                    for ((path, _), res) in to_revert.into_iter().zip(revert_results) {
+                        if res.is_ok() {
+                            reverted_paths.insert(path);
                         }
                     }
                     for (idx, path) in &written_indices {
-                        if reverted_paths.contains(path) {
+                        if reverted_paths.contains(path.as_path()) {
                             if let Some(obj) = results[*idx].as_object_mut() {
                                 obj.insert("written".into(), json!(false));
                                 obj.insert("reverted".into(), json!(true));
@@ -423,5 +428,114 @@ mod tests {
         assert_eq!(reqs[0]["max_tokens"], 256);
         assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-5);
         assert_eq!(reqs[1]["max_tokens"], 128);
+    }
+
+    #[tokio::test]
+    async fn run_with_report_reverts_all_written_files_concurrently_on_failed_verify() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let resp = json!({
+                "model": "stub",
+                "choices": [{ "message": { "role": "assistant", "content": "updated\n" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http = http.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body).await;
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            timeout_secs: Some(30),
+            request_usage_cost: false,
+        };
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut jobs = Vec::new();
+        for i in 0..12 {
+            let p = dir.path().join(format!("batch-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            paths.push(p.clone());
+            jobs.push(Job::File {
+                id: json!(format!("job-{i}")),
+                job: FileJob {
+                    path: p,
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                    },
+                },
+                context: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+            });
+        }
+
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 4,
+            ..Default::default()
+        };
+
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert!(!report.verify.as_ref().unwrap().passed);
+        assert_eq!(report.results.len(), 12);
+        for (i, (p, val)) in paths.iter().zip(report.results.iter()).enumerate() {
+            assert_eq!(val["id"], format!("job-{i}"));
+            assert_eq!(val["ok"], true);
+            assert_eq!(val["written"], false);
+            assert_eq!(val["reverted"], true);
+            assert_eq!(
+                std::fs::read_to_string(p).unwrap(),
+                format!("original-{i}\n")
+            );
+        }
     }
 }
