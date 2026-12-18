@@ -8,8 +8,8 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
@@ -586,76 +586,16 @@ pub(crate) async fn run_with_report_and_normalized(
     )
     .await;
 
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        let to_write: Vec<usize> = outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, outcome)| match outcome {
-                JobOutcome::File { report, .. } if report.ok && report.changed => Some(i),
-                _ => None,
+    let verify = {
+        let mut entries: Vec<_> = outcomes
+            .iter_mut()
+            .filter_map(|outcome| match outcome {
+                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::Json(_) => None,
             })
             .collect();
-        let write_results = {
-            let items: Vec<(&Path, &str)> = to_write
-                .iter()
-                .map(|&i| match &outcomes[i] {
-                    JobOutcome::File { path, report, .. } => (
-                        path.as_path(),
-                        report.new_content.as_deref().unwrap_or_default(),
-                    ),
-                    JobOutcome::Json(_) => unreachable!("to_write only indexes File outcomes"),
-                })
-                .collect();
-            ops::write_atomic_many(&items, opts.concurrency).await
-        };
-        for (i, res) in to_write.into_iter().zip(write_results) {
-            if let JobOutcome::File { report, .. } = &mut outcomes[i] {
-                match res {
-                    Ok(()) => report.written = true,
-                    Err(e) => {
-                        report.ok = false;
-                        report.error = Some(format!("{e:#}"));
-                    }
-                }
-            }
-        }
-
-        let verify_outcome = {
-            let mut seen_paths: HashSet<&Path> = HashSet::new();
-            let written: Vec<(&Path, &str)> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } if report.written => {
-                        let orig = report.original()?;
-                        if seen_paths.insert(path.as_path()) {
-                            Some((path.as_path(), orig))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect();
-            ops::verify_and_rollback(opts, &written).await
-        };
-        if let Some(verify_outcome) = verify_outcome {
-            for outcome in &mut outcomes {
-                if let JobOutcome::File { path, report, .. } = outcome {
-                    if report.written {
-                        if verify_outcome.reverted.contains(path) {
-                            report.written = false;
-                            report.reverted = true;
-                        } else if let Some(err) = verify_outcome.failed.get(path) {
-                            report.ok = false;
-                            report.error = Some(format!("rollback failed: {err}"));
-                        }
-                    }
-                }
-            }
-            verify = Some(verify_outcome.report);
-        }
-    }
+        ops::commit_staged_writes(&mut entries, opts).await
+    };
 
     let results = outcomes
         .into_iter()
