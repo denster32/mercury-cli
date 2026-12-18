@@ -162,6 +162,37 @@ fn tool_list() -> Value {
         },
         "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
     });
+    let message_schema = json!({
+        "type": "object",
+        "properties": {
+            "role": {"type": "string"},
+            "content": {"type": "string"}
+        },
+        "required": ["role", "content"]
+    });
+    let dry_run_preview_schema = json!({
+        "type": "object",
+        "properties": {
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"},
+            "prompt_tokens": {"type": "integer"},
+            "max_completion_tokens": {"type": "integer"},
+            "cost_usd": {"type": ["number", "null"]},
+            "lines": {"type": "string"},
+            "line": {"type": "integer"},
+            "messages": {"type": "array", "items": message_schema}
+        },
+        "required": [
+            "provider",
+            "model",
+            "diffusion",
+            "prompt_tokens",
+            "max_completion_tokens",
+            "cost_usd",
+            "messages"
+        ]
+    });
     let file_report_schema = json!({
         "type": "object",
         "properties": {
@@ -172,7 +203,8 @@ fn tool_list() -> Value {
             "reverted": {"type": "boolean"},
             "diff": {"type": "string"},
             "error": {"type": "string"},
-            "meta": meta_schema
+            "meta": meta_schema,
+            "dry_run": dry_run_preview_schema
         },
         "required": ["path", "ok", "changed", "written"]
     });
@@ -180,6 +212,7 @@ fn tool_list() -> Value {
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
             "files": {"type": "array", "items": file_report_schema},
             "verify": verify_schema,
             "usage": usage_schema,
@@ -191,16 +224,44 @@ fn tool_list() -> Value {
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
             "output": {"type": "string"},
             "truncated": {"type": "boolean"},
-            "meta": meta_schema
+            "meta": meta_schema,
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"},
+            "prompt_tokens": {"type": "integer"},
+            "max_completion_tokens": {"type": "integer"},
+            "cost_usd": {"type": ["number", "null"]},
+            "messages": {"type": "array", "items": message_schema}
         },
-        "required": ["ok", "output", "truncated", "meta"]
+        "required": ["ok"],
+        "oneOf": [
+            {
+                "required": ["ok", "output", "truncated", "meta"],
+                "not": {"required": ["dry_run"]}
+            },
+            {
+                "required": [
+                    "ok",
+                    "dry_run",
+                    "provider",
+                    "model",
+                    "diffusion",
+                    "prompt_tokens",
+                    "max_completion_tokens",
+                    "cost_usd",
+                    "messages"
+                ]
+            }
+        ]
     });
     let batch_schema = json!({
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
             "results": {
                 "type": "array",
                 "items": {
@@ -216,7 +277,8 @@ fn tool_list() -> Value {
                         "output": {"type": "string"},
                         "truncated": {"type": "boolean"},
                         "error": {"type": "string"},
-                        "meta": meta_schema
+                        "meta": meta_schema,
+                        "dry_run": dry_run_preview_schema
                     },
                     "required": ["id", "ok"]
                 }
@@ -264,7 +326,8 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."}
+                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, prepared prompts, and worst-case token/cost estimates without calling any model, modifying files, or running verify."}
                 },
                 "required": ["files", "instruction"]
             },
@@ -291,7 +354,8 @@ fn tool_list() -> Value {
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview the resolved marker line, prepared prompts, and worst-case token/cost estimates without calling any model, modifying files, or running verify."}
                 },
                 "required": ["file"]
             },
@@ -313,7 +377,8 @@ fn tool_list() -> Value {
                     "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview prepared prompts and worst-case token/cost estimates without calling any model."}
                 },
                 "required": ["prompt"]
             },
@@ -335,7 +400,9 @@ fn tool_list() -> Value {
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."}
+                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
+                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for every edit job in this batch."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, prepared prompts, and worst-case token/cost estimates for every job without calling any model, modifying files, or running verify."}
                 },
                 "required": ["jobs"]
             },
@@ -362,6 +429,8 @@ struct EditArgs {
     verify: VerifyOptions,
     #[serde(default)]
     skip_safety_guards: bool,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -377,6 +446,8 @@ struct FillArgs {
     overrides: ExecOverrides,
     #[serde(flatten)]
     verify: VerifyOptions,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -392,6 +463,8 @@ struct GenerateArgs {
     schema: Option<SchemaInput>,
     #[serde(flatten)]
     overrides: ExecOverrides,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -401,6 +474,10 @@ struct BatchArgs {
     overrides: ExecOverrides,
     #[serde(flatten)]
     verify: VerifyOptions,
+    #[serde(default)]
+    skip_safety_guards: bool,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 trait ToolArgs: DeserializeOwned {
@@ -424,13 +501,20 @@ impl ToolArgs for EditArgs {
         "context_files",
         "context",
         "skip_safety_guards",
+        "dry_run",
     ];
     const HAS_VERIFY: bool = true;
 }
 
 impl ToolArgs for FillArgs {
-    const OWN_KEYS: &'static [&'static str] =
-        &["file", "hint", "marker", "context_files", "context"];
+    const OWN_KEYS: &'static [&'static str] = &[
+        "file",
+        "hint",
+        "marker",
+        "context_files",
+        "context",
+        "dry_run",
+    ];
     const HAS_VERIFY: bool = true;
 }
 
@@ -443,12 +527,13 @@ impl ToolArgs for GenerateArgs {
         "code_only",
         "code",
         "schema",
+        "dry_run",
     ];
     const HAS_VERIFY: bool = false;
 }
 
 impl ToolArgs for BatchArgs {
-    const OWN_KEYS: &'static [&'static str] = &["jobs"];
+    const OWN_KEYS: &'static [&'static str] = &["jobs", "skip_safety_guards", "dry_run"];
     const HAS_VERIFY: bool = true;
 }
 
@@ -556,7 +641,8 @@ async fn call_tool(
                 parsed.regex.as_deref(),
                 parsed.symbol.as_deref(),
             )?;
-            let write = parsed.verify.effective_write();
+            let dry_run = base.dry_run || parsed.dry_run;
+            let write = parsed.verify.effective_write() && !dry_run;
             let (_guard, normalized_paths) = if write {
                 locks
                     .acquire(parsed.verify.verify.is_some(), &parsed.files)
@@ -580,6 +666,7 @@ async fn call_tool(
                 })
                 .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.dry_run = dry_run;
             opts.context = ops::read_context(&parsed.context_files).await?;
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
@@ -589,7 +676,8 @@ async fn call_tool(
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args)?;
             let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
-            let write = parsed.verify.effective_write();
+            let dry_run = base.dry_run || parsed.dry_run;
+            let write = parsed.verify.effective_write() && !dry_run;
             let (_guard, normalized_paths) = if write {
                 locks
                     .acquire(
@@ -608,6 +696,7 @@ async fn call_tool(
                 },
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.dry_run = dry_run;
             opts.context = ops::read_context(&parsed.context_files).await?;
             let report =
                 ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
@@ -634,6 +723,22 @@ async fn call_tool(
                 max_tokens: opts.max_tokens,
                 temperature: opts.temperature,
             };
+            if base.dry_run || parsed.dry_run {
+                let (messages, chat_opts) = tasks::prepare_gen(&req);
+                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+                let preview = ops::DryRunPreview {
+                    estimate,
+                    lines: None,
+                    line: None,
+                    messages,
+                };
+                let mut val = serde_json::to_value(&preview)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("dry_run".into(), json!(true));
+                }
+                return Ok((val, true));
+            }
             let r = match progress {
                 Some(emitter) => generate_with_progress(&client, &req, emitter).await?,
                 None => tasks::generate(&client, &req).await?,
@@ -648,7 +753,8 @@ async fn call_tool(
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args)?;
             let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
-            let write = parsed.verify.effective_write();
+            let dry_run = base.dry_run || parsed.dry_run;
+            let write = parsed.verify.effective_write() && !dry_run;
             let jsonl = parsed
                 .jobs
                 .iter()
@@ -670,7 +776,9 @@ async fn call_tool(
             } else {
                 (None, None)
             };
-            let opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.dry_run = dry_run;
+            opts.skip_safety_guards = base.skip_safety_guards || parsed.skip_safety_guards;
             let report = batch::run_with_report_and_normalized(
                 &client,
                 jobs,
@@ -685,6 +793,9 @@ async fn call_tool(
                     .iter()
                     .all(|r| r["ok"].as_bool().unwrap_or(false));
             let mut body = json!({ "ok": ok, "results": report.results });
+            if dry_run {
+                body["dry_run"] = json!(true);
+            }
             if let Some(v) = report.verify {
                 body["verify"] = serde_json::to_value(v)?;
             }
@@ -1528,6 +1639,7 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
+                dry_run: true,
             },
             &["context"],
         );
@@ -1542,6 +1654,7 @@ mod tests {
                 context_files: vec![PathBuf::from("ctx.rs")],
                 overrides: overrides.clone(),
                 verify: verify.clone(),
+                dry_run: true,
             },
             &["context"],
         );
@@ -1556,6 +1669,7 @@ mod tests {
                 code_only: false,
                 schema: Some(SchemaInput::Object(serde_json::Map::new())),
                 overrides: overrides.clone(),
+                dry_run: true,
             },
             &["context", "code"],
         );
@@ -1570,6 +1684,7 @@ mod tests {
                 code_only: false,
                 schema: Some(SchemaInput::String("schema.json".into())),
                 overrides: overrides.clone(),
+                dry_run: true,
             },
             &["context", "code"],
         );
@@ -1581,6 +1696,8 @@ mod tests {
                 jobs: vec![json!({"op": "gen", "prompt": "hi"})],
                 overrides,
                 verify,
+                skip_safety_guards: true,
+                dry_run: true,
             },
             &[],
         );
@@ -1830,5 +1947,136 @@ mod tests {
             let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
             assert!(text.contains(expected), "{name}: got {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn dry_run_bypasses_workspace_locks_even_with_write_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_file = dir.path().join("edit.rs");
+        let fill_file = dir.path().join("fill.rs");
+        std::fs::write(&edit_file, "fn old() {}\n").unwrap();
+        std::fs::write(&fill_file, "fn f() {\n    // MERCURY:FILL body\n}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(2);
+        let locks = WorkspaceLocks::default();
+
+        // Hold an exclusive workspace verify lock for the duration of all dry-run calls.
+        let (_exclusive_guard, _) = locks.acquire(true, &[]).await;
+
+        let calls = [
+            (
+                "mercury_edit",
+                json!({
+                    "files": [edit_file],
+                    "instruction": "rename old to new",
+                    "write": true,
+                    "verify": "exit 1",
+                    "dry_run": true
+                }),
+            ),
+            (
+                "mercury_fill",
+                json!({
+                    "file": fill_file,
+                    "write": true,
+                    "verify": "exit 1",
+                    "dry_run": true
+                }),
+            ),
+            (
+                "mercury_batch",
+                json!({
+                    "jobs": [
+                        { "id": "e1", "op": "edit", "file": edit_file, "instruction": "rename old to new" },
+                        { "id": "f1", "op": "fill", "file": fill_file },
+                        { "id": "g1", "op": "gen", "prompt": "hi" }
+                    ],
+                    "write": true,
+                    "verify": "exit 1",
+                    "dry_run": true
+                }),
+            ),
+        ];
+
+        for (idx, (name, arguments)) in calls.into_iter().enumerate() {
+            let reply = tokio::time::timeout(
+                Duration::from_secs(2),
+                handle_with_locks(
+                    &client,
+                    &base,
+                    &locks,
+                    None,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": idx + 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": arguments }
+                    }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} dry_run blocked behind active workspace lock"))
+            .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+            let sc = &reply["result"]["structuredContent"];
+            assert_eq!(sc["ok"], true, "{name}: {sc}");
+            assert_eq!(sc["dry_run"], true, "{name}: {sc}");
+            assert!(sc.get("verify").is_none(), "{name} should not run verify");
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&edit_file).unwrap(),
+            "fn old() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fill_file).unwrap(),
+            "fn f() {\n    // MERCURY:FILL body\n}\n"
+        );
+    }
+
+    #[test]
+    fn gen_output_schema_validates_live_and_dry_run_payloads_and_rejects_partial() {
+        let tools = tool_list();
+        let gen_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mercury_generate")
+            .unwrap();
+        let validator = jsonschema::validator_for(&gen_tool["outputSchema"]).unwrap();
+
+        let live = json!({
+            "ok": true,
+            "output": "hello",
+            "truncated": false,
+            "meta": {
+                "provider": "stub",
+                "model": "m",
+                "diffusion": false,
+                "latency_ms": 10,
+                "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+            }
+        });
+        assert!(validator.is_valid(&live), "live payload should validate");
+
+        let dry = json!({
+            "ok": true,
+            "dry_run": true,
+            "provider": "stub",
+            "model": "m",
+            "diffusion": false,
+            "prompt_tokens": 5,
+            "max_completion_tokens": 128,
+            "cost_usd": null,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        assert!(validator.is_valid(&dry), "dry_run payload should validate");
+
+        let incomplete_live = json!({ "ok": true, "output": "hello" });
+        assert!(
+            !validator.is_valid(&incomplete_live),
+            "incomplete live payload must fail gen_schema validation"
+        );
     }
 }

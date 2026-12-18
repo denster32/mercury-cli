@@ -8,6 +8,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- Per-call `dry_run` boolean parameter on all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`) returning zero-cost `DryRunPreview` payloads matching each tool's updated `outputSchema` without sending HTTP requests, modifying files, running `verify`, acquiring `WorkspaceLocks`, or emitting `notifications/progress`; and top-level `skip_safety_guards` boolean parameter on `mercury_batch` applying to every edit job in the batch (combined with per-job `skip_safety_guards` via logical OR).
 - Unified CLI, batch, and MCP execution parameter contracts: `mercury mcp --verify-timeout SECS` (default `600`) and per-call `verify_timeout` on `mercury_edit`, `mercury_fill`, and `mercury_batch`; per-call `temperature` on all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`) plus `max_tokens` on `mercury_batch`; and JSON Schema file path support (`type: ["object", "string"]`) on `mercury_generate.schema` matching CLI `gen --schema` and batch `gen.schema`.
 - `mercury completions <SHELL>` (alias `completion`) prints a shell completion script for bash, zsh, fish, PowerShell or elvish; it rejects `--json`.
 - Global `--color auto|always|never` flag for diff output (`auto` respects `NO_COLOR` and only colors a terminal). Edit stats on stderr now include `+added/-removed` line counts, and `--write` prints them per file.

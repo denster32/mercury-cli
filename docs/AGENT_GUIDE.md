@@ -131,6 +131,7 @@ Apply one instruction to one or more files in parallel.
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved targets, prepared prompts, and worst-case token/cost estimates without calling any model, modifying files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_fill`
 
@@ -148,10 +149,11 @@ Infill the line containing the marker (default `MERCURY:FILL`) in a file.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts the file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `dry_run` | `boolean` | no | `false` | Preview the resolved marker line, prepared prompts, and worst-case token/cost estimates without calling any model, modifying files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_generate`
 
-Generate free-form text or code. When the `tools/call` request includes `_meta.progressToken`, deltas are streamed via `notifications/progress`.
+Generate free-form text or code. When the `tools/call` request includes `_meta.progressToken`, deltas are streamed via `notifications/progress` (skipped when `dry_run` is `true`).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -163,6 +165,7 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `dry_run` | `boolean` | no | `false` | Preview prepared prompts and worst-case token/cost estimates without calling any model (CLI: `--dry-run`). |
 
 #### `mercury_batch`
 
@@ -177,6 +180,8 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by a per-job `profile`). |
+| `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for every edit job in this batch (combines with per-job `skip_safety_guards`; CLI: `--no-edit-guards`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved targets, prepared prompts, and worst-case token/cost estimates for every job without calling any model, modifying files, or running `verify` (CLI: `--dry-run`). |
 
 ## Writing good instructions
 

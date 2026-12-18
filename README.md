@@ -85,7 +85,7 @@ mercury completions zsh                                            # generate sh
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files; passed per tool call as `dry_run: true` in `mercury mcp`), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds), and `mercury_batch` accepts top-level `skip_safety_guards: true` (CLI: `--no-edit-guards`).
 
 ### Batch file format
 

@@ -8698,3 +8698,303 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
 }
+
+#[test]
+fn mcp_dry_run_previews_match_output_schemas_with_zero_requests_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_orig = "fn alpha() {}\nfn beta() {}\n";
+    let fill_orig = "fn f() {\n    // MERCURY:FILL return 42\n}\n";
+    let batch_orig = "const X: i32 = 1;\n";
+    std::fs::write(dir.path().join("edit.rs"), edit_orig).unwrap();
+    std::fs::write(dir.path().join("fill.rs"), fill_orig).unwrap();
+    std::fs::write(dir.path().join("batch.rs"), batch_orig).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"mercury_edit",
+                "arguments":{
+                    "files":["edit.rs"],
+                    "instruction":"rename alpha to gamma",
+                    "lines":"1:1",
+                    "write":true,
+                    "verify":"exit 99",
+                    "dry_run":true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"mercury_fill",
+                "arguments":{
+                    "file":"fill.rs",
+                    "write":true,
+                    "verify":"exit 99",
+                    "dry_run":true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{
+                "name":"mercury_generate",
+                "arguments":{
+                    "prompt":"generate a fixture",
+                    "dry_run":true
+                },
+                "_meta":{"progressToken":"dry-tok"}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[
+                        {"id":"e","op":"edit","file":"batch.rs","instruction":"change X to 2"},
+                        {"id":"f","op":"fill","file":"fill.rs"},
+                        {"id":"g","op":"gen","prompt":"hello"}
+                    ],
+                    "write":true,
+                    "verify":"exit 99",
+                    "dry_run":true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.get("method").and_then(Value::as_str) != Some("notifications/progress")),
+        "dry_run mercury_generate must not emit notifications/progress: {frames:?}"
+    );
+    assert_eq!(stub.count(), 0, "dry_run must send zero HTTP requests");
+
+    let mut replies = frames;
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 5);
+
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("tool {name}"))
+    };
+
+    for name in [
+        "mercury_edit",
+        "mercury_fill",
+        "mercury_generate",
+        "mercury_batch",
+    ] {
+        let input_schema = &tool(name)["inputSchema"];
+        assert_eq!(input_schema["additionalProperties"], false, "{name}");
+        assert_eq!(
+            input_schema["properties"]["dry_run"]["type"], "boolean",
+            "{name} missing dry_run property"
+        );
+    }
+    assert_eq!(
+        tool("mercury_batch")["inputSchema"]["properties"]["skip_safety_guards"]["type"],
+        "boolean",
+        "mercury_batch missing top-level skip_safety_guards property"
+    );
+
+    for (reply, name) in replies[1..].iter().zip([
+        "mercury_edit",
+        "mercury_fill",
+        "mercury_generate",
+        "mercury_batch",
+    ]) {
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        let content = &reply["result"]["structuredContent"];
+        assert_eq!(content["ok"], true, "{name}: {content}");
+        assert_eq!(content["dry_run"], true, "{name}: {content}");
+        assert_matches_schema(content, &tool(name)["outputSchema"], name);
+        let validator = jsonschema::validator_for(&tool(name)["outputSchema"]).unwrap();
+        assert!(
+            validator.is_valid(content),
+            "{name} dry_run structuredContent failed JSON Schema validation: {content}"
+        );
+    }
+
+    // Check tool-specific preview details.
+    let edit_sc = &replies[1]["result"]["structuredContent"];
+    assert_eq!(edit_sc["files"][0]["dry_run"]["lines"], "1:1");
+    assert_eq!(edit_sc["files"][0]["written"], false);
+    assert!(edit_sc.get("verify").is_none());
+
+    let fill_sc = &replies[2]["result"]["structuredContent"];
+    assert_eq!(fill_sc["files"][0]["dry_run"]["line"], 2);
+    assert_eq!(fill_sc["files"][0]["written"], false);
+    assert!(fill_sc.get("verify").is_none());
+
+    let gen_sc = &replies[3]["result"]["structuredContent"];
+    assert!(gen_sc["messages"].as_array().is_some_and(|m| !m.is_empty()));
+    assert!(gen_sc["prompt_tokens"].as_u64().unwrap_or(0) > 0);
+
+    let batch_sc = &replies[4]["result"]["structuredContent"];
+    let results = batch_sc["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r["dry_run"].is_object()));
+    assert!(batch_sc.get("verify").is_none());
+
+    // Confirm zero file writes on disk.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("edit.rs")).unwrap(),
+        edit_orig
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("fill.rs")).unwrap(),
+        fill_orig
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("batch.rs")).unwrap(),
+        batch_orig
+    );
+}
+
+#[test]
+fn mcp_batch_top_level_skip_safety_guards_overrides_edit_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let long_file: String = (0..30)
+        .map(|i| format!("pub fn dead_helper_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+        .collect();
+    let guarded_a = dir.path().join("guarded_a.rs");
+    let guarded_b = dir.path().join("guarded_b.rs");
+    let override_a = dir.path().join("override_a.rs");
+    let override_b = dir.path().join("override_b.rs");
+    let per_job_c = dir.path().join("per_job_c.rs");
+    for path in [&guarded_a, &guarded_b, &override_a, &override_b, &per_job_c] {
+        std::fs::write(path, &long_file).unwrap();
+    }
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\npub fn kept() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = [
+        // 1. Default guards enabled -> both edit jobs fail with safety guard error.
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[
+                        {"id":"a","op":"edit","file":"guarded_a.rs","instruction":"remove all dead helpers"},
+                        {"id":"b","op":"edit","file":"guarded_b.rs","instruction":"remove all dead helpers"}
+                    ],
+                    "write":true
+                }
+            }
+        }),
+        // 2. Top-level skip_safety_guards: true -> applies to every edit job in the batch.
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[
+                        {"id":"a","op":"edit","file":"override_a.rs","instruction":"remove all dead helpers"},
+                        {"id":"b","op":"edit","file":"override_b.rs","instruction":"remove all dead helpers"}
+                    ],
+                    "write":true,
+                    "skip_safety_guards":true
+                }
+            }
+        }),
+        // 3. Per-job skip_safety_guards: true still works when top-level flag is omitted.
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[
+                        {"id":"c","op":"edit","file":"per_job_c.rs","instruction":"remove all dead helpers","skip_safety_guards":true}
+                    ],
+                    "write":true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 3);
+
+    // Call 1: rejected by safety guard; files left untouched.
+    assert_eq!(replies[0]["result"]["isError"], true);
+    let r1 = replies[0]["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert!(r1.iter().all(|r| r["ok"] == false));
+    assert!(r1.iter().all(|r| r["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("skip_safety_guards")));
+    assert_eq!(std::fs::read_to_string(&guarded_a).unwrap(), long_file);
+    assert_eq!(std::fs::read_to_string(&guarded_b).unwrap(), long_file);
+
+    // Call 2: succeeded via top-level skip_safety_guards: true.
+    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
+    let r2 = replies[1]["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert!(r2.iter().all(|r| r["ok"] == true && r["written"] == true));
+    assert_eq!(
+        std::fs::read_to_string(&override_a).unwrap(),
+        "pub fn kept() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&override_b).unwrap(),
+        "pub fn kept() {}\n"
+    );
+
+    // Call 3: succeeded via per-job skip_safety_guards: true.
+    assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    assert_eq!(
+        std::fs::read_to_string(&per_job_c).unwrap(),
+        "pub fn kept() {}\n"
+    );
+}
