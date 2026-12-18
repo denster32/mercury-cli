@@ -282,6 +282,16 @@ pub trait StreamSink: Send {
     fn reset(&mut self) {}
 }
 
+impl<F> StreamSink for F
+where
+    F: FnMut(&str) + Send,
+{
+    fn push(&mut self, delta: &str) -> bool {
+        self(delta);
+        !delta.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub role: String,
@@ -575,6 +585,14 @@ struct WireUsage {
     completion_tokens: u64,
     #[serde(default)]
     cost: Option<f64>,
+}
+
+#[derive(Default)]
+struct ParsedResponse {
+    text: String,
+    finish_reason: Option<String>,
+    usage: Option<WireUsage>,
+    model: Option<String>,
 }
 
 fn toml_to_json(v: &toml::Value) -> Value {
@@ -1063,22 +1081,17 @@ impl Client {
                 base_url: provider.base_url.clone(),
                 detail: "no choices in response".into(),
             })?;
-        let text = choice
-            .message
-            .and_then(|m| m.content)
-            .or(choice.text)
-            .unwrap_or_default();
-        self.finish(
-            name,
-            provider,
-            None,
-            text,
-            choice.finish_reason,
-            wire.usage,
-            wire.model,
-            latency_ms,
-            reservation,
-        )
+        let parsed = ParsedResponse {
+            text: choice
+                .message
+                .and_then(|m| m.content)
+                .or(choice.text)
+                .unwrap_or_default(),
+            finish_reason: choice.finish_reason,
+            usage: wire.usage,
+            model: wire.model,
+        };
+        self.finish(name, provider, None, parsed, latency_ms, reservation)
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
@@ -1099,10 +1112,7 @@ impl Client {
             detail,
         };
         let mut buf: Vec<u8> = Vec::new();
-        let mut text = String::new();
-        let mut finish_reason = None;
-        let mut usage = None;
-        let mut model = None;
+        let mut parsed = ParsedResponse::default();
         let mut done = false;
         let mut saw_done = false;
         while !done {
@@ -1118,9 +1128,11 @@ impl Client {
             } else if !buf.is_empty() {
                 buf.push(b'\n');
             }
-            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&raw);
+            let mut cursor = 0;
+            while let Some(rel) = buf[cursor..].iter().position(|&b| b == b'\n') {
+                let raw = &buf[cursor..cursor + rel];
+                cursor += rel + 1;
+                let line = String::from_utf8_lossy(raw);
                 let Some(data) = line.trim().strip_prefix("data:") else {
                     continue;
                 };
@@ -1151,25 +1163,30 @@ impl Client {
                     )));
                 }
                 if ev.model.is_some() {
-                    model = ev.model;
+                    parsed.model = ev.model;
                 }
                 if ev.usage.is_some() {
-                    usage = ev.usage;
+                    parsed.usage = ev.usage;
                 }
                 for choice in ev.choices {
                     let delta = choice.delta.and_then(|d| d.content).or(choice.text);
                     if let Some(delta) = delta.filter(|d| !d.is_empty()) {
                         sink.push(&delta);
-                        text.push_str(&delta);
+                        parsed.text.push_str(&delta);
                     }
                     if choice.finish_reason.is_some() {
-                        finish_reason = choice.finish_reason;
+                        parsed.finish_reason = choice.finish_reason;
                     }
                 }
             }
+            if cursor == buf.len() {
+                buf.clear();
+            } else if cursor > 0 {
+                buf.drain(..cursor);
+            }
             done |= at_eof;
         }
-        if !saw_done && finish_reason.is_none() {
+        if !saw_done && parsed.finish_reason.is_none() {
             return Err(malformed(
                 "stream ended prematurely without [DONE] or finish_reason".into(),
             ));
@@ -1179,29 +1196,22 @@ impl Client {
             name,
             provider,
             Some(messages),
-            text,
-            finish_reason,
-            usage,
-            model,
+            parsed,
             latency_ms,
             reservation,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         name: &str,
         provider: &Provider,
         messages: Option<&[Message]>,
-        text: String,
-        finish_reason: Option<String>,
-        usage: Option<WireUsage>,
-        model: Option<String>,
+        parsed: ParsedResponse,
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
-        let usage = match usage {
+        let usage = match parsed.usage {
             Some(u) => Usage {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
@@ -1211,7 +1221,7 @@ impl Client {
             },
             None => Usage {
                 cost_usd: messages
-                    .and_then(|msgs| Self::estimate_completion_cost(provider, msgs, &text)),
+                    .and_then(|msgs| Self::estimate_completion_cost(provider, msgs, &parsed.text)),
                 ..Usage::default()
             },
         };
@@ -1226,10 +1236,10 @@ impl Client {
             (None, None) => {}
         }
         Ok(Completion {
-            text,
-            finish_reason,
+            text: parsed.text,
+            finish_reason: parsed.finish_reason,
             provider: name.into(),
-            model: model.unwrap_or_else(|| provider.model.clone()),
+            model: parsed.model.unwrap_or_else(|| provider.model.clone()),
             diffusion: provider.diffusion,
             usage,
             latency_ms,
@@ -1241,24 +1251,14 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_support::{ok_completion_body, stub_provider, MockServer};
 
     fn provider() -> Provider {
-        let mut extra = BTreeMap::new();
-        extra.insert("steps".into(), toml::Value::Integer(32));
-        Provider {
-            base_url: "http://x/v1".into(),
-            model: "m".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra,
-            profiles: BTreeMap::new(),
-            timeout_secs: None,
-            request_usage_cost: true,
-        }
+        let mut p = stub_provider("http://x/v1");
+        p.model = "m".into();
+        p.extra.insert("steps".into(), toml::Value::Integer(32));
+        p.request_usage_cost = true;
+        p
     }
 
     #[test]
@@ -1451,95 +1451,29 @@ mod tests {
         assert_eq!(truncate("héllo", 2), "h…");
     }
 
-    struct MiniStub {
-        url: String,
-        hits: Arc<AtomicU64>,
-    }
-
-    impl MiniStub {
-        fn start(handler: impl Fn(u64) -> (u16, Value) + Send + Sync + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Read, Write};
-            use std::net::TcpListener;
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/v1", listener.local_addr().unwrap());
-            let hits = Arc::new(AtomicU64::new(0));
-            let hits_bg = hits.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let mut body = vec![0; len];
-                    let _ = reader.read_exact(&mut body);
-                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                    let (status, resp) = handler(n);
-                    let text = resp.to_string();
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                        text.len()
-                    );
-                }
-            });
-            Self { url, hits }
-        }
-
-        fn count(&self) -> u64 {
-            self.hits.load(Ordering::SeqCst)
-        }
-    }
-
-    fn stub_provider(url: &str) -> Provider {
-        Provider {
-            base_url: url.into(),
-            model: "m".into(),
-            api_key_env: None,
-            diffusion: false,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(5),
-            request_usage_cost: false,
-        }
-    }
-
-    fn ok_body(text: &str) -> Value {
-        json!({
-            "model": "m",
-            "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
-            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-        })
+    fn cooldown_provider(url: &str) -> Provider {
+        let mut p = stub_provider(url);
+        p.model = "m".into();
+        p.diffusion = false;
+        p.timeout_secs = Some(5);
+        p
     }
 
     #[tokio::test]
     async fn expired_cooldown_retries_recovered_primary() {
-        let primary = MiniStub::start(|n| {
+        let primary = MockServer::start(|n| {
             if n == 1 {
                 (503, json!({"error": "down"}))
             } else {
-                (200, ok_body("from primary"))
+                (200, ok_completion_body("from primary"))
             }
         });
-        let secondary = MiniStub::start(|_| (200, ok_body("from secondary")));
+        let secondary = MockServer::start_ok("from secondary");
 
         let mut client = Client::new(
             vec![
-                ("primary".into(), stub_provider(&primary.url)),
-                ("secondary".into(), stub_provider(&secondary.url)),
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
             ],
             Ledger::new(None),
         );
@@ -1581,13 +1515,13 @@ mod tests {
 
     #[tokio::test]
     async fn all_candidates_in_cooldown_still_attempts_and_returns_error() {
-        let p1 = MiniStub::start(|_| (503, json!({"error": "p1 down"})));
-        let p2 = MiniStub::start(|_| (503, json!({"error": "p2 down"})));
+        let p1 = MockServer::start(|_| (503, json!({"error": "p1 down"})));
+        let p2 = MockServer::start(|_| (503, json!({"error": "p2 down"})));
 
         let mut client = Client::new(
             vec![
-                ("p1".into(), stub_provider(&p1.url)),
-                ("p2".into(), stub_provider(&p2.url)),
+                ("p1".into(), cooldown_provider(&p1.url)),
+                ("p2".into(), cooldown_provider(&p2.url)),
             ],
             Ledger::new(None),
         );
@@ -1612,19 +1546,19 @@ mod tests {
 
     #[tokio::test]
     async fn non_transport_error_does_not_trigger_cooldown() {
-        let primary = MiniStub::start(|n| {
+        let primary = MockServer::start(|n| {
             if n == 1 {
                 (400, json!({"error": "bad request"}))
             } else {
-                (200, ok_body("ok"))
+                (200, ok_completion_body("ok"))
             }
         });
-        let secondary = MiniStub::start(|_| (200, ok_body("secondary")));
+        let secondary = MockServer::start_ok("secondary");
 
         let mut client = Client::new(
             vec![
-                ("primary".into(), stub_provider(&primary.url)),
-                ("secondary".into(), stub_provider(&secondary.url)),
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
             ],
             Ledger::new(None),
         );
@@ -1880,5 +1814,145 @@ mod tests {
             }
             other => panic!("expected AllFailed, got {other:?}"),
         }
+    }
+
+    async fn serve_sse_chunks(chunks: Vec<Vec<u8>>) -> (Client, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(header.as_bytes()).await.unwrap();
+            for chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let size_line = format!("{:x}\r\n", chunk.len());
+                sock.write_all(size_line.as_bytes()).await.unwrap();
+                sock.write_all(&chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let mut p = provider();
+        p.base_url = format!("http://{addr}/v1");
+        p.diffusion = false;
+        p.request_usage_cost = false;
+        let mut client = Client::new(vec![("sse".into(), p)], Ledger::new(None));
+        client.max_retries = 0;
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn read_stream_handles_chunk_split_lines_and_split_utf8() {
+        // Split a JSON event mid-line and split a 4-byte UTF-8 sequence ("🦀" = F0 9F A6 80)
+        // across HTTP chunk boundaries.
+        let crab_event = "data: {\"choices\":[{\"delta\":{\"content\":\"🦀\"}}]}\n\n".as_bytes();
+        let crab_pos = crab_event
+            .windows(4)
+            .position(|w| w == "🦀".as_bytes())
+            .unwrap();
+        let chunks = vec![
+            b"data: {\"model\":\"stream-m\",\"choices\":[{\"delta\":{\"con".to_vec(),
+            b"tent\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo \"}}]}\n"
+                .to_vec(),
+            crab_event[..crab_pos + 2].to_vec(),
+            crab_event[crab_pos + 2..].to_vec(),
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+            // Trailing malformed line after [DONE] must be ignored.
+            b"data: {not-json}\n".to_vec(),
+        ];
+
+        let (client, server) = serve_sse_chunks(chunks).await;
+        let mut deltas = Vec::new();
+        let completion = client
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(deltas, vec!["hel", "lo ", "🦀"]);
+        assert_eq!(completion.text, "hello 🦀");
+        assert_eq!(completion.model, "stream-m");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn read_stream_handles_crlf_and_invalid_utf8_bytes() {
+        let mut bad_utf8_event = b"data: {\"choices\":[{\"delta\":{\"content\":\"a".to_vec();
+        bad_utf8_event.extend_from_slice(&[0xFF, 0xFE]);
+        bad_utf8_event.extend_from_slice(b"b\"}}]}\r\n\r\n");
+
+        let mut bad_comment = b": comment with invalid bytes ".to_vec();
+        bad_comment.extend_from_slice(&[0x80, 0xFF]);
+        bad_comment.extend_from_slice(b"\r\n");
+
+        let chunks = vec![
+            bad_comment,
+            b"event: message\r\n".to_vec(),
+            bad_utf8_event,
+            b"data: \r\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\" ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\n".to_vec(),
+            b"data: [DONE]\r\n\r\n".to_vec(),
+        ];
+
+        let (client, server) = serve_sse_chunks(chunks).await;
+        let mut deltas = Vec::new();
+        let completion = client
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(deltas, vec!["a\u{FFFD}\u{FFFD}b", " ok"]);
+        assert_eq!(completion.text, "a\u{FFFD}\u{FFFD}b ok");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn read_stream_flushes_trailing_line_without_done_or_newline() {
+        let chunks = vec![
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n".to_vec(),
+            // No trailing newline and no [DONE] marker before EOF.
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"last\"},\"finish_reason\":\"stop\"}]}"
+                .to_vec(),
+        ];
+
+        let (client, server) = serve_sse_chunks(chunks).await;
+        let mut deltas = Vec::new();
+        let completion = client
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(deltas, vec!["first ", "last"]);
+        assert_eq!(completion.text, "first last");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
     }
 }
