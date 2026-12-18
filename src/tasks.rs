@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use similar::TextDiff;
 
@@ -249,6 +249,18 @@ pub fn resolve_edit_range(
     regex: Option<&str>,
     symbol: Option<&str>,
 ) -> Result<Option<LineRange>> {
+    resolve_edit_range_for_path(None, original, lines, regex, symbol)
+}
+
+/// Like [`resolve_edit_range`], using an optional file path to disambiguate
+/// language-specific lexical rules such as `#` line comments.
+pub fn resolve_edit_range_for_path(
+    path: Option<&Path>,
+    original: &str,
+    lines: Option<&str>,
+    regex: Option<&str>,
+    symbol: Option<&str>,
+) -> Result<Option<LineRange>> {
     validate_edit_selectors(lines, regex, symbol)?;
     if let Some(spec) = lines {
         return Ok(Some(
@@ -260,7 +272,7 @@ pub fn resolve_edit_range(
         return Ok(Some(resolve_regex_range(original, pattern)?));
     }
     if let Some(name) = symbol {
-        return Ok(Some(resolve_symbol_range(original, name)?));
+        return Ok(Some(resolve_symbol_range(original, name, path)?));
     }
     Ok(None)
 }
@@ -311,14 +323,14 @@ fn resolve_regex_range(original: &str, pattern: &str) -> Result<LineRange> {
                 .collect::<Vec<_>>()
                 .join(", ");
             bail!(
-                "regex `{pattern}` matched {} times (lines {lines}); narrow the pattern or use --lines",
+                "regex `{pattern}` matched {} times (lines {lines}); narrow the pattern or use `lines`",
                 many.len()
             )
         }
     }
 }
 
-fn resolve_symbol_range(original: &str, name: &str) -> Result<LineRange> {
+fn resolve_symbol_range(original: &str, name: &str, path: Option<&Path>) -> Result<LineRange> {
     let name = name.trim();
     if name.is_empty() {
         bail!("symbol name cannot be empty");
@@ -329,16 +341,21 @@ fn resolve_symbol_range(original: &str, name: &str) -> Result<LineRange> {
     );
     let re = regex_lite::Regex::new(&pat)?;
     let lines: Vec<&str> = original.lines().collect();
-    let hits: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| re.is_match(l).then_some(i))
-        .collect();
+    let cfg = ScanConfig::from_path(path);
+    let mut scan = BlockScanState::default();
+    let mut hits = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let started_normal = scan.lex == LexState::Normal;
+        scan_code_line(line, &mut scan, cfg);
+        if started_normal && re.is_match(line) {
+            hits.push(i);
+        }
+    }
     match hits.as_slice() {
         [] => bail!("symbol `{name}` matched 0 declarations"),
         [start] => Ok(LineRange {
             start: start + 1,
-            end: expand_symbol_block(&lines, *start) + 1,
+            end: expand_symbol_block(&lines, *start, name, cfg)? + 1,
         }),
         many => {
             let nums = many
@@ -347,103 +364,299 @@ fn resolve_symbol_range(original: &str, name: &str) -> Result<LineRange> {
                 .collect::<Vec<_>>()
                 .join(", ");
             bail!(
-                "symbol `{name}` matched {} declarations (lines {nums}); use --regex or --lines to disambiguate",
+                "symbol `{name}` matched {} declarations (lines {nums}); use `regex` or `lines` to disambiguate",
                 many.len()
             )
         }
     }
 }
 
-/// Scan one line for brace/paren deltas and trailing `;` or `:`, skipping
-/// quoted strings, `//` line comments, and `/* ... */` block comments.
-fn scan_code_line(line: &str, in_block_comment: &mut bool) -> (usize, usize, isize, bool, bool) {
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    #[default]
+    Normal,
+    BlockComment,
+    TripleQuote(u8),
+    TemplateLiteral,
+    RustRawString(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashMode {
+    Always,
+    Never,
+    Auto,
+}
+
+#[derive(Clone, Copy)]
+struct ScanConfig {
+    hash: HashMode,
+    escape_backtick: bool,
+    python_blocks: bool,
+}
+
+impl ScanConfig {
+    fn from_path(path: Option<&Path>) -> Self {
+        let ext = path
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let hash = match ext.as_deref() {
+            Some(
+                "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "pl" | "r" | "yml" | "yaml" | "toml",
+            ) => HashMode::Always,
+            Some(
+                "rs" | "go" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "c" | "h" | "cc"
+                | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "java" | "kt" | "swift" | "cs",
+            ) => HashMode::Never,
+            _ => HashMode::Auto,
+        };
+        Self {
+            hash,
+            escape_backtick: ext.as_deref() != Some("go"),
+            python_blocks: hash != HashMode::Never,
+        }
+    }
+
+    fn is_hash_comment(self, bytes: &[u8], i: usize) -> bool {
+        match self.hash {
+            HashMode::Always => true,
+            HashMode::Never => false,
+            HashMode::Auto => {
+                let (prev, next, next2) = (
+                    i.checked_sub(1).map(|p| bytes[p]),
+                    bytes.get(i + 1).copied(),
+                    bytes.get(i + 2).copied(),
+                );
+                let rust_attr = next == Some(b'[') || (next == Some(b'!') && next2 == Some(b'['));
+                let rust_raw_id = prev == Some(b'r')
+                    && i.checked_sub(2).is_none_or(|p| !is_ident_byte(bytes[p]))
+                    && next.is_some_and(is_ident_byte);
+                !rust_attr && !rust_raw_id && prev != Some(b'.')
+            }
+        }
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn try_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let after_r = match bytes[i] {
+        b'r' => i + 1,
+        b'b' | b'c' if bytes.get(i + 1) == Some(&b'r') => i + 2,
+        _ => return None,
+    };
+    let mut j = after_r;
+    while bytes.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let hashes = j - after_r;
+    if hashes == 0 && bytes.get(j + 1) == Some(&b'"') && bytes.get(j + 2) == Some(&b'"') {
+        return None;
+    }
+    Some((j + 1, hashes))
+}
+
+#[derive(Default)]
+struct BlockScanState {
+    lex: LexState,
+    body_opened: bool,
+    body_brace_depth: isize,
+    paren_depth: isize,
+    param_brace_depth: isize,
+    angle_depth: isize,
+    in_where: bool,
+}
+
+/// Scan one line carrying multi-line lexical state (`/* ... */`, `"""`/`'''`,
+/// `` `...` ``, Rust raw strings) and tracking brace/paren/angle depths.
+/// Returns `(ends_semi, ends_colon, ends_continuation)`.
+fn scan_code_line(line: &str, state: &mut BlockScanState, cfg: ScanConfig) -> (bool, bool, bool) {
     let bytes = line.as_bytes();
-    let (mut i, mut quote) = (0, None);
-    let (mut open_b, mut close_b, mut paren_d) = (0usize, 0usize, 0isize);
-    let (mut last, mut last_py, mut prev_py, mut seen_hash) = (None, None, None, false);
+    let (mut i, mut line_quote) = (0usize, None::<u8>);
+    let (mut last, mut prev) = (None::<u8>, None::<u8>);
+    let mut record = |b: u8| {
+        prev = last;
+        last = Some(b);
+    };
 
     while i < bytes.len() {
         let b = bytes[i];
-        if *in_block_comment {
-            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                *in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
+        match state.lex {
+            LexState::BlockComment => {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state.lex = LexState::Normal;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
             }
-            continue;
+            LexState::TripleQuote(q) => {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
+                    state.lex = LexState::Normal;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            LexState::TemplateLiteral => {
+                if cfg.escape_backtick && b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if b == b'`' {
+                    state.lex = LexState::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            LexState::RustRawString(hashes) => {
+                if b == b'"'
+                    && i + 1 + hashes <= bytes.len()
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                {
+                    state.lex = LexState::Normal;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            LexState::Normal => {}
         }
-        if let Some(q) = quote {
+
+        if let Some(q) = line_quote {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
             } else {
                 if b == q {
-                    quote = None;
+                    line_quote = None;
                 }
                 i += 1;
             }
             continue;
         }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/')
+            || b == b'#' && cfg.is_hash_comment(bytes, i)
+        {
             break;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            *in_block_comment = true;
+            state.lex = LexState::BlockComment;
             i += 2;
             continue;
         }
-        if b == b'"' || b == b'`' {
-            quote = Some(b);
+        if cfg.hash != HashMode::Always {
+            if let Some((next_i, hashes)) = try_rust_raw_string(bytes, i) {
+                state.lex = LexState::RustRawString(hashes);
+                record(b'"');
+                i = next_i;
+                continue;
+            }
+        }
+        if (b == b'"' || b == b'\'') && bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b)
+        {
+            state.lex = LexState::TripleQuote(b);
+            record(b);
+            i += 3;
+            continue;
+        }
+        if b == b'`' || b == b'"' {
+            if b == b'`' {
+                state.lex = LexState::TemplateLiteral;
+            } else {
+                line_quote = Some(b'"');
+            }
+            record(b);
             i += 1;
             continue;
         }
         if b == b'\'' {
-            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            let prev_raw = i.checked_sub(1).map(|p| bytes[p]);
             if bytes.get(i + 1) == Some(&b'\\') {
-                quote = Some(b'\'');
+                line_quote = Some(b'\'');
             } else if bytes.get(i + 2) == Some(&b'\'') {
+                record(b'\'');
                 i += 3;
                 continue;
-            } else if !matches!(prev, Some(b'<') | Some(b'&')) {
+            } else if !matches!(prev_raw, Some(b'<') | Some(b'&')) {
                 let mut j = i + 1;
                 while j < bytes.len() {
                     if bytes[j] == b'\\' {
                         j += 2;
                     } else if bytes[j] == b'\'' {
-                        quote = Some(b'\'');
+                        line_quote = Some(b'\'');
                         break;
                     } else {
                         j += 1;
                     }
                 }
             }
+            record(b'\'');
             i += 1;
             continue;
         }
-        seen_hash |= b == b'#';
+
+        let (prev_raw, next_raw) = (
+            i.checked_sub(1).map(|p| bytes[p]),
+            bytes.get(i + 1).copied(),
+        );
         match b {
-            b'{' => open_b += 1,
-            b'}' => close_b += 1,
-            b'(' | b'[' => paren_d += 1,
-            b')' | b']' => paren_d -= 1,
+            b'(' | b'[' => state.paren_depth += 1,
+            b')' | b']' => state.paren_depth -= 1,
+            b'{' if state.body_opened => state.body_brace_depth += 1,
+            b'{' if state.paren_depth > 0 => state.param_brace_depth += 1,
+            b'{' => {
+                state.body_opened = true;
+                state.body_brace_depth = 1;
+                state.in_where = false;
+                state.angle_depth = 0;
+            }
+            b'}' if state.body_opened || state.paren_depth <= 0 => state.body_brace_depth -= 1,
+            b'}' => state.param_brace_depth -= 1,
+            b'<' if !state.body_opened
+                && state.paren_depth == 0
+                && next_raw != Some(b'=')
+                && next_raw != Some(b'<')
+                && prev_raw != Some(b'<')
+                && !(prev_raw == Some(b' ') && next_raw == Some(b' ')) =>
+            {
+                state.angle_depth += 1;
+            }
+            b'>' if !state.body_opened
+                && state.paren_depth == 0
+                && !matches!(prev_raw, Some(b'-' | b'='))
+                && next_raw != Some(b'=')
+                && state.angle_depth > 0 =>
+            {
+                state.angle_depth -= 1;
+            }
             _ => {}
         }
         if !b.is_ascii_whitespace() {
-            last = Some(b);
-            if !seen_hash {
-                prev_py = last_py;
-                last_py = Some(b);
-            }
+            record(b);
         }
         i += 1;
     }
 
+    let ends_arrow = matches!((prev, last), (Some(b'-' | b'='), Some(b'>')));
     (
-        open_b,
-        close_b,
-        paren_d,
         last == Some(b';'),
-        last_py == Some(b':') && prev_py != Some(b':'),
+        last == Some(b':') && prev != Some(b':'),
+        ends_arrow || matches!(last, Some(b',' | b'<' | b'=' | b'+' | b'&' | b'|')),
     )
 }
 
@@ -454,52 +667,116 @@ fn indent_width(line: &str) -> usize {
         .sum()
 }
 
-fn expand_symbol_block(lines: &[&str], start_idx: usize) -> usize {
-    let (mut in_comment, mut seen_brace, mut in_where) = (false, false, false);
-    let (mut brace_depth, mut paren_depth) = (0isize, 0isize);
+fn starts_with_kw(line: &str, kw: &str) -> bool {
+    line.trim_start()
+        .strip_prefix(kw)
+        .is_some_and(|r| r.starts_with(char::is_whitespace))
+}
+
+fn is_python_def_line(line: &str) -> bool {
+    let t = line.trim_start();
+    starts_with_kw(t, "def")
+        || t.strip_prefix("async")
+            .is_some_and(|r| r.starts_with(char::is_whitespace) && starts_with_kw(r, "def"))
+}
+
+fn expand_symbol_block(
+    lines: &[&str],
+    start_idx: usize,
+    name: &str,
+    mut cfg: ScanConfig,
+) -> Result<usize> {
+    let py_def = is_python_def_line(lines[start_idx]);
+    if cfg.hash == HashMode::Auto && py_def {
+        cfg.hash = HashMode::Always;
+    }
+    let py_decl = py_def || (cfg.python_blocks && starts_with_kw(lines[start_idx], "class"));
+    let (mut state, mut last_continued) = (BlockScanState::default(), false);
 
     for (idx, line) in lines.iter().enumerate().skip(start_idx) {
-        let (open_b, close_b, paren_d, ends_semi, ends_colon) =
-            scan_code_line(line, &mut in_comment);
-        brace_depth += open_b as isize - close_b as isize;
-        paren_depth += paren_d;
-        if open_b > 0 {
-            seen_brace = true;
-            in_where = false;
-        }
-        if seen_brace {
-            if brace_depth <= 0 {
-                return idx;
+        let (ends_semi, ends_colon, ends_cont) = scan_code_line(line, &mut state, cfg);
+        if state.body_opened {
+            if state.body_brace_depth <= 0
+                && state.paren_depth == 0
+                && state.param_brace_depth == 0
+                && state.lex == LexState::Normal
+            {
+                return Ok(idx);
             }
             continue;
         }
-        in_where |= line.trim_start().starts_with("where");
-        if paren_depth <= 0 {
-            if ends_colon {
+        if state.lex != LexState::Normal {
+            continue;
+        }
+        state.in_where |= line.trim_start().starts_with("where");
+        if state.paren_depth <= 0 {
+            if state.paren_depth < 0 || state.param_brace_depth != 0 || state.body_brace_depth < 0 {
+                bail!("unbalanced delimiters in symbol `{name}`");
+            }
+            if ends_colon && !state.in_where && py_decl {
                 let base = indent_width(lines[start_idx]);
                 let mut last = idx;
                 for (j, body) in lines.iter().enumerate().skip(idx + 1) {
-                    if !body.trim().is_empty() {
-                        if indent_width(body) > base {
-                            last = j;
-                        } else {
-                            break;
-                        }
+                    let started_multiline = state.lex != LexState::Normal;
+                    if !started_multiline && !body.trim().is_empty() && indent_width(body) <= base {
+                        break;
+                    }
+                    scan_code_line(body, &mut state, cfg);
+                    if started_multiline || !body.trim().is_empty() {
+                        last = j;
                     }
                 }
-                return last;
+                check_balanced(&state, name, false)?;
+                return Ok(last);
             }
             if ends_semi {
-                return idx;
+                return Ok(idx);
             }
-            let next = lines.get(idx + 1).map(|l| l.trim()).unwrap_or("");
-            if in_where || next.starts_with('{') || next.starts_with("where") {
+            let next = lines[idx + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            let next_cont = [
+                "{",
+                "where",
+                "->",
+                "=>",
+                ">",
+                ":",
+                "extends",
+                "implements",
+                "|",
+                "&",
+            ]
+            .iter()
+            .any(|p| next.starts_with(p));
+            if state.in_where || state.angle_depth > 0 || ends_cont || ends_colon || next_cont {
+                last_continued = true;
                 continue;
             }
-            return idx;
+            return Ok(idx);
         }
     }
-    lines.len().saturating_sub(1)
+
+    check_balanced(&state, name, last_continued)?;
+    Ok(lines.len().saturating_sub(1))
+}
+
+fn check_balanced(state: &BlockScanState, name: &str, last_continued: bool) -> Result<()> {
+    if state.lex != LexState::Normal {
+        bail!("unterminated string or comment in symbol `{name}`");
+    }
+    if state.body_brace_depth != 0 || state.param_brace_depth != 0 {
+        bail!("unbalanced braces in symbol `{name}`");
+    }
+    if state.paren_depth != 0 {
+        bail!("unbalanced parentheses in symbol `{name}`");
+    }
+    if state.in_where || state.angle_depth > 0 || last_continued {
+        bail!("unterminated declaration for symbol `{name}`");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -554,7 +831,58 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
-/// Load a JSON Schema from an inline JSON object string or a file path.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
+pub struct TruncatedError;
+
+/// Compile a JSON Schema value using Draft 2020-12 by default (with external
+/// network/file resolution disabled at the crate level).
+pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+    if !schema.is_object() {
+        bail!("schema must be a JSON object");
+    }
+    jsonschema::validator_for(schema).map_err(|e| anyhow!("invalid JSON schema: {e}"))
+}
+
+/// A JSON Schema supplied either as an inline JSON object or as a string
+/// (file path or inline JSON object string), resolved through [`load_schema`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum SchemaInput {
+    Object(serde_json::Map<String, Value>),
+    String(String),
+}
+
+impl<'de> Deserialize<'de> for SchemaInput {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::Object(map) => Ok(Self::Object(map)),
+            Value::String(s) => Ok(Self::String(s)),
+            _ => Err(serde::de::Error::custom(
+                "must be a JSON object or path to a JSON schema file",
+            )),
+        }
+    }
+}
+
+impl SchemaInput {
+    /// Resolve this input into a validated JSON Schema object via [`load_schema`].
+    pub fn resolve(self) -> Result<Value> {
+        match self {
+            Self::Object(map) => {
+                let v = Value::Object(map);
+                compile_schema(&v)?;
+                Ok(v)
+            }
+            Self::String(s) => load_schema(&s),
+        }
+    }
+}
+
+/// Load and compile a JSON Schema from an inline JSON object string or a file path.
 pub fn load_schema(input: &str) -> Result<Value> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -575,9 +903,7 @@ pub fn load_schema(input: &str) -> Result<Value> {
             bail!("schema file `{input}` not found (and input is not a JSON object)");
         }
     };
-    if !value.is_object() {
-        bail!("schema must be a JSON object");
-    }
+    compile_schema(&value)?;
     Ok(value)
 }
 
@@ -602,6 +928,19 @@ pub fn extract_json(raw: &str) -> Result<String> {
     bail!("model did not return valid JSON: {err}");
 }
 
+/// Extract JSON from raw model output and validate it against a compiled schema.
+pub fn extract_and_validate_json(raw: &str, validator: &jsonschema::Validator) -> Result<String> {
+    let extracted = extract_json(raw)?;
+    let parsed: Value =
+        serde_json::from_str(&extracted).context("model did not return valid JSON")?;
+    if let Err(err) = validator.validate(&parsed) {
+        let path = err.instance_path().as_str();
+        let loc = if path.is_empty() { "/" } else { path };
+        bail!("model JSON does not match schema at {loc}: {err}");
+    }
+    Ok(extracted)
+}
+
 pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
     for (path, body) in &req.context {
@@ -610,10 +949,12 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     user.push_str(&req.prompt);
     if req.code_only {
         user.push_str("\n\nRespond with code only, in a single fenced code block.");
-    } else if req.schema.is_some() {
-        user.push_str(
-            "\n\nRespond with valid JSON only, matching the requested schema, with no surrounding prose or markdown.",
-        );
+    } else if let Some(schema) = &req.schema {
+        let schema_json =
+            serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+        user.push_str(&format!(
+            "\n\nRespond with valid JSON only, matching this JSON Schema, with no surrounding prose or markdown:\n```json\n{schema_json}\n```"
+        ));
     }
     let mut messages = Vec::new();
     if let Some(s) = &req.system {
@@ -640,13 +981,14 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
+    let validator = req.schema.as_ref().map(compile_schema).transpose()?;
     let (messages, opts) = prepare_gen(req);
     let c = client.chat(&messages, &opts).await?;
-    let output = if req.schema.is_some() {
+    let output = if let Some(validator) = validator {
         if c.truncated() {
-            bail!("model output was cut off (finish_reason=length); refusing truncated JSON");
+            return Err(TruncatedError.into());
         }
-        extract_json(&c.text)?
+        extract_and_validate_json(&c.text, &validator)?
     } else if req.code_only {
         extract_code(&c.text)
     } else {
@@ -1083,6 +1425,9 @@ pub struct PreparedFill<'a> {
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
+    if req.marker.trim().is_empty() {
+        bail!("{display}: marker cannot be empty or whitespace-only");
+    }
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -1093,21 +1438,41 @@ pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let idx = match hits.as_slice() {
         [i] => *i,
         [] => bail!("{display}: marker `{}` not found", req.marker),
-        _ => bail!(
-            "{display}: marker `{}` appears {} times; fill one hole per call",
-            req.marker,
-            hits.len()
-        ),
+        many => {
+            let nums = many
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "{display}: marker `{}` appears {} times (lines {nums}); use a more specific --marker to fill one hole per call",
+                req.marker,
+                many.len()
+            )
+        }
     };
+    let line_num = idx + 1;
     let marker_line = lines[idx];
+    let (before, after) = marker_line
+        .split_once(req.marker)
+        .expect("matched line must contain marker");
+    if !is_valid_marker_prefix(before) {
+        bail!(
+            "{display}:{line_num}: marker `{}` must be on its own comment line (found code before marker); move the marker to a standalone line or use `edit`",
+            req.marker
+        );
+    }
+    if has_code_after_block_closer(before, after) {
+        bail!(
+            "{display}:{line_num}: marker `{}` must be on its own comment line (found code after comment closer); move the marker to a standalone line or use `edit`",
+            req.marker
+        );
+    }
     let indent: String = marker_line
         .chars()
         .take_while(|c| c.is_whitespace())
         .collect();
-    let inline_hint = marker_line
-        .split_once(req.marker)
-        .map(|(_, rest)| rest.trim().trim_end_matches("*/").trim())
-        .filter(|s| !s.is_empty());
+    let inline_hint = extract_inline_hint(after);
     let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
@@ -1169,30 +1534,117 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     })
 }
 
-/// If the model returned the fill flush-left, shift it to the hole's indentation.
+/// Comment openers that may precede the marker, alone or followed by a space
+/// and more comment text (`// TODO: MERCURY:FILL`).
+const MARKER_COMMENT_OPENERS: &[&str] = &[
+    "//", "///", "//!", "#", "##", "--", "---", "/*", "/**", "/*!", "<!--", "{/*", "{#", "(*", ";",
+    ";;", "%", "%%",
+];
+
+fn marker_comment_opener(prefix: &str) -> Option<&'static str> {
+    let trimmed = prefix.trim();
+    MARKER_COMMENT_OPENERS
+        .iter()
+        .copied()
+        .filter(|op| {
+            trimmed == *op
+                || trimmed
+                    .strip_prefix(op)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .max_by_key(|op| op.len())
+}
+
+fn is_valid_marker_prefix(prefix: &str) -> bool {
+    if prefix.trim().is_empty() {
+        return true;
+    }
+    if marker_comment_opener(prefix).is_none() {
+        return false;
+    }
+    // A block comment that already closed before the marker means the marker
+    // sits after code or another comment, not inside a standalone comment.
+    block_comment_closer(prefix).is_none_or(|closer| !prefix.contains(closer))
+}
+
+fn block_comment_closer(prefix: &str) -> Option<&'static str> {
+    match marker_comment_opener(prefix)? {
+        "/*" | "/**" | "/*!" => Some("*/"),
+        "<!--" => Some("-->"),
+        "{/*" => Some("*/}"),
+        "{#" => Some("#}"),
+        "(*" => Some("*)"),
+        _ => None,
+    }
+}
+
+fn has_code_after_block_closer(before: &str, after: &str) -> bool {
+    let Some(closer) = block_comment_closer(before) else {
+        return false;
+    };
+    let Some((_, trailing)) = after.split_once(closer) else {
+        return false;
+    };
+    !trailing.trim().is_empty()
+}
+
+fn extract_inline_hint(after_marker: &str) -> Option<&str> {
+    let mut s = after_marker.trim();
+    for closer in ["*/}", "-->", "#}", "*)", "*/"] {
+        if let Some(stripped) = s.strip_suffix(closer) {
+            s = stripped.trim();
+            break;
+        }
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+/// Shift the model's fill to the hole's indentation unless every non-empty line
+/// already starts with `indent`.
 fn reindent(code: &str, indent: &str) -> String {
     if indent.is_empty() {
         return code.to_string();
     }
-    let min = code
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    if min >= indent.len() {
+    let mut non_empty = code.lines().filter(|l| !l.trim().is_empty()).peekable();
+    if non_empty.peek().is_none() {
         return code.to_string();
     }
+    if non_empty.clone().all(|l| l.starts_with(indent)) {
+        return code.to_string();
+    }
+    let common_ws = non_empty
+        .map(leading_whitespace)
+        .reduce(common_prefix)
+        .unwrap_or("");
     code.lines()
         .map(|l| {
             if l.trim().is_empty() {
                 String::new()
             } else {
-                format!("{indent}{}", &l[min..])
+                let stripped = l.strip_prefix(common_ws).unwrap_or(l);
+                format!("{indent}{stripped}")
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let end = line
+        .char_indices()
+        .find(|&(_, c)| !c.is_whitespace())
+        .map_or(line.len(), |(i, _)| i);
+    &line[..end]
+}
+
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let end = a
+        .char_indices()
+        .zip(b.chars())
+        .take_while(|&((_, ca), cb)| ca == cb)
+        .last()
+        .map_or(0, |((i, ca), _)| i + ca.len_utf8());
+    &a[..end]
 }
 
 #[cfg(test)]
@@ -1543,7 +1995,7 @@ mod tests {
             &err[..err.len().min(120)]
         );
         assert!(
-            err.contains(", 24999, 25000); narrow the pattern or use --lines"),
+            err.contains(", 24999, 25000); narrow the pattern or use `lines`"),
             "unexpected suffix: {}",
             &err[err.len().saturating_sub(120)..]
         );
@@ -1687,9 +2139,273 @@ class Loader:
             .unwrap_err()
             .to_string();
         assert!(
-            many.contains("matched 2 declarations") && many.contains("3, 6"),
+            many.contains("matched 2 declarations")
+                && many.contains("3, 6")
+                && many.contains("use `regex` or `lines` to disambiguate")
+                && !many.contains("--regex")
+                && !many.contains("--lines"),
             "got: {many}"
         );
+    }
+
+    #[test]
+    fn resolve_symbol_expands_multiline_signatures_and_python_blocks() {
+        // Python: default dict parameter, `#` comment with braces/parens, unindented triple-quoted string.
+        let py_src = r#"def render(
+    opts={"a": 1, "b": 2},  # { stray brace in comment
+) -> str:  # ( stray paren and { brace
+    doc = """
+unindented line inside docstring
+def fake_inner():
+    pass
+"""
+    note = '''
+another unindented line
+'''
+    return doc + note
+
+def other(opts={}):
+    return opts
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("app.py")),
+                py_src,
+                None,
+                None,
+                Some("render"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 12 })
+        );
+        assert_eq!(
+            resolve_edit_range(py_src, None, None, Some("other")).unwrap(),
+            Some(LineRange { start: 14, end: 15 })
+        );
+
+        // TypeScript: destructured / inline-typed parameters and multi-line arrow function.
+        let ts_src = r#"export function render(
+  { title, count }: { title: string; count: number },
+): string {
+  return `${title}: ${count}`;
+}
+
+export const fetchUser = async (
+  { id }: { id: string },
+): Promise<
+  User | null
+> => {
+  const tmpl = `
+} not a closing brace
+`;
+  return await load(id);
+};
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ui.ts")),
+                ts_src,
+                None,
+                None,
+                Some("render"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ui.ts")),
+                ts_src,
+                None,
+                None,
+                Some("fetchUser"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 7, end: 16 })
+        );
+
+        // Go: interface{} parameter and return type.
+        let go_src = r#"package main
+
+func Handle(v interface{}) error {
+	if v == nil {
+		return nil
+	}
+	return nil
+}
+
+func Wrap(v interface{}) interface{} {
+	return v
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("main.go")),
+                go_src,
+                None,
+                None,
+                Some("Handle"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 3, end: 8 })
+        );
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("main.go")),
+                go_src,
+                None,
+                None,
+                Some("Wrap"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 10, end: 12 })
+        );
+
+        // Rust: multi-line `-> Result<...>` return type, attribute `#[...]`, and raw string.
+        let rust_src = r##"#[allow(dead_code)]
+pub fn load(
+    path: &str,
+) -> Result<
+    Vec<String>,
+    String,
+> {
+    let raw = r#"
+} not closing the function
+"#;
+    #[cfg(test)]
+    let _ = raw;
+    Ok(vec![path.to_string()])
+}
+"##;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("lib.rs")),
+                rust_src,
+                None,
+                None,
+                Some("load"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 2, end: 14 })
+        );
+        // Also works without a path hint (auto-detect preserves `#[...]` and `r#""#`).
+        assert_eq!(
+            resolve_edit_range(rust_src, None, None, Some("load")).unwrap(),
+            Some(LineRange { start: 2, end: 14 })
+        );
+    }
+
+    #[test]
+    fn resolve_symbol_ignores_declarations_in_comments_and_multiline_strings() {
+        let rust_src = r##"/*
+fn target() {
+    0
+}
+*/
+const DOC: &str = r#"
+fn target() {
+    1
+}
+"#;
+
+fn target() -> i32 {
+    2
+}
+"##;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("a.rs")),
+                rust_src,
+                None,
+                None,
+                Some("target"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 12, end: 14 })
+        );
+
+        let py_src = r#""""
+def target():
+    return 0
+"""
+
+'''
+def target():
+    return 1
+'''
+
+def target():
+    return 2
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("a.py")),
+                py_src,
+                None,
+                None,
+                Some("target"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 11, end: 12 })
+        );
+
+        let ts_src = r#"const example = `
+export function target() {
+  return 0;
+}
+`;
+
+export function target() {
+  return 1;
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("a.ts")),
+                ts_src,
+                None,
+                None,
+                Some("target"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 7, end: 9 })
+        );
+    }
+
+    #[test]
+    fn resolve_symbol_errors_on_unbalanced_or_unterminated_declarations() {
+        let unclosed_brace = "fn broken() {\n    let x = 1;\n";
+        let err = resolve_edit_range(unclosed_brace, None, None, Some("broken"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unbalanced braces"), "got: {err}");
+
+        let unclosed_paren = "fn broken(\n    x: i32,\n";
+        let err = resolve_edit_range(unclosed_paren, None, None, Some("broken"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unbalanced parentheses"), "got: {err}");
+
+        let unclosed_param_brace = "def broken(opts={\n    'a': 1,\n";
+        assert!(resolve_edit_range(unclosed_param_brace, None, None, Some("broken")).is_err());
+
+        let unterminated_docstring = "def broken():\n    s = \"\"\"\nunterminated\n";
+        let err = resolve_edit_range(unterminated_docstring, None, None, Some("broken"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unterminated string or comment"), "got: {err}");
+
+        let unterminated_raw = "fn broken() {\n    let s = r#\"\nunterminated\n}\n";
+        let err = resolve_edit_range(unterminated_raw, None, None, Some("broken"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unterminated string or comment"), "got: {err}");
+
+        let unterminated_header = "fn broken(x: i32) -> Result<\n    i32,\n    String,\n";
+        let err = resolve_edit_range(unterminated_header, None, None, Some("broken"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unterminated declaration"), "got: {err}");
     }
 
     #[test]
@@ -1771,6 +2487,50 @@ class Loader:
         assert!(load_schema("{bad json").is_err());
         assert!(load_schema("/nonexistent/does_not_exist.schema.json").is_err());
         assert!(load_schema("   ").is_err());
+        // Semantically invalid JSON Schemas fail fast at compile time.
+        assert!(load_schema(r#"{"type": "bogus"}"#).is_err());
+        assert!(load_schema(r#"{"type": "object", "required": "name"}"#).is_err());
+        // External $ref fails fast without network access.
+        assert!(load_schema(r#"{"$ref": "https://example.com/schema.json"}"#).is_err());
+    }
+
+    #[test]
+    fn extract_and_validate_json_enforces_draft_2020_12_defs_ref_and_reports_path() {
+        let schema = json!({
+            "$defs": {
+                "address": {
+                    "type": "object",
+                    "properties": {
+                        "zip": { "type": "string", "pattern": "^[0-9]{5}$" }
+                    },
+                    "required": ["zip"],
+                    "additionalProperties": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "address": { "$ref": "#/$defs/address" }
+            },
+            "required": ["name", "address"]
+        });
+        let validator = compile_schema(&schema).unwrap();
+
+        let ok = extract_and_validate_json(
+            "```json\n{\"name\":\"Ada\",\"address\":{\"zip\":\"12345\"}}\n```",
+            &validator,
+        )
+        .unwrap();
+        assert_eq!(ok, r#"{"name":"Ada","address":{"zip":"12345"}}"#);
+
+        let err =
+            extract_and_validate_json(r#"{"name":"Ada","address":{"zip":"abc"}}"#, &validator)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("/address/zip"),
+            "expected instance path /address/zip in error: {err}"
+        );
     }
 
     #[test]
@@ -1787,6 +2547,7 @@ class Loader:
         };
         let (msgs, opts) = prepare_gen(&req);
         assert!(msgs[0].content.contains("valid JSON only"));
+        assert!(msgs[0].content.contains("\"boolean\""));
         assert_eq!(
             opts.response_format,
             Some(json!({
@@ -2057,5 +2818,440 @@ class Loader:
         .unwrap_err()
         .to_string();
         assert!(err.contains("empty file"), "got: {err}");
+    }
+
+    #[test]
+    fn schema_input_accepts_object_file_and_inline_string_and_rejects_other_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("schema.json");
+        std::fs::write(
+            &file,
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#,
+        )
+        .unwrap();
+
+        let obj: SchemaInput = serde_json::from_value(json!({"type": "object"})).unwrap();
+        assert_eq!(obj.resolve().unwrap(), json!({"type": "object"}));
+
+        let from_file: SchemaInput = serde_json::from_value(json!(file.to_string_lossy())).unwrap();
+        assert_eq!(
+            from_file.resolve().unwrap(),
+            json!({"type": "object", "properties": {"ok": {"type": "boolean"}}})
+        );
+
+        let inline_str: SchemaInput =
+            serde_json::from_value(json!(r#"{"type":"object"}"#)).unwrap();
+        assert_eq!(inline_str.resolve().unwrap(), json!({"type": "object"}));
+
+        let missing: SchemaInput =
+            serde_json::from_value(json!(dir.path().join("missing.json").to_string_lossy()))
+                .unwrap();
+        assert!(missing
+            .resolve()
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
+
+        for bad in [json!([1, 2]), json!(42), json!(true)] {
+            let err = serde_json::from_value::<SchemaInput>(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("JSON object or path"),
+                "expected clear schema type error, got: {err}"
+            );
+        }
+
+        let none: Option<SchemaInput> = serde_json::from_value(Value::Null).unwrap();
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn prepare_fill_rejects_empty_and_whitespace_markers() {
+        for marker in ["", " ", "\t  "] {
+            let err = prepare_fill(&FillRequest {
+                path: Path::new("a.rs"),
+                original: "fn main() {\n    // MERCURY:FILL\n}\n",
+                marker,
+                hint: None,
+                context: &[],
+                temperature: None,
+                max_tokens: None,
+            })
+            .err()
+            .expect("empty/whitespace marker should fail")
+            .to_string();
+            assert!(err.contains("empty"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn prepare_fill_reports_duplicate_marker_line_numbers() {
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("a.rs"),
+            original: "fn a() {\n    // MERCURY:FILL\n}\nfn b() {\n    // MERCURY:FILL\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("duplicate markers should fail")
+        .to_string();
+        assert!(err.contains("appears 2 times"), "got: {err}");
+        assert!(err.contains("lines 2, 5"), "got: {err}");
+        assert!(err.contains("--marker"), "got: {err}");
+    }
+
+    #[test]
+    fn prepare_fill_rejects_inline_code_and_accepts_standalone_comment_openers() {
+        // Inline code before marker is rejected with 1-based line number.
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("a.rs"),
+            original: "fn f() {\n    let x = 1; // MERCURY:FILL\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("inline marker should fail")
+        .to_string();
+        assert!(err.contains("a.rs:2"), "got: {err}");
+        assert!(err.contains("standalone"), "got: {err}");
+
+        // Inline code after block-comment closer is also rejected.
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("a.c"),
+            original: "int f() {\n    /* MERCURY:FILL */ return 0;\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("code after block closer should fail")
+        .to_string();
+        assert!(err.contains("a.c:2"), "got: {err}");
+
+        // Comment-looking code, or a block comment closed before the marker,
+        // is not a standalone comment line.
+        for line in [
+            "    #[cfg(test)] MERCURY:FILL",
+            "    /* note */ let x = 1; // MERCURY:FILL",
+            "    x-- MERCURY:FILL",
+        ] {
+            let src = format!("before\n{line}\nafter\n");
+            assert!(
+                prepare_fill(&FillRequest {
+                    path: Path::new("a.txt"),
+                    original: &src,
+                    marker: DEFAULT_FILL_MARKER,
+                    hint: None,
+                    context: &[],
+                    temperature: None,
+                    max_tokens: None,
+                })
+                .is_err(),
+                "expected {line:?} to be rejected"
+            );
+        }
+
+        // Standalone comment openers remain valid.
+        for line in [
+            "    MERCURY:FILL",
+            "    // MERCURY:FILL",
+            "    # MERCURY:FILL",
+            "    -- MERCURY:FILL",
+            "    /* MERCURY:FILL */",
+            "    <!-- MERCURY:FILL -->",
+            "    {/* MERCURY:FILL */}",
+            "    {# MERCURY:FILL #}",
+            "    (* MERCURY:FILL *)",
+            "    // TODO: MERCURY:FILL",
+            "    # note MERCURY:FILL",
+            "    /* see below MERCURY:FILL */",
+        ] {
+            let src = format!("before\n{line}\nafter\n");
+            let prepared = prepare_fill(&FillRequest {
+                path: Path::new("a.txt"),
+                original: &src,
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                context: &[],
+                temperature: None,
+                max_tokens: None,
+            })
+            .unwrap_or_else(|e| panic!("expected valid marker line {line:?}, got: {e}"));
+            assert_eq!(prepared.line, 2);
+            assert_eq!(prepared.indent, "    ");
+        }
+    }
+
+    #[test]
+    fn prepare_fill_strips_common_comment_closers_from_inline_hint() {
+        let cases = [
+            ("    {/* MERCURY:FILL render button */}", "render button"),
+            ("    <!-- MERCURY:FILL add nav -->", "add nav"),
+            ("    {# MERCURY:FILL loop items #}", "loop items"),
+            ("    (* MERCURY:FILL compute x *)", "compute x"),
+            ("    /* MERCURY:FILL return sum */", "return sum"),
+        ];
+        for (line, expected) in cases {
+            let src = format!("before\n{line}\nafter\n");
+            let prepared = prepare_fill(&FillRequest {
+                path: Path::new("a.txt"),
+                original: &src,
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                context: &[],
+                temperature: None,
+                max_tokens: None,
+            })
+            .unwrap();
+            let prompt = &prepared.messages[1].content;
+            assert!(
+                prompt.ends_with(&format!("What belongs in the hole: {expected}")),
+                "for {line:?}, got prompt: {prompt:?}"
+            );
+        }
+
+        // Comment closer with no hint text produces no hint line.
+        let prepared = prepare_fill(&FillRequest {
+            path: Path::new("a.html"),
+            original: "<div>\n  <!-- MERCURY:FILL -->\n</div>\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .unwrap();
+        assert!(
+            !prepared.messages[1]
+                .content
+                .contains("What belongs in the hole:"),
+            "unexpected hint in: {:?}",
+            prepared.messages[1].content
+        );
+    }
+
+    #[test]
+    fn reindent_handles_tabs_utf8_whitespace_and_blank_lines() {
+        // 4-space model output into a 2-tab hole is reindented to tabs while keeping relative indent.
+        assert_eq!(reindent("    a\n      b", "\t\t"), "\t\ta\n\t\t  b");
+        // Output that already starts with the target tab indent is left unchanged.
+        assert_eq!(reindent("\t\ta\n\t\t\tb", "\t\t"), "\t\ta\n\t\t\tb");
+        // Mixed U+3000 (3-byte UTF-8 whitespace) and ASCII spaces never panics.
+        assert_eq!(reindent("\u{3000}a\n  b", "    "), "    \u{3000}a\n      b");
+        // Shared U+3000 leading whitespace is stripped cleanly on char boundaries.
+        assert_eq!(reindent("\u{3000}a\n\u{3000}  b", "    "), "    a\n      b");
+        // Empty and whitespace-only interior lines stay empty without trailing spaces or tabs.
+        assert_eq!(reindent("  a\n   \n\n  b", "\t"), "\ta\n\n\n\tb");
+    }
+
+    #[test]
+    fn resolve_symbol_gates_python_blocks_for_brace_language_class_inheritance() {
+        // C++ Allman and K&R multi-line inheritance across .cpp, .hpp, .hh, and .hxx.
+        let cpp_allman = r#"class Widget :
+    public Base,
+    private Mixin
+{
+    int value;
+};
+
+int helper() { return 0; }
+"#;
+        for file in ["widget.cpp", "widget.hpp", "widget.hh", "widget.hxx"] {
+            assert_eq!(
+                resolve_edit_range_for_path(
+                    Some(Path::new(file)),
+                    cpp_allman,
+                    None,
+                    None,
+                    Some("Widget"),
+                )
+                .unwrap(),
+                Some(LineRange { start: 1, end: 6 }),
+                "Allman C++ class failed for {file}"
+            );
+        }
+
+        let cpp_kr = r#"class Widget :
+    public Base,
+    private Mixin {
+    int value;
+};
+
+int helper() { return 0; }
+"#;
+        for file in ["widget.cpp", "widget.hpp", "widget.hh", "widget.hxx"] {
+            assert_eq!(
+                resolve_edit_range_for_path(
+                    Some(Path::new(file)),
+                    cpp_kr,
+                    None,
+                    None,
+                    Some("Widget"),
+                )
+                .unwrap(),
+                Some(LineRange { start: 1, end: 5 }),
+                "K&R C++ class failed for {file}"
+            );
+        }
+
+        // C# Allman and K&R multi-line inheritance.
+        let cs_allman = r#"class Service :
+    IBaseService,
+    IDisposable
+{
+    public void Dispose() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.cs")),
+                cs_allman,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let cs_kr = r#"class Service :
+    IBaseService,
+    IDisposable {
+    public void Dispose() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.cs")),
+                cs_kr,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Kotlin Allman and K&R multi-line inheritance.
+        let kt_allman = r#"class Service :
+    BaseService(),
+    Runnable
+{
+    override fun run() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.kt")),
+                kt_allman,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let kt_kr = r#"class Service :
+    BaseService(),
+    Runnable {
+    override fun run() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.kt")),
+                kt_kr,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Swift Allman and K&R multi-line inheritance.
+        let swift_allman = r#"class ViewModel :
+    ObservableObject,
+    Sendable
+{
+    var count = 0
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ViewModel.swift")),
+                swift_allman,
+                None,
+                None,
+                Some("ViewModel"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let swift_kr = r#"class ViewModel:
+    ObservableObject,
+    Sendable {
+    var count = 0
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ViewModel.swift")),
+                swift_kr,
+                None,
+                None,
+                Some("ViewModel"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Regression: Python class blocks work both with a .py/.pyi path and without a path.
+        let py_src = r#"class Loader(
+    BaseLoader,
+):
+    def run(self):
+        return 1
+
+def after():
+    return 2
+"#;
+        for path in [
+            Some(Path::new("loader.py")),
+            Some(Path::new("loader.pyi")),
+            None,
+        ] {
+            assert_eq!(
+                resolve_edit_range_for_path(path, py_src, None, None, Some("Loader")).unwrap(),
+                Some(LineRange { start: 1, end: 5 }),
+                "Python class failed for path {path:?}"
+            );
+        }
+
+        // Unterminated colon header in a brace-delimited language errors instead of truncating.
+        let err = resolve_edit_range_for_path(
+            Some(Path::new("broken.cpp")),
+            "class Broken :\n",
+            None,
+            None,
+            Some("Broken"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unterminated declaration for symbol `Broken`"),
+            "unexpected error: {err}"
+        );
     }
 }
