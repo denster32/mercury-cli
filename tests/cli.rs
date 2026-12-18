@@ -7103,3 +7103,96 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
     }
     assert!(!dir.path().join(".mercury.toml").exists());
 }
+
+#[test]
+fn fill_rejects_empty_marker_duplicate_hits_and_inline_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rs\nunreachable()\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Empty and whitespace-only --marker fail immediately with exit code 2 (plain and --json).
+    let single = dir.path().join("single.rs");
+    std::fs::write(&single, "fn f() {\n    // MERCURY:FILL\n}\n").unwrap();
+    for bad in ["", "   "] {
+        mercury(dir.path(), &cfg)
+            .args(["fill", "single.rs", "--marker", bad])
+            .assert()
+            .code(2);
+        let out = mercury(dir.path(), &cfg)
+            .args(["--json", "fill", "single.rs", "--marker", bad])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().unwrap().contains("empty"));
+    }
+
+    // 2. Duplicate markers report 1-based line numbers and suggest --marker.
+    let dup = dir.path().join("dup.rs");
+    std::fs::write(
+        &dup,
+        "fn a() {\n    // MERCURY:FILL\n}\nfn b() {\n    // MERCURY:FILL\n}\n",
+    )
+    .unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "dup.rs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let err = body["files"][0]["error"].as_str().unwrap();
+    assert!(err.contains("appears 2 times"), "got: {err}");
+    assert!(err.contains("lines 2, 5"), "got: {err}");
+    assert!(err.contains("--marker"), "got: {err}");
+
+    // 3. Inline code before the marker is rejected with the 1-based line number and file untouched.
+    let inline = dir.path().join("inline.rs");
+    let inline_orig = "fn f() {\n    let x = 1; // MERCURY:FILL\n}\n";
+    std::fs::write(&inline, inline_orig).unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "inline.rs", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let err = body["files"][0]["error"].as_str().unwrap();
+    assert!(err.contains("inline.rs:2"), "got: {err}");
+    assert_eq!(std::fs::read_to_string(&inline).unwrap(), inline_orig);
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn fill_strips_comment_closers_and_reindents_tab_indented_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let html = dir.path().join("page.html");
+    std::fs::write(
+        &html,
+        "<div>\n\t\t<!-- MERCURY:FILL render greeting -->\n</div>\n",
+    )
+    .unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```html\n    <p>Hello</p>\n      <span>World</span>\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["fill", "page.html", "--write"])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(&html).unwrap(),
+        "<div>\n\t\t<p>Hello</p>\n\t\t  <span>World</span>\n</div>\n"
+    );
+    let prompt = user_prompt(&stub.last());
+    assert!(
+        prompt.ends_with("What belongs in the hole: render greeting"),
+        "prompt was: {prompt:?}"
+    );
+}
