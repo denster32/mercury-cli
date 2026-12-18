@@ -77,7 +77,7 @@ struct Global {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`).
+    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
     Gen {
         prompt: Option<String>,
         /// Context file to include (repeatable).
@@ -336,7 +336,20 @@ async fn run(cli: Cli) -> Result<u8> {
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
-                Some(p) => p.to_string(),
+                Some(p) => {
+                    if !std::io::stdin().is_terminal() {
+                        let stdin = read_stdin()?;
+                        if stdin.trim().is_empty() {
+                            p.to_string()
+                        } else if p.trim().is_empty() {
+                            stdin
+                        } else {
+                            format!("{p}\n\n{stdin}")
+                        }
+                    } else {
+                        p.to_string()
+                    }
+                }
             };
             if prompt.trim().is_empty() {
                 bail!("empty prompt");
