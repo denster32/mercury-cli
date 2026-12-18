@@ -1049,9 +1049,11 @@ impl Client {
             } else if !buf.is_empty() {
                 buf.push(b'\n');
             }
-            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&raw);
+            let mut cursor = 0;
+            while let Some(rel) = buf[cursor..].iter().position(|&b| b == b'\n') {
+                let raw = &buf[cursor..cursor + rel];
+                cursor += rel + 1;
+                let line = String::from_utf8_lossy(raw);
                 let Some(data) = line.trim().strip_prefix("data:") else {
                     continue;
                 };
@@ -1096,6 +1098,11 @@ impl Client {
                         parsed.finish_reason = choice.finish_reason;
                     }
                 }
+            }
+            if cursor == buf.len() {
+                buf.clear();
+            } else if cursor > 0 {
+                buf.drain(..cursor);
             }
             done |= at_eof;
         }
@@ -1786,5 +1793,133 @@ mod tests {
             }
             other => panic!("expected AllFailed, got {other:?}"),
         }
+    }
+
+    async fn serve_sse_chunks(chunks: Vec<Vec<u8>>) -> (Client, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(header.as_bytes()).await.unwrap();
+            for chunk in chunks {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let size_line = format!("{:x}\r\n", chunk.len());
+                sock.write_all(size_line.as_bytes()).await.unwrap();
+                sock.write_all(&chunk).await.unwrap();
+                sock.write_all(b"\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let mut p = provider();
+        p.base_url = format!("http://{addr}/v1");
+        p.diffusion = false;
+        p.request_usage_cost = false;
+        let mut client = Client::new(vec![("sse".into(), p)], Ledger::new(None));
+        client.max_retries = 0;
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn read_stream_handles_chunk_split_lines_and_split_utf8() {
+        // Split a JSON event mid-line and split a 4-byte UTF-8 sequence ("🦀" = F0 9F A6 80)
+        // across HTTP chunk boundaries.
+        let crab_event = "data: {\"choices\":[{\"delta\":{\"content\":\"🦀\"}}]}\n\n".as_bytes();
+        let crab_pos = crab_event
+            .windows(4)
+            .position(|w| w == "🦀".as_bytes())
+            .unwrap();
+        let chunks = vec![
+            b"data: {\"model\":\"stream-m\",\"choices\":[{\"delta\":{\"con".to_vec(),
+            b"tent\":\"hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo \"}}]}\n"
+                .to_vec(),
+            crab_event[..crab_pos + 2].to_vec(),
+            crab_event[crab_pos + 2..].to_vec(),
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+            // Trailing malformed line after [DONE] must be ignored.
+            b"data: {not-json}\n".to_vec(),
+        ];
+
+        let (client, server) = serve_sse_chunks(chunks).await;
+        let mut deltas = Vec::new();
+        let completion = client
+            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
+                deltas.push(d.to_string());
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(deltas, vec!["hel", "lo ", "🦀"]);
+        assert_eq!(completion.text, "hello 🦀");
+        assert_eq!(completion.model, "stream-m");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn read_stream_handles_crlf_and_invalid_utf8_bytes() {
+        let mut bad_utf8_event = b"data: {\"choices\":[{\"delta\":{\"content\":\"a".to_vec();
+        bad_utf8_event.extend_from_slice(&[0xFF, 0xFE]);
+        bad_utf8_event.extend_from_slice(b"b\"}}]}\r\n\r\n");
+
+        let mut bad_comment = b": comment with invalid bytes ".to_vec();
+        bad_comment.extend_from_slice(&[0x80, 0xFF]);
+        bad_comment.extend_from_slice(b"\r\n");
+
+        let chunks = vec![
+            bad_comment,
+            b"event: message\r\n".to_vec(),
+            bad_utf8_event,
+            b"data: \r\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\" ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\n".to_vec(),
+            b"data: [DONE]\r\n\r\n".to_vec(),
+        ];
+
+        let (client, server) = serve_sse_chunks(chunks).await;
+        let mut deltas = Vec::new();
+        let completion = client
+            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
+                deltas.push(d.to_string());
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(deltas, vec!["a\u{FFFD}\u{FFFD}b", " ok"]);
+        assert_eq!(completion.text, "a\u{FFFD}\u{FFFD}b ok");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn read_stream_flushes_trailing_line_without_done_or_newline() {
+        let chunks = vec![
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n".to_vec(),
+            // No trailing newline and no [DONE] marker before EOF.
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"last\"},\"finish_reason\":\"stop\"}]}"
+                .to_vec(),
+        ];
+
+        let (client, server) = serve_sse_chunks(chunks).await;
+        let mut deltas = Vec::new();
+        let completion = client
+            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
+                deltas.push(d.to_string());
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(deltas, vec!["first ", "last"]);
+        assert_eq!(completion.text, "first last");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
     }
 }
