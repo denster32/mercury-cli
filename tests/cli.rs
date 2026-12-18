@@ -64,6 +64,14 @@ impl Stub {
                     if resp.get("__no_done").is_none() {
                         let _ = write!(stream, "data: [DONE]\n\n");
                     }
+                    // Close gracefully: send FIN, then wait for the client to
+                    // hang up. Dropping the socket outright can turn into a
+                    // reset on Windows, which reads as a transport error rather
+                    // than a clean end of stream.
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = std::io::copy(&mut reader, &mut std::io::sink());
                     continue;
                 }
                 let text = resp.to_string();
