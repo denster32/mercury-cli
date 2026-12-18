@@ -286,7 +286,26 @@ impl ProviderError {
 }
 
 /// Receives text deltas as a streamed completion arrives.
-pub type DeltaSink<'a> = &'a mut (dyn FnMut(&str) + Send);
+///
+/// `push` returns `true` when the delta produced visible output to the caller;
+/// once visible output has been emitted, provider fallback is disabled so
+/// output is never duplicated. `reset` clears any buffered filter state before
+/// retrying with a fallback provider.
+pub trait StreamSink: Send {
+    fn push(&mut self, delta: &str) -> bool;
+
+    fn reset(&mut self) {}
+}
+
+impl<F> StreamSink for F
+where
+    F: FnMut(&str) + Send,
+{
+    fn push(&mut self, delta: &str) -> bool {
+        self(delta);
+        !delta.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
@@ -704,6 +723,14 @@ impl Client {
         &self.candidates
     }
 
+    fn estimate_prompt_tokens(messages: &[Message]) -> u64 {
+        let input_bytes: usize = messages
+            .iter()
+            .map(|m| m.role.len() + m.content.len())
+            .sum();
+        ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4
+    }
+
     /// Estimate worst-case USD cost for a request before dispatch.
     /// Returns `None` when the provider has no configured token prices.
     fn estimate_request_cost(
@@ -715,12 +742,24 @@ impl Client {
             .iter()
             .map(|m| m.role.len() + m.content.len())
             .sum();
-        let prompt_tokens = ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4;
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
         let completion_tokens = opts.max_tokens.unwrap_or_else(|| {
             // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
             let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
             est.clamp(1024, 32_000)
         }) as u64;
+        provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    /// Estimate USD cost for a completed response when the server omitted `usage`.
+    /// Returns `None` when the provider has no configured token prices.
+    fn estimate_completion_cost(
+        provider: &Provider,
+        messages: &[Message],
+        text: &str,
+    ) -> Option<f64> {
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
+        let completion_tokens = (text.len() as f64 / 3.5).ceil() as u64;
         provider.estimate_cost(prompt_tokens, completion_tokens)
     }
 
@@ -781,15 +820,15 @@ impl Client {
 
     /// Like [`Client::chat`], but streams the reply (`stream: true`) and hands
     /// each text delta to `sink` as it arrives. Fallback to the next provider
-    /// only happens before the first delta; once text has been emitted, a
-    /// failure is returned as-is so output is never duplicated. Providers that
-    /// ignore `stream` and answer with plain JSON are handled: the whole text
-    /// is delivered to `sink` at once.
+    /// only happens before the first visible delta; once visible text has been
+    /// emitted, a failure is returned as-is so output is never duplicated.
+    /// Providers that ignore `stream` and answer with plain JSON are handled:
+    /// the whole text is delivered to `sink` at once.
     pub async fn chat_stream(
         &self,
         messages: &[Message],
         opts: &ChatOptions,
-        sink: DeltaSink<'_>,
+        sink: &mut dyn StreamSink,
     ) -> Result<Completion, ProviderError> {
         self.chat_inner(messages, opts, Some(sink)).await
     }
@@ -798,7 +837,7 @@ impl Client {
         &self,
         messages: &[Message],
         opts: &ChatOptions,
-        mut sink: Option<DeltaSink<'_>>,
+        mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let skip = self.cooldown_skip_mask();
         let mut passed_over: Vec<String> = Vec::new();
@@ -832,9 +871,24 @@ impl Client {
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
-                    let mut track = |delta: &str| {
-                        emitted = true;
-                        outer(delta);
+                    struct TrackingSink<'a> {
+                        inner: &'a mut dyn StreamSink,
+                        emitted: &'a mut bool,
+                    }
+                    impl StreamSink for TrackingSink<'_> {
+                        fn push(&mut self, delta: &str) -> bool {
+                            let visible = self.inner.push(delta);
+                            *self.emitted |= visible;
+                            visible
+                        }
+
+                        fn reset(&mut self) {
+                            self.inner.reset();
+                        }
+                    }
+                    let mut track = TrackingSink {
+                        inner: outer,
+                        emitted: &mut emitted,
                     };
                     self.chat_one(
                         name,
@@ -858,6 +912,9 @@ impl Client {
                     return Ok(c);
                 }
                 Err(e) if e.is_transport() && !emitted => {
+                    if let Some(outer) = sink.as_deref_mut() {
+                        outer.reset();
+                    }
                     self.record_cooldown(idx);
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
@@ -907,7 +964,7 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
-        mut sink: Option<DeltaSink<'_>>,
+        mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let url = format!(
             "{}/chat/completions",
@@ -923,9 +980,13 @@ impl Client {
             Self::build_body(provider, messages, &merged)
         };
         let mut body = body;
+        let mut injected_stream_options = false;
         if sink.is_some() {
             body["stream"] = json!(true);
-            body["stream_options"] = json!({ "include_usage": true });
+            if body.get("stream_options").is_none() {
+                body["stream_options"] = json!({ "include_usage": true });
+                injected_stream_options = true;
+            }
         }
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
@@ -963,7 +1024,15 @@ impl Client {
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
                             return self
-                                .read_stream(name, provider, resp, started, reservation, sink)
+                                .read_stream(
+                                    name,
+                                    provider,
+                                    messages,
+                                    resp,
+                                    started,
+                                    reservation,
+                                    sink,
+                                )
                                 .await;
                         }
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
@@ -975,10 +1044,17 @@ impl Client {
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
                         if let Some(sink) = sink.as_deref_mut() {
                             if !c.text.is_empty() {
-                                sink(&c.text);
+                                sink.push(&c.text);
                             }
                         }
                         return Ok(c);
+                    }
+                    if status == 400 && injected_stream_options {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("stream_options");
+                        }
+                        injected_stream_options = false;
+                        continue;
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
@@ -1043,18 +1119,20 @@ impl Client {
             usage: wire.usage,
             model: wire.model,
         };
-        self.finish(name, provider, parsed, latency_ms, reservation)
+        self.finish(name, provider, None, parsed, latency_ms, reservation)
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
+    #[allow(clippy::too_many_arguments)]
     async fn read_stream(
         &self,
         name: &str,
         provider: &Provider,
+        messages: &[Message],
         mut resp: reqwest::Response,
         started: Instant,
         reservation: Option<Reservation<'_>>,
-        sink: DeltaSink<'_>,
+        sink: &mut dyn StreamSink,
     ) -> Result<Completion, ProviderError> {
         let malformed = |detail: String| ProviderError::Malformed {
             provider: name.into(),
@@ -1064,6 +1142,7 @@ impl Client {
         let mut buf: Vec<u8> = Vec::new();
         let mut parsed = ParsedResponse::default();
         let mut done = false;
+        let mut saw_done = false;
         while !done {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
@@ -1087,6 +1166,7 @@ impl Client {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
+                    saw_done = true;
                     done = true;
                     break;
                 }
@@ -1119,7 +1199,7 @@ impl Client {
                 for choice in ev.choices {
                     let delta = choice.delta.and_then(|d| d.content).or(choice.text);
                     if let Some(delta) = delta.filter(|d| !d.is_empty()) {
-                        sink(&delta);
+                        sink.push(&delta);
                         parsed.text.push_str(&delta);
                     }
                     if choice.finish_reason.is_some() {
@@ -1134,14 +1214,27 @@ impl Client {
             }
             done |= at_eof;
         }
+        if !saw_done && parsed.finish_reason.is_none() {
+            return Err(malformed(
+                "stream ended prematurely without [DONE] or finish_reason".into(),
+            ));
+        }
         let latency_ms = started.elapsed().as_millis() as u64;
-        self.finish(name, provider, parsed, latency_ms, reservation)
+        self.finish(
+            name,
+            provider,
+            Some(messages),
+            parsed,
+            latency_ms,
+            reservation,
+        )
     }
 
     fn finish(
         &self,
         name: &str,
         provider: &Provider,
+        messages: Option<&[Message]>,
         parsed: ParsedResponse,
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
@@ -1154,7 +1247,11 @@ impl Client {
                     .cost
                     .or_else(|| provider.estimate_cost(u.prompt_tokens, u.completion_tokens)),
             },
-            None => Usage::default(),
+            None => Usage {
+                cost_usd: messages
+                    .and_then(|msgs| Self::estimate_completion_cost(provider, msgs, &parsed.text)),
+                ..Usage::default()
+            },
         };
         match (reservation, usage.cost_usd) {
             (Some(res), Some(c)) => res.commit(c),
@@ -1992,9 +2089,13 @@ mod tests {
         let (client, server) = serve_sse_chunks(chunks).await;
         let mut deltas = Vec::new();
         let completion = client
-            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
-                deltas.push(d.to_string());
-            })
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
             .await
             .unwrap();
         server.await.unwrap();
@@ -2027,9 +2128,13 @@ mod tests {
         let (client, server) = serve_sse_chunks(chunks).await;
         let mut deltas = Vec::new();
         let completion = client
-            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
-                deltas.push(d.to_string());
-            })
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
             .await
             .unwrap();
         server.await.unwrap();
@@ -2051,9 +2156,13 @@ mod tests {
         let (client, server) = serve_sse_chunks(chunks).await;
         let mut deltas = Vec::new();
         let completion = client
-            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
-                deltas.push(d.to_string());
-            })
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
             .await
             .unwrap();
         server.await.unwrap();
