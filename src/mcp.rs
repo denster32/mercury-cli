@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{
-    Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
+    mpsc, Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
 };
 use tokio::task::JoinSet;
 
@@ -385,10 +385,65 @@ fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
 
+struct ProgressEmitter {
+    token: Value,
+    stdout: Arc<Mutex<tokio::io::Stdout>>,
+}
+
+fn extract_progress_token(params: &Value) -> Option<Value> {
+    params
+        .get("_meta")
+        .and_then(|meta| meta.get("progressToken"))
+        .filter(|tok| tok.is_string() || tok.is_number())
+        .cloned()
+}
+
+async fn generate_with_progress(
+    client: &Client,
+    req: &GenRequest,
+    emitter: ProgressEmitter,
+) -> Result<tasks::GenResult> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let forwarder = tokio::spawn(async move {
+        let mut progress = 0u64;
+        while let Some(delta) = rx.recv().await {
+            progress += 1;
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": emitter.token,
+                    "progress": progress,
+                    "message": delta,
+                }
+            });
+            if write_reply(&emitter.stdout, &note).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let res = {
+        let mut sink = |delta: &str| {
+            let _ = tx.send(delta.to_owned());
+        };
+        tasks::generate_stream(client, req, &mut sink).await
+    };
+    drop(tx);
+    let _ = forwarder.await;
+
+    let mut r = res?;
+    if req.code_only {
+        r.output = tasks::extract_code(&r.output);
+    }
+    Ok(r)
+}
+
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
@@ -477,7 +532,10 @@ async fn call_tool(
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 temperature: base.temperature,
             };
-            let r = tasks::generate(client, &req).await?;
+            let r = match progress {
+                Some(emitter) => generate_with_progress(client, &req, emitter).await?,
+                None => tasks::generate(client, &req).await?,
+            };
             let ok = !r.truncated;
             Ok((serde_json::to_value(&r)?, ok))
         }
@@ -537,13 +595,14 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
     let locks = WorkspaceLocks::default();
-    handle_with_locks(client, base, &locks, msg).await
+    handle_with_locks(client, base, &locks, None, msg).await
 }
 
 async fn handle_with_locks(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    stdout: Option<&Arc<Mutex<tokio::io::Stdout>>>,
     msg: &Value,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -570,9 +629,15 @@ async fn handle_with_locks(
                 Some(v) if v.is_object() => Ok(v.clone()),
                 Some(_) => Err(anyhow::anyhow!("`arguments` must be a JSON object")),
             };
+            let progress = stdout.and_then(|out| {
+                extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
+                    token,
+                    stdout: Arc::clone(out),
+                })
+            });
             let call_client = client.with_fresh_ledger();
             let outcome = match args_res {
-                Ok(args) => call_tool(&call_client, base, locks, name, &args).await,
+                Ok(args) => call_tool(&call_client, base, locks, progress, name, &args).await,
                 Err(e) => Err(e),
             };
             match outcome {
@@ -637,7 +702,9 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                     } else {
                         None
                     };
-                    if let Some(reply) = handle_with_locks(&client, &base, &locks, &msg).await {
+                    if let Some(reply) =
+                        handle_with_locks(&client, &base, &locks, Some(&stdout), &msg).await
+                    {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -926,5 +993,31 @@ mod tests {
         })
         .await
         .expect("sorted path locking must not deadlock");
+    }
+
+    #[test]
+    fn extract_progress_token_accepts_string_and_number_only() {
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": "tok-1" } })),
+            Some(json!("tok-1"))
+        );
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": 42 } })),
+            Some(json!(42))
+        );
+        assert_eq!(extract_progress_token(&json!({})), None);
+        assert_eq!(extract_progress_token(&json!({ "_meta": {} })), None);
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": null } })),
+            None
+        );
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": true } })),
+            None
+        );
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": ["a"] } })),
+            None
+        );
     }
 }

@@ -4755,3 +4755,235 @@ fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
         .unwrap()
         .contains("verify passed"));
 }
+
+#[test]
+fn mcp_generate_streams_progress_notifications_with_progress_token() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. String progressToken streams <think>-filtered SSE deltas before final GenResult.
+    let sse_stub = Stub::start(|_, _| {
+        (
+            200,
+            sse(&["<thi", "nk>plan</think>\n", "Hello", ", world"], "stop"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &sse_stub.url);
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": { "prompt": "say hi" },
+            "_meta": { "progressToken": "gen-1" }
+        }
+    });
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let frames: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        frames.len() >= 2,
+        "expected progress notifications + final reply, got: {frames:?}"
+    );
+    let (reply_frame, notifications) = frames.split_last().unwrap();
+    assert_eq!(reply_frame["id"], 1);
+    assert_eq!(reply_frame["result"]["isError"], false);
+    assert_eq!(
+        reply_frame["result"]["structuredContent"]["output"],
+        "Hello, world"
+    );
+    let mut streamed = String::new();
+    for (idx, note) in notifications.iter().enumerate() {
+        assert_eq!(note["jsonrpc"], "2.0");
+        assert!(note.get("id").is_none());
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "gen-1");
+        assert_eq!(note["params"]["progress"], (idx + 1) as u64);
+        streamed.push_str(note["params"]["message"].as_str().unwrap());
+    }
+    assert_eq!(streamed, "Hello, world");
+    assert_eq!(sse_stub.last()["stream"], true);
+
+    // 2. Numeric progressToken + code_only=true still streams progress and extracts fenced code.
+    let code_stub = Stub::start(|_, _| (200, sse(&["```rust\n", "fn hi() {}", "\n```"], "stop")));
+    let code_cfg = stub_config(dir.path(), &code_stub.url);
+    let code_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": { "prompt": "rust fn", "code_only": true },
+            "_meta": { "progressToken": 7 }
+        }
+    });
+    let code_out = mercury(dir.path(), &code_cfg)
+        .arg("mcp")
+        .write_stdin(format!("{code_req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let code_frames: Vec<Value> = String::from_utf8(code_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let (code_reply, code_notes) = code_frames.split_last().unwrap();
+    assert!(!code_notes.is_empty());
+    for (idx, note) in code_notes.iter().enumerate() {
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], 7);
+        assert_eq!(note["params"]["progress"], (idx + 1) as u64);
+    }
+    assert_eq!(code_reply["id"], 2);
+    assert_eq!(code_reply["result"]["isError"], false);
+    assert_eq!(
+        code_reply["result"]["structuredContent"]["output"],
+        "fn hi() {}"
+    );
+
+    // 3. Without _meta.progressToken: zero notifications, non-streaming request, unchanged GenResult.
+    let plain_stub = Stub::start(|_, _| (200, reply("plain output")));
+    let plain_cfg = stub_config(dir.path(), &plain_stub.url);
+    let plain_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": { "prompt": "plain" }
+        }
+    });
+    let plain_out = mercury(dir.path(), &plain_cfg)
+        .arg("mcp")
+        .write_stdin(format!("{plain_req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain_frames: Vec<Value> = String::from_utf8(plain_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(plain_frames.len(), 1, "expected zero notifications");
+    assert_eq!(plain_frames[0]["id"], 3);
+    assert_eq!(
+        plain_frames[0]["result"]["structuredContent"]["output"],
+        "plain output"
+    );
+    assert_ne!(plain_stub.last()["stream"], true);
+}
+
+#[test]
+fn mcp_generate_streaming_does_not_block_concurrent_ping() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let stub = Stub::start(move |_, _| {
+        let _ = started_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        (200, sse(&["chunk1", "chunk2"], "stop"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&cfg)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["-j", "1", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let _ = line_tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "stream me" },
+                "_meta": { "progressToken": "stream-1" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stub should receive streaming generate request");
+
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    stdin.flush().unwrap();
+
+    let first = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ping reply should arrive while streaming generate is in-flight");
+    assert_eq!(first["id"], 2);
+    assert_eq!(first["result"], json!({}));
+
+    drop(stdin);
+    let _ = release_tx.send(());
+
+    let mut rest = Vec::new();
+    while let Ok(frame) = line_rx.recv_timeout(Duration::from_secs(5)) {
+        rest.push(frame);
+        if rest.last().and_then(|v| v.get("id")) == Some(&json!(1)) {
+            break;
+        }
+    }
+    let (reply_frame, notes) = rest.split_last().expect("expected final reply");
+    assert_eq!(reply_frame["id"], 1);
+    assert_eq!(
+        reply_frame["result"]["structuredContent"]["output"],
+        "chunk1chunk2"
+    );
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["method"], "notifications/progress");
+    assert_eq!(notes[0]["params"]["progressToken"], "stream-1");
+    assert_eq!(notes[0]["params"]["progress"], 1);
+    assert_eq!(notes[0]["params"]["message"], "chunk1");
+    assert_eq!(notes[1]["method"], "notifications/progress");
+    assert_eq!(notes[1]["params"]["progressToken"], "stream-1");
+    assert_eq!(notes[1]["params"]["progress"], 2);
+    assert_eq!(notes[1]["params"]["message"], "chunk2");
+
+    reader_handle.join().unwrap();
+    assert!(child.wait().unwrap().success());
+}
