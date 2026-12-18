@@ -339,6 +339,8 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
@@ -371,6 +373,8 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
                 "required": [],
@@ -392,6 +396,7 @@ fn tool_list() -> Value {
                 "properties": {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "code_only": {"type": "boolean", "default": false},
@@ -446,6 +451,9 @@ struct EditArgs {
     context_files: Vec<PathBuf>,
     #[serde(default)]
     include_ignored: bool,
+    system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -470,6 +478,9 @@ struct FillArgs {
     context_files: Vec<PathBuf>,
     #[serde(default)]
     include_ignored: bool,
+    system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -483,6 +494,8 @@ struct GenerateArgs {
     prompt: String,
     #[serde(default)]
     system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
     #[serde(default)]
@@ -531,6 +544,8 @@ impl ToolArgs for EditArgs {
         "context_files",
         "context",
         "include_ignored",
+        "system",
+        "no_instructions",
         "skip_safety_guards",
         "dry_run",
     ];
@@ -547,6 +562,8 @@ impl ToolArgs for FillArgs {
         "context",
         "dry_run",
         "include_ignored",
+        "system",
+        "no_instructions",
     ];
     const HAS_VERIFY: bool = true;
 }
@@ -555,6 +572,7 @@ impl ToolArgs for GenerateArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "prompt",
         "system",
+        "no_instructions",
         "context_files",
         "context",
         "include_ignored",
@@ -703,6 +721,8 @@ async fn call_tool(
                         lines: parsed.lines.clone(),
                         regex: parsed.regex.clone(),
                         symbol: parsed.symbol.clone(),
+                        system: parsed.system.clone(),
+                        no_instructions: parsed.no_instructions,
                         skip_safety_guards: parsed.skip_safety_guards,
                     },
                 })
@@ -764,6 +784,8 @@ async fn call_tool(
                     task: FileTask::Fill {
                         marker: parsed.marker.clone(),
                         hint: parsed.hint.clone(),
+                        system: parsed.system.clone(),
+                        no_instructions: parsed.no_instructions,
                     },
                 })
                 .collect();
@@ -807,6 +829,9 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
+                instructions: (!parsed.no_instructions)
+                    .then(|| base.instructions.clone())
+                    .flatten(),
                 context: ops::read_context_with_options(
                     &parsed.context_files,
                     ops::ContextOptions {
@@ -1768,6 +1793,8 @@ mod tests {
                 symbol: Some("bar".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
+                system: Some("sys".into()),
+                no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
@@ -1786,6 +1813,8 @@ mod tests {
                 marker: Some("MERCURY:FILL".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
+                system: Some("sys".into()),
+                no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 dry_run: true,
@@ -1799,6 +1828,7 @@ mod tests {
             &GenerateArgs {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
+                no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
                 code_only: false,
@@ -1815,6 +1845,7 @@ mod tests {
             &GenerateArgs {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
+                no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
                 code_only: false,
@@ -2280,6 +2311,7 @@ mod tests {
         let compiled = tasks::CompiledSchema::from_value(schema).unwrap();
         let req = GenRequest {
             prompt: "emit json".into(),
+            instructions: None,
             system: None,
             context: Vec::new(),
             code_only: false,
