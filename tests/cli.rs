@@ -2279,6 +2279,118 @@ fn doctor_unknown_provider_errors() {
 }
 
 #[test]
+fn providers_plain_text_names_missing_key_env_vars() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"
+[providers.custom]
+base_url = "https://example.invalid/v1"
+model = "custom-model"
+api_key_env = "MERCURY_TEST_CUSTOM_KEY"
+"#,
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_TEST_CUSTOM_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let local_line = text.lines().find(|l| l.starts_with("local")).unwrap();
+    assert!(
+        local_line.contains("not configured"),
+        "expected `not configured` in: {local_line}"
+    );
+    let zenmux_line = text.lines().find(|l| l.starts_with("zenmux")).unwrap();
+    assert!(
+        zenmux_line.contains("$ZENMUX_API_KEY"),
+        "expected `$ZENMUX_API_KEY` in: {zenmux_line}"
+    );
+    let openrouter_line = text.lines().find(|l| l.starts_with("openrouter")).unwrap();
+    assert!(
+        openrouter_line.contains("$OPENROUTER_API_KEY"),
+        "expected `$OPENROUTER_API_KEY` in: {openrouter_line}"
+    );
+    let custom_line = text.lines().find(|l| l.starts_with("custom")).unwrap();
+    assert!(
+        custom_line.contains("$MERCURY_TEST_CUSTOM_KEY"),
+        "expected `$MERCURY_TEST_CUSTOM_KEY` in: {custom_line}"
+    );
+}
+
+#[test]
+fn doctor_explicit_local_probes_default_preset_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    for use_env in [false, true] {
+        let mut cmd = mercury(dir.path(), &cfg);
+        if use_env {
+            cmd.env("MERCURY_PROVIDER", "local")
+                .args(["doctor", "--json"]);
+        } else {
+            cmd.args(["doctor", "--provider", "local", "--json"]);
+        }
+        let out = cmd.output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let providers = v["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "local");
+        assert_eq!(providers[0]["base_url"], "http://127.0.0.1:30000/v1");
+        assert_ne!(
+            providers[0]["status"], "not_configured",
+            "explicit local should probe instead of returning not_configured: {v}"
+        );
+        assert_eq!(providers[0]["in_auto"], false);
+    }
+}
+
+#[test]
+fn doctor_preserves_configured_timeout_secs() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        (200, reply("ok"))
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+[providers.slow]
+base_url = "{}"
+model = "slow-model"
+timeout_secs = 1
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["doctor", "--provider", "slow", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "slow");
+    assert_eq!(providers[0]["status"], "error");
+    assert!(
+        providers[0]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout detail when timeout_secs = 1 is preserved, got: {v}"
+    );
+}
+
+#[test]
 fn duplicate_write_targets_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
@@ -6822,6 +6934,31 @@ fn bench_exits_with_error_when_zero_providers_ready() {
 }
 
 #[test]
+fn bench_explicit_local_probes_default_preset_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    for use_env in [false, true] {
+        let mut cmd = mercury(dir.path(), &cfg);
+        if use_env {
+            cmd.env("MERCURY_PROVIDER", "local")
+                .args(["bench", "--json"]);
+        } else {
+            cmd.args(["bench", "--provider", "local", "--json"]);
+        }
+        let out = cmd.output().unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let providers = body["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "local");
+        assert_ne!(
+            providers[0]["status"], "not_configured",
+            "explicit local should probe instead of returning not_configured: {body}"
+        );
+    }
+}
+
+#[test]
 fn cli_gen_edit_fill_and_batch_expand_directory_and_glob_context() {
     let dir = tempfile::tempdir().unwrap();
     let types_dir = dir.path().join("types");
@@ -9303,4 +9440,188 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
 
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn missing_mercury_config_fails_fast_without_falling_back_to_presets() {
+    let stub = Stub::start(|_, _| (200, reply("should-not-run")));
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-config.toml");
+
+    for args in [&["providers"][..], &["gen", "hello"][..]] {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("MERCURY_CONFIG", &missing)
+            .env("MERCURY_LOCAL_URL", &stub.url)
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("missing-config.toml"));
+    }
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn valid_mercury_config_trims_and_merges_project_config() {
+    let stub = Stub::start(|_, _| (200, reply("merged-env")));
+    let dir = tempfile::tempdir().unwrap();
+    let global_cfg = dir.path().join("custom-global.toml");
+    std::fs::write(
+        &global_cfg,
+        format!(
+            r#"default = "custom"
+max_cost_usd = 0.50
+[providers.custom]
+base_url = "{}"
+model = "model-from-global"
+price_in_per_mtok = 0.1
+price_out_per_mtok = 0.2
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".mercury.toml"),
+        r#"[providers.custom]
+model = "model-from-project"
+"#,
+    )
+    .unwrap();
+
+    let padded = format!("  {}  ", global_cfg.display());
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("MERCURY_CONFIG", &padded)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["gen", "q"])
+        .assert()
+        .success()
+        .stdout("merged-env\n");
+    assert_eq!(stub.last()["model"], "model-from-project");
+}
+
+#[test]
+fn empty_mercury_config_init_global_uses_xdg_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let expected = xdg.join("mercury").join("config.toml");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_CONFIG", "")
+        .args(["init", "--global"])
+        .assert()
+        .success();
+    assert!(
+        expected.is_file(),
+        "expected starter config at {}",
+        expected.display()
+    );
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_CONFIG", "   ")
+        .args(["init", "--global", "--force"])
+        .assert()
+        .success();
+    assert!(expected.is_file());
+}
+
+#[test]
+fn empty_mercury_local_url_leaves_local_unconfigured_with_default_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+
+    for blank in ["", "   "] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_LOCAL_URL", blank)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(["--json", "providers"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let local = v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "local")
+            .unwrap();
+        assert_eq!(local["ready"], false);
+        assert_eq!(local["base_url"], "http://127.0.0.1:30000/v1");
+
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_LOCAL_URL", blank)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(["gen", "q"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("no provider is ready"));
+    }
+}
+
+#[test]
+fn invalid_config_fields_fail_fast_at_load_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("max_cost_zero", "max_cost_usd = 0\n", "max_cost_usd"),
+        ("max_cost_neg", "max_cost_usd = -1\n", "max_cost_usd"),
+        ("max_cost_nan", "max_cost_usd = nan\n", "max_cost_usd"),
+        (
+            "blank_base_url",
+            "[providers.zenmux]\nbase_url = \"   \"\n",
+            "base_url",
+        ),
+        (
+            "non_http_base_url",
+            "[providers.custom]\nbase_url = \"ftp://example.com/v1\"\nmodel = \"m\"\n",
+            "base_url",
+        ),
+        (
+            "blank_model",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"   \"\n",
+            "model",
+        ),
+        (
+            "empty_fallback_auto",
+            "default = \"auto\"\nfallback = []\n",
+            "fallback",
+        ),
+    ];
+
+    for (name, body, expected_field) in cases {
+        let cfg_path = dir.path().join(format!("{name}.toml"));
+        std::fs::write(&cfg_path, body).unwrap();
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .args(["--config", cfg_path.to_str().unwrap(), "gen", "hello"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(expected_field));
+    }
 }
