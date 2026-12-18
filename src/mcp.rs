@@ -530,6 +530,51 @@ impl CallContext {
     }
 }
 
+async fn generate_with_progress(
+    client: &Client,
+    req: &GenRequest,
+    token: &Value,
+    out: &mpsc::UnboundedSender<Value>,
+    cancel: Option<&CancelSignal>,
+) -> Result<Option<tasks::GenResult>> {
+    let schema_mode = req.schema.is_some();
+    let mut buffered_bytes = 0usize;
+    let token = token.clone();
+    let out = out.clone();
+    let cancel_sink = cancel.cloned();
+    let mut step = 0u64;
+    let mut sink = |delta: &str| {
+        if cancel_sink.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return;
+        }
+        step += 1;
+        if schema_mode {
+            buffered_bytes += delta.len();
+            let msg = format!("receiving structured output ({buffered_bytes} bytes)");
+            let _ = out.send(progress_notification(&token, step, None, Some(&msg)));
+        } else {
+            let _ = out.send(progress_notification(&token, step, None, Some(delta)));
+        }
+    };
+    let mut r = tokio::select! {
+        biased;
+        _ = ops::wait_cancelled(cancel) => return Ok(None),
+        res = tasks::generate_stream(client, req, &mut sink) => res?,
+    };
+    if let Some(schema) = &req.schema {
+        // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
+        if r.truncated {
+            return Err(tasks::TruncatedError.into());
+        }
+        r.output = tasks::extract_and_validate_json(&r.output, schema.validator())?;
+    } else if req.code_only {
+        r.output = tasks::extract_code(&r.output);
+    } else {
+        r.output = r.output.trim().to_string();
+    }
+    Ok(Some(r))
+}
+
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
@@ -636,7 +681,10 @@ async fn call_tool(
             if parsed.code_only && parsed.schema.is_some() {
                 anyhow::bail!("`schema` cannot be combined with `code_only`");
             }
-            let schema = parsed.schema.map(SchemaInput::resolve).transpose()?;
+            let schema = parsed
+                .schema
+                .map(SchemaInput::resolve_compiled)
+                .transpose()?;
             let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
             let opts = base.with_overrides(&parsed.overrides, None);
             let req = GenRequest {
@@ -649,43 +697,11 @@ async fn call_tool(
                 temperature: opts.temperature,
             };
             let r = if let (Some(token), Some(out)) = (&ctx.progress_token, &ctx.out) {
-                let validator = req.schema.as_ref().map(tasks::compile_schema).transpose()?;
-                let schema_mode = validator.is_some();
-                let mut buffered_bytes = 0usize;
-                let token = token.clone();
-                let out = out.clone();
-                let cancel_sink = ctx.cancel.clone();
-                let mut step = 0u64;
-                let mut sink = |delta: &str| {
-                    if cancel_sink.as_ref().is_some_and(CancelSignal::is_cancelled) {
-                        return;
-                    }
-                    step += 1;
-                    if schema_mode {
-                        buffered_bytes += delta.len();
-                        let msg = format!("receiving structured output ({buffered_bytes} bytes)");
-                        let _ = out.send(progress_notification(&token, step, None, Some(&msg)));
-                    } else {
-                        let _ = out.send(progress_notification(&token, step, None, Some(delta)));
-                    }
-                };
-                let mut r = tokio::select! {
-                    biased;
-                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
-                    res = tasks::generate_stream(&client, &req, &mut sink) => res?,
-                };
-                if let Some(validator) = validator {
-                    // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
-                    if r.truncated {
-                        return Err(tasks::TruncatedError.into());
-                    }
-                    r.output = tasks::extract_and_validate_json(&r.output, &validator)?;
-                } else if req.code_only {
-                    r.output = tasks::extract_code(&r.output);
-                } else {
-                    r.output = r.output.trim().to_string();
+                match generate_with_progress(&client, &req, token, out, ctx.cancel.as_ref()).await?
+                {
+                    Some(r) => r,
+                    None => return Ok(None),
                 }
-                r
             } else {
                 tokio::select! {
                     biased;
@@ -1980,5 +1996,65 @@ mod tests {
             let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
             assert!(text.contains(expected), "{name}: got {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn mercury_generate_compiles_schema_once_without_recompiling_in_progress_path() {
+        let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let base = default_options(1);
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+
+        tasks::reset_schema_compile_count();
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "emit json",
+                        "schema": schema
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "unexpected: {reply}");
+        assert_eq!(
+            tasks::schema_compile_count(),
+            1,
+            "mercury_generate must compile the schema once, not twice"
+        );
+
+        let compiled = tasks::CompiledSchema::from_value(schema).unwrap();
+        let req = GenRequest {
+            prompt: "emit json".into(),
+            system: None,
+            context: Vec::new(),
+            code_only: false,
+            schema: Some(compiled),
+            max_tokens: None,
+            temperature: None,
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        tasks::reset_schema_compile_count();
+        let res = generate_with_progress(&client, &req, &json!("tok-1"), &tx, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.output, r#"{"ok":true}"#);
+        assert_eq!(
+            tasks::schema_compile_count(),
+            0,
+            "generate_with_progress must reuse the pre-compiled validator"
+        );
     }
 }
