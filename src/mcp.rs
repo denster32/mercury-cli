@@ -27,6 +27,23 @@ use crate::provider::Client;
 use crate::tasks::{self, GenRequest, SchemaInput};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION];
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(ver) => SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|&supported| supported == ver)
+            .unwrap_or(PROTOCOL_VERSION),
+        None => PROTOCOL_VERSION,
+    }
+}
+
+enum McpError {
+    InvalidParams(anyhow::Error),
+    ToolExecution(anyhow::Error),
+}
 
 #[cfg(test)]
 type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
@@ -540,22 +557,29 @@ async fn call_tool(
     progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
-) -> Result<(Value, bool)> {
+) -> std::result::Result<(Value, bool), McpError> {
     match name {
         "mercury_edit" => {
-            let parsed: EditArgs = parse_args(name, args)?;
-            let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
+            let parsed: EditArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
             if parsed.files.is_empty() {
-                anyhow::bail!("`files` must list at least one path");
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`files` must list at least one path"
+                )));
             }
             if parsed.instruction.trim().is_empty() {
-                anyhow::bail!("empty instruction");
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "empty instruction"
+                )));
             }
             tasks::validate_edit_selectors(
                 parsed.lines.as_deref(),
                 parsed.regex.as_deref(),
                 parsed.symbol.as_deref(),
-            )?;
+            )
+            .map_err(McpError::InvalidParams)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
             let write = parsed.verify.effective_write();
             let (_guard, normalized_paths) = if write {
                 locks
@@ -580,15 +604,21 @@ async fn call_tool(
                 })
                 .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-            opts.context = ops::read_context(&parsed.context_files).await?;
+            opts.context = ops::read_context(&parsed.context_files)
+                .await
+                .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
-            Ok((serde_json::to_value(&report)?, report.ok))
+            let value =
+                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+            Ok((value, report.ok))
         }
         "mercury_fill" => {
-            let parsed: FillArgs = parse_args(name, args)?;
-            let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
+            let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
             let write = parsed.verify.effective_write();
             let (_guard, normalized_paths) = if write {
                 locks
@@ -608,46 +638,67 @@ async fn call_tool(
                 },
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-            opts.context = ops::read_context(&parsed.context_files).await?;
+            opts.context = ops::read_context(&parsed.context_files)
+                .await
+                .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
                     .await;
-            Ok((serde_json::to_value(&report)?, report.ok))
+            let value =
+                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+            Ok((value, report.ok))
         }
         "mercury_generate" => {
-            let parsed: GenerateArgs = parse_args(name, args)?;
+            let parsed: GenerateArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
             if parsed.prompt.trim().is_empty() {
-                anyhow::bail!("empty prompt");
+                return Err(McpError::InvalidParams(anyhow::anyhow!("empty prompt")));
             }
             if parsed.code_only && parsed.schema.is_some() {
-                anyhow::bail!("`schema` cannot be combined with `code_only`");
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`schema` cannot be combined with `code_only`"
+                )));
             }
-            let schema = parsed.schema.map(SchemaInput::resolve).transpose()?;
-            let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
+            let schema = parsed
+                .schema
+                .map(SchemaInput::resolve)
+                .transpose()
+                .map_err(McpError::ToolExecution)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
             let opts = base.with_overrides(&parsed.overrides, None);
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
-                context: ops::read_context(&parsed.context_files).await?,
+                context: ops::read_context(&parsed.context_files)
+                    .await
+                    .map_err(McpError::ToolExecution)?,
                 code_only: parsed.code_only,
                 schema,
                 max_tokens: opts.max_tokens,
                 temperature: opts.temperature,
             };
             let r = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter).await?,
-                None => tasks::generate(&client, &req).await?,
+                Some(emitter) => generate_with_progress(&client, &req, emitter)
+                    .await
+                    .map_err(McpError::ToolExecution)?,
+                None => tasks::generate(&client, &req)
+                    .await
+                    .map_err(McpError::ToolExecution)?,
             };
             let ok = !r.truncated;
-            let mut val = serde_json::to_value(&r)?;
+            let mut val =
+                serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".into(), json!(ok));
             }
             Ok((val, ok))
         }
         "mercury_batch" => {
-            let parsed: BatchArgs = parse_args(name, args)?;
-            let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
+            let parsed: BatchArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
             let write = parsed.verify.effective_write();
             let jsonl = parsed
                 .jobs
@@ -655,7 +706,13 @@ async fn call_tool(
                 .map(|j| j.to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let jobs = batch::parse(&jsonl).await?;
+            let jobs = batch::parse(&jsonl).await.map_err(|e| {
+                if e.chain().any(|c| c.is::<crate::UsageError>()) {
+                    McpError::InvalidParams(e)
+                } else {
+                    McpError::ToolExecution(e)
+                }
+            })?;
             let (_guard, normalized_paths) = if write {
                 let target_paths: Vec<PathBuf> = jobs
                     .iter()
@@ -686,11 +743,14 @@ async fn call_tool(
                     .all(|r| r["ok"].as_bool().unwrap_or(false));
             let mut body = json!({ "ok": ok, "results": report.results });
             if let Some(v) = report.verify {
-                body["verify"] = serde_json::to_value(v)?;
+                body["verify"] =
+                    serde_json::to_value(v).map_err(|e| McpError::ToolExecution(e.into()))?;
             }
             Ok((body, ok))
         }
-        other => anyhow::bail!("unknown tool `{other}`"),
+        other => Err(McpError::InvalidParams(anyhow::anyhow!(
+            "unknown tool `{other}`"
+        ))),
     }
 }
 
@@ -721,7 +781,9 @@ async fn handle_with_locks(
         "initialize" => response(
             id,
             json!({
-                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
+                "protocolVersion": negotiate_protocol_version(
+                    msg["params"]["protocolVersion"].as_str()
+                ),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "mercury", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "Mercury is a fast, cheap worker model (diffusion LLM when available). \
@@ -732,11 +794,18 @@ async fn handle_with_locks(
         "ping" => response(id, json!({})),
         "tools/list" => response(id, json!({ "tools": tool_list() })),
         "tools/call" => {
-            let name = msg["params"]["name"].as_str().unwrap_or("");
+            let name_res = match msg["params"].get("name").and_then(Value::as_str) {
+                Some(name) => Ok(name),
+                None => Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "missing required string `name` in `params`"
+                ))),
+            };
             let args_res = match msg["params"].get("arguments") {
                 None => Ok(json!({})),
                 Some(v) if v.is_object() => Ok(v.clone()),
-                Some(_) => Err(anyhow::anyhow!("`arguments` must be a JSON object")),
+                Some(_) => Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`arguments` must be a JSON object"
+                ))),
             };
             let progress = stdout.and_then(|out| {
                 extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
@@ -745,9 +814,11 @@ async fn handle_with_locks(
                 })
             });
             let call_client = client.with_fresh_ledger();
-            let outcome = match args_res {
-                Ok(args) => call_tool(&call_client, base, locks, progress, name, &args).await,
-                Err(e) => Err(e),
+            let outcome = match (name_res, args_res) {
+                (Ok(name), Ok(args)) => {
+                    call_tool(&call_client, base, locks, progress, name, &args).await
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
             };
             match outcome {
                 Ok((value, ok)) => response(
@@ -758,7 +829,8 @@ async fn handle_with_locks(
                         "isError": !ok
                     }),
                 ),
-                Err(e) => response(
+                Err(McpError::InvalidParams(e)) => error(id, -32602, format!("{e:#}")),
+                Err(McpError::ToolExecution(e)) => response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": format!("{e:#}") }],
@@ -1290,8 +1362,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(conflict["result"]["isError"], true);
-        assert!(conflict["result"]["content"][0]["text"]
+        assert!(conflict.get("result").is_none());
+        assert_eq!(conflict["error"]["code"], -32602);
+        assert!(conflict["error"]["message"]
             .as_str()
             .unwrap()
             .contains("code_only"));
@@ -1314,7 +1387,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(bad_type["result"]["isError"], true);
+        assert!(bad_type.get("result").is_none());
+        assert_eq!(bad_type["error"]["code"], -32602);
     }
 
     #[tokio::test]
@@ -1359,8 +1433,9 @@ mod tests {
         .expect("conflicting selectors must fail fast before acquiring locks")
         .unwrap();
 
-        assert_eq!(reply["result"]["isError"], true);
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(reply.get("result").is_none());
+        assert_eq!(reply["error"]["code"], -32602);
+        let text = reply["error"]["message"].as_str().unwrap_or("");
         assert!(
             text.contains("specify at most one of `lines`, `regex`, or `symbol`"),
             "got: {text}"
@@ -1826,9 +1901,165 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(reply["result"]["isError"], true, "{name}");
-            let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(reply.get("result").is_none(), "{name}: {reply}");
+            assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
+            let text = reply["error"]["message"].as_str().unwrap_or("");
             assert!(text.contains(expected), "{name}: got {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_returns_invalid_params_for_unknown_or_missing_tool_and_empty_files() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let cases = [
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "mercury_nope", "arguments": {} }
+                }),
+                "unknown tool `mercury_nope`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "arguments": {} }
+                }),
+                "missing required string `name`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": 42, "arguments": {} }
+                }),
+                "missing required string `name`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call"
+                }),
+                "missing required string `name`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_edit",
+                        "arguments": { "files": [], "instruction": "noop" }
+                    }
+                }),
+                "at least one path",
+            ),
+        ];
+
+        for (msg, expected) in cases {
+            let reply = handle(&client, &base, &msg).await.unwrap();
+            assert!(reply.get("result").is_none(), "unexpected result: {reply}");
+            assert_eq!(reply["error"]["code"], -32602, "reply: {reply}");
+            let message = reply["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in `{message}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_preserves_is_error_true_for_runtime_tool_execution_errors() {
+        let client = test_client();
+        let base = default_options(1);
+
+        // Missing context file in mercury_batch is a runtime I/O error (not UsageError).
+        let batch_io_err = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [{
+                            "op": "gen",
+                            "prompt": "hello",
+                            "context": ["/nonexistent/mercury_mcp_missing_ctx.txt"]
+                        }]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(batch_io_err.get("error").is_none(), "got: {batch_io_err}");
+        assert_eq!(batch_io_err["result"]["isError"], true);
+        let text = batch_io_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(text.contains("batch line 1"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_protocol_version_strictly() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let cases = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": { "protocolVersion": "9999-01-01" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "initialize"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "initialize",
+                "params": { "protocolVersion": 20250618 }
+            }),
+        ];
+
+        for msg in cases {
+            let reply = handle(&client, &base, &msg).await.unwrap();
+            assert!(reply.get("error").is_none(), "unexpected error: {reply}");
+            assert_eq!(
+                reply["result"]["protocolVersion"], PROTOCOL_VERSION,
+                "for request {msg}, got reply {reply}"
+            );
         }
     }
 }

@@ -3406,15 +3406,19 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         .collect();
     assert_eq!(replies.len(), 12);
     for r in &replies {
-        assert_eq!(
-            r["result"]["isError"], true,
-            "expected error for reply: {r}"
+        assert!(
+            r.get("result").is_none(),
+            "expected JSON-RPC error without result for reply: {r}"
         );
-        let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
-        assert!(!text.is_empty(), "expected non-empty error text: {r}");
+        assert_eq!(
+            r["error"]["code"], -32602,
+            "expected -32602 Invalid params for reply: {r}"
+        );
+        let text = r["error"]["message"].as_str().unwrap_or("");
+        assert!(!text.is_empty(), "expected non-empty error message: {r}");
     }
     let text_of = |id: i64| -> String {
-        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+        replies.iter().find(|r| r["id"] == id).unwrap()["error"]["message"]
             .as_str()
             .unwrap()
             .to_string()
@@ -3432,6 +3436,84 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "orig\n"
     );
+}
+
+#[test]
+fn mcp_initialize_negotiates_protocol_version_and_distinguishes_invalid_params_from_runtime_errors()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        // Supported protocolVersion echoes back
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+        // Unsupported older protocolVersion falls back to 2025-06-18
+        json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+        // Missing protocolVersion falls back to 2025-06-18
+        json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}),
+        // Unknown tool returns JSON-RPC -32602
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_unknown","arguments":{}}}),
+        // Missing params.name returns JSON-RPC -32602
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"arguments":{}}}),
+        // Runtime error (missing context file in mercury_batch) still returns result.isError: true
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"op":"gen","prompt":"hi","context":["does_not_exist.txt"]}]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 6);
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+
+    for id in [1, 2, 3] {
+        assert_eq!(
+            by_id(id)["result"]["protocolVersion"],
+            "2025-06-18",
+            "initialize reply {id}: {}",
+            by_id(id)
+        );
+    }
+
+    assert!(by_id(4).get("result").is_none());
+    assert_eq!(by_id(4)["error"]["code"], -32602);
+    assert!(by_id(4)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown tool `mercury_unknown`"));
+
+    assert!(by_id(5).get("result").is_none());
+    assert_eq!(by_id(5)["error"]["code"], -32602);
+    assert!(by_id(5)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("name"));
+
+    assert!(by_id(6).get("error").is_none());
+    assert_eq!(by_id(6)["result"]["isError"], true);
+    assert!(by_id(6)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("does_not_exist.txt"));
+
+    assert_eq!(stub.count(), 0, "no provider calls should be dispatched");
 }
 
 #[test]
@@ -4633,8 +4715,9 @@ fn batch_and_mcp_support_regex_and_symbol_and_reject_conflicts() {
     assert!(edit_props.get("regex").is_some());
     assert!(edit_props.get("symbol").is_some());
     assert_eq!(by_id(2)["result"]["isError"], false);
-    assert_eq!(by_id(3)["result"]["isError"], true);
-    assert!(by_id(3)["result"]["content"][0]["text"]
+    assert!(by_id(3).get("result").is_none());
+    assert_eq!(by_id(3)["error"]["code"], -32602);
+    assert!(by_id(3)["error"]["message"]
         .as_str()
         .unwrap()
         .contains("at most one"));
