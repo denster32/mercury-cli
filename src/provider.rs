@@ -93,8 +93,12 @@ pub enum ProviderError {
         base_url: String,
         detail: String,
     },
-    #[error("spend limit reached: ${spent:.4} of ${limit:.4} used. Raise --max-cost or max_cost_usd to continue.")]
-    Budget { spent: f64, limit: f64 },
+    #[error("{}", fmt_budget(*spent, *limit, *estimated))]
+    Budget {
+        spent: f64,
+        limit: f64,
+        estimated: Option<f64>,
+    },
     #[error("cannot enforce spend limit for provider `{provider}`: token pricing or usage cost is unavailable")]
     UnpricedBudget { provider: String },
     #[error("{}", fmt_all_failed(attempts))]
@@ -203,6 +207,17 @@ fn fmt_malformed(base_url: &str, detail: &str) -> String {
     format!(
         "returned an unreadable response ({d}). Check base_url `{base_url}` or run `mercury doctor`."
     )
+}
+
+fn fmt_budget(spent: f64, limit: f64, estimated: Option<f64>) -> String {
+    match estimated {
+        Some(est) => format!(
+            "spend limit exceeded: estimated request cost ${est:.4} plus ${spent:.4} used exceeds ${limit:.4} limit. Raise --max-cost or max_cost_usd, or lower --max-tokens."
+        ),
+        None => format!(
+            "spend limit reached: ${spent:.4} of ${limit:.4} used. Raise --max-cost or max_cost_usd to continue."
+        ),
+    }
 }
 
 fn fmt_all_failed(attempts: &[(String, ProviderError)]) -> String {
@@ -453,6 +468,7 @@ impl Ledger {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
+                estimated: None,
             });
         }
         Ok(())
@@ -484,6 +500,7 @@ impl Ledger {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
+                estimated: Some(estimated_usd),
             });
         }
         s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
@@ -783,16 +800,27 @@ impl Client {
                 passed_over.push(name.clone());
                 continue;
             }
-            let reservation =
-                if self.ledger.limit_usd.is_some() {
-                    let estimated = Self::estimate_request_cost(provider, messages, opts)
-                        .ok_or_else(|| ProviderError::UnpricedBudget {
-                            provider: name.clone(),
-                        })?;
-                    Some(self.ledger.reserve(estimated)?)
+            let preflight = if self.ledger.limit_usd.is_some() {
+                if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
+                    self.ledger.reserve(estimated).map(Some)
+                } else if provider.request_usage_cost {
+                    self.ledger.check().map(|()| None)
                 } else {
-                    None
-                };
+                    Err(ProviderError::UnpricedBudget {
+                        provider: name.clone(),
+                    })
+                }
+            } else {
+                Ok(None)
+            };
+            let reservation = match preflight {
+                Ok(res) => res,
+                Err(e) => {
+                    passed_over.push(name.clone());
+                    failed.push((name.clone(), e));
+                    continue;
+                }
+            };
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
@@ -1141,6 +1169,11 @@ impl Client {
                 });
             }
             (None, Some(c)) => self.ledger.record(c),
+            (None, None) if self.ledger.limit_usd.is_some() => {
+                return Err(ProviderError::UnpricedBudget {
+                    provider: name.into(),
+                });
+            }
             (None, None) => {}
         }
         Ok(Completion {
@@ -1265,7 +1298,9 @@ mod tests {
 
     #[tokio::test]
     async fn unpriced_provider_rejected_under_budget_cap() {
-        let client = Client::new(vec![("custom".into(), provider())], Ledger::new(Some(1.0)));
+        let mut p = provider();
+        p.request_usage_cost = false;
+        let client = Client::new(vec![("custom".into(), p)], Ledger::new(Some(1.0)));
         let err = client
             .chat(&[Message::user("hi")], &ChatOptions::default())
             .await
@@ -1708,11 +1743,25 @@ mod tests {
         let budget = ProviderError::Budget {
             spent: 0.50,
             limit: 0.50,
+            estimated: None,
         }
         .to_string();
         assert!(budget.contains("spend limit"));
         assert!(budget.contains("--max-cost"));
         assert!(budget.contains("max_cost_usd"));
+
+        let preflight_budget = ProviderError::Budget {
+            spent: 0.0,
+            limit: 0.01,
+            estimated: Some(0.0117),
+        }
+        .to_string();
+        assert!(preflight_budget.contains("$0.0117"));
+        assert!(preflight_budget.contains("$0.0000"));
+        assert!(preflight_budget.contains("$0.0100"));
+        assert!(preflight_budget.contains("--max-cost"));
+        assert!(preflight_budget.contains("max_cost_usd"));
+        assert!(preflight_budget.contains("--max-tokens"));
     }
 
     #[test]
@@ -1798,5 +1847,172 @@ mod tests {
             }
             other => panic!("expected AllFailed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn request_usage_cost_provider_succeeds_and_enforces_cap_post_response() {
+        let stub = MiniStub::start(|_| {
+            (
+                200,
+                json!({
+                    "model": "m",
+                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "cost": 0.006 }
+                }),
+            )
+        });
+        let mut p = stub_provider(&stub.url);
+        p.request_usage_cost = true;
+        let ledger = Ledger::new(Some(0.01));
+        let client = Client::new(vec![("fast".into(), p)], ledger.clone());
+
+        let c1 = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(c1.text, "ok");
+        assert_eq!(c1.usage.cost_usd, Some(0.006));
+        assert!((ledger.spent() - 0.006).abs() < 1e-9);
+
+        // Second call still under 0.01 pre-flight, succeeds and brings spent to 0.012.
+        let c2 = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(c2.usage.cost_usd, Some(0.006));
+        assert!((ledger.spent() - 0.012).abs() < 1e-9);
+
+        // Third call is blocked pre-flight by Ledger::check.
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::Budget {
+                estimated: None,
+                ..
+            }
+        ));
+        assert_eq!(stub.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_usage_cost_provider_rejects_missing_cost_under_budget_cap() {
+        let stub = MiniStub::start(|_| (200, ok_body("no cost")));
+        let mut p = stub_provider(&stub.url);
+        p.request_usage_cost = true;
+        let client = Client::new(vec![("fast".into(), p)], Ledger::new(Some(0.50)));
+
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::UnpricedBudget { ref provider } if provider == "fast"
+        ));
+        assert_eq!(stub.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_fallback_skips_expensive_provider_without_cooldown() {
+        let expensive_stub = MiniStub::start(|_| (200, ok_body("from expensive")));
+        let cheap_stub = MiniStub::start(|_| (200, ok_body("from cheap")));
+
+        let mut expensive = stub_provider(&expensive_stub.url);
+        expensive.price_in_per_mtok = Some(0.28);
+        expensive.price_out_per_mtok = Some(2.85);
+
+        let mut cheap = stub_provider(&cheap_stub.url);
+        cheap.price_in_per_mtok = Some(0.09);
+        cheap.price_out_per_mtok = Some(0.18);
+
+        let mut client = Client::new(
+            vec![("zenmux".into(), expensive), ("openrouter".into(), cheap)],
+            Ledger::new(Some(0.01)),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hello")];
+        // With max_tokens = 4096, zenmux estimates ~$0.0117 (> $0.01), openrouter ~$0.0007 (<= $0.01).
+        let big_opts = ChatOptions {
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+        let c1 = client.chat(&msgs, &big_opts).await.unwrap();
+        assert_eq!(c1.provider, "openrouter");
+        assert_eq!(c1.fell_back_from, vec!["zenmux"]);
+        assert_eq!(expensive_stub.count(), 0);
+        assert_eq!(cheap_stub.count(), 1);
+
+        // Smaller max_tokens fits within the remaining budget on zenmux — proves no cooldown was set.
+        let small_opts = ChatOptions {
+            max_tokens: Some(256),
+            ..Default::default()
+        };
+        let c2 = client.chat(&msgs, &small_opts).await.unwrap();
+        assert_eq!(c2.provider, "zenmux");
+        assert!(c2.fell_back_from.is_empty());
+        assert_eq!(expensive_stub.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unpriced_candidate_is_skipped_in_auto_mode_and_all_budget_failures_list_estimates() {
+        let cheap_stub = MiniStub::start(|_| (200, ok_body("from cheap")));
+
+        let mut unpriced = stub_provider("http://127.0.0.1:9/v1");
+        unpriced.request_usage_cost = false;
+
+        let mut cheap = stub_provider(&cheap_stub.url);
+        cheap.price_in_per_mtok = Some(0.09);
+        cheap.price_out_per_mtok = Some(0.18);
+
+        let client = Client::new(
+            vec![
+                ("unpriced".into(), unpriced),
+                ("cheap".into(), cheap.clone()),
+            ],
+            Ledger::new(Some(0.01)),
+        );
+        let c = client
+            .chat(
+                &[Message::user("hi")],
+                &ChatOptions {
+                    max_tokens: Some(1024),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c.provider, "cheap");
+        assert_eq!(c.fell_back_from, vec!["unpriced"]);
+
+        // When every candidate exceeds the budget, AllFailed lists each candidate's estimated cost.
+        let mut expensive = stub_provider("http://127.0.0.1:9/v1");
+        expensive.price_in_per_mtok = Some(0.28);
+        expensive.price_out_per_mtok = Some(2.85);
+        let all_over = Client::new(
+            vec![("zenmux".into(), expensive), ("openrouter".into(), cheap)],
+            Ledger::new(Some(0.0001)),
+        );
+        let err = all_over
+            .chat(
+                &[Message::user("hello")],
+                &ChatOptions {
+                    max_tokens: Some(4096),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::AllFailed { attempts } if attempts.len() == 2));
+        assert!(msg.contains("- zenmux: spend limit exceeded:"));
+        assert!(msg.contains("- openrouter: spend limit exceeded:"));
+        assert!(msg.contains("$0.0117"));
+        assert!(msg.contains("$0.0007"));
+        assert!(msg.contains("$0.0001"));
     }
 }

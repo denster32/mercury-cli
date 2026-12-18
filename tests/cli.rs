@@ -2329,3 +2329,216 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+// ------------------------------------------------ budget fallback & usage billing
+
+#[test]
+fn request_usage_cost_preset_runs_under_max_cost_and_rejects_missing_cost() {
+    let billed = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "qwen/qwen3.7-flash",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10, "cost": 0.0025 }
+            }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "fast"
+fallback = ["fast"]
+max_cost_usd = 0.50
+[providers.fast]
+base_url = "{url}"
+model = "qwen/qwen3.7-flash"
+request_usage_cost = true
+"#,
+            url = billed.url
+        ),
+    );
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["output"], "ok");
+    let cost = v["meta"]["usage"]["cost_usd"].as_f64().unwrap();
+    assert!((cost - 0.0025).abs() < 1e-9);
+    assert_eq!(billed.last()["usage"]["include"], true);
+
+    // If the server omits usage.cost under a spend cap, mercury fails with UnpricedBudget.
+    let unbilled = Stub::start(|_, _| (200, reply("missing cost")));
+    let cfg_unbilled = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "fast"
+fallback = ["fast"]
+[providers.fast]
+base_url = "{url}"
+model = "qwen/qwen3.7-flash"
+request_usage_cost = true
+"#,
+            url = unbilled.url
+        ),
+    );
+    mercury(dir.path(), &cfg_unbilled)
+        .args(["--max-cost", "0.50", "gen", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            "cannot enforce spend limit for provider `fast`",
+        ));
+    assert_eq!(unbilled.count(), 1);
+}
+
+#[test]
+fn model_override_clears_hosted_preset_prices_but_preserves_local_zero() {
+    let stub =
+        Stub::start(|req, _| json_reply_with_model(req["model"].as_str().unwrap_or("m"), "hi"));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "zenmux"
+fallback = ["local", "zenmux", "openrouter"]
+[providers.local]
+base_url = "{url}"
+model = "inclusionAI/LLaDA2.1-mini"
+diffusion = true
+[providers.zenmux]
+base_url = "{url}"
+model = "inclusionai/llada2.1-flash"
+diffusion = true
+[providers.openrouter]
+base_url = "{url}"
+model = "deepseek/deepseek-v4-flash"
+"#,
+            url = stub.url
+        ),
+    );
+
+    // Overriding zenmux with --model clears preset token prices (cost_usd omitted when server omits cost).
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--provider",
+            "zenmux",
+            "--model",
+            "other/model",
+            "--json",
+            "gen",
+            "hi",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert!(v["meta"]["usage"].get("cost_usd").is_none());
+
+    // Overriding openrouter with MERCURY_MODEL also clears preset token prices.
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_MODEL", "other/or-model")
+        .args(["--provider", "openrouter", "--json", "gen", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert!(v["meta"]["usage"].get("cost_usd").is_none());
+
+    // Overriding local preserves Some(0.0) pricing and succeeds under --max-cost.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--provider",
+            "local",
+            "--model",
+            "qwen3-coder",
+            "--max-cost",
+            "0.01",
+            "--json",
+            "gen",
+            "hi",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["meta"]["usage"]["cost_usd"], json!(0.0));
+}
+
+fn json_reply_with_model(model: &str, text: &str) -> (u16, Value) {
+    (
+        200,
+        json!({
+            "model": model,
+            "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+        }),
+    )
+}
+
+#[test]
+fn auto_fallback_skips_over_budget_provider_and_reports_estimates_when_all_exceed() {
+    let costly = Stub::start(|_, _| (200, reply("from zenmux")));
+    let cheap = Stub::start(|_, _| (200, reply("from openrouter")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["zenmux", "openrouter"]
+[providers.zenmux]
+base_url = "{costly}"
+model = "inclusionai/llada2.1-flash"
+diffusion = true
+price_in_per_mtok = 0.28
+price_out_per_mtok = 2.85
+[providers.openrouter]
+base_url = "{cheap}"
+model = "deepseek/deepseek-v4-flash"
+price_in_per_mtok = 0.09
+price_out_per_mtok = 0.18
+"#,
+            costly = costly.url,
+            cheap = cheap.url
+        ),
+    );
+
+    // Default gen max_tokens = 4096 -> zenmux estimates ~$0.0117 (> $0.01), openrouter ~$0.0007 (fits).
+    let out = mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.01", "--json", "gen", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["output"], "from openrouter");
+    assert_eq!(v["meta"]["provider"], "openrouter");
+    assert_eq!(v["meta"]["fell_back_from"], json!(["zenmux"]));
+    assert_eq!(costly.count(), 0);
+    assert_eq!(cheap.count(), 1);
+
+    // When every candidate exceeds the cap, stderr reports each provider's estimated cost, spent, and limit.
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.0001", "gen", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("zenmux"))
+        .stderr(predicates::str::contains("openrouter"))
+        .stderr(predicates::str::contains("$0.0117"))
+        .stderr(predicates::str::contains("$0.0007"))
+        .stderr(predicates::str::contains("$0.0000"))
+        .stderr(predicates::str::contains("$0.0001"))
+        .stderr(predicates::str::contains("--max-tokens"));
+}

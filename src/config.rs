@@ -412,6 +412,8 @@ default = "auto"
 concurrency = 8
 
 # Refuse to start new requests once a single invocation has spent this much.
+# Static price_in_per_mtok / price_out_per_mtok enable pre-flight reservation;
+# request_usage_cost = true enforces the cap after each response using server-reported cost.
 # max_cost_usd = 0.50
 
 # Local diffusion LLM served by SGLang:
@@ -443,7 +445,7 @@ concurrency = 8
 # base_url = "https://openrouter.ai/api/v1"
 # model = "qwen/qwen3.7-flash"
 # api_key_env = "OPENROUTER_API_KEY"
-# request_usage_cost = true
+# request_usage_cost = true                 # enforces spend caps after each response; add static prices for pre-flight reservation
 # extra = { provider = { sort = "throughput" } }
 "#;
 
