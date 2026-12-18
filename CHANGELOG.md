@@ -8,6 +8,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- `mercury bench` subcommand (`--runs N`, default `1`): runs a built-in code-editing micro-probe concurrently across all ready configured providers (or a single `--provider`), honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, `--config`, `--json`, and `--quiet`. Reports per-provider latency, throughput (`tokens_per_sec`), token counts, USD cost, truncation, and deterministic `quality_ok` status as an aligned table or JSON payload, skipping unready providers (`not_configured` / `missing_key`).
 - `mercury edit --max-tokens N` and `max_tokens` on the MCP `mercury_edit` tool cap the completion per file. Batch edit jobs now honor their `max_tokens`, which was previously ignored for edits.
 - Per-request sampler `profile` selection in `mercury batch` JSONL jobs and all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`). Each job or MCP call can pick a named profile without mutating or leaking across sibling jobs or calls, while preserving `provider.extra < profile < --extra` precedence.
 - `mercury edit --regex PATTERN` and `--symbol NAME` region targeting using `regex-lite` and plain-text block heuristics (brace depth and Python indentation blocks, no tree-sitter). Both selectors work across multiple files, conflict with `--lines` and each other, and fail before any model call with match counts and candidate line numbers when zero or multiple targets match.

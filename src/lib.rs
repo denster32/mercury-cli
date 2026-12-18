@@ -7,6 +7,7 @@
 //! OpenAI-compatible endpoint can serve as a fallback.
 
 pub mod batch;
+pub mod bench;
 pub mod config;
 pub mod mcp;
 pub mod ops;
