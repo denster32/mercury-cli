@@ -1301,17 +1301,38 @@ fn compile_non_dot_segment(chars: &[char], re: &mut String) {
     }
 }
 
+const MAX_DIAGNOSTIC_PROBE_ENTRIES: usize = 256;
+
+/// Options controlling how [`read_context_with_options`] expands directories and globs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ContextOptions {
+    /// When true, include `.gitignore`-ignored and hidden files when expanding
+    /// directories and globs (VCS/build noise directories in `is_skipped_dir`
+    /// and the file/byte caps still apply).
+    pub include_ignored: bool,
+}
+
 /// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
-/// Wildcard segments do not match leading `.` unless the glob segment explicitly
-/// starts with `.`.
-fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex> {
+/// When `allow_dot_wildcards` is false, wildcard segments do not match leading `.`
+/// unless the glob segment explicitly starts with `.`.
+fn glob_to_regex(
+    rel_glob: &str,
+    raw_pattern: &Path,
+    allow_dot_wildcards: bool,
+) -> Result<regex_lite::Regex> {
     let segments: Vec<&str> = rel_glob.split('/').collect();
     let mut re = String::with_capacity(rel_glob.len() * 2 + 2);
     re.push('^');
     for (idx, seg) in segments.iter().enumerate() {
         let is_last = idx + 1 == segments.len();
         if *seg == "**" {
-            if is_last {
+            if allow_dot_wildcards {
+                if is_last {
+                    re.push_str("[^/]+(?:/[^/]+)*");
+                } else {
+                    re.push_str("(?:[^/]+/)*");
+                }
+            } else if is_last {
                 re.push_str("[^./][^/]*(?:/[^./][^/]*)*");
             } else {
                 re.push_str("(?:[^./][^/]*/)*");
@@ -1319,7 +1340,7 @@ fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex
             continue;
         }
         let chars: Vec<char> = seg.chars().collect();
-        if seg.starts_with('.') {
+        if allow_dot_wildcards || seg.starts_with('.') {
             compile_glob_chars(&chars, &mut re);
         } else {
             compile_non_dot_segment(&chars, &mut re);
@@ -1331,6 +1352,163 @@ fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex
     re.push('$');
     regex_lite::Regex::new(&re)
         .with_context(|| format!("invalid context glob pattern `{}`", raw_pattern.display()))
+}
+
+enum ExpandedOutcome {
+    Matched,
+    SkippedNonText,
+    SkippedUnreadable,
+}
+
+#[derive(Default)]
+struct WalkStats {
+    matched: usize,
+    skipped_non_text: usize,
+}
+
+enum ZeroMatchReason {
+    Empty,
+    BinaryOnly(usize),
+    GitIgnored,
+    Hidden,
+}
+
+fn build_context_walker(
+    root: &Path,
+    allow_hidden: bool,
+    disable_git_ignore: bool,
+) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(!allow_hidden)
+        .follow_links(false)
+        .parents(!disable_git_ignore)
+        .ignore(false)
+        .git_ignore(!disable_git_ignore)
+        .git_global(!disable_git_ignore)
+        .git_exclude(!disable_git_ignore)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            !(is_dir && is_skipped_dir(entry.file_name()))
+        });
+    builder
+}
+
+fn is_readable_text_prefix(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, BINARY_SNIFF_BYTES as u64),
+        &mut buf,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
+    !buf.contains(&0) && is_valid_utf8_prefix(&buf, may_be_truncated)
+}
+
+/// Bounded probe that stops on the first readable text file matching the walk
+/// configuration (or after inspecting `MAX_DIAGNOSTIC_PROBE_ENTRIES` files).
+fn probe_has_readable_text(
+    root: &Path,
+    matcher: Option<&regex_lite::Regex>,
+    allow_hidden: bool,
+    disable_git_ignore: bool,
+) -> bool {
+    let builder = build_context_walker(root, allow_hidden, disable_git_ignore);
+    let mut inspected = 0usize;
+    for entry in builder.build().filter_map(Result::ok) {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if !(ft.is_file()
+            || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
+        {
+            continue;
+        }
+        let Ok(stripped) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = stripped
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if matcher.is_some_and(|re| !re.is_match(&rel)) {
+            continue;
+        }
+        if is_readable_text_prefix(path) {
+            return true;
+        }
+        inspected += 1;
+        if inspected >= MAX_DIAGNOSTIC_PROBE_ENTRIES {
+            break;
+        }
+    }
+    false
+}
+
+fn diagnose_zero_match(
+    root: &Path,
+    matcher: Option<&regex_lite::Regex>,
+    dot_matcher: Option<&regex_lite::Regex>,
+    allow_hidden: bool,
+    opts: ContextOptions,
+    stats: &WalkStats,
+) -> ZeroMatchReason {
+    if !opts.include_ignored && std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
+        if probe_has_readable_text(root, matcher, allow_hidden, true) {
+            return ZeroMatchReason::GitIgnored;
+        }
+        if (!allow_hidden || dot_matcher.is_some())
+            && probe_has_readable_text(root, dot_matcher.or(matcher), true, true)
+        {
+            return ZeroMatchReason::Hidden;
+        }
+    }
+    if stats.skipped_non_text > 0 {
+        ZeroMatchReason::BinaryOnly(stats.skipped_non_text)
+    } else {
+        ZeroMatchReason::Empty
+    }
+}
+
+fn format_zero_match_error(
+    kind: &str,
+    verb: &str,
+    target: &Path,
+    reason: ZeroMatchReason,
+) -> String {
+    let base = format!(
+        "context {kind} `{}` {verb} no readable text files",
+        target.display()
+    );
+    match reason {
+        ZeroMatchReason::Empty => base,
+        ZeroMatchReason::BinaryOnly(n) => {
+            let noun = if n == 1 { "file" } else { "files" };
+            format!("{base} (skipped {n} binary or non-UTF-8 {noun})")
+        }
+        ZeroMatchReason::GitIgnored => {
+            format!("{base} (files were excluded by .gitignore; pass --include-ignored to include them)")
+        }
+        ZeroMatchReason::Hidden => {
+            format!("{base} (files were excluded as hidden dotfiles; pass --include-ignored to include them)")
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1370,15 +1548,15 @@ impl ContextCollector {
         Ok(())
     }
 
-    /// Read a file found via directory/glob walk; returns `Ok(false)` when skipped
-    /// (binary, non-UTF-8, or unreadable) and `Ok(true)` when matched (or already seen).
-    fn push_expanded(&mut self, path: &Path, display: String) -> Result<bool> {
+    /// Read a file found via directory/glob walk; returns whether the file
+    /// matched (or was already seen), was skipped as binary/non-UTF-8, or was unreadable.
+    fn push_expanded(&mut self, path: &Path, display: String) -> Result<ExpandedOutcome> {
         let canon = normalize_target_path(path);
         if self.seen.contains(&canon) {
-            return Ok(true);
+            return Ok(ExpandedOutcome::Matched);
         }
         let Ok(mut file) = std::fs::File::open(path) else {
-            return Ok(false);
+            return Ok(ExpandedOutcome::SkippedUnreadable);
         };
         let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
         if std::io::Read::read_to_end(
@@ -1387,11 +1565,11 @@ impl ContextCollector {
         )
         .is_err()
         {
-            return Ok(false);
+            return Ok(ExpandedOutcome::SkippedUnreadable);
         }
         let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
         if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
-            return Ok(false);
+            return Ok(ExpandedOutcome::SkippedNonText);
         }
         self.check_caps(0)?;
         let remaining = MAX_CONTEXT_BYTES.saturating_sub(self.total_bytes);
@@ -1402,20 +1580,21 @@ impl ContextCollector {
             self.check_caps(MAX_CONTEXT_BYTES.saturating_add(1))?;
         }
         let limit = remaining.saturating_sub(buf.len()).saturating_add(1) as u64;
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut buf).is_err()
-            || buf.contains(&0)
-        {
-            return Ok(false);
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut buf).is_err() {
+            return Ok(ExpandedOutcome::SkippedUnreadable);
+        }
+        if buf.contains(&0) {
+            return Ok(ExpandedOutcome::SkippedNonText);
         }
         self.check_caps(buf.len())?;
         let Ok(body) = String::from_utf8(buf) else {
-            return Ok(false);
+            return Ok(ExpandedOutcome::SkippedNonText);
         };
         self.seen.insert(canon);
         self.expanded_files += 1;
         self.total_bytes += body.len();
         self.entries.push((display, body));
-        Ok(true)
+        Ok(ExpandedOutcome::Matched)
     }
 
     fn walk_dir(
@@ -1424,26 +1603,14 @@ impl ContextCollector {
         strip_dot_prefix: bool,
         matcher: Option<&regex_lite::Regex>,
         allow_hidden: bool,
-    ) -> Result<usize> {
-        let mut matched = 0usize;
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder
-            .hidden(!allow_hidden)
-            .follow_links(false)
-            .parents(true)
-            .ignore(false)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .require_git(false)
-            .sort_by_file_name(|a, b| a.cmp(b))
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                !(is_dir && is_skipped_dir(entry.file_name()))
-            });
+        opts: ContextOptions,
+    ) -> Result<WalkStats> {
+        let mut stats = WalkStats::default();
+        let builder = build_context_walker(
+            root,
+            allow_hidden || opts.include_ignored,
+            opts.include_ignored,
+        );
         for entry in builder.build().filter_map(Result::ok) {
             if entry.depth() == 0 {
                 continue;
@@ -1473,15 +1640,17 @@ impl ContextCollector {
             } else {
                 path.display().to_string()
             };
-            if self.push_expanded(path, display)? {
-                matched += 1;
+            match self.push_expanded(path, display)? {
+                ExpandedOutcome::Matched => stats.matched += 1,
+                ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
+                ExpandedOutcome::SkippedUnreadable => {}
             }
         }
-        Ok(matched)
+        Ok(stats)
     }
 }
 
-fn read_context_sync(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(String, String)>> {
     let mut collector = ContextCollector::default();
     for p in paths {
         let meta = std::fs::metadata(p).ok();
@@ -1491,29 +1660,40 @@ fn read_context_sync(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
             // contains glob characters (e.g. `app/[id]/page.tsx`).
             collector.push_explicit(p)?;
         } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            let matched = collector.walk_dir(p, false, None, false)?;
-            if matched == 0 {
+            let stats = collector.walk_dir(p, false, None, false, opts)?;
+            if stats.matched == 0 {
+                let reason = diagnose_zero_match(p, None, None, false, opts, &stats);
                 bail!(
-                    "context directory `{}` contained no readable text files",
-                    p.display()
+                    "{}",
+                    format_zero_match_error("directory", "contained", p, reason)
                 );
             }
         } else if has_glob_meta(&p.to_string_lossy()) {
             let (root, synthesized_dot, rel_glob) = split_glob_path(p);
-            let re = glob_to_regex(&rel_glob, p)?;
+            let re = glob_to_regex(&rel_glob, p, opts.include_ignored)?;
             let allow_hidden = rel_glob
                 .split('/')
                 .any(|seg| seg.starts_with('.') && seg != "." && seg != "..");
-            let matched = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                collector.walk_dir(&root, synthesized_dot, Some(&re), allow_hidden)?
+            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+                collector.walk_dir(&root, synthesized_dot, Some(&re), allow_hidden, opts)?
             } else {
-                0
+                WalkStats::default()
             };
-            if matched == 0 {
-                bail!(
-                    "context glob `{}` matched no readable text files",
-                    p.display()
+            if stats.matched == 0 {
+                let dot_re = if !opts.include_ignored {
+                    Some(glob_to_regex(&rel_glob, p, true)?)
+                } else {
+                    None
+                };
+                let reason = diagnose_zero_match(
+                    &root,
+                    Some(&re),
+                    dot_re.as_ref(),
+                    allow_hidden,
+                    opts,
+                    &stats,
                 );
+                bail!("{}", format_zero_match_error("glob", "matched", p, reason));
             }
         } else {
             collector.push_explicit(p)?;
@@ -1526,11 +1706,19 @@ fn read_context_sync(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
 
 /// Read `--context` files, directories, or glob patterns as `(path, body)` pairs.
 pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    read_context_with_options(paths, ContextOptions::default()).await
+}
+
+/// Read `--context` files, directories, or glob patterns with explicit filter options.
+pub async fn read_context_with_options(
+    paths: &[PathBuf],
+    opts: ContextOptions,
+) -> Result<Vec<(String, String)>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
     let paths = paths.to_vec();
-    tokio::task::spawn_blocking(move || read_context_sync(&paths))
+    tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
         .await
         .context("context reader task panicked")?
 }
@@ -2644,7 +2832,10 @@ mod tests {
         let empty = dir.path().join("empty");
         std::fs::create_dir(&empty).unwrap();
         let err = read_context(&[empty]).await.unwrap_err();
-        assert!(format!("{err:#}").contains("contained no readable text files"));
+        let msg = format!("{err:#}");
+        assert!(msg.contains("contained no readable text files"));
+        assert!(!msg.contains("--include-ignored"));
+        assert!(!msg.contains("binary"));
 
         let filtered = dir.path().join("filtered");
         std::fs::create_dir(&filtered).unwrap();
@@ -2652,8 +2843,180 @@ mod tests {
         std::fs::write(filtered.join("ignored.txt"), "skip").unwrap();
         std::fs::write(filtered.join(".env"), "SECRET=1").unwrap();
         std::fs::write(filtered.join("bin.dat"), b"bad\0data").unwrap();
-        let err = read_context(&[filtered]).await.unwrap_err();
-        assert!(format!("{err:#}").contains("contained no readable text files"));
+        let err = read_context(std::slice::from_ref(&filtered))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("contained no readable text files"));
+        assert!(msg.contains(".gitignore"));
+        assert!(msg.contains("--include-ignored"));
+
+        let got = read_context_with_options(
+            &[filtered],
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["SECRET=1", "ignored.txt\n", "skip"]);
+    }
+
+    #[tokio::test]
+    async fn read_context_distinguishes_binary_gitignored_and_hidden_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Binary / non-UTF-8 only directory.
+        let bin_dir = root.join("bin_only");
+        std::fs::create_dir(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("a.bin"), b"bad\0data").unwrap();
+        std::fs::write(bin_dir.join("b.dat"), [0xffu8, 0xfe]).unwrap();
+        let err = read_context(std::slice::from_ref(&bin_dir))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("contained no readable text files"));
+        assert!(msg.contains("2 binary or non-UTF-8 files"));
+        assert!(!msg.contains("--include-ignored"));
+
+        // Binary-only glob also reports binary skip without suggesting --include-ignored.
+        let err = read_context(&[bin_dir.join("*")]).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("matched no readable text files"));
+        assert!(msg.contains("2 binary or non-UTF-8 files"));
+        assert!(!msg.contains("--include-ignored"));
+
+        // 2. Parent .gitignore-filtered directory and glob.
+        std::fs::write(root.join(".gitignore"), "generated/**\n").unwrap();
+        let gen_dir = root.join("generated");
+        std::fs::create_dir(&gen_dir).unwrap();
+        std::fs::write(gen_dir.join("schema.rs"), "pub struct Gen;").unwrap();
+
+        let err = read_context(std::slice::from_ref(&gen_dir))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("contained no readable text files"));
+        assert!(msg.contains(".gitignore"));
+        assert!(msg.contains("--include-ignored"));
+
+        let err = read_context(&[gen_dir.join("*.rs")]).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("matched no readable text files"));
+        assert!(msg.contains(".gitignore"));
+        assert!(msg.contains("--include-ignored"));
+
+        let got = read_context_with_options(
+            std::slice::from_ref(&gen_dir),
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "pub struct Gen;");
+
+        let got = read_context_with_options(
+            &[gen_dir.join("*.rs")],
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "pub struct Gen;");
+
+        // 3. Hidden-only directory and glob.
+        let hidden_dir = root.join("dotfiles_only");
+        std::fs::create_dir(&hidden_dir).unwrap();
+        std::fs::write(hidden_dir.join(".env"), "TOKEN=abc").unwrap();
+
+        let err = read_context(std::slice::from_ref(&hidden_dir))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("contained no readable text files"));
+        assert!(msg.contains("hidden dotfiles"));
+        assert!(msg.contains("--include-ignored"));
+
+        let err = read_context(&[hidden_dir.join("*")]).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("matched no readable text files"));
+        assert!(msg.contains("hidden dotfiles"));
+        assert!(msg.contains("--include-ignored"));
+
+        let got = read_context_with_options(
+            std::slice::from_ref(&hidden_dir),
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "TOKEN=abc");
+
+        let got = read_context_with_options(
+            &[hidden_dir.join("*")],
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "TOKEN=abc");
+    }
+
+    #[tokio::test]
+    async fn read_context_include_ignored_keeps_vcs_skips_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // VCS and build noise directories stay skipped even with include_ignored: true.
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(root.join("target/out.txt"), "build").unwrap();
+        std::fs::write(root.join("node_modules/pkg.js"), "dep").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "kept").unwrap();
+
+        let got = read_context_with_options(
+            &[root.to_path_buf()],
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap();
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("ignored.txt")));
+        assert!(!paths.iter().any(|p| p.contains(".git/config")));
+        assert!(!paths.iter().any(|p| p.contains("target/out.txt")));
+        assert!(!paths.iter().any(|p| p.contains("node_modules/pkg.js")));
+
+        // MAX_CONTEXT_FILES cap remains enforced when include_ignored is true.
+        let many = dir.path().join("many_ignored");
+        std::fs::create_dir(&many).unwrap();
+        std::fs::write(many.join(".gitignore"), "*.txt\n").unwrap();
+        for i in 0..=MAX_CONTEXT_FILES {
+            std::fs::write(many.join(format!("f{i:03}.txt")), "x").unwrap();
+        }
+        let err = read_context_with_options(
+            &[many],
+            ContextOptions {
+                include_ignored: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("maximum of 64 files"));
     }
 }
 

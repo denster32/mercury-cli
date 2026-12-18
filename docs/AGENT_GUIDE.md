@@ -55,6 +55,7 @@ Useful flags:
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
+- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
@@ -124,6 +125,7 @@ Apply one instruction to one or more files in parallel.
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit (CLI: `--max-tokens`). |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
@@ -142,6 +144,7 @@ Infill the line containing the marker (default `MERCURY:FILL`) in a file.
 | `hint` | `string` | no | — | What belongs in the hole (otherwise uses text after the marker on its line). |
 | `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens for the fill. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns a preview diff only. |
@@ -158,6 +161,7 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `prompt` | `string` | yes | — | Generation prompt. |
 | `system` | `string` | no | — | System prompt. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`; alias: `code`). |
 | `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
@@ -170,7 +174,7 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
+| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `include_ignored`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |

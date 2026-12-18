@@ -36,6 +36,8 @@ enum RawJob {
         symbol: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        include_ignored: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
         #[serde(default)]
@@ -51,6 +53,8 @@ enum RawJob {
         hint: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        include_ignored: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
@@ -66,6 +70,8 @@ enum RawJob {
         schema: Option<SchemaInput>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        include_ignored: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
@@ -81,6 +87,7 @@ const EDIT_JOB_KEYS: &[&str] = &[
     "symbol",
     "context",
     "context_files",
+    "include_ignored",
     "skip_safety_guards",
 ];
 
@@ -92,6 +99,7 @@ const FILL_JOB_KEYS: &[&str] = &[
     "hint",
     "context",
     "context_files",
+    "include_ignored",
 ];
 
 const GEN_JOB_KEYS: &[&str] = &[
@@ -104,6 +112,7 @@ const GEN_JOB_KEYS: &[&str] = &[
     "schema",
     "context",
     "context_files",
+    "include_ignored",
 ];
 
 fn validate_raw_job_keys(line_no: usize, value: &Value) -> Result<()> {
@@ -131,6 +140,7 @@ pub enum Job {
         id: Value,
         job: FileJob,
         context: Vec<PathBuf>,
+        include_ignored: bool,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         profile: Option<String>,
@@ -169,6 +179,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 regex,
                 symbol,
                 context,
+                include_ignored,
                 overrides,
                 skip_safety_guards,
             } => {
@@ -198,6 +209,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                         },
                     },
                     context,
+                    include_ignored,
                     max_tokens: overrides.max_tokens,
                     temperature: overrides.temperature,
                     profile: overrides.profile,
@@ -209,6 +221,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 marker,
                 hint,
                 context,
+                include_ignored,
                 overrides,
             } => Job::File {
                 id: id.unwrap_or_else(default_id),
@@ -217,6 +230,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     task: FileTask::Fill { marker, hint },
                 },
                 context,
+                include_ignored,
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
@@ -228,6 +242,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 code,
                 schema,
                 context,
+                include_ignored,
                 overrides,
             } => {
                 if prompt.trim().is_empty() {
@@ -251,9 +266,12 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     req: GenRequest {
                         prompt,
                         system,
-                        context: ops::read_context(&context)
-                            .await
-                            .with_context(|| format!("batch line {}", n + 1))?,
+                        context: ops::read_context_with_options(
+                            &context,
+                            ops::ContextOptions { include_ignored },
+                        )
+                        .await
+                        .with_context(|| format!("batch line {}", n + 1))?,
                         code_only: code,
                         schema,
                         max_tokens: overrides.max_tokens,
@@ -324,6 +342,7 @@ pub(crate) async fn run_with_report_and_normalized(
                         id,
                         job,
                         context,
+                        include_ignored,
                         max_tokens,
                         temperature,
                         profile,
@@ -338,7 +357,12 @@ pub(crate) async fn run_with_report_and_normalized(
                             }
                         };
                         if !context.is_empty() {
-                            match ops::read_context(&context).await {
+                            match ops::read_context_with_options(
+                                &context,
+                                ops::ContextOptions { include_ignored },
+                            )
+                            .await
+                            {
                                 Ok(ctx) => per_job.context.extend(ctx),
                                 Err(e) => {
                                     return (
@@ -697,6 +721,7 @@ mod tests {
                     },
                 },
                 context: Vec::new(),
+                include_ignored: false,
                 max_tokens: None,
                 temperature: None,
                 profile: None,
@@ -980,6 +1005,7 @@ mod tests {
                     regex: Some("fn".into()),
                     symbol: Some("main".into()),
                     context: vec![PathBuf::from("ctx.rs")],
+                    include_ignored: false,
                     overrides: overrides.clone(),
                     skip_safety_guards: true,
                 },
@@ -993,6 +1019,7 @@ mod tests {
                     marker: Some("MERCURY:FILL".into()),
                     hint: Some("hint".into()),
                     context: vec![PathBuf::from("ctx.rs")],
+                    include_ignored: false,
                     overrides: overrides.clone(),
                 },
                 FILL_JOB_KEYS,
@@ -1006,6 +1033,7 @@ mod tests {
                     code: false,
                     schema: Some(SchemaInput::Object(serde_json::Map::new())),
                     context: vec![PathBuf::from("ctx.rs")],
+                    include_ignored: false,
                     overrides,
                 },
                 GEN_JOB_KEYS,

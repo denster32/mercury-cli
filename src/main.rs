@@ -103,6 +103,9 @@ enum Command {
         /// Context file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
@@ -140,6 +143,9 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -160,6 +166,9 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -514,6 +523,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Gen {
             prompt,
             context,
+            include_ignored,
             system,
             code,
             schema,
@@ -567,7 +577,11 @@ async fn run(cli: Cli) -> Result<u8> {
             let req = GenRequest {
                 prompt,
                 system,
-                context: ops::read_context(&context).await?,
+                context: ops::read_context_with_options(
+                    &context,
+                    ops::ContextOptions { include_ignored },
+                )
+                .await?,
                 code_only: code,
                 schema,
                 max_tokens,
@@ -677,6 +691,7 @@ async fn run(cli: Cli) -> Result<u8> {
             regex,
             symbol,
             context,
+            include_ignored,
             max_tokens,
             no_edit_guards,
             apply,
@@ -711,7 +726,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 &ctx,
                 jobs,
                 apply,
-                ops::read_context(&context).await?,
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?,
                 max_tokens,
             )
             .await
@@ -721,6 +737,7 @@ async fn run(cli: Cli) -> Result<u8> {
             hint,
             marker,
             context,
+            include_ignored,
             max_tokens,
             apply,
         } => {
@@ -735,7 +752,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 &ctx,
                 jobs,
                 apply,
-                ops::read_context(&context).await?,
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?,
                 max_tokens,
             )
             .await
@@ -1292,6 +1310,7 @@ mod tests {
             let cmd = Command::Gen {
                 prompt,
                 context: Vec::new(),
+                include_ignored: false,
                 system: None,
                 code: false,
                 schema: None,
@@ -1316,6 +1335,7 @@ mod tests {
             let cmd = Command::Gen {
                 prompt,
                 context: Vec::new(),
+                include_ignored: false,
                 system: None,
                 code: false,
                 schema: None,
@@ -1340,6 +1360,7 @@ mod tests {
         let no_prompt = Command::Gen {
             prompt: None,
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1350,6 +1371,7 @@ mod tests {
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1360,6 +1382,7 @@ mod tests {
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1394,6 +1417,7 @@ mod tests {
         let cmd = Command::Gen {
             prompt: Some("   ".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1442,6 +1466,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            include_ignored: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1487,6 +1512,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            include_ignored: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1520,6 +1546,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            include_ignored: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1794,6 +1821,7 @@ mod tests {
         let stream_gen = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             max_tokens: None,
@@ -1814,6 +1842,7 @@ mod tests {
         let normal_gen = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             max_tokens: None,
@@ -1978,6 +2007,7 @@ mod tests {
                 regex: None,
                 symbol: None,
                 context: Vec::new(),
+                include_ignored: false,
                 max_tokens: None,
                 no_edit_guards: false,
                 apply: dummy_apply(),
