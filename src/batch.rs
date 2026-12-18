@@ -200,6 +200,15 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
 
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
+    run_with_report_and_normalized(client, jobs, opts, None).await
+}
+
+pub(crate) async fn run_with_report_and_normalized(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    normalized_file_paths: Option<&[PathBuf]>,
+) -> BatchReport {
     let base_per_job = RunOptions {
         verify: None,
         concurrency: 1,
@@ -207,11 +216,19 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
     let mut dup_iter = if opts.write {
-        ops::duplicate_targets(jobs.iter().filter_map(|j| match j {
-            Job::File { job, .. } => Some(job.path.as_path()),
-            Job::Gen { .. } => None,
-        }))
-        .await
+        let file_paths: Vec<PathBuf> = jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::File { job, .. } => Some(job.path.clone()),
+                Job::Gen { .. } => None,
+            })
+            .collect();
+        match normalized_file_paths {
+            Some(normalized) if normalized.len() == file_paths.len() => {
+                ops::duplicate_targets_from_normalized(&file_paths, normalized)
+            }
+            _ => ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await,
+        }
     } else {
         Vec::new()
     }
