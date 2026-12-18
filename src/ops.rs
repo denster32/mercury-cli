@@ -297,6 +297,12 @@ impl FileReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RevertError {
+    pub path: String,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub command: String,
@@ -305,6 +311,8 @@ pub struct VerifyReport {
     pub duration_ms: u64,
     /// Last lines of combined stdout/stderr.
     pub output_tail: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub revert_errors: Vec<RevertError>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -839,11 +847,17 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     let started = Instant::now();
-    let mut cmd = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut cmd = {
+        // `arg` would escape inner quotes as `\"`, which cmd.exe doesn't understand,
+        // so any verify command with a quoted path broke. Pass the line verbatim:
+        // `/S /C "<command>"` strips exactly the outer quotes we add.
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(command);
+        c.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
         c
@@ -866,6 +880,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 exit_code: None,
                 duration_ms: 0,
                 output_tail: format!("failed to start: {e}"),
+                revert_errors: Vec::new(),
             }
         }
         Ok(child) => child,
@@ -903,6 +918,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: format!("timed out after {}s", timeout.as_secs()),
+                revert_errors: Vec::new(),
             }
         }
         Ok(Err(e)) => {
@@ -914,6 +930,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: e.to_string(),
+                revert_errors: Vec::new(),
             }
         }
         Ok(Ok(status)) => {
@@ -933,6 +950,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 exit_code: status.code(),
                 duration_ms,
                 output_tail: tail,
+                revert_errors: Vec::new(),
             }
         }
     }
@@ -987,29 +1005,50 @@ where
     .await
 }
 
+pub(crate) struct VerifyRollbackOutcome {
+    pub report: VerifyReport,
+    pub reverted: HashSet<PathBuf>,
+    pub failed: HashMap<PathBuf, String>,
+}
+
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
-/// written file atomically (bounded by `opts.concurrency`) and return the set of successfully
-/// reverted paths.
+/// written file atomically (bounded by `opts.concurrency`), record any failed
+/// restores on `report.revert_errors`, and return the outcome.
 pub(crate) async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
-) -> Option<(VerifyReport, HashSet<PathBuf>)> {
+) -> Option<VerifyRollbackOutcome> {
     if !opts.write || written.is_empty() {
         return None;
     }
     let cmd = opts.verify.as_deref()?;
-    let report = run_verify(cmd, opts.verify_timeout).await;
+    let mut report = run_verify(cmd, opts.verify_timeout).await;
     let mut reverted = HashSet::new();
+    let mut failed = HashMap::new();
     if !report.passed {
         let results = write_atomic_many(written, opts.concurrency).await;
         for ((path, _), res) in written.iter().zip(results) {
-            if res.is_ok() {
-                reverted.insert(path.to_path_buf());
+            match res {
+                Ok(()) => {
+                    reverted.insert(path.to_path_buf());
+                }
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    report.revert_errors.push(RevertError {
+                        path: path.display().to_string(),
+                        error: err.clone(),
+                    });
+                    failed.insert(path.to_path_buf(), err);
+                }
             }
         }
     }
-    Some((report, reverted))
+    Some(VerifyRollbackOutcome {
+        report,
+        reverted,
+        failed,
+    })
 }
 
 /// Run every job concurrently, then (if asked) write all changes, verify once,
@@ -1133,14 +1172,18 @@ where
                 .collect();
             verify_and_rollback(opts, &written).await
         };
-        if let Some((report, reverted)) = verify_outcome {
+        if let Some(outcome) = verify_outcome {
             for f in files.iter_mut().filter(|f| f.written) {
-                if reverted.contains(Path::new(&f.path)) {
+                let path = Path::new(&f.path);
+                if outcome.reverted.contains(path) {
                     f.written = false;
                     f.reverted = true;
+                } else if let Some(err) = outcome.failed.get(path) {
+                    f.ok = false;
+                    f.error = Some(format!("rollback failed: {err}"));
                 }
             }
-            verify = Some(report);
+            verify = Some(outcome.report);
         }
     }
 
@@ -2011,11 +2054,20 @@ mod tests {
             ..Default::default()
         };
 
-        let (report, reverted) = verify_and_rollback(&opts, &[(p.as_path(), "original")])
+        let outcome = verify_and_rollback(&opts, &[(p.as_path(), "original")])
             .await
             .expect("verify should run");
-        assert!(report.passed);
-        assert!(reverted.is_empty());
+        assert!(outcome.report.passed);
+        assert!(outcome.report.revert_errors.is_empty());
+        assert!(outcome.reverted.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert!(
+            serde_json::to_value(&outcome.report)
+                .unwrap()
+                .get("revert_errors")
+                .is_none(),
+            "empty revert_errors should be omitted from JSON"
+        );
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "modified");
     }
 
@@ -2033,15 +2085,17 @@ mod tests {
             ..Default::default()
         };
 
-        let (report, reverted) =
+        let outcome =
             verify_and_rollback(&opts, &[(a.as_path(), "orig-a"), (b.as_path(), "orig-b")])
                 .await
                 .expect("verify should run");
-        assert!(!report.passed);
-        assert_eq!(report.exit_code, Some(2));
-        assert_eq!(reverted.len(), 2);
-        assert!(reverted.contains(&a));
-        assert!(reverted.contains(&b));
+        assert!(!outcome.report.passed);
+        assert_eq!(outcome.report.exit_code, Some(2));
+        assert!(outcome.report.revert_errors.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.reverted.len(), 2);
+        assert!(outcome.reverted.contains(&a));
+        assert!(outcome.reverted.contains(&b));
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b");
     }
@@ -2061,7 +2115,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (report, reverted) = verify_and_rollback(
+        let outcome = verify_and_rollback(
             &opts,
             &[
                 (missing.as_path(), "orig-bad"),
@@ -2070,11 +2124,104 @@ mod tests {
         )
         .await
         .expect("verify should run");
-        assert!(!report.passed);
-        assert_eq!(reverted.len(), 1);
-        assert!(reverted.contains(&good));
-        assert!(!reverted.contains(&missing));
+        assert!(!outcome.report.passed);
+        assert_eq!(outcome.reverted.len(), 1);
+        assert!(outcome.reverted.contains(&good));
+        assert!(!outcome.reverted.contains(&missing));
+        assert_eq!(outcome.failed.len(), 1);
+        let failed_err = outcome
+            .failed
+            .get(&missing)
+            .expect("missing path should be in failed map");
+        assert!(!failed_err.is_empty());
+        assert_eq!(outcome.report.revert_errors.len(), 1);
+        assert_eq!(
+            outcome.report.revert_errors[0].path,
+            missing.display().to_string()
+        );
+        assert_eq!(outcome.report.revert_errors[0].error, *failed_err);
+        let json = serde_json::to_value(&outcome.report).unwrap();
+        assert_eq!(
+            json["revert_errors"][0]["path"],
+            missing.display().to_string()
+        );
+        assert_eq!(json["revert_errors"][0]["error"], failed_err.as_str());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
+    }
+
+    #[tokio::test]
+    async fn run_jobs_marks_unreverted_file_failed_with_error_on_partial_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let bad = subdir.join("bad.txt");
+        std::fs::write(&good, "orig-good\n").unwrap();
+        std::fs::write(&bad, "orig-bad\n").unwrap();
+
+        let client = spawn_edit_stub("modified\n", None);
+        let subdir_str = subdir.display().to_string();
+        let verify_cmd = if cfg!(windows) {
+            format!("rmdir /S /Q \"{subdir_str}\" && type nul > \"{subdir_str}\" && exit /B 1")
+        } else {
+            format!("rm -rf \"{subdir_str}\" && printf x > \"{subdir_str}\" && exit 1")
+        };
+        let opts = RunOptions {
+            write: true,
+            verify: Some(verify_cmd),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let jobs = vec![
+            FileJob {
+                path: bad.clone(),
+                task: FileTask::Edit {
+                    instruction: "modify".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: good.clone(),
+                task: FileTask::Edit {
+                    instruction: "modify".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    skip_safety_guards: false,
+                },
+            },
+        ];
+
+        let report = run_jobs(&client, &jobs, &opts).await;
+        assert!(!report.ok);
+        let bad_report = &report.files[0];
+        assert!(!bad_report.ok);
+        assert!(bad_report.written);
+        assert!(!bad_report.reverted);
+        let err = bad_report
+            .error
+            .as_deref()
+            .expect("un-reverted file should have an error");
+        assert!(
+            err.starts_with("rollback failed: "),
+            "unexpected error: {err}"
+        );
+
+        let good_report = &report.files[1];
+        assert!(good_report.ok);
+        assert!(!good_report.written);
+        assert!(good_report.reverted);
+        assert!(good_report.error.is_none());
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good\n");
+
+        let verify = report.verify.as_ref().expect("verify should run");
+        assert!(!verify.passed);
+        assert_eq!(verify.revert_errors.len(), 1);
+        assert_eq!(verify.revert_errors[0].path, bad.display().to_string());
+        assert!(!verify.revert_errors[0].error.is_empty());
     }
 
     type RequestHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;

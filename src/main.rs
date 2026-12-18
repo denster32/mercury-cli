@@ -315,12 +315,29 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
     if let Some(v) = verify {
         if v.passed {
             let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
-        } else {
+        } else if v.revert_errors.is_empty() {
             let _ = writeln!(
                 stderr,
                 "mercury: verify FAILED ({}), all changes rolled back:\n{}",
                 v.command, v.output_tail
             );
+        } else {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED ({}), rollback FAILED for {} file(s):",
+                v.command,
+                v.revert_errors.len()
+            );
+            for err in &v.revert_errors {
+                let _ = writeln!(
+                    stderr,
+                    "mercury: rollback failed for {}: {}",
+                    err.path, err.error
+                );
+            }
+            if !v.output_tail.is_empty() {
+                let _ = writeln!(stderr, "{}", v.output_tail);
+            }
         }
     }
 }
@@ -1639,6 +1656,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 1 }),
             duration_ms: 42,
             output_tail: "test failed".into(),
+            revert_errors: Vec::new(),
         }
     }
 
@@ -1659,6 +1677,20 @@ mod tests {
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), all changes rolled back:\ntest failed\n"
+        );
+
+        let mut partial = sample_verify(false);
+        partial.revert_errors.push(ops::RevertError {
+            path: "src/lib.rs".into(),
+            error: "permission denied".into(),
+        });
+        let mut buf = Vec::new();
+        write_verify_status(Some(&partial), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test), rollback FAILED for 1 file(s):\n\
+             mercury: rollback failed for src/lib.rs: permission denied\n\
+             test failed\n"
         );
     }
 
