@@ -6,8 +6,9 @@
 //! claude mcp add mercury -- mercury mcp
 //! ```
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -15,7 +16,9 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{
+    Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
+};
 use tokio::task::JoinSet;
 
 use crate::batch;
@@ -24,6 +27,76 @@ use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Coordinates concurrent mutating MCP tool calls within a single `mercury mcp`
+/// server process:
+/// - Calls with `verify` hold an exclusive workspace write lock across read,
+///   model call, write, verify, and rollback.
+/// - Mutating calls without `verify` hold a shared workspace read lock plus
+///   per-path mutexes acquired in sorted canonical path order.
+/// - Read-only calls (`mercury_generate`, dry-run edits/fills/batches) bypass
+///   these locks entirely.
+#[derive(Default)]
+struct WorkspaceLocks {
+    workspace: Arc<RwLock<()>>,
+    paths: StdMutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+}
+
+enum LockGuard {
+    Verify(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
+    Write {
+        // Drop per-path guards before releasing the shared workspace guard.
+        _paths: Vec<OwnedMutexGuard<()>>,
+        _workspace: OwnedRwLockReadGuard<()>,
+    },
+}
+
+impl WorkspaceLocks {
+    async fn acquire(&self, verify: bool, paths: &[PathBuf]) -> Option<LockGuard> {
+        if verify {
+            let guard = Arc::clone(&self.workspace).write_owned().await;
+            return Some(LockGuard::Verify(guard));
+        }
+        if paths.is_empty() {
+            return None;
+        }
+
+        let workspace = Arc::clone(&self.workspace).read_owned().await;
+        let mut canonical: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| ops::normalize_target_path(p))
+            .collect();
+        canonical.sort();
+        canonical.dedup();
+
+        let path_mutexes: Vec<Arc<Mutex<()>>> = {
+            let mut map = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            canonical
+                .into_iter()
+                .map(|path| {
+                    if let Some(existing) = map.get(&path).and_then(Weak::upgrade) {
+                        existing
+                    } else {
+                        let mutex = Arc::new(Mutex::new(()));
+                        map.insert(path, Arc::downgrade(&mutex));
+                        mutex
+                    }
+                })
+                .collect()
+        };
+
+        let mut guards = Vec::with_capacity(path_mutexes.len());
+        for mutex in path_mutexes {
+            guards.push(mutex.lock_owned().await);
+        }
+
+        Some(LockGuard::Write {
+            _paths: guards,
+            _workspace: workspace,
+        })
+    }
+}
 
 fn tool_list() -> Value {
     json!([
@@ -171,6 +244,7 @@ fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
+    locks: &WorkspaceLocks,
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
@@ -181,9 +255,15 @@ async fn call_tool(
                 anyhow::bail!("`files` must list at least one path");
             }
             let write = parsed.write || parsed.verify.is_some();
+            let _guard = if write {
+                locks.acquire(parsed.verify.is_some(), &parsed.files).await
+            } else {
+                None
+            };
             let jobs: Vec<FileJob> = parsed
                 .files
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|path| FileJob {
                     path,
                     task: FileTask::Edit {
@@ -195,7 +275,7 @@ async fn call_tool(
             let opts = RunOptions {
                 write,
                 verify: parsed.verify,
-                context: ops::read_context(&parsed.context_files)?,
+                context: ops::read_context(&parsed.context_files).await?,
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &jobs, &opts).await;
@@ -204,8 +284,15 @@ async fn call_tool(
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args)?;
             let write = parsed.write || parsed.verify.is_some();
+            let _guard = if write {
+                locks
+                    .acquire(parsed.verify.is_some(), std::slice::from_ref(&parsed.file))
+                    .await
+            } else {
+                None
+            };
             let job = FileJob {
-                path: parsed.file,
+                path: parsed.file.clone(),
                 task: FileTask::Fill {
                     marker: parsed.marker,
                     hint: parsed.hint,
@@ -214,7 +301,7 @@ async fn call_tool(
             let opts = RunOptions {
                 write,
                 verify: parsed.verify,
-                context: ops::read_context(&parsed.context_files)?,
+                context: ops::read_context(&parsed.context_files).await?,
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 ..base.clone()
             };
@@ -226,7 +313,7 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
-                context: ops::read_context(&parsed.context_files)?,
+                context: ops::read_context(&parsed.context_files).await?,
                 code_only: parsed.code_only,
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 temperature: base.temperature,
@@ -244,7 +331,19 @@ async fn call_tool(
                 .map(|j| j.to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let jobs = batch::parse(&jsonl)?;
+            let jobs = batch::parse(&jsonl).await?;
+            let _guard = if write {
+                let target_paths: Vec<PathBuf> = jobs
+                    .iter()
+                    .filter_map(|j| match j {
+                        batch::Job::File { job, .. } => Some(job.path.clone()),
+                        batch::Job::Gen { .. } => None,
+                    })
+                    .collect();
+                locks.acquire(parsed.verify.is_some(), &target_paths).await
+            } else {
+                None
+            };
             let opts = RunOptions {
                 write,
                 verify: parsed.verify,
@@ -276,6 +375,16 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 }
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
+    let locks = WorkspaceLocks::default();
+    handle_with_locks(client, base, &locks, msg).await
+}
+
+async fn handle_with_locks(
+    client: &Client,
+    base: &RunOptions,
+    locks: &WorkspaceLocks,
+    msg: &Value,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     // Notifications (no id) get no response.
     let id = msg.get("id").cloned()?;
@@ -302,7 +411,7 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
             };
             let call_client = client.with_fresh_ledger();
             let outcome = match args_res {
-                Ok(args) => call_tool(&call_client, base, name, &args).await,
+                Ok(args) => call_tool(&call_client, base, locks, name, &args).await,
                 Err(e) => Err(e),
             };
             match outcome {
@@ -341,6 +450,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
     let client = Arc::new(client);
     let base = Arc::new(base);
+    let locks = Arc::new(WorkspaceLocks::default());
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let mut tasks = JoinSet::new();
 
@@ -357,6 +467,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                     && msg.get("id").is_some();
                 let client = Arc::clone(&client);
                 let base = Arc::clone(&base);
+                let locks = Arc::clone(&locks);
                 let stdout = Arc::clone(&stdout);
                 let sem = Arc::clone(&sem);
                 tasks.spawn(async move {
@@ -365,7 +476,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                     } else {
                         None
                     };
-                    if let Some(reply) = handle(&client, &base, &msg).await {
+                    if let Some(reply) = handle_with_locks(&client, &base, &locks, &msg).await {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -390,5 +501,269 @@ pub fn default_options(concurrency: usize) -> RunOptions {
         concurrency,
         verify_timeout: Duration::from_secs(600),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::Provider;
+    use crate::provider::Ledger;
+
+    fn test_client() -> Arc<Client> {
+        let provider = Provider {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            timeout_secs: Some(1),
+            request_usage_cost: false,
+        };
+        Arc::new(Client::new(
+            vec![("stub".into(), provider)],
+            Ledger::new(None),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_completes_while_context_read_blocks_on_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ctx.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let client = test_client();
+        let base = Arc::new(default_options(4));
+
+        let gen_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "hello",
+                    "context_files": [fifo.to_string_lossy()]
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let gen_task = tokio::spawn(async move { handle(&c, &b, &gen_msg).await });
+
+        // Let gen_task enter ops::read_context and block in the OS open() syscall
+        // on the blocking pool waiting for a FIFO writer.
+        tokio::task::yield_now().await;
+
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        let ping_reply =
+            tokio::time::timeout(Duration::from_secs(2), handle(&client, &base, &ping_msg))
+                .await
+                .expect("ping must not be blocked by context file reading")
+                .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 2, "result": {} })
+        );
+
+        // Unblock the FIFO reader so gen_task finishes cleanly.
+        let writer = tokio::task::spawn_blocking(move || std::fs::write(&fifo, "ctx"));
+        writer.await.unwrap().unwrap();
+        let gen_reply = tokio::time::timeout(Duration::from_secs(2), gen_task)
+            .await
+            .expect("gen_task should finish after FIFO closes")
+            .unwrap()
+            .expect("tools/call should return a response");
+        assert_eq!(gen_reply["id"], 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_runs_concurrently_with_duplicate_target_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut files = Vec::with_capacity(64);
+        for i in 0..63 {
+            let p = dir.path().join(format!("file_{i}.rs"));
+            std::fs::write(&p, "fn f() {}\n").unwrap();
+            files.push(p.to_string_lossy().into_owned());
+        }
+        // Alias the first file through `sub/..` so duplicate_targets rejects it.
+        files.push(
+            sub.join("..")
+                .join("file_0.rs")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        let client = test_client();
+        let base = Arc::new(default_options(4));
+
+        let edit_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": files,
+                    "instruction": "noop",
+                    "write": true
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let edit_task = tokio::spawn(async move { handle(&c, &b, &edit_msg).await });
+
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 11, "method": "ping" });
+        let ping_reply =
+            tokio::time::timeout(Duration::from_secs(2), handle(&client, &base, &ping_msg))
+                .await
+                .expect("ping must complete concurrently")
+                .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 11, "result": {} })
+        );
+
+        let edit_reply = edit_task
+            .await
+            .unwrap()
+            .expect("mercury_edit should return a response");
+        let last_err = edit_reply["result"]["structuredContent"]["files"][63]["error"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            last_err.contains("duplicate target path"),
+            "expected duplicate target error, got: {last_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_locks_prunes_dropped_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let locks = WorkspaceLocks::default();
+        {
+            let _g = locks.acquire(false, std::slice::from_ref(&a)).await;
+            assert_eq!(locks.paths.lock().unwrap().len(), 1);
+        }
+        // After dropping the first guard, acquiring a different path prunes the dead entry.
+        let _g2 = locks.acquire(false, std::slice::from_ref(&b)).await;
+        assert_eq!(locks.paths.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_locks_allows_disjoint_and_serializes_same_or_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let a = dir.path().join("a.txt");
+        let a_alias = sub.join("..").join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let locks = Arc::new(WorkspaceLocks::default());
+
+        // Hold write lock on a.txt.
+        let guard_a = locks.acquire(false, std::slice::from_ref(&a)).await;
+
+        // Disjoint write lock on b.txt succeeds immediately.
+        let guard_b = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.acquire(false, std::slice::from_ref(&b)),
+        )
+        .await
+        .expect("disjoint path should not block");
+
+        // Same canonical path via `sub/../a.txt` must block while guard_a is held.
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            locks.acquire(false, std::slice::from_ref(&a_alias)),
+        )
+        .await
+        .is_err());
+
+        // Verify lock must block while write locks are held.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
+                .await
+                .is_err()
+        );
+
+        drop(guard_a);
+        drop(guard_b);
+
+        // Verify lock now succeeds and blocks both writes and other verifies.
+        let verify_guard =
+            tokio::time::timeout(Duration::from_millis(200), locks.acquire(true, &[]))
+                .await
+                .expect("verify lock should succeed after writes drop");
+
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            locks.acquire(false, std::slice::from_ref(&a)),
+        )
+        .await
+        .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
+                .await
+                .is_err()
+        );
+
+        drop(verify_guard);
+    }
+
+    #[tokio::test]
+    async fn workspace_locks_sorted_multi_path_does_not_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let locks = Arc::new(WorkspaceLocks::default());
+        let l1 = Arc::clone(&locks);
+        let l2 = Arc::clone(&locks);
+        let (a1, b1) = (a.clone(), b.clone());
+        let (a2, b2) = (a, b);
+
+        let t1 = tokio::spawn(async move {
+            for _ in 0..20 {
+                let _g = l1.acquire(false, &[a1.clone(), b1.clone()]).await;
+                tokio::task::yield_now().await;
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for _ in 0..20 {
+                let _g = l2.acquire(false, &[b2.clone(), a2.clone()]).await;
+                tokio::task::yield_now().await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            t1.await.unwrap();
+            t2.await.unwrap();
+        })
+        .await
+        .expect("sorted path locking must not deadlock");
     }
 }
