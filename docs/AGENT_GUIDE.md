@@ -53,7 +53,7 @@ Useful flags:
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
 - `--config PATH`: use an explicit config file instead of global + project config.
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
-- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
+- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, and `mcp`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
@@ -67,7 +67,7 @@ Useful flags:
 
 ## MCP setup and tools
 
-`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, and `--max-cost`, plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken`, the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
+`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, `--max-cost`, and `--dry-run` (forcing dry-run previews for every tool call), plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120` or `mercury mcp --dry-run`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken` (and dry-run is not active), the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
 
 ### Client setup
 
@@ -120,7 +120,7 @@ Apply one instruction to one or more files in parallel.
 |---|---|---|---|---|
 | `files` | `string[]` | yes | — | Paths to edit (relative to the server's working directory). |
 | `instruction` | `string` | yes | — | Precise description of the change. |
-| `lines` | `string` | no | — | 1-based inclusive `START:END` range; only that region is rewritten (conflicts with `regex`/`symbol`). |
+| `lines` | `string` | no | — | 1-based inclusive `START:END` range for a single file; only that region is rewritten (conflicts with `regex`/`symbol`, rejected when `files` has more than one path). |
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
@@ -131,6 +131,7 @@ Apply one instruction to one or more files in parallel.
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_fill`
 
@@ -148,6 +149,7 @@ Infill the line containing the marker (default `MERCURY:FILL`) in a file.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts the file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `dry_run` | `boolean` | no | `false` | Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_generate`
 
@@ -163,6 +165,7 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `dry_run` | `boolean` | no | `false` | Preview assembled prompt and estimated worst-case USD cost without calling a model (CLI: `--dry-run`). |
 
 #### `mercury_batch`
 
@@ -177,6 +180,8 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by a per-job `profile`). |
+| `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: `--no-edit-guards`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 ## Writing good instructions
 

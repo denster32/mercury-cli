@@ -81,8 +81,9 @@ mercury providers
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
-# Agents: run as an MCP tool server.
+# Agents: run as an MCP tool server (add --dry-run for read-only preview mode).
 mercury mcp
+mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
 Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
