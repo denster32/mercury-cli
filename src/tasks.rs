@@ -133,6 +133,73 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
         .to_string()
 }
 
+/// Count added (`+`) and removed (`-`) lines inside hunks of a unified diff.
+/// File header lines (`--- ` / `+++ `) before the first `@@ ` header are ignored.
+pub fn diff_stats(diff: &str) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Apply ANSI styling to a unified diff while preserving `\r\n` and `\n` line endings.
+/// File headers are bold, hunk headers are cyan, additions are green, and deletions are red.
+pub fn colorize_diff(diff: &str) -> String {
+    const BOLD: &str = "\x1b[1m";
+    const RED: &str = "\x1b[31m";
+    const GREEN: &str = "\x1b[32m";
+    const CYAN: &str = "\x1b[36m";
+    const RESET: &str = "\x1b[0m";
+
+    let mut out = String::with_capacity(diff.len());
+    let mut in_hunk = false;
+    for raw in diff.split_inclusive('\n') {
+        let (body, eol) = if let Some(b) = raw.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = raw.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (raw, "")
+        };
+        let style = if body.starts_with("@@ ") {
+            in_hunk = true;
+            Some(CYAN)
+        } else if !in_hunk && (body.starts_with("--- ") || body.starts_with("+++ ")) {
+            Some(BOLD)
+        } else if in_hunk && body.starts_with('+') {
+            Some(GREEN)
+        } else if in_hunk && body.starts_with('-') {
+            Some(RED)
+        } else {
+            None
+        };
+        match style {
+            Some(code) => {
+                out.push_str(code);
+                out.push_str(body);
+                out.push_str(RESET);
+                out.push_str(eol);
+            }
+            None => out.push_str(raw),
+        }
+    }
+    out
+}
+
 /// Line range, 1-based and inclusive, parsed from `START:END`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LineRange {
@@ -185,10 +252,6 @@ pub fn resolve_edit_range(
     Ok(None)
 }
 
-fn byte_to_line(text: &str, byte_idx: usize) -> usize {
-    text[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1
-}
-
 fn resolve_regex_range(original: &str, pattern: &str) -> Result<LineRange> {
     if pattern.is_empty() {
         bail!("regex pattern cannot be empty");
@@ -198,11 +261,23 @@ fn resolve_regex_range(original: &str, pattern: &str) -> Result<LineRange> {
     let matches: Vec<LineRange> = if original.is_empty() {
         Vec::new()
     } else {
+        let bytes = original.as_bytes();
+        let mut cursor_byte = 0usize;
+        let mut cursor_line = 1usize;
+        let mut advance_to = |target_byte: usize| -> usize {
+            debug_assert!(target_byte >= cursor_byte);
+            cursor_line += bytes[cursor_byte..target_byte]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            cursor_byte = target_byte;
+            cursor_line
+        };
         re.find_iter(original)
             .map(|m| {
-                let start = byte_to_line(original, m.start());
+                let start = advance_to(m.start());
                 let end = if m.end() > m.start() {
-                    byte_to_line(original, m.end() - 1)
+                    advance_to(m.end() - 1)
                 } else {
                     start
                 };
@@ -1155,6 +1230,106 @@ mod tests {
     }
 
     #[test]
+    fn resolve_regex_range_handles_empty_multiline_trailing_newline_utf8_and_large_inputs() {
+        // Empty input with empty-matching pattern still yields 0 matches.
+        let err = resolve_edit_range("", None, Some("^"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matched 0 times"), "got: {err}");
+
+        // Empty single match at start of file (m.start() == m.end() == 0).
+        assert_eq!(
+            resolve_edit_range("alpha\nbeta\n", None, Some("^"), None).unwrap(),
+            Some(LineRange { start: 1, end: 1 })
+        );
+
+        // Multiple empty matches across lines do not underflow and advance line numbers.
+        let err = resolve_edit_range("a\nb\nc", None, Some("(?m)^"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times (lines 1, 2, 3)"),
+            "got: {err}"
+        );
+
+        // Trailing-newline matches keep the match on its own line and leave '\n' for the next match.
+        let err = resolve_edit_range("a\nb\nc\n", None, Some(r"[a-z]\n"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times (lines 1, 2, 3)"),
+            "got: {err}"
+        );
+
+        // Single-byte newline matches leave '\n' to advance subsequent matches.
+        let err = resolve_edit_range("a\nb\nc\n", None, Some(r"\n"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times (lines 1, 2, 3)"),
+            "got: {err}"
+        );
+
+        // Multi-line LF and CRLF matches including trailing newlines.
+        assert_eq!(
+            resolve_edit_range("l1\nl2\nl3\nl4\n", None, Some(r"l2\nl3\n"), None).unwrap(),
+            Some(LineRange { start: 2, end: 3 })
+        );
+        assert_eq!(
+            resolve_edit_range(
+                "l1\r\nl2\r\nl3\r\nl4\r\n",
+                None,
+                Some(r"l2\r\nl3\r\n"),
+                None
+            )
+            .unwrap(),
+            Some(LineRange { start: 2, end: 3 })
+        );
+        let err = resolve_edit_range(
+            "a1\r\nb1\r\na2\r\nb2\r\n",
+            None,
+            Some(r"a\d\r\nb\d\r\n"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("matched 2 times (lines 1:2, 3:4)"),
+            "got: {err}"
+        );
+
+        // Multi-byte UTF-8 match endings must not panic on non-char boundaries and must track lines.
+        let utf8_src = "line 1\ncafé\nnaïve — 🚀\ncafé\n";
+        assert_eq!(
+            resolve_edit_range(utf8_src, None, Some("🚀"), None).unwrap(),
+            Some(LineRange { start: 3, end: 3 })
+        );
+        let err = resolve_edit_range(utf8_src, None, Some("café"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matched 2 times (lines 2, 4)"), "got: {err}");
+
+        // Large multi-match input resolves linearly with exact count and line numbers.
+        let line_count = 25_000usize;
+        let large: String = (1..=line_count)
+            .map(|i| format!("let item_{i} = value;\n"))
+            .collect();
+        let err = resolve_edit_range(&large, None, Some("value"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("matched {line_count} times (lines 1, 2, 3, ")),
+            "unexpected prefix: {}",
+            &err[..err.len().min(120)]
+        );
+        assert!(
+            err.contains(", 24999, 25000); narrow the pattern or use --lines"),
+            "unexpected suffix: {}",
+            &err[err.len().saturating_sub(120)..]
+        );
+    }
+
+    #[test]
     fn resolve_symbol_handles_rust_braces_strings_comments_and_lifetimes() {
         let rust_src = r#"// fn parse_config() should not match in a comment
 struct Header;
@@ -1275,5 +1450,54 @@ class Loader:
             many.contains("matched 2 declarations") && many.contains("3, 6"),
             "got: {many}"
         );
+    }
+
+    #[test]
+    fn diff_stats_counts_hunk_additions_and_deletions() {
+        assert_eq!(diff_stats(""), (0, 0));
+
+        let d = unified_diff("a.rs", "one\ntwo\nthree\n", "one\ntwo_new\nthree\nfour\n");
+        assert_eq!(diff_stats(&d), (2, 1));
+
+        // Content lines starting with `-- ` / `++ ` become `--- ` / `+++ ` inside hunks
+        // and must be counted rather than mistaken for file headers.
+        let tricky = unified_diff("a.txt", "-- old\n", "++ new\n++ extra\n");
+        assert_eq!(diff_stats(&tricky), (2, 1));
+
+        // CRLF diffs and no-newline markers are handled cleanly.
+        let crlf = unified_diff("a.txt", "a\r\nb", "a\r\nc\r\nd");
+        assert_eq!(diff_stats(&crlf), (2, 1));
+    }
+
+    #[test]
+    fn colorize_diff_styles_headers_hunks_and_preserves_line_endings() {
+        assert_eq!(colorize_diff(""), "");
+
+        let d = unified_diff("x.rs", "keep\nold\n", "keep\nnew\n");
+        let colored = colorize_diff(&d);
+        assert!(colored.contains("\x1b[1m--- a/x.rs\x1b[0m\n"));
+        assert!(colored.contains("\x1b[1m+++ b/x.rs\x1b[0m\n"));
+        assert!(colored.contains("\x1b[36m@@ "));
+        assert!(colored.contains("@@\x1b[0m\n"));
+        assert!(colored.contains("\x1b[31m-old\x1b[0m\n"));
+        assert!(colored.contains("\x1b[32m+new\x1b[0m\n"));
+        // Context lines stay uncolored.
+        assert!(colored.contains("\n keep\n"));
+
+        // CRLF: ANSI reset must appear before `\r\n`.
+        let crlf = "--- a/f\r\n+++ b/f\r\n@@ -1 +1 @@\r\n--- old\r\n+++ new\r\n";
+        let colored_crlf = colorize_diff(crlf);
+        assert_eq!(
+            colored_crlf,
+            "\x1b[1m--- a/f\x1b[0m\r\n\
+             \x1b[1m+++ b/f\x1b[0m\r\n\
+             \x1b[36m@@ -1 +1 @@\x1b[0m\r\n\
+             \x1b[31m--- old\x1b[0m\r\n\
+             \x1b[32m+++ new\x1b[0m\r\n"
+        );
+
+        // Missing trailing newline on the final line is preserved.
+        let no_eof_nl = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new";
+        assert!(colorize_diff(no_eof_nl).ends_with("\x1b[32m+new\x1b[0m"));
     }
 }

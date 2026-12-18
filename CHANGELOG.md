@@ -8,6 +8,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- `mercury gen -o`/`--output <PATH>` writes complete, non-empty generated output atomically to a file (refusing truncated output with exit code `4`, empty output with exit code `1`, and `--stream` at parse time with exit code `2`). Under `--json`, `mercury --json gen -o <PATH>` adds optional `output_path` and `written` fields alongside `output`, `truncated`, and `meta`.
 - `mercury edit --max-tokens N` and `max_tokens` on the MCP `mercury_edit` tool cap the completion per file. Batch edit jobs now honor their `max_tokens`, which was previously ignored for edits.
 - Per-request sampler `profile` selection in `mercury batch` JSONL jobs and all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`). Each job or MCP call can pick a named profile without mutating or leaking across sibling jobs or calls, while preserving `provider.extra < profile < --extra` precedence.
 - `mercury edit --regex PATTERN` and `--symbol NAME` region targeting using `regex-lite` and plain-text block heuristics (brace depth and Python indentation blocks, no tree-sitter). Both selectors work across multiple files, conflict with `--lines` and each other, and fail before any model call with match counts and candidate line numbers when zero or multiple targets match.
@@ -16,6 +17,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
+- `mercury --json batch` now prints one JSON object, `{"ok", "results", "verify"}` (`verify` only when `--verify` ran), like `edit --json`. Bare `mercury batch` still prints one JSON line per job with verify status on stderr.
 - Empty `gen` prompts and multi-file `edit --lines` now return exit code `2` (usage error) instead of `1`, and emit the JSON error envelope on stdout under `--json`.
 - `mercury batch` and `mercury mcp` now validate job and tool arguments with strict typed `serde` deserialization (`deny_unknown_fields`), rejecting unknown keys, op-mismatched batch keys, mistyped values, and non-object MCP `arguments` before dispatching any provider request.
 - All MCP tool `inputSchema` definitions now declare `"additionalProperties": false`.

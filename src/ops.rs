@@ -5,9 +5,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -78,24 +80,61 @@ pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
-    let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
+pub(crate) async fn normalize_target_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    normalize_target_paths_with(paths, normalize_target_path).await
+}
+
+pub(crate) async fn normalize_target_paths_with<F>(
+    paths: Vec<PathBuf>,
+    normalize: F,
+) -> Vec<PathBuf>
+where
+    F: Fn(&Path) -> PathBuf + Send + 'static,
+{
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let paths = Arc::new(paths);
+    let blocking_paths = Arc::clone(&paths);
+    match tokio::task::spawn_blocking(move || blocking_paths.iter().map(|p| normalize(p)).collect())
+        .await
+    {
+        Ok(normalized) => normalized,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => paths.iter().map(|p| normalize_lexical(p)).collect(),
+    }
+}
+
+pub(crate) fn duplicate_targets_from_normalized(
+    paths: &[PathBuf],
+    normalized: &[PathBuf],
+) -> Vec<Option<DuplicateTargetError>> {
+    debug_assert_eq!(paths.len(), normalized.len());
+    if paths.len() < 2 {
+        return vec![None; paths.len()];
+    }
+    let mut seen: HashMap<&Path, &Path> = HashMap::with_capacity(paths.len());
     paths
-        .into_iter()
-        .map(|path| {
-            let canonical = normalize_target_path(&path);
-            if let Some(first) = seen.get(&canonical) {
+        .iter()
+        .zip(normalized.iter())
+        .map(|(path, canonical)| {
+            if let Some(first) = seen.get(canonical.as_path()) {
                 Some(DuplicateTargetError {
-                    canonical,
-                    first: first.clone(),
-                    second: path,
+                    canonical: canonical.clone(),
+                    first: (*first).to_path_buf(),
+                    second: path.clone(),
                 })
             } else {
-                seen.insert(canonical, path);
+                seen.insert(canonical.as_path(), path.as_path());
                 None
             }
         })
         .collect()
+}
+
+fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
+    let normalized: Vec<PathBuf> = paths.iter().map(|p| normalize_target_path(p)).collect();
+    duplicate_targets_from_normalized(&paths, &normalized)
 }
 
 /// For each path, the duplicate-target error if an earlier path in the list
@@ -387,7 +426,7 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
 
 /// Write atomically: resolve symlinks, write to a unique exclusive temp file
 /// in the resolved target directory, sync, preserve permissions, then rename.
-pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -778,10 +817,54 @@ pub(crate) async fn verify_and_rollback(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
+    run_jobs_with_normalized(client, jobs, opts, None).await
+}
+
+pub(crate) async fn run_jobs_with_normalized(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    normalized_paths: Option<&[PathBuf]>,
+) -> RunReport {
+    run_jobs_with_normalized_and_writer(client, jobs, opts, normalized_paths, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+#[cfg(test)]
+async fn run_jobs_with_writer<F>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    run_jobs_with_normalized_and_writer(client, jobs, opts, None, writer).await
+}
+
+async fn run_jobs_with_normalized_and_writer<F>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    normalized_paths: Option<&[PathBuf]>,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
-        duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await
+        match normalized_paths {
+            Some(normalized) if normalized.len() == jobs.len() => {
+                let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+                duplicate_targets_from_normalized(&paths, normalized)
+            }
+            _ => duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await,
+        }
     } else {
         vec![None; jobs.len()]
     };
@@ -805,13 +888,30 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
 
     let mut verify = None;
     if opts.write {
-        for f in files.iter_mut().filter(|f| f.ok && f.changed) {
-            let content = f.new_content.as_deref().unwrap_or_default();
-            match write_atomic(Path::new(&f.path), content).await {
-                Ok(()) => f.written = true,
+        let to_write: Vec<usize> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.ok && f.changed)
+            .map(|(i, _)| i)
+            .collect();
+        let write_results = {
+            let items: Vec<(&Path, &str)> = to_write
+                .iter()
+                .map(|&i| {
+                    (
+                        Path::new(&files[i].path),
+                        files[i].new_content.as_deref().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            write_atomic_many_with(&items, opts.concurrency, writer).await
+        };
+        for (i, res) in to_write.into_iter().zip(write_results) {
+            match res {
+                Ok(()) => files[i].written = true,
                 Err(e) => {
-                    f.ok = false;
-                    f.error = Some(format!("{e:#}"));
+                    files[i].ok = false;
+                    files[i].error = Some(format!("{e:#}"));
                 }
             }
         }
@@ -1086,6 +1186,37 @@ mod tests {
         let err = dups[2]
             .as_ref()
             .expect("alias should be flagged as duplicate");
+        assert_eq!(err.first, file);
+        assert_eq!(err.second, alias);
+    }
+
+    #[tokio::test]
+    async fn normalize_target_paths_and_duplicate_targets_from_normalized_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("target.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let alias = sub.join("..").join("target.rs");
+        let other = dir.path().join("other.rs");
+        std::fs::write(&other, "fn other() {}\n").unwrap();
+
+        assert!(normalize_target_paths(Vec::new()).await.is_empty());
+
+        let inputs = vec![file.clone(), other.clone(), alias.clone()];
+        let normalized = normalize_target_paths(inputs.clone()).await;
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0], normalized[2]);
+        assert_ne!(normalized[0], normalized[1]);
+
+        let dups = duplicate_targets_from_normalized(&inputs, &normalized);
+        assert_eq!(dups.len(), 3);
+        assert!(dups[0].is_none());
+        assert!(dups[1].is_none());
+        let err = dups[2]
+            .as_ref()
+            .expect("alias should be flagged as duplicate");
+        assert_eq!(err.canonical, normalized[0]);
         assert_eq!(err.first, file);
         assert_eq!(err.second, alias);
     }
@@ -1382,6 +1513,105 @@ mod tests {
             assert_eq!(f.path, job.path.display().to_string(), "index {i}");
             assert!(f.ok && f.changed && f.written && !f.reverted);
             assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_overlaps_forward_writes_and_respects_concurrency_bounds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("f-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            jobs.push(FileJob {
+                path: p,
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                },
+            });
+        }
+        let client = spawn_edit_stub("updated\n", None).await;
+
+        // With concurrency = 4, four forward writes must overlap
+        // (barrier of 4 would time out otherwise) and never exceed 4 in flight.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let opts = RunOptions {
+            write: true,
+            concurrency: 4,
+            ..Default::default()
+        };
+        let report = run_jobs_with_writer(&client, &jobs, &opts, |path, content| {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let barrier = barrier.clone();
+            Box::pin(async move {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                    .await
+                    .expect("expected 4 concurrent forward writes to overlap");
+                let res = write_atomic(path, content).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                res
+            })
+        })
+        .await;
+
+        assert!(report.ok);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 4);
+        assert_eq!(report.files.len(), 8);
+        for (i, (job, f)) in jobs.iter().zip(report.files.iter()).enumerate() {
+            assert_eq!(f.path, job.path.display().to_string(), "index {i}");
+            assert!(f.ok && f.changed && f.written && !f.reverted);
+            assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+        }
+
+        // With concurrency = 0 or 1, forward writes must stay strictly serial (max_in_flight == 1).
+        for bound in [0usize, 1] {
+            for (i, job) in jobs[..4].iter().enumerate() {
+                std::fs::write(&job.path, format!("original-{i}\n")).unwrap();
+            }
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let opts = RunOptions {
+                write: true,
+                concurrency: bound,
+                ..Default::default()
+            };
+            let report = run_jobs_with_writer(&client, &jobs[..4], &opts, |path, content| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                Box::pin(async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let res = write_atomic(path, content).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    res
+                })
+            })
+            .await;
+            assert!(report.ok);
+            assert_eq!(
+                max_in_flight.load(Ordering::SeqCst),
+                1,
+                "concurrency={bound} must stay bounded at 1"
+            );
+            assert_eq!(report.files.len(), 4);
+            for (i, (job, f)) in jobs[..4].iter().zip(report.files.iter()).enumerate() {
+                assert_eq!(f.path, job.path.display().to_string(), "index {i}");
+                assert!(f.ok && f.changed && f.written && !f.reverted);
+                assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+            }
         }
     }
 
