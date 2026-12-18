@@ -59,7 +59,7 @@ mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite onl
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions)
-mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context)
+mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
 
 # Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
 mercury fill src/parse.rs src/format.rs --write
@@ -95,7 +95,7 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 ### Batch file format
 
 ```jsonl
-{"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "context": ["src/types/"], "profile": "fast"}
+{"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "context": ["src/types/"], "include_ignored": false, "profile": "fast"}
 {"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "symbol": "parse_config", "max_tokens": 1024}
 {"id": "c", "op": "edit", "file": "src/c.rs", "instruction": "update config defaults", "regex": "struct Config\\s*\\{[^}]*\\}", "skip_safety_guards": false}
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512}
