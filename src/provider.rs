@@ -568,6 +568,14 @@ struct WireUsage {
     cost: Option<f64>,
 }
 
+#[derive(Default)]
+struct ParsedResponse {
+    text: String,
+    finish_reason: Option<String>,
+    usage: Option<WireUsage>,
+    model: Option<String>,
+}
+
 fn toml_to_json(v: &toml::Value) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -997,21 +1005,17 @@ impl Client {
                 base_url: provider.base_url.clone(),
                 detail: "no choices in response".into(),
             })?;
-        let text = choice
-            .message
-            .and_then(|m| m.content)
-            .or(choice.text)
-            .unwrap_or_default();
-        self.finish(
-            name,
-            provider,
-            text,
-            choice.finish_reason,
-            wire.usage,
-            wire.model,
-            latency_ms,
-            reservation,
-        )
+        let parsed = ParsedResponse {
+            text: choice
+                .message
+                .and_then(|m| m.content)
+                .or(choice.text)
+                .unwrap_or_default(),
+            finish_reason: choice.finish_reason,
+            usage: wire.usage,
+            model: wire.model,
+        };
+        self.finish(name, provider, parsed, latency_ms, reservation)
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
@@ -1030,10 +1034,7 @@ impl Client {
             detail,
         };
         let mut buf: Vec<u8> = Vec::new();
-        let mut text = String::new();
-        let mut finish_reason = None;
-        let mut usage = None;
-        let mut model = None;
+        let mut parsed = ParsedResponse::default();
         let mut done = false;
         while !done {
             let chunk = resp.chunk().await.map_err(|e| {
@@ -1080,50 +1081,37 @@ impl Client {
                     )));
                 }
                 if ev.model.is_some() {
-                    model = ev.model;
+                    parsed.model = ev.model;
                 }
                 if ev.usage.is_some() {
-                    usage = ev.usage;
+                    parsed.usage = ev.usage;
                 }
                 for choice in ev.choices {
                     let delta = choice.delta.and_then(|d| d.content).or(choice.text);
                     if let Some(delta) = delta.filter(|d| !d.is_empty()) {
                         sink(&delta);
-                        text.push_str(&delta);
+                        parsed.text.push_str(&delta);
                     }
                     if choice.finish_reason.is_some() {
-                        finish_reason = choice.finish_reason;
+                        parsed.finish_reason = choice.finish_reason;
                     }
                 }
             }
             done |= at_eof;
         }
         let latency_ms = started.elapsed().as_millis() as u64;
-        self.finish(
-            name,
-            provider,
-            text,
-            finish_reason,
-            usage,
-            model,
-            latency_ms,
-            reservation,
-        )
+        self.finish(name, provider, parsed, latency_ms, reservation)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         name: &str,
         provider: &Provider,
-        text: String,
-        finish_reason: Option<String>,
-        usage: Option<WireUsage>,
-        model: Option<String>,
+        parsed: ParsedResponse,
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
-        let usage = match usage {
+        let usage = match parsed.usage {
             Some(u) => Usage {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
@@ -1144,10 +1132,10 @@ impl Client {
             (None, None) => {}
         }
         Ok(Completion {
-            text,
-            finish_reason,
+            text: parsed.text,
+            finish_reason: parsed.finish_reason,
             provider: name.into(),
-            model: model.unwrap_or_else(|| provider.model.clone()),
+            model: parsed.model.unwrap_or_else(|| provider.model.clone()),
             diffusion: provider.diffusion,
             usage,
             latency_ms,
