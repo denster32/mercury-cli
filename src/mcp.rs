@@ -409,14 +409,6 @@ struct BatchArgs {
     profile: Option<String>,
 }
 
-/// A client scoped to `profile`, or `None` to keep the caller's client.
-fn scoped_client(client: &Client, profile: Option<&str>) -> Result<Option<Client>> {
-    match profile.filter(|p| !p.is_empty()) {
-        Some(p) => Ok(Some(client.with_profile(p)?)),
-        None => Ok(None),
-    }
-}
-
 fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
@@ -494,8 +486,7 @@ async fn call_tool(
     match name {
         "mercury_edit" => {
             let parsed: EditArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
@@ -534,14 +525,13 @@ async fn call_tool(
                 ..base.clone()
             };
             let report =
-                ops::run_jobs_with_normalized(client, &jobs, &opts, normalized_paths.as_deref())
+                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             let write = parsed.write || parsed.verify.is_some();
             let (_guard, normalized_paths) = if write {
                 locks
@@ -565,7 +555,7 @@ async fn call_tool(
                 ..base.clone()
             };
             let report =
-                ops::run_jobs_with_normalized(client, &[job], &opts, normalized_paths.as_deref())
+                ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
                     .await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
@@ -574,8 +564,7 @@ async fn call_tool(
             if parsed.code_only && parsed.schema.is_some() {
                 anyhow::bail!("`schema` cannot be combined with `code_only`");
             }
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
@@ -586,16 +575,15 @@ async fn call_tool(
                 temperature: base.temperature,
             };
             let r = match progress {
-                Some(emitter) => generate_with_progress(client, &req, emitter).await?,
-                None => tasks::generate(client, &req).await?,
+                Some(emitter) => generate_with_progress(&client, &req, emitter).await?,
+                None => tasks::generate(&client, &req).await?,
             };
             let ok = !r.truncated;
             Ok((serde_json::to_value(&r)?, ok))
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             let write = parsed.write || parsed.verify.is_some();
             let jsonl = parsed
                 .jobs
@@ -622,7 +610,7 @@ async fn call_tool(
                 ..base.clone()
             };
             let report = batch::run_with_report_and_normalized(
-                client,
+                &client,
                 jobs,
                 &opts,
                 normalized_paths.as_deref(),

@@ -285,19 +285,15 @@ pub(crate) async fn run_with_report_and_normalized(
                         temperature,
                         profile,
                     } => {
-                        let scoped = match profile.as_deref().filter(|p| !p.is_empty()) {
-                            Some(p) => match client.with_profile(p) {
-                                Ok(c) => Some(c),
-                                Err(e) => {
-                                    return (
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                        None,
-                                    );
-                                }
-                            },
-                            None => None,
+                        let job_client = match client.with_optional_profile(profile.as_deref()) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                    None,
+                                );
+                            }
                         };
-                        let job_client = scoped.as_ref().unwrap_or(client);
                         if !context.is_empty() {
                             match ops::read_context(&context).await {
                                 Ok(ctx) => per_job.context.extend(ctx),
@@ -316,7 +312,7 @@ pub(crate) async fn run_with_report_and_normalized(
                             per_job.temperature = temperature;
                         }
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs(job_client, &[job], &per_job).await;
+                        let mut report = ops::run_jobs(&job_client, &[job], &per_job).await;
                         let file = report.files.remove(0);
                         let written_original = if file.written {
                             file.original().map(|o| (path, o.to_string()))
@@ -332,19 +328,15 @@ pub(crate) async fn run_with_report_and_normalized(
                         mut req,
                         profile,
                     } => {
-                        let scoped = match profile.as_deref().filter(|p| !p.is_empty()) {
-                            Some(p) => match client.with_profile(p) {
-                                Ok(c) => Some(c),
-                                Err(e) => {
-                                    return (
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                        None,
-                                    );
-                                }
-                            },
-                            None => None,
+                        let job_client = match client.with_optional_profile(profile.as_deref()) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                    None,
+                                );
+                            }
                         };
-                        let job_client = scoped.as_ref().unwrap_or(client);
                         if !opts.context.is_empty() {
                             req.context.extend(opts.context.iter().cloned());
                         }
@@ -372,7 +364,7 @@ pub(crate) async fn run_with_report_and_normalized(
                                 }
                             }
                         } else {
-                            match tasks::generate(job_client, &req).await {
+                            match tasks::generate(&job_client, &req).await {
                                 Ok(r) => json!({
                                     "id": id, "ok": !r.truncated, "output": r.output,
                                     "truncated": r.truncated, "meta": r.meta
