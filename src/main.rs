@@ -659,6 +659,16 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         }
         _ => ctx.cfg.providers.iter().collect(),
     };
+    // Bad --extra or --profile values fail before any probe is sent.
+    let extra = parse_extra(&ctx.g.extra)?;
+    let profile = ctx.g.profile.as_deref().filter(|p| !p.is_empty());
+    if let Some(profile) = profile {
+        let owned: Vec<(String, config::Provider)> = targets
+            .iter()
+            .map(|(k, p)| ((*k).clone(), (*p).clone()))
+            .collect();
+        config::validate_profile(&owned, profile)?;
+    }
 
     let config_files: Vec<String> = ctx
         .cfg
@@ -682,6 +692,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
     let probes = targets.into_iter().map(|(name, p)| {
         let auto = &auto;
+        let extra = &extra;
         async move {
             let mut provider = p.clone();
             if let Some(m) = &ctx.g.model {
@@ -709,8 +720,17 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 }
             } else {
                 provider.timeout_secs = Some(20);
+                let has_profile = profile.is_some_and(|pr| provider.profiles.contains_key(pr));
                 let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
                 client.max_retries = 0;
+                client.extra = extra.clone();
+                // Validated above; providers that lack the profile probe without it.
+                if let Some(scoped) = profile
+                    .filter(|_| has_profile)
+                    .and_then(|pr| client.with_profile(pr).ok())
+                {
+                    client = scoped;
+                }
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
