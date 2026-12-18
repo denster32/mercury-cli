@@ -556,6 +556,7 @@ pub struct Client {
     profile: Option<String>,
     pub cooldown: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
+    logger: Option<Arc<crate::logs::RequestLogger>>,
 }
 
 #[derive(Deserialize)]
@@ -687,7 +688,7 @@ fn extract_json_error(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn redact_secret(text: String, secret: Option<&str>) -> String {
+pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
     match secret {
         Some(k) if k.len() >= 4 => text.replace(k, "[REDACTED]"),
         _ => text,
@@ -729,7 +730,14 @@ impl Client {
             profile: None,
             cooldown: DEFAULT_COOLDOWN,
             cooldowns,
+            logger: None,
         }
+    }
+
+    /// Attach an append-only JSONL request logger to this client.
+    pub fn with_logger(mut self, logger: Option<Arc<crate::logs::RequestLogger>>) -> Self {
+        self.logger = logger;
+        self
     }
 
     pub fn candidates(&self) -> &[(String, Provider)] {
@@ -887,7 +895,97 @@ impl Client {
             profile: self.profile.clone(),
             cooldown: self.cooldown,
             cooldowns: self.cooldowns.clone(),
+            logger: self.logger.clone(),
         }
+    }
+
+    fn candidate_secrets(&self) -> Vec<String> {
+        self.candidates
+            .iter()
+            .filter_map(|(_, p)| p.api_key())
+            .collect()
+    }
+
+    fn log_prompt_text(messages: &[Message]) -> String {
+        let user_parts: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .collect();
+        if !user_parts.is_empty() {
+            user_parts.join("\n\n")
+        } else {
+            messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+    }
+
+    fn log_completion(&self, messages: &[Message], c: &Completion) {
+        let Some(logger) = &self.logger else {
+            return;
+        };
+        let secrets = self.candidate_secrets();
+        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
+        let response = logger.capture_text(&c.text, &secrets);
+        logger.record(&crate::logs::LogEntry {
+            timestamp: crate::logs::now_utc_iso(),
+            source: logger.source(),
+            provider: c.provider.clone(),
+            model: c.model.clone(),
+            diffusion: c.diffusion,
+            latency_ms: c.latency_ms,
+            prompt_tokens: c.usage.prompt_tokens,
+            completion_tokens: c.usage.completion_tokens,
+            cost_usd: c.usage.cost_usd,
+            finish_reason: c.finish_reason.clone(),
+            fell_back_from: c.fell_back_from.clone(),
+            status: crate::logs::LogStatus::Ok,
+            error: None,
+            prompt,
+            response,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_error(
+        &self,
+        messages: &[Message],
+        provider: &str,
+        model: &str,
+        diffusion: bool,
+        latency_ms: u64,
+        fell_back_from: Vec<String>,
+        err: &ProviderError,
+    ) {
+        let Some(logger) = &self.logger else {
+            return;
+        };
+        let secrets = self.candidate_secrets();
+        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
+        let summary = truncate(
+            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
+            512,
+        );
+        logger.record(&crate::logs::LogEntry {
+            timestamp: crate::logs::now_utc_iso(),
+            source: logger.source(),
+            provider: provider.to_string(),
+            model: model.to_string(),
+            diffusion,
+            latency_ms,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cost_usd: None,
+            finish_reason: None,
+            fell_back_from,
+            status: crate::logs::LogStatus::Error,
+            error: Some(summary),
+            prompt,
+            response: None,
+        });
     }
 
     fn cooldown_skip_mask(&self) -> Vec<bool> {
@@ -952,14 +1050,17 @@ impl Client {
         opts: &ChatOptions,
         mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
+        let started = Instant::now();
         let skip = self.cooldown_skip_mask();
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
+        let mut last_attempt: Option<(String, String, bool)> = None;
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
             if skip[idx] {
                 passed_over.push(name.clone());
                 continue;
             }
+            last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
             let preflight = if self.ledger.limit_usd.is_some() {
                 if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
                     self.ledger.reserve(estimated).map(Some)
@@ -1022,6 +1123,7 @@ impl Client {
                 Ok(mut c) => {
                     self.clear_cooldown(idx);
                     c.fell_back_from = passed_over;
+                    self.log_completion(messages, &c);
                     return Ok(c);
                 }
                 Err(e)
@@ -1039,14 +1141,44 @@ impl Client {
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.log_error(
+                        messages,
+                        name,
+                        &provider.model,
+                        provider.diffusion,
+                        started.elapsed().as_millis() as u64,
+                        passed_over,
+                        &e,
+                    );
+                    return Err(e);
+                }
             }
         }
-        match failed.len() {
+        let err = match failed.len() {
             0 => unreachable!("at least one candidate provider is always attempted"),
-            1 => Err(failed.pop().expect("one failure").1),
-            _ => Err(ProviderError::AllFailed { attempts: failed }),
+            1 => failed.pop().expect("one failure").1,
+            _ => ProviderError::AllFailed { attempts: failed },
+        };
+        let (prov, model, diffusion) = last_attempt.unwrap_or_else(|| {
+            self.candidates
+                .first()
+                .map(|(n, p)| (n.clone(), p.model.clone(), p.diffusion))
+                .unwrap_or_else(|| ("unknown".into(), "unknown".into(), false))
+        });
+        if passed_over.last().is_some_and(|p| p == &prov) {
+            passed_over.pop();
         }
+        self.log_error(
+            messages,
+            &prov,
+            &model,
+            diffusion,
+            started.elapsed().as_millis() as u64,
+            passed_over,
+            &err,
+        );
+        Err(err)
     }
 
     pub fn build_body(provider: &Provider, messages: &[Message], opts: &ChatOptions) -> Value {

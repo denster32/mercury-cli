@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
+use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
@@ -93,6 +95,9 @@ struct Global {
     /// Preview resolved targets, prompts, and estimated cost without calling a model or modifying files.
     #[arg(long, global = true)]
     dry_run: bool,
+    /// Disable persisting request records to the JSONL log file for this invocation. Respects MERCURY_NO_LOG.
+    #[arg(long, global = true)]
+    no_log: bool,
 }
 
 #[derive(Subcommand)]
@@ -196,12 +201,34 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Inspect, filter, summarize, or clear the JSONL request log.
+    Logs {
+        #[command(subcommand)]
+        action: Option<LogsAction>,
+        /// Maximum number of most recent entries to show (default: 20, or all with --stats).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Only include entries since a relative duration (e.g. 30m, 24h, 7d) or ISO-8601 UTC timestamp.
+        #[arg(long)]
+        since: Option<String>,
+        /// Show aggregated call counts, tokens, spend, and fallbacks grouped by provider.
+        #[arg(long)]
+        stats: bool,
+    },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
     Completions {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+enum LogsAction {
+    /// Print the resolved request log file path.
+    Path,
+    /// Remove the request log file.
+    Clear,
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -257,7 +284,25 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
+        if self.g.no_log || no_log_env() || !self.cfg.logging.enabled {
+            return None;
+        }
+        let path = self.cfg.resolve_log_path()?;
+        Some(Arc::new(RequestLogger::new(
+            path,
+            source,
+            self.cfg.logging.content,
+            self.cfg.logging.max_chars,
+            self.g.quiet,
+        )))
+    }
+
     fn client(&self) -> Result<Client> {
+        self.client_with_source(LogSource::Cli)
+    }
+
+    fn client_with_source(&self, source: LogSource) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
@@ -275,7 +320,7 @@ impl Ctx {
             }
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger);
+        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
         client.extra = extra;
         client.with_optional_profile(self.g.profile.as_deref())
     }
@@ -356,6 +401,15 @@ fn classify_exit(
 
 fn no_color_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn no_log_env() -> bool {
+    std::env::var("MERCURY_NO_LOG").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
@@ -812,7 +866,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(code)
         }
         Command::Mcp { timeout } => {
-            let client = ctx.client()?;
+            let client = ctx.client_with_source(LogSource::Mcp)?;
             let mut base = mcp::default_options(ctx.concurrency());
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
@@ -886,6 +940,12 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
+        Command::Logs {
+            action,
+            limit,
+            since,
+            stats,
+        } => run_logs(&ctx, action, limit, since.as_deref(), stats),
         Command::Init { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
@@ -1081,6 +1141,111 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
     })
 }
 
+fn run_logs(
+    ctx: &Ctx,
+    action: Option<LogsAction>,
+    limit: Option<usize>,
+    since: Option<&str>,
+    stats: bool,
+) -> Result<u8> {
+    let path = ctx
+        .cfg
+        .resolve_log_path()
+        .context("cannot resolve request log path (set MERCURY_LOG_FILE or HOME)")?;
+
+    match action {
+        Some(LogsAction::Path) => {
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "exists": path.is_file(),
+                    }))?
+                );
+            } else {
+                println!("{}", path.display());
+            }
+            return Ok(exit::OK);
+        }
+        Some(LogsAction::Clear) => {
+            let cleared = if path.exists() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing log file {}", path.display()))?;
+                true
+            } else {
+                false
+            };
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "cleared": cleared,
+                    }))?
+                );
+            } else if cleared {
+                println!("cleared {}", path.display());
+            } else {
+                println!("no log file at {}", path.display());
+            }
+            return Ok(exit::OK);
+        }
+        None => {}
+    }
+
+    let since_ms = match since {
+        Some(raw) => Some(logs::parse_since(raw, logs::now_epoch_ms())?),
+        None => None,
+    };
+    let entries = logs::read_entries(&path)?;
+    let effective_limit = if stats {
+        limit
+    } else {
+        Some(limit.unwrap_or(logs::DEFAULT_LIMIT))
+    };
+    let filtered = logs::filter_entries(
+        entries,
+        &LogFilter {
+            provider: ctx.g.provider.as_deref(),
+            model: ctx.g.model.as_deref(),
+            since_ms,
+            limit: effective_limit,
+        },
+    );
+
+    if stats {
+        let report = logs::compute_stats(&filtered);
+        if ctx.g.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "total": report.total,
+                    "providers": report.providers,
+                }))?
+            );
+        } else {
+            print!("{}", logs::format_stats(&report));
+        }
+    } else if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "entries": filtered,
+            }))?
+        );
+    } else {
+        print!("{}", logs::format_entries(&filtered));
+    }
+    Ok(exit::OK)
+}
+
 fn println_if(cond: bool, s: &str) {
     if cond {
         println!("{s}");
@@ -1137,7 +1302,8 @@ fn check_dry_run(
         | Command::Doctor
         | Command::Mcp { .. }
         | Command::Completions { .. }
-        | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
+        | Command::Bench { .. }
+        | Command::Logs { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
         Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
         _ => return None,
     };

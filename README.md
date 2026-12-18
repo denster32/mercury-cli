@@ -76,16 +76,17 @@ mercury gen --stream "explain this stack trace" < trace.txt        # print token
 mercury batch jobs.jsonl --write
 mercury batch jobs.jsonl --verify "cargo check"
 
-# Inspect, benchmark, and shell completions.
+# Inspect, benchmark, request logs, and shell completions.
 mercury providers
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
+mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
 # Agents: run as an MCP tool server.
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -157,6 +158,12 @@ fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
 
+[logging]
+enabled = true                            # append-only JSONL log inspected via `mercury logs`
+# path = "~/.local/state/mercury/logs.jsonl"
+content = "preview"                       # "none" | "preview" | "full"
+max_chars = 512                           # preview cap when content = "preview"
+
 [providers.local]
 base_url = "http://127.0.0.1:30000/v1"
 model = "inclusionAI/LLaDA2.1-mini"
@@ -175,7 +182,7 @@ api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 

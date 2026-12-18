@@ -190,6 +190,8 @@ fn mercury(dir: &Path, config: &Path) -> Command {
     cmd.current_dir(dir)
         .arg("--config")
         .arg(config)
+        .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
+        .env_remove("MERCURY_NO_LOG")
         .env_remove("MERCURY_PROVIDER")
         .env_remove("MERCURY_MODEL")
         .env_remove("MERCURY_LOCAL_URL")
@@ -8697,4 +8699,468 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
 
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn logs_recorded_for_gen_edit_fill_batch_and_mcp_and_queried_via_mercury_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("requests.jsonl");
+    std::fs::write(dir.path().join("edit.rs"), "fn old() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("fill.rs"),
+        "fn hole() {\n    // MERCURY:FILL return 42\n}\n",
+    )
+    .unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("MERCURY:FILL") || prompt.contains("return 42") {
+            (200, reply("```rust\n    42\n```"))
+        } else if prompt.contains("fn old()") {
+            (200, reply("```rust\nfn new_fn() {}\n```"))
+        } else {
+            (200, reply("generated answer"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. gen
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["gen", "say hi"])
+        .assert()
+        .success();
+
+    // 2. edit
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["edit", "edit.rs", "-i", "rename old to new_fn"])
+        .assert()
+        .success();
+
+    // 3. fill
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["fill", "fill.rs"])
+        .assert()
+        .success();
+
+    // 4. batch (2 jobs)
+    let batch_input = format!(
+        "{}\n{}\n",
+        json!({"id": "g1", "op": "gen", "prompt": "batch one"}),
+        json!({"id": "g2", "op": "gen", "prompt": "batch two"}),
+    );
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["batch"])
+        .write_stdin(batch_input)
+        .assert()
+        .success();
+
+    // 5. mcp (2 tools/call requests — verifies with_fresh_ledger preserves logger)
+    let mcp_input = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "mercury_generate", "arguments": {"prompt": "mcp one"}}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "mercury_generate", "arguments": {"prompt": "mcp two"}}
+        }),
+    );
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .arg("mcp")
+        .write_stdin(mcp_input)
+        .assert()
+        .success();
+
+    // Verify raw JSONL file has 7 valid lines (5 cli + 2 mcp).
+    let raw = std::fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 7, "expected 7 logged requests, got: {raw}");
+    assert_eq!(lines.iter().filter(|e| e["source"] == "cli").count(), 5);
+    assert_eq!(lines.iter().filter(|e| e["source"] == "mcp").count(), 2);
+    for entry in &lines {
+        assert_eq!(entry["provider"], "stub");
+        assert_eq!(entry["model"], "stub-dllm");
+        assert_eq!(entry["diffusion"], true);
+        assert_eq!(entry["status"], "ok");
+        assert_eq!(entry["prompt_tokens"], 100);
+        assert_eq!(entry["completion_tokens"], 50);
+        assert!(entry["cost_usd"].as_f64().unwrap() > 0.0);
+        assert!(entry["timestamp"].as_str().unwrap().ends_with('Z'));
+    }
+
+    // Verify `mercury logs -n 5 --json`
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "-n", "5", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json_out: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json_out["ok"], true);
+    assert_eq!(json_out["entries"].as_array().unwrap().len(), 5);
+
+    // Verify `mercury logs --stats --json`
+    let stats_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--stats", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stats_json: Value = serde_json::from_slice(&stats_out.stdout).unwrap();
+    assert_eq!(stats_json["ok"], true);
+    assert_eq!(stats_json["total"]["calls"], 7);
+    assert_eq!(stats_json["total"]["ok"], 7);
+    assert_eq!(stats_json["total"]["errors"], 0);
+    assert_eq!(stats_json["total"]["prompt_tokens"], 700);
+    assert_eq!(stats_json["total"]["completion_tokens"], 350);
+    assert_eq!(stats_json["providers"][0]["provider"], "stub");
+
+    // Verify `mercury logs path`
+    let path_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(path_out.stdout).unwrap().trim(),
+        log_file.display().to_string()
+    );
+
+    // Verify `mercury logs clear`
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "clear"])
+        .assert()
+        .success();
+    assert!(!log_file.exists());
+
+    // After clear, `mercury logs --json` succeeds with 0 entries.
+    let empty_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+    assert_eq!(empty_json["ok"], true);
+    assert_eq!(empty_json["entries"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn logs_no_log_flag_env_and_config_disable_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("no-log.jsonl");
+    let stub = Stub::start(|_, _| (200, reply("secret output")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // --no-log flag
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["--no-log", "gen", "sensitive prompt"])
+        .assert()
+        .success();
+    assert!(!log_file.exists());
+
+    // MERCURY_NO_LOG=1 env var
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env("MERCURY_NO_LOG", "1")
+        .args(["gen", "sensitive prompt 2"])
+        .assert()
+        .success();
+    assert!(!log_file.exists());
+
+    // [logging] enabled = false in config
+    let disabled_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+enabled = false
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+    mercury(dir.path(), &disabled_cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["gen", "sensitive prompt 3"])
+        .assert()
+        .success();
+    assert!(!log_file.exists());
+}
+
+#[test]
+fn logs_fallback_error_and_secret_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("redacted.jsonl");
+    let secret = "super-secret-provider-token-987654";
+
+    let failing_primary = Stub::start(move |_, _| {
+        (
+            500,
+            json!({ "error": { "message": format!("upstream failed for key {secret}") } }),
+        )
+    });
+    let ok_backup = Stub::start(move |_, _| {
+        (
+            200,
+            reply(&format!(
+                "ok reply echoing {secret} and Bearer topsecretbearer99"
+            )),
+        )
+    });
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+[providers.primary]
+base_url = "{}"
+model = "primary-model"
+api_key_env = "MERCURY_TEST_LOG_SECRET_KEY"
+[providers.backup]
+base_url = "{}"
+model = "backup-model"
+api_key_env = "MERCURY_TEST_LOG_SECRET_KEY"
+"#,
+            failing_primary.url, ok_backup.url
+        ),
+    );
+
+    // 1. Succeeds via fallback from primary -> backup.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env("MERCURY_TEST_LOG_SECRET_KEY", secret)
+        .args(["gen", &format!("prompt mentioning {secret}")])
+        .assert()
+        .success();
+
+    // 2. Fails when pinned to primary.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env("MERCURY_TEST_LOG_SECRET_KEY", secret)
+        .args(["--provider", "primary", "gen", "will fail"])
+        .assert()
+        .code(1);
+
+    let raw = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !raw.contains(secret),
+        "API key leaked into JSONL log file: {raw}"
+    );
+    assert!(
+        !raw.contains("topsecretbearer99"),
+        "Bearer token leaked into JSONL log file: {raw}"
+    );
+
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    assert_eq!(lines[0]["status"], "ok");
+    assert_eq!(lines[0]["provider"], "backup");
+    assert_eq!(lines[0]["fell_back_from"], json!(["primary"]));
+    assert!(lines[0]["prompt"].as_str().unwrap().contains("[REDACTED]"));
+    assert!(lines[0]["response"]
+        .as_str()
+        .unwrap()
+        .contains("[REDACTED]"));
+
+    assert_eq!(lines[1]["status"], "error");
+    assert_eq!(lines[1]["provider"], "primary");
+    assert!(lines[1]["error"].as_str().unwrap().contains("[REDACTED]"));
+}
+
+#[test]
+fn logs_filtering_provider_model_since_and_content_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("filter.jsonl");
+    let stub = Stub::start(|req, _| {
+        let model = req["model"].as_str().unwrap_or("stub-dllm");
+        (
+            200,
+            json!({
+                "model": model,
+                "choices": [{ "message": { "role": "assistant", "content": "0123456789abcdefghij" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+            }),
+        )
+    });
+
+    // Test content = "none" omits prompt and response.
+    let cfg_none = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+content = "none"
+[providers.stub]
+base_url = "{}"
+model = "model-a"
+"#,
+            stub.url
+        ),
+    );
+    mercury(dir.path(), &cfg_none)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["gen", "hello world"])
+        .assert()
+        .success();
+
+    // Test content = "preview" with max_chars = 5 truncates prompt/response.
+    let cfg_preview = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+content = "preview"
+max_chars = 5
+[providers.stub]
+base_url = "{}"
+model = "model-b"
+"#,
+            stub.url
+        ),
+    );
+    mercury(dir.path(), &cfg_preview)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["gen", "hello world"])
+        .assert()
+        .success();
+
+    // Prepend an old entry (2020) for another provider to test --since and --provider.
+    let existing = std::fs::read_to_string(&log_file).unwrap();
+    let old_line = json!({
+        "timestamp": "2020-01-01T00:00:00.000Z",
+        "source": "cli",
+        "provider": "legacy",
+        "model": "old-model",
+        "diffusion": false,
+        "latency_ms": 50,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cost_usd": 0.001,
+        "status": "ok"
+    })
+    .to_string();
+    std::fs::write(&log_file, format!("{old_line}\n{existing}")).unwrap();
+
+    // Filter by --since 1h excludes the 2020 entry.
+    let since_out = mercury(dir.path(), &cfg_preview)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--since", "1h", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let since_json: Value = serde_json::from_slice(&since_out.stdout).unwrap();
+    let entries = since_json["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].get("prompt").is_none());
+    assert!(entries[0].get("response").is_none());
+    assert_eq!(entries[1]["prompt"], "hello…");
+    assert_eq!(entries[1]["response"], "01234…");
+
+    // Filter by --provider legacy
+    let prov_out = mercury(dir.path(), &cfg_preview)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--provider", "legacy", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let prov_json: Value = serde_json::from_slice(&prov_out.stdout).unwrap();
+    assert_eq!(prov_json["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(prov_json["entries"][0]["provider"], "legacy");
+
+    // Filter by --model model-b
+    let model_out = mercury(dir.path(), &cfg_preview)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--model", "model-b", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let model_json: Value = serde_json::from_slice(&model_out.stdout).unwrap();
+    assert_eq!(model_json["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(model_json["entries"][0]["model"], "model-b");
+
+    // Invalid --since exits with usage error code 2.
+    mercury(dir.path(), &cfg_preview)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--since", "not-a-duration"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start_concurrent(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Point MERCURY_LOG_FILE at an existing directory so appending fails.
+    let bad_log_dir = dir.path().join("is-a-dir");
+    std::fs::create_dir(&bad_log_dir).unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &bad_log_dir)
+        .args(["gen", "still works"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("failed to write request log"),
+        "expected fail-open warning on stderr, got: {stderr}"
+    );
+
+    // Concurrent batch of 12 jobs writes 12 intact JSONL lines.
+    let batch_log = dir.path().join("concurrent.jsonl");
+    let mut batch_in = String::new();
+    for i in 0..12 {
+        batch_in.push_str(&format!(
+            "{}\n",
+            json!({"id": format!("j{i}"), "op": "gen", "prompt": format!("job {i}")})
+        ));
+    }
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &batch_log)
+        .args(["-j", "8", "batch"])
+        .write_stdin(batch_in)
+        .assert()
+        .success();
+
+    let raw = std::fs::read_to_string(&batch_log).unwrap();
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("intact JSONL line"))
+        .collect();
+    assert_eq!(lines.len(), 12);
 }

@@ -16,10 +16,10 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
 - Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`, `profile`, `schema`, `regex`, `symbol`, `skip_safety_guards`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`, `--no-edit-guards`)
 - Generate text/code: `mercury gen --code "..."`, `mercury gen --schema schema.json -o out.json "..."` (`-o/--output` writes atomically), or `mercury gen --stream "..."` (SSE plain text; incompatible with `--code`, `--schema`, `--json`, `--output`, and `--dry-run`)
-- Inspect and setup: `mercury providers` (list providers/profiles), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury init` (write starter config), `mercury completions <SHELL>`
+- Inspect and setup: `mercury providers` (list providers/profiles), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury logs` (`-n`, `--since`, `--stats`, `--json`, `path`, `clear`), `mercury init` (write starter config), `mercury completions <SHELL>`
 - MCP stdio server: `mercury mcp` (accepts global flags; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`; `mercury_generate` streams `notifications/progress` when `_meta.progressToken` is set)
 
-Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--color auto|always|never`, `--dry-run` (pre-flight preview without calling a model or modifying files), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--color auto|always|never`, `--dry-run` (pre-flight preview without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

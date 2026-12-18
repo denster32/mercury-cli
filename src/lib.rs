@@ -11,6 +11,7 @@ use std::fmt;
 pub mod batch;
 pub mod bench;
 pub mod config;
+pub mod logs;
 pub mod mcp;
 pub mod ops;
 pub mod provider;
