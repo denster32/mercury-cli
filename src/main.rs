@@ -149,10 +149,11 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill the line containing the marker (default MERCURY:FILL) with generated code.
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
     Fill {
-        file: PathBuf,
-        /// What belongs in the hole (else: text after the marker on its line).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER, value_parser = non_empty_marker)]
@@ -717,20 +718,23 @@ async fn run(cli: Cli) -> Result<u8> {
             .await
         }
         Command::Fill {
-            file,
+            files,
             hint,
             marker,
             context,
             max_tokens,
             apply,
         } => {
-            let jobs = vec![FileJob {
-                path: file,
-                task: FileTask::Fill {
-                    marker: Some(marker),
-                    hint,
-                },
-            }];
+            let jobs = files
+                .into_iter()
+                .map(|path| FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: Some(marker.clone()),
+                        hint: hint.clone(),
+                    },
+                })
+                .collect();
             run_file_jobs(
                 &ctx,
                 jobs,

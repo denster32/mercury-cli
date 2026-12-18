@@ -272,28 +272,34 @@ fn tool_list() -> Value {
         },
         {
             "name": "mercury_fill",
-            "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
+            "description": "Infill one or more marked holes across one or more files. Put lines containing MERCURY:FILL (optionally \
     followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context. \
+    should go; the worker writes the code for each line concurrently using the surrounding file as context. \
+    Pass either `file` (single path) or `files` (array of paths), not both. \
     Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
-    automatically if it fails (implies write=true).",
+    all files automatically if it fails (implies write=true).",
             "annotations": write_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "file": {"type": "string"},
+                    "file": {"type": "string", "description": "Single file path to fill (relative to the server's working directory; mutually exclusive with `files`)."},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "File paths to fill in parallel (relative to the server's working directory; mutually exclusive with `file`)."},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
-                "required": ["file"]
+                "required": [],
+                "oneOf": [
+                    {"required": ["file"]},
+                    {"required": ["files"]}
+                ]
             },
             "outputSchema": run_report_schema
         },
@@ -366,7 +372,10 @@ struct EditArgs {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct FillArgs {
-    file: PathBuf,
+    #[serde(default)]
+    file: Option<PathBuf>,
+    #[serde(default)]
+    files: Option<Vec<PathBuf>>,
     #[serde(default)]
     hint: Option<String>,
     #[serde(default)]
@@ -429,8 +438,14 @@ impl ToolArgs for EditArgs {
 }
 
 impl ToolArgs for FillArgs {
-    const OWN_KEYS: &'static [&'static str] =
-        &["file", "hint", "marker", "context_files", "context"];
+    const OWN_KEYS: &'static [&'static str] = &[
+        "file",
+        "files",
+        "hint",
+        "marker",
+        "context_files",
+        "context",
+    ];
     const HAS_VERIFY: bool = true;
 }
 
@@ -588,29 +603,42 @@ async fn call_tool(
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args)?;
+            let files = match (parsed.file, parsed.files) {
+                (Some(file), None) => vec![file],
+                (None, Some(files)) => {
+                    if files.is_empty() {
+                        anyhow::bail!("`files` must list at least one path");
+                    }
+                    files
+                }
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("pass either `file` or `files`, not both");
+                }
+                (None, None) => {
+                    anyhow::bail!("missing required `file` or `files` argument");
+                }
+            };
             let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
             let write = parsed.verify.effective_write();
             let (_guard, normalized_paths) = if write {
-                locks
-                    .acquire(
-                        parsed.verify.verify.is_some(),
-                        std::slice::from_ref(&parsed.file),
-                    )
-                    .await
+                locks.acquire(parsed.verify.verify.is_some(), &files).await
             } else {
                 (None, None)
             };
-            let job = FileJob {
-                path: parsed.file.clone(),
-                task: FileTask::Fill {
-                    marker: parsed.marker,
-                    hint: parsed.hint,
-                },
-            };
+            let jobs: Vec<FileJob> = files
+                .into_iter()
+                .map(|path| FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: parsed.marker.clone(),
+                        hint: parsed.hint.clone(),
+                    },
+                })
+                .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.context = ops::read_context(&parsed.context_files).await?;
             let report =
-                ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
+                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
@@ -1536,7 +1564,8 @@ mod tests {
             tools,
             "mercury_fill",
             &FillArgs {
-                file: PathBuf::from("a.rs"),
+                file: Some(PathBuf::from("a.rs")),
+                files: Some(vec![PathBuf::from("b.rs")]),
                 hint: Some("implement".into()),
                 marker: Some("MERCURY:FILL".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],

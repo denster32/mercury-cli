@@ -13,7 +13,7 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Apply with rollback safety: `mercury edit FILES... -i "..." --verify "<fast check, e.g. cargo check -q / tsc --noEmit / pytest -q -x>"` (set `--verify-timeout SECS` to override the `600`s default)
 - Rewrite just a region: `mercury edit FILE --lines START:END -i "..." --write`, or across files with `--regex PATTERN` or `--symbol NAME` (mutually exclusive)
 - Read-only context: add `-c path/or/dir/or/glob` (`--context`, repeatable; expands files, directories, and globs on `edit`, `fill`, and `gen`)
-- Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
+- Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files, then `mercury fill FILES... --write` (or `--verify "..."`)
 - Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`, `profile`, `schema`, `regex`, `symbol`, `skip_safety_guards`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`, `--no-edit-guards`)
 - Generate text/code: `mercury gen --code "..."`, `mercury gen --schema schema.json -o out.json "..."` (`-o/--output` writes atomically), or `mercury gen --stream "..."` (SSE plain text; incompatible with `--code`, `--schema`, `--json`, `--output`, and `--dry-run`)
 - Inspect and setup: `mercury providers` (list providers/profiles), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury init` (write starter config), `mercury completions <SHELL>`
