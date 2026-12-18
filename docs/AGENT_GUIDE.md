@@ -53,3 +53,44 @@ Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `r
 - Review the diff (or `--json` report) before you rely on it.
 - Prefer `--verify` with the project's fastest correctness check over a bare `--write`.
 - If mercury fails twice on the same task, do it yourself. Its strength is cheap first attempts.
+
+## MCP setup
+
+`mercury mcp` speaks MCP over stdio and exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`. Ensure `mercury` is on `PATH` and your provider keys (or config file) are available to the server process.
+
+### Claude Code
+
+```bash
+claude mcp add mercury -- mercury mcp
+```
+
+### Codex
+
+Register via the CLI:
+
+```bash
+codex mcp add mercury -- mercury mcp
+```
+
+Or add it directly to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.mercury]
+command = "mercury"
+args = ["mcp"]
+```
+
+### Cursor
+
+Add `mercury` to `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "mercury": {
+      "command": "mercury",
+      "args": ["mcp"]
+    }
+  }
+}
+```

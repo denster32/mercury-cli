@@ -77,7 +77,7 @@ mercury batch jobs.jsonl --verify "cargo check"
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`).
+Global flags work with every command: `--provider`, `--model`, `--profile`, `--config`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`).
 
 ### Batch file format
 
@@ -108,7 +108,26 @@ claude mcp add mercury -- mercury mcp
 
 **Any agent with a shell**: add [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) to its instructions (or drop [skills/mercury/SKILL.md](skills/mercury/SKILL.md) into `~/.claude/skills/`). The short version: plan the change yourself, hand mercury a precise instruction, use `--verify`, and review the diff.
 
-**Codex / Cursor / others**: register `mercury mcp` as a stdio MCP server.
+**Codex** (MCP):
+
+```bash
+codex mcp add mercury -- mercury mcp
+```
+
+**Cursor** (`.cursor/mcp.json` or `~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "mercury": {
+      "command": "mercury",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+See [docs/AGENT_GUIDE.md#mcp-setup](docs/AGENT_GUIDE.md#mcp-setup) for Codex TOML config and other stdio MCP clients.
 
 ## Configuration
 

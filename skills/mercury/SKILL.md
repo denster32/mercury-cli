@@ -15,9 +15,11 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Read-only context: add `-c path/to/types.rs` (repeatable, works on `edit`, `fill`, and `gen`)
 - Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
 - Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`)
-- Generate text/code: `mercury gen --code "..."`
+- Generate text/code: `mercury gen --code "..."` (or `mercury gen --stream "..."` to stream plain text as it arrives; not combinable with `--code` or `--json`)
+- Sampler tuning: pass `--profile <name>` to apply a configured sampler profile or `--extra KEY=VALUE` for per-request body fields (e.g. `--extra steps=32`)
+- Inspect setup: `mercury providers` (list providers and profiles) and `mercury doctor` (check config and ping providers)
 
-Add `--json` for a structured report (preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged). Exit codes: 0 ok, 1 error, 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Add `--json` for a structured report (preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged). Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

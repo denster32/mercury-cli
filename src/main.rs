@@ -29,7 +29,7 @@ mod exit {
     name = "mercury",
     version,
     about = "Fast, cheap code-generation worker for AI agents (diffusion LLMs first, any OpenAI-compatible API as fallback)",
-    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed\n\
+    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated\n\
 Docs: https://github.com/denster32/mercury-cli#readme"
 )]
 struct Cli {
@@ -305,7 +305,12 @@ async fn run(cli: Cli) -> Result<u8> {
                 Some(p) => p.to_string(),
             };
             if prompt.trim().is_empty() {
-                bail!("empty prompt");
+                return Ok(emit_usage_error(
+                    "empty prompt",
+                    ctx.g.json,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                ));
             }
             let client = ctx.client()?;
             let req = GenRequest {
@@ -365,17 +370,10 @@ async fn run(cli: Cli) -> Result<u8> {
             apply,
         } => {
             let instruction = if instruction == "-" {
-                if std::io::stdin().is_terminal() {
-                    eprintln!("mercury: edit -i - needs instruction text on stdin");
-                    return Ok(exit::USAGE);
-                }
                 read_stdin()?
             } else {
                 instruction
             };
-            if lines.is_some() && files.len() > 1 {
-                bail!("--lines applies to a single file");
-            }
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -409,13 +407,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
-                _ => {
-                    if std::io::stdin().is_terminal() {
-                        eprintln!("mercury: batch needs a JSONL file or jobs on stdin");
-                        return Ok(exit::USAGE);
-                    }
-                    read_stdin()?
-                }
+                _ => read_stdin()?,
             };
             let jobs = batch::parse(&input)?;
             let n = jobs.len();
@@ -743,26 +735,50 @@ where
     false
 }
 
-fn check_gen_usage(
+fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
+    if json {
+        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+    } else {
+        let _ = writeln!(stderr, "mercury: {msg}");
+    }
+    exit::USAGE
+}
+
+fn check_usage(
     command: &Command,
     stdin_is_terminal: bool,
     json: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
-    let msg = if matches!(command, Command::Gen { stream: true, .. }) && json {
-        "gen --stream prints plain text; it cannot be combined with --json"
-    } else if matches!(command, Command::Gen { prompt: None, .. }) && stdin_is_terminal {
-        "gen needs a PROMPT argument or text on stdin"
-    } else {
-        return None;
+    let msg = match command {
+        Command::Gen { stream: true, .. } if json => {
+            "gen --stream prints plain text; it cannot be combined with --json"
+        }
+        Command::Gen { prompt, .. }
+            if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
+        {
+            "gen needs a PROMPT argument or text on stdin"
+        }
+        Command::Gen {
+            prompt: Some(p), ..
+        } if p != "-" && p.trim().is_empty() => "empty prompt",
+        Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
+            "edit -i - needs instruction text on stdin"
+        }
+        Command::Edit {
+            files,
+            lines: Some(_),
+            ..
+        } if files.len() > 1 => "--lines applies to a single file",
+        Command::Batch { file, .. }
+            if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
+        {
+            "batch needs a JSONL file or jobs on stdin"
+        }
+        _ => return None,
     };
-    if json {
-        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
-    } else {
-        let _ = writeln!(stderr, "mercury: {msg}");
-    }
-    Some(exit::USAGE)
+    Some(emit_usage_error(msg, json, stdout, stderr))
 }
 
 #[tokio::main]
@@ -774,16 +790,17 @@ async fn main() -> ExitCode {
                 err.exit();
             }
             if has_json_flag(std::env::args_os()) {
-                println!(
-                    "{}",
-                    json!({ "ok": false, "error": err.to_string().trim() })
-                );
-                return ExitCode::from(exit::USAGE);
+                return ExitCode::from(emit_usage_error(
+                    err.to_string().trim(),
+                    true,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                ));
             }
             err.exit();
         }
     };
-    if let Some(code) = check_gen_usage(
+    if let Some(code) = check_usage(
         &cli.command,
         std::io::stdin().is_terminal(),
         cli.global.json,
@@ -821,51 +838,71 @@ mod tests {
         assert!(!has_json_flag(["mercury", "gen", "hi"]));
     }
 
+    fn dummy_apply() -> ApplyArgs {
+        ApplyArgs {
+            write: false,
+            verify: None,
+            verify_timeout: 600,
+        }
+    }
+
     #[test]
     fn missing_gen_prompt_formats_json_when_tty_and_json_enabled() {
-        let cmd = Command::Gen {
-            prompt: None,
-            context: Vec::new(),
-            system: None,
-            code: false,
-            max_tokens: None,
-            stream: false,
-        };
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = check_gen_usage(&cmd, true, true, &mut stdout, &mut stderr);
-        assert_eq!(code, Some(exit::USAGE));
-        assert!(stderr.is_empty());
-        let v: Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(v["ok"], false);
-        assert_eq!(v["error"], "gen needs a PROMPT argument or text on stdin");
+        for prompt in [None, Some("-".into())] {
+            let cmd = Command::Gen {
+                prompt,
+                context: Vec::new(),
+                system: None,
+                code: false,
+                max_tokens: None,
+                stream: false,
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = check_usage(&cmd, true, true, &mut stdout, &mut stderr);
+            assert_eq!(code, Some(exit::USAGE));
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], "gen needs a PROMPT argument or text on stdin");
+        }
     }
 
     #[test]
     fn missing_gen_prompt_formats_plain_stderr_when_json_disabled() {
-        let cmd = Command::Gen {
-            prompt: None,
-            context: Vec::new(),
-            system: None,
-            code: false,
-            max_tokens: None,
-            stream: false,
-        };
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = check_gen_usage(&cmd, true, false, &mut stdout, &mut stderr);
-        assert_eq!(code, Some(exit::USAGE));
-        assert!(stdout.is_empty());
-        assert_eq!(
-            String::from_utf8(stderr).unwrap(),
-            "mercury: gen needs a PROMPT argument or text on stdin\n"
-        );
+        for prompt in [None, Some("-".into())] {
+            let cmd = Command::Gen {
+                prompt,
+                context: Vec::new(),
+                system: None,
+                code: false,
+                max_tokens: None,
+                stream: false,
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let code = check_usage(&cmd, true, false, &mut stdout, &mut stderr);
+            assert_eq!(code, Some(exit::USAGE));
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                "mercury: gen needs a PROMPT argument or text on stdin\n"
+            );
+        }
     }
 
     #[test]
     fn missing_gen_prompt_allows_non_tty_or_explicit_prompt() {
         let no_prompt = Command::Gen {
             prompt: None,
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+            stream: false,
+        };
+        let dash_prompt = Command::Gen {
+            prompt: Some("-".into()),
             context: Vec::new(),
             system: None,
             code: false,
@@ -883,15 +920,194 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_gen_usage(&no_prompt, false, true, &mut stdout, &mut stderr),
+            check_usage(&no_prompt, false, true, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_gen_usage(&with_prompt, true, true, &mut stdout, &mut stderr),
+            check_usage(&dash_prompt, false, true, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_gen_usage(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            check_usage(&with_prompt, true, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            check_usage(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn empty_gen_prompt_returns_usage_in_json_and_plain_modes() {
+        let cmd = Command::Gen {
+            prompt: Some("   ".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+            stream: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "empty prompt");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(&cmd, false, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: empty prompt\n"
+        );
+    }
+
+    #[test]
+    fn edit_stdin_tty_formats_json_and_plain() {
+        let cmd = Command::Edit {
+            files: vec![PathBuf::from("a.rs")],
+            instruction: "-".into(),
+            lines: None,
+            context: Vec::new(),
+            apply: dummy_apply(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "edit -i - needs instruction text on stdin");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: edit -i - needs instruction text on stdin\n"
+        );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn edit_lines_multi_file_returns_usage_in_json_and_plain_modes() {
+        let multi = Command::Edit {
+            files: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+            instruction: "rename".into(),
+            lines: Some("1:5".into()),
+            context: Vec::new(),
+            apply: dummy_apply(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&multi, false, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "--lines applies to a single file");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(&multi, false, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: --lines applies to a single file\n"
+        );
+
+        let single = Command::Edit {
+            files: vec![PathBuf::from("a.rs")],
+            instruction: "rename".into(),
+            lines: Some("1:5".into()),
+            context: Vec::new(),
+            apply: dummy_apply(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&single, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn batch_tty_formats_json_and_plain() {
+        for file in [None, Some(PathBuf::from("-"))] {
+            let cmd = Command::Batch {
+                file,
+                apply: dummy_apply(),
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], "batch needs a JSONL file or jobs on stdin");
+
+            stdout.clear();
+            assert_eq!(
+                check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                "mercury: batch needs a JSONL file or jobs on stdin\n"
+            );
+
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+                None
+            );
+            assert!(stdout.is_empty());
+            assert!(stderr.is_empty());
+        }
+
+        let with_file = Command::Batch {
+            file: Some(PathBuf::from("jobs.jsonl")),
+            apply: dummy_apply(),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&with_file, true, true, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
