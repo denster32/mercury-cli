@@ -7189,11 +7189,12 @@ fn cli_batch_and_mcp_context_respect_gitignore_dotfiles_large_binary_and_empty_d
         .success()
         .get_output()
         .clone();
-    let replies: Vec<Value> = String::from_utf8(out.stdout)
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
     assert_eq!(replies[0]["result"]["isError"], false);
     assert_eq!(replies[1]["result"]["isError"], true);
     assert!(replies[1]["result"]["content"][0]["text"]
