@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::provider::{Client, Usage};
+use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, Meta};
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -79,24 +80,61 @@ pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
-    let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
+pub(crate) async fn normalize_target_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    normalize_target_paths_with(paths, normalize_target_path).await
+}
+
+pub(crate) async fn normalize_target_paths_with<F>(
+    paths: Vec<PathBuf>,
+    normalize: F,
+) -> Vec<PathBuf>
+where
+    F: Fn(&Path) -> PathBuf + Send + 'static,
+{
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let paths = Arc::new(paths);
+    let blocking_paths = Arc::clone(&paths);
+    match tokio::task::spawn_blocking(move || blocking_paths.iter().map(|p| normalize(p)).collect())
+        .await
+    {
+        Ok(normalized) => normalized,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => paths.iter().map(|p| normalize_lexical(p)).collect(),
+    }
+}
+
+pub(crate) fn duplicate_targets_from_normalized(
+    paths: &[PathBuf],
+    normalized: &[PathBuf],
+) -> Vec<Option<DuplicateTargetError>> {
+    debug_assert_eq!(paths.len(), normalized.len());
+    if paths.len() < 2 {
+        return vec![None; paths.len()];
+    }
+    let mut seen: HashMap<&Path, &Path> = HashMap::with_capacity(paths.len());
     paths
-        .into_iter()
-        .map(|path| {
-            let canonical = normalize_target_path(&path);
-            if let Some(first) = seen.get(&canonical) {
+        .iter()
+        .zip(normalized.iter())
+        .map(|(path, canonical)| {
+            if let Some(first) = seen.get(canonical.as_path()) {
                 Some(DuplicateTargetError {
-                    canonical,
-                    first: first.clone(),
-                    second: path,
+                    canonical: canonical.clone(),
+                    first: (*first).to_path_buf(),
+                    second: path.clone(),
                 })
             } else {
-                seen.insert(canonical, path);
+                seen.insert(canonical.as_path(), path.as_path());
                 None
             }
         })
         .collect()
+}
+
+fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
+    let normalized: Vec<PathBuf> = paths.iter().map(|p| normalize_target_path(p)).collect();
+    duplicate_targets_from_normalized(&paths, &normalized)
 }
 
 /// For each path, the duplicate-target error if an earlier path in the list
@@ -128,6 +166,8 @@ pub enum FileTask {
         regex: Option<String>,
         #[serde(default)]
         symbol: Option<String>,
+        #[serde(default)]
+        skip_safety_guards: bool,
     },
     Fill {
         #[serde(default)]
@@ -146,12 +186,25 @@ pub struct FileJob {
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
+    pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub skip_safety_guards: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DryRunPreview {
+    #[serde(flatten)]
+    pub estimate: RequestEstimate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub messages: Vec<Message>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,6 +221,8 @@ pub struct FileReport {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<DryRunPreview>,
     #[serde(skip)]
     pub new_content: Option<String>,
     #[serde(skip)]
@@ -193,6 +248,8 @@ pub struct VerifyReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
     pub ok: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     pub files: Vec<FileReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyReport>,
@@ -216,8 +273,68 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         diff: String::new(),
         error: Some(err.to_string()),
         meta: None,
+        dry_run: None,
         new_content: None,
         original: None,
+    }
+}
+
+fn dry_run_one(
+    client: &Client,
+    job: &FileJob,
+    original: &str,
+    opts: &RunOptions,
+) -> Result<DryRunPreview> {
+    match &job.task {
+        FileTask::Edit {
+            instruction,
+            lines,
+            regex,
+            symbol,
+            skip_safety_guards,
+        } => {
+            let range = tasks::resolve_edit_range(
+                original,
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+            )?;
+            let prepared = tasks::prepare_edit(&EditRequest {
+                path: &job.path,
+                original,
+                instruction,
+                range,
+                context: &opts.context,
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+                skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+            })?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
+                line: None,
+                messages: prepared.messages,
+            })
+        }
+        FileTask::Fill { marker, hint } => {
+            let prepared = tasks::prepare_fill(&FillRequest {
+                path: &job.path,
+                original,
+                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                hint: hint.as_deref(),
+                context: &opts.context,
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+            })?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: None,
+                line: Some(prepared.line),
+                messages: prepared.messages,
+            })
+        }
     }
 }
 
@@ -226,12 +343,24 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
+    if opts.dry_run {
+        return match dry_run_one(client, job, &original, opts) {
+            Ok(preview) => FileReport {
+                ok: true,
+                error: None,
+                dry_run: Some(preview),
+                ..failed(&job.path, "")
+            },
+            Err(e) => failed(&job.path, format!("{e:#}")),
+        };
+    }
     let result = match &job.task {
         FileTask::Edit {
             instruction,
             lines,
             regex,
             symbol,
+            skip_safety_guards,
         } => {
             let range = match tasks::resolve_edit_range(
                 &original,
@@ -252,6 +381,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     context: &opts.context,
                     temperature: opts.temperature,
                     max_tokens: opts.max_tokens,
+                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
                 },
             )
             .await
@@ -290,6 +420,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 reverted: false,
                 error: None,
                 meta: Some(meta),
+                dry_run: None,
                 new_content: Some(new_content),
                 original: Some(original),
             }
@@ -349,7 +480,7 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
 
 /// Write atomically: resolve symlinks, write to a unique exclusive temp file
 /// in the resolved target directory, sync, preserve permissions, then rename.
-pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -741,6 +872,7 @@ pub(crate) async fn verify_and_rollback(
 pub(crate) struct PreparedJobs {
     pub(crate) files: Vec<FileReport>,
     usage: Usage,
+    dry_run: bool,
     started: Instant,
 }
 
@@ -761,6 +893,7 @@ impl PreparedJobs {
         let ok = self.files.iter().all(|f| f.ok);
         RunReport {
             ok,
+            dry_run: self.dry_run,
             files: self.files,
             verify: None,
             usage: self.usage,
@@ -803,7 +936,8 @@ pub(crate) async fn prepare_jobs(
     } else {
         vec![None; jobs.len()]
     };
-    let files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), opts.concurrency, |i| {
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
         let dup = dups[i].clone();
         async move {
             match dup {
@@ -818,12 +952,19 @@ pub(crate) async fn prepare_jobs(
     for f in &files {
         if let Some(m) = &f.meta {
             usage.add(&m.usage);
+        } else if let Some(p) = &f.dry_run {
+            usage.add(&Usage {
+                prompt_tokens: p.estimate.prompt_tokens,
+                completion_tokens: p.estimate.max_completion_tokens,
+                cost_usd: p.estimate.cost_usd,
+            });
         }
     }
 
     PreparedJobs {
         files,
         usage,
+        dry_run: opts.dry_run,
         started,
     }
 }
@@ -851,7 +992,7 @@ where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
     let mut verify = None;
-    if opts.write {
+    if opts.write && !opts.dry_run {
         if check_stale {
             let mut any_stale = false;
             for f in prepared.files.iter_mut().filter(|f| f.ok && f.changed) {
@@ -921,6 +1062,7 @@ where
     let ok = prepared.files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
+        dry_run: prepared.dry_run,
         files: prepared.files,
         verify,
         usage: prepared.usage,
@@ -931,12 +1073,11 @@ where
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_writer(client, jobs, opts, |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
-    .await
+    let prepared = prepare_jobs(client, jobs, opts).await;
+    commit_jobs(prepared, opts, false).await
 }
 
+#[cfg(test)]
 async fn run_jobs_with_writer<F>(
     client: &Client,
     jobs: &[FileJob],
@@ -950,16 +1091,293 @@ where
     commit_jobs_with_writer(prepared, opts, false, writer).await
 }
 
-/// Read `--context` files as (path, body) pairs.
-pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
-        let body = tokio::fs::read_to_string(p)
-            .await
-            .with_context(|| format!("reading context file {}", p.display()))?;
-        out.push((p.display().to_string(), body));
+const MAX_CONTEXT_FILES: usize = 64;
+const MAX_CONTEXT_BYTES: usize = 512 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+fn has_glob_meta(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '*' | '?' | '['))
+}
+
+fn is_skipped_dir(name: &std::ffi::OsStr, allow_hidden: bool) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    matches!(s, ".git" | ".hg" | ".svn" | "target" | "node_modules")
+        || (!allow_hidden && s.starts_with('.'))
+}
+
+/// Split a glob path into `(walk_root, synthesized_dot, relative_glob)`.
+fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
+    let mut root = PathBuf::new();
+    let mut parts = Vec::new();
+    for comp in pattern.components() {
+        if parts.is_empty() {
+            if let Component::Normal(s) = comp {
+                if has_glob_meta(&s.to_string_lossy()) {
+                    parts.push(s.to_string_lossy().into_owned());
+                    continue;
+                }
+            }
+            root.push(comp.as_os_str());
+        } else {
+            parts.push(comp.as_os_str().to_string_lossy().into_owned());
+        }
     }
-    Ok(out)
+    let synthesized_dot = root.as_os_str().is_empty();
+    if synthesized_dot {
+        root.push(".");
+    }
+    (root, synthesized_dot, parts.join("/"))
+}
+
+/// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
+fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex> {
+    let chars: Vec<char> = rel_glob.chars().collect();
+    let mut re = String::with_capacity(rel_glob.len() * 2 + 2);
+    re.push('^');
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                if chars.get(i + 2) == Some(&'/') {
+                    re.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    re.push_str(".*");
+                    i += 2;
+                }
+            }
+            '*' => {
+                re.push_str("[^/]*");
+                i += 1;
+            }
+            '?' => {
+                re.push_str("[^/]");
+                i += 1;
+            }
+            '[' => {
+                let negated = matches!(chars.get(i + 1), Some('!' | '^'));
+                let start = i + 1 + usize::from(negated);
+                let mut j = start + usize::from(chars.get(start) == Some(&']'));
+                while j < chars.len() && chars[j] != ']' {
+                    j += 1;
+                }
+                if j < chars.len() {
+                    re.push('[');
+                    if negated {
+                        re.push('^');
+                    }
+                    for &ch in &chars[start..j] {
+                        if ch == '\\' {
+                            re.push_str("\\\\");
+                        } else {
+                            re.push(ch);
+                        }
+                    }
+                    if negated {
+                        re.push('/');
+                    }
+                    re.push(']');
+                    i = j + 1;
+                } else {
+                    re.push_str("\\[");
+                    i += 1;
+                }
+            }
+            c if ".+(){}|^$\\]".contains(c) => {
+                re.push('\\');
+                re.push(c);
+                i += 1;
+            }
+            c => {
+                re.push(c);
+                i += 1;
+            }
+        }
+    }
+    re.push('$');
+    regex_lite::Regex::new(&re)
+        .with_context(|| format!("invalid context glob pattern `{}`", raw_pattern.display()))
+}
+
+#[derive(Default)]
+struct ContextCollector {
+    seen: HashSet<PathBuf>,
+    entries: Vec<(String, String)>,
+    /// Files and bytes pulled in by directory/glob expansion. Explicitly listed
+    /// files are not counted, so the caps only bound what a walk can pull in.
+    expanded_files: usize,
+    total_bytes: usize,
+}
+
+impl ContextCollector {
+    fn check_caps(&self, added_bytes: usize) -> Result<()> {
+        if self.expanded_files >= MAX_CONTEXT_FILES {
+            bail!(
+                "context exceeds maximum of {MAX_CONTEXT_FILES} files; narrow the directory or glob pattern"
+            );
+        }
+        if self.total_bytes.saturating_add(added_bytes) > MAX_CONTEXT_BYTES {
+            bail!(
+                "context exceeds maximum of {} KiB ({MAX_CONTEXT_BYTES} bytes); narrow the directory or glob pattern",
+                MAX_CONTEXT_BYTES / 1024
+            );
+        }
+        Ok(())
+    }
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()> {
+        let body = std::fs::read_to_string(path)
+            .with_context(|| format!("reading context file {}", path.display()))?;
+        let canon = normalize_target_path(path);
+        if !self.seen.insert(canon) {
+            return Ok(());
+        }
+        self.entries.push((path.display().to_string(), body));
+        Ok(())
+    }
+
+    /// Read a file found via directory/glob walk; returns `Ok(false)` when skipped
+    /// (binary, non-UTF-8, or unreadable) and `Ok(true)` when matched (or already seen).
+    fn push_expanded(&mut self, path: &Path, display: String) -> Result<bool> {
+        let canon = normalize_target_path(path);
+        if self.seen.contains(&canon) {
+            return Ok(true);
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return Ok(false);
+        };
+        let mut buf = vec![0u8; BINARY_SNIFF_BYTES];
+        let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+            return Ok(false);
+        };
+        buf.truncate(n);
+        if buf.contains(&0) {
+            return Ok(false);
+        }
+        self.check_caps(0)?;
+        let remaining = MAX_CONTEXT_BYTES.saturating_sub(self.total_bytes);
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() > remaining as u64)
+        {
+            self.check_caps(MAX_CONTEXT_BYTES.saturating_add(1))?;
+        }
+        let limit = remaining.saturating_sub(buf.len()).saturating_add(1) as u64;
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut buf).is_err()
+            || buf.contains(&0)
+        {
+            return Ok(false);
+        }
+        self.check_caps(buf.len())?;
+        let Ok(body) = String::from_utf8(buf) else {
+            return Ok(false);
+        };
+        self.seen.insert(canon);
+        self.expanded_files += 1;
+        self.total_bytes += body.len();
+        self.entries.push((display, body));
+        Ok(true)
+    }
+
+    fn walk_dir(
+        &mut self,
+        root: &Path,
+        strip_dot_prefix: bool,
+        matcher: Option<&regex_lite::Regex>,
+        allow_hidden: bool,
+    ) -> Result<usize> {
+        let mut matched = 0usize;
+        let mut stack = vec![(root.to_path_buf(), String::new())];
+        while let Some((dir, rel_dir)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+            entries.sort_by_key(|e| e.file_name());
+            let mut subdirs = Vec::new();
+            for entry in entries {
+                let Ok(ft) = entry.file_type() else { continue };
+                let name = entry.file_name();
+                let child = entry.path();
+                let rel = if rel_dir.is_empty() {
+                    name.to_string_lossy().into_owned()
+                } else {
+                    format!("{rel_dir}/{}", name.to_string_lossy())
+                };
+                if ft.is_dir() {
+                    if !is_skipped_dir(&name, allow_hidden) {
+                        subdirs.push((child, rel));
+                    }
+                } else if ft.is_file()
+                    || (ft.is_symlink() && std::fs::metadata(&child).is_ok_and(|m| m.is_file()))
+                {
+                    if matcher.is_some_and(|re| !re.is_match(&rel)) {
+                        continue;
+                    }
+                    let display = if strip_dot_prefix {
+                        rel
+                    } else {
+                        child.display().to_string()
+                    };
+                    if self.push_expanded(&child, display)? {
+                        matched += 1;
+                    }
+                }
+            }
+            stack.extend(subdirs.into_iter().rev());
+        }
+        Ok(matched)
+    }
+}
+
+fn read_context_sync(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    let mut collector = ContextCollector::default();
+    for p in paths {
+        let meta = std::fs::metadata(p).ok();
+        let start = collector.entries.len();
+        if meta.as_ref().is_some_and(|m| m.is_file()) {
+            // A path that exists as a file is always literal, even if its name
+            // contains glob characters (e.g. `app/[id]/page.tsx`).
+            collector.push_explicit(p)?;
+        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+            collector.walk_dir(p, false, None, false)?;
+        } else if has_glob_meta(&p.to_string_lossy()) {
+            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
+            let re = glob_to_regex(&rel_glob, p)?;
+            let allow_hidden = rel_glob
+                .split('/')
+                .any(|seg| seg.starts_with('.') && seg != "." && seg != "..");
+            let matched = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+                collector.walk_dir(&root, synthesized_dot, Some(&re), allow_hidden)?
+            } else {
+                0
+            };
+            if matched == 0 {
+                bail!(
+                    "context glob `{}` matched no readable text files",
+                    p.display()
+                );
+            }
+        } else {
+            collector.push_explicit(p)?;
+        }
+        // Keep the user's argument order; sort only within each expanded group.
+        collector.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    Ok(collector.entries)
+}
+
+/// Read `--context` files, directories, or glob patterns as `(path, body)` pairs.
+pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || read_context_sync(&paths))
+        .await
+        .context("context reader task panicked")?
 }
 
 #[cfg(test)]
@@ -1192,6 +1610,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn normalize_target_paths_and_duplicate_targets_from_normalized_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("target.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let alias = sub.join("..").join("target.rs");
+        let other = dir.path().join("other.rs");
+        std::fs::write(&other, "fn other() {}\n").unwrap();
+
+        assert!(normalize_target_paths(Vec::new()).await.is_empty());
+
+        let inputs = vec![file.clone(), other.clone(), alias.clone()];
+        let normalized = normalize_target_paths(inputs.clone()).await;
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0], normalized[2]);
+        assert_ne!(normalized[0], normalized[1]);
+
+        let dups = duplicate_targets_from_normalized(&inputs, &normalized);
+        assert_eq!(dups.len(), 3);
+        assert!(dups[0].is_none());
+        assert!(dups[1].is_none());
+        let err = dups[2]
+            .as_ref()
+            .expect("alias should be flagged as duplicate");
+        assert_eq!(err.canonical, normalized[0]);
+        assert_eq!(err.first, file);
+        assert_eq!(err.second, alias);
+    }
+
+    #[tokio::test]
     async fn verify_and_rollback_respects_guards() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
@@ -1305,74 +1754,18 @@ mod tests {
 
     type RequestHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
-    async fn spawn_edit_stub(replacement: &'static str, on_request: Option<RequestHook>) -> Client {
-        use std::collections::BTreeMap;
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
-
-        use crate::config::Provider;
+    fn spawn_edit_stub(replacement: &'static str, on_request: Option<RequestHook>) -> Client {
         use crate::provider::Ledger;
+        use crate::test_support::{ok_completion_body, stub_provider, MockServer};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let resp = serde_json::json!({
-                "model": "stub",
-                "choices": [{
-                    "message": { "role": "assistant", "content": replacement },
-                    "finish_reason": "stop"
-                }],
-                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-            })
-            .to_string();
-            let http = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                resp.len()
-            );
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let http = http.clone();
-                let on_request = on_request.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let mut body = vec![0u8; len];
-                    if reader.read_exact(&mut body).await.is_ok() {
-                        if let Some(hook) = on_request {
-                            hook(&String::from_utf8_lossy(&body));
-                        }
-                    }
-                    let _ = stream.write_all(http.as_bytes()).await;
-                });
+        let server = MockServer::start_with_handler(move |_, body| {
+            if let Some(hook) = &on_request {
+                hook(body);
             }
+            (200, ok_completion_body(replacement))
         });
-
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(30),
-            request_usage_cost: false,
-        };
+        let mut provider = stub_provider(&server.url);
+        provider.timeout_secs = Some(30);
         Client::new(vec![("stub".into(), provider)], Ledger::new(None))
     }
 
@@ -1467,10 +1860,11 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             });
         }
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
         let opts = RunOptions {
             write: true,
             concurrency: 4,
@@ -1504,10 +1898,11 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             });
         }
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
 
         // With concurrency = 4, four forward writes must overlap
         // (barrier of 4 would time out otherwise) and never exceed 4 in flight.
@@ -1599,10 +1994,11 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             });
         }
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
         let opts = RunOptions {
             write: true,
             verify: Some("exit 1".into()),
@@ -1641,6 +2037,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 });
             }
@@ -1651,7 +2048,7 @@ mod tests {
                     let _ = std::fs::create_dir(&bad_path);
                 }
             });
-            let client = spawn_edit_stub("updated\n", Some(hook)).await;
+            let client = spawn_edit_stub("updated\n", Some(hook));
             let opts = RunOptions {
                 write: true,
                 verify: verify.clone(),
@@ -1700,6 +2097,7 @@ mod tests {
                 lines: None,
                 regex: None,
                 symbol: None,
+                skip_safety_guards: false,
             },
         };
         let opts = RunOptions {
@@ -1719,7 +2117,7 @@ mod tests {
 
     #[tokio::test]
     async fn commit_jobs_detects_stale_file_conflict_without_clobbering() {
-        let client = spawn_edit_stub("model-output\n", None).await;
+        let client = spawn_edit_stub("model-output\n", None);
 
         // Non-verify: stale file fails without clobbering; fresh file still writes.
         {
@@ -1736,6 +2134,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 },
                 FileJob {
@@ -1745,6 +2144,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 },
             ];
@@ -1785,6 +2185,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 },
                 FileJob {
@@ -1794,6 +2195,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 },
             ];
@@ -1840,6 +2242,7 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             },
             FileJob {
@@ -1849,10 +2252,11 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             },
         ];
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
         let opts = RunOptions {
             write: true,
             verify: Some("exit 1".into()),
@@ -1873,6 +2277,171 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+    }
+
+    #[tokio::test]
+    async fn read_context_expands_directory_skips_noise_and_binary_and_sorts() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let nested = src.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::create_dir_all(src.join(".hidden")).unwrap();
+        std::fs::create_dir_all(src.join("target")).unwrap();
+        std::fs::create_dir_all(src.join("node_modules")).unwrap();
+
+        std::fs::write(src.join("z.rs"), "pub fn z() {}").unwrap();
+        std::fs::write(src.join("a.rs"), "pub fn a() {}").unwrap();
+        std::fs::write(nested.join("m.rs"), "pub fn m() {}").unwrap();
+        std::fs::write(src.join("bin.dat"), b"hello\0world").unwrap();
+        std::fs::write(src.join("bad_utf8.txt"), [0xff, 0xfe, 0xfd]).unwrap();
+        std::fs::write(src.join(".git/config"), "ignored").unwrap();
+        std::fs::write(src.join(".hidden/secret.rs"), "ignored").unwrap();
+        std::fs::write(src.join("target/out.rs"), "ignored").unwrap();
+        std::fs::write(src.join("node_modules/pkg.js"), "ignored").unwrap();
+
+        let got = read_context(std::slice::from_ref(&src)).await.unwrap();
+        let paths: Vec<&str> = got.iter().map(|(p, _)| p.as_str()).collect();
+        let expected = vec![
+            src.join("a.rs").display().to_string(),
+            nested.join("m.rs").display().to_string(),
+            src.join("z.rs").display().to_string(),
+        ];
+        assert_eq!(paths, expected);
+        assert_eq!(got[0].1, "pub fn a() {}");
+        assert_eq!(got[1].1, "pub fn m() {}");
+        assert_eq!(got[2].1, "pub fn z() {}");
+
+        // Explicitly named hidden directory IS walked.
+        let hidden_got = read_context(&[src.join(".hidden")]).await.unwrap();
+        assert_eq!(hidden_got.len(), 1);
+        assert_eq!(hidden_got[0].1, "ignored");
+    }
+
+    #[tokio::test]
+    async fn read_context_explicit_invalid_utf8_fails_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.bin");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        let err = read_context(std::slice::from_ref(&bad)).await.unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("reading context file {}", bad.display())));
+    }
+
+    #[tokio::test]
+    async fn read_context_supports_globs_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("nested/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let a1 = dir.path().join("a1.rs");
+        let b2 = dir.path().join("b2.rs");
+        let c1 = dir.path().join("c1.txt");
+        let deep = sub.join("x.rs");
+        std::fs::write(&a1, "a1").unwrap();
+        std::fs::write(&b2, "b2").unwrap();
+        std::fs::write(&c1, "c1").unwrap();
+        std::fs::write(&deep, "deep").unwrap();
+        std::fs::write(dir.path().join("bin.rs"), b"\0binary").unwrap();
+
+        // Single-level `*` and `?` and `[...]` character class.
+        let got = read_context(&[dir.path().join("[ab]?.rs")]).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, "a1");
+        assert_eq!(got[1].1, "b2");
+
+        // Recursive `**` combined with overlapping explicit file and alias deduplicates.
+        let alias = sub.join("../..").join("a1.rs");
+        let got = read_context(&[
+            dir.path().join("**/*.rs"),
+            a1.clone(),
+            alias,
+            dir.path().join("*.rs"),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 3);
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["a1", "b2", "deep"]);
+    }
+
+    #[tokio::test]
+    async fn read_context_empty_glob_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("only.bin"), b"bad\0data").unwrap();
+
+        let err = read_context(&[dir.path().join("*.rs")]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("matched no readable text files"));
+
+        let err = read_context(&[dir.path().join("*.bin")]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("matched no readable text files"));
+
+        let err = read_context(&[dir.path().join("missing/*.rs")])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("matched no readable text files"));
+    }
+
+    #[tokio::test]
+    async fn read_context_enforces_file_and_byte_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let many = dir.path().join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..=MAX_CONTEXT_FILES {
+            std::fs::write(many.join(format!("f{i:03}.txt")), "x").unwrap();
+        }
+        let err = read_context(&[many]).await.unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("maximum of {MAX_CONTEXT_FILES} files")));
+
+        let big = dir.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        std::fs::write(big.join("large.txt"), "a".repeat(MAX_CONTEXT_BYTES + 1)).unwrap();
+        let err = read_context(&[big]).await.unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("{MAX_CONTEXT_BYTES} bytes")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_context_explicit_files_are_literal_uncapped_and_keep_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // A real file whose name contains glob characters is read literally.
+        let route = dir.path().join("app").join("[id]");
+        std::fs::create_dir_all(&route).unwrap();
+        let page = route.join("page.tsx");
+        std::fs::write(&page, "export default function Page() {}").unwrap();
+        // Explicitly listed files are not limited by the expansion caps.
+        let large = dir.path().join("zz_large.txt");
+        std::fs::write(&large, "a".repeat(MAX_CONTEXT_BYTES + 1)).unwrap();
+        let first = dir.path().join("b_first.txt");
+        std::fs::write(&first, "first").unwrap();
+
+        let got = read_context(&[large.clone(), page.clone(), first.clone()])
+            .await
+            .unwrap();
+        let paths: Vec<String> = got.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                large.display().to_string(),
+                page.display().to_string(),
+                first.display().to_string(),
+            ]
+        );
+        assert_eq!(got[0].1.len(), MAX_CONTEXT_BYTES + 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_context_does_not_follow_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.rs"), "pub fn a() {}").unwrap();
+        symlink(&src, src.join("loop")).unwrap();
+
+        let got = read_context(&[src]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "pub fn a() {}");
     }
 }
 

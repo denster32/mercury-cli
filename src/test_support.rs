@@ -14,7 +14,8 @@ use crate::provider::{Client, Ledger};
 /// Minimal HTTP/1.1 mock server running on a background thread.
 ///
 /// Records parsed JSON request bodies, tracks hit counts, and delegates each
-/// request to a user-supplied handler `(hit_number) -> (status, json_body)`.
+/// request to a user-supplied handler `(hit_number) -> (status, json_body)` or
+/// `(hit_number, raw_body) -> (status, json_body)`.
 pub(crate) struct MockServer {
     pub(crate) url: String,
     hits: Arc<AtomicU64>,
@@ -23,6 +24,12 @@ pub(crate) struct MockServer {
 
 impl MockServer {
     pub(crate) fn start(handler: impl Fn(u64) -> (u16, Value) + Send + Sync + 'static) -> Self {
+        Self::start_with_handler(move |n, _| handler(n))
+    }
+
+    pub(crate) fn start_with_handler(
+        handler: impl Fn(u64, &str) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let hits = Arc::new(AtomicU64::new(0));
@@ -50,16 +57,18 @@ impl MockServer {
                         break;
                     }
                 }
+                let mut body_str = String::new();
                 if len > 0 {
                     let mut body = vec![0; len];
                     if reader.read_exact(&mut body).is_ok() {
                         if let Ok(req) = serde_json::from_slice::<Value>(&body) {
                             recorded_bg.lock().unwrap().push(req);
                         }
+                        body_str = String::from_utf8_lossy(&body).into_owned();
                     }
                 }
                 let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                let (status, resp) = handler(n);
+                let (status, resp) = handler(n, &body_str);
                 let reason = if status == 200 { "OK" } else { "X" };
                 let text = resp.to_string();
                 let _ = write!(
@@ -146,5 +155,53 @@ mod tests {
         assert!(buf.starts_with("HTTP/1.1 200 OK\r\n"));
         assert_eq!(server.count(), 1);
         assert!(server.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mock_server_start_with_handler_receives_empty_and_json_bodies() {
+        let seen: Arc<Mutex<Vec<(u64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let server = MockServer::start_with_handler(move |n, body| {
+            seen_bg.lock().unwrap().push((n, body.to_owned()));
+            (200, ok_completion_body(&format!("hit-{n}")))
+        });
+        let addr = server
+            .url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/v1")
+            .unwrap();
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp1 = String::new();
+        stream.read_to_string(&mut resp1).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp1.contains("hit-1"));
+
+        let payload = r#"{"hello":"world"}"#;
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        let mut resp2 = String::new();
+        stream.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp2.contains("hit-2"));
+
+        assert_eq!(server.count(), 2);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(1, String::new()), (2, payload.to_owned())]
+        );
+        assert_eq!(
+            *server.recorded.lock().unwrap(),
+            vec![json!({"hello": "world"})]
+        );
     }
 }
