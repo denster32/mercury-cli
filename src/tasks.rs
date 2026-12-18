@@ -4,7 +4,9 @@
 //! "whole block" tasks: a diffusion LLM denoises a whole span in parallel, so
 //! regenerating a complete file or region is its sweet spot.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
@@ -784,6 +786,140 @@ pub struct EditRequest<'a> {
     pub temperature: Option<f32>,
     /// Completion cap; defaults to a budget sized from the region being rewritten.
     pub max_tokens: Option<u32>,
+    /// Bypass post-merge safety guards (placeholder markers, truncation, dropped imports).
+    pub skip_safety_guards: bool,
+}
+
+const GUARD_HINT: &str =
+    "file left untouched. Try --lines, --regex, or --symbol, or pass --no-edit-guards \
+     (skip_safety_guards: true) to override.";
+
+fn is_placeholder_comment(line: &str) -> bool {
+    static RE_ELLIPSIS_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_KEYWORD_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re_a = RE_ELLIPSIS_FIRST.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)^\s*(?://|#|/\*|--|<!--)\s*(?:\.{3}|…)\s*[(\[]?\s*(?:existing|rest|remaining|unchanged|omitted|elided|other|more|previous|original|same|keep|snip|truncated|code|file|content|methods|functions|imports|implementation)\b",
+        )
+        .expect("valid placeholder regex")
+    });
+    let re_b = RE_KEYWORD_FIRST.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)^\s*(?://|#|/\*|--|<!--)\s*[(\[]?\s*(?:existing\s+code|rest\s+of\s+(?:the\s+)?(?:file|code)|remaining\s+(?:code|file|lines|methods|functions)|unchanged\s+(?:code|lines)|code\s+(?:omitted|unchanged|elided|truncated))\s*[)\]]?\s*(?:\.{3}|…|\*/|-->|$)",
+        )
+        .expect("valid placeholder regex")
+    });
+    re_a.is_match(line) || re_b.is_match(line)
+}
+
+fn introduced_placeholder_marker(original: &str, new_content: &str) -> Option<String> {
+    let mut orig_counts: HashMap<String, usize> = HashMap::new();
+    for line in original.lines().filter(|l| is_placeholder_comment(l)) {
+        *orig_counts
+            .entry(line.trim().to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    let mut new_counts: HashMap<String, usize> = HashMap::new();
+    for line in new_content.lines().filter(|l| is_placeholder_comment(l)) {
+        let key = line.trim().to_ascii_lowercase();
+        let count = new_counts.entry(key.clone()).or_insert(0);
+        *count += 1;
+        if *count > orig_counts.get(&key).copied().unwrap_or(0) {
+            return Some(line.trim().to_string());
+        }
+    }
+    None
+}
+
+fn top_level_import_count(path: &Path, content: &str) -> Option<usize> {
+    static RE_RS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_JS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_PY: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_GO: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_JAVA: OnceLock<regex_lite::Regex> = OnceLock::new();
+
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let re = match ext.as_str() {
+        "rs" => RE_RS.get_or_init(|| {
+            regex_lite::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+")
+                .expect("valid rs import regex")
+        }),
+        "ts" | "tsx" | "js" | "jsx" => RE_JS.get_or_init(|| {
+            regex_lite::Regex::new(r"^(?:import\s+|(?:const|let|var)\s+.+=\s*require\s*\()")
+                .expect("valid js import regex")
+        }),
+        "py" => RE_PY.get_or_init(|| {
+            regex_lite::Regex::new(r"^(?:import\s+|from\s+\S+\s+import\s+)")
+                .expect("valid py import regex")
+        }),
+        "go" => RE_GO.get_or_init(|| {
+            regex_lite::Regex::new(r"^import(?:\s+|\()").expect("valid go import regex")
+        }),
+        "java" => RE_JAVA.get_or_init(|| {
+            regex_lite::Regex::new(r"^import\s+").expect("valid java import regex")
+        }),
+        _ => return None,
+    };
+    Some(content.lines().filter(|l| re.is_match(l)).count())
+}
+
+fn instruction_mentions_removing_imports(instruction: &str) -> bool {
+    static RE_IMPORT: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_REMOVE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re_import = RE_IMPORT.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)\b(?:imports?|use\s+(?:statements?|declarations?|items?|lines?)|unused\s+uses?|extern\s+crate|requires?|dependenc(?:y|ies))\b",
+        )
+        .expect("valid import intent regex")
+    });
+    let re_remove = RE_REMOVE.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)\b(?:remov\w*|delet\w*|drop\w*|strip\w*|clean\w*|prun\w*|unused|clear\w*|eliminat\w*)\b",
+        )
+        .expect("valid removal intent regex")
+    });
+    re_import.is_match(instruction) && re_remove.is_match(instruction)
+}
+
+fn check_edit_guards(req: &EditRequest<'_>, new_content: &str) -> Result<()> {
+    let display = req.path.display();
+    if let Some(marker) = introduced_placeholder_marker(req.original, new_content) {
+        bail!(
+            "{display}: edit safety guard (placeholder marker) rejected output introducing `{marker}`; {GUARD_HINT}"
+        );
+    }
+    if req.range.is_some() {
+        return Ok(());
+    }
+
+    let orig_lines = req.original.lines().count();
+    let orig_chars = req.original.chars().count();
+    if orig_lines >= 20 && orig_chars >= 400 {
+        let new_lines = new_content.lines().count();
+        let new_chars = new_content.chars().count();
+        let lost_chars = orig_chars.saturating_sub(new_chars);
+        let lost_lines = orig_lines.saturating_sub(new_lines);
+        if lost_chars * 100 > orig_chars * 60 && lost_lines * 100 > orig_lines * 50 {
+            let char_pct = (lost_chars * 100) / orig_chars;
+            let line_pct = (lost_lines * 100) / orig_lines;
+            bail!(
+                "{display}: edit safety guard (truncation) rejected output that lost {char_pct}% of characters and {line_pct}% of lines ({orig_lines} -> {new_lines} lines); {GUARD_HINT}"
+            );
+        }
+    }
+
+    if let Some(orig_imports) = top_level_import_count(req.path, req.original) {
+        if orig_imports > 0 && !instruction_mentions_removing_imports(req.instruction) {
+            let new_imports = top_level_import_count(req.path, new_content).unwrap_or(0);
+            if new_imports == 0 {
+                bail!(
+                    "{display}: edit safety guard (dropped imports) rejected output that removed all {orig_imports} top-level import/use statement(s); {GUARD_HINT}"
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -881,6 +1017,9 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
             match_trailing_newline(req.original, parts.join(eol))
         }
     };
+    if !req.skip_safety_guards {
+        check_edit_guards(req, &new_content)?;
+    }
     Ok(EditOutcome {
         new_content,
         meta: Meta::from(&c),
@@ -1158,6 +1297,7 @@ mod tests {
                 context: &[],
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1183,6 +1323,7 @@ mod tests {
                 context: &[],
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1610,5 +1751,238 @@ class Loader:
         assert!(extract_json("Here is some prose").is_err());
         assert!(extract_json("{\"a\": ").is_err());
         assert!(extract_json("```json\n{\"a\": }\n```").is_err());
+    }
+
+    fn make_req<'a>(
+        path: &'a Path,
+        original: &'a str,
+        instruction: &'a str,
+        range: Option<LineRange>,
+        skip_safety_guards: bool,
+    ) -> EditRequest<'a> {
+        EditRequest {
+            path,
+            original,
+            instruction,
+            range,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+            skip_safety_guards,
+        }
+    }
+
+    #[test]
+    fn guard_placeholder_rejects_new_markers_and_allows_existing() {
+        let orig = "fn a() {}\nfn b() {}\n";
+        for marker in [
+            "// ... existing code ...",
+            "# ... existing code ...",
+            "/* ... rest of file ... */",
+            "-- ... unchanged code ...",
+            "<!-- ... omitted ... -->",
+            "// existing code ...",
+        ] {
+            let new_body = format!("fn a() {{}}\n{marker}\n");
+            let req = make_req(Path::new("lib.rs"), orig, "update a", None, false);
+            let err = check_edit_guards(&req, &new_body).unwrap_err().to_string();
+            assert!(
+                err.contains("placeholder marker")
+                    && err.contains("--lines")
+                    && err.contains("--regex")
+                    && err.contains("--symbol")
+                    && err.contains("--no-edit-guards"),
+                "marker `{marker}` error: {err}"
+            );
+        }
+
+        // Ranged edit introducing a new placeholder marker is also rejected.
+        let ranged_req = make_req(
+            Path::new("lib.rs"),
+            orig,
+            "update a",
+            Some(LineRange { start: 1, end: 1 }),
+            false,
+        );
+        assert!(check_edit_guards(&ranged_req, "// ... existing code ...\nfn b() {}\n").is_err());
+
+        // Existing marker preserved in output is exempt.
+        let with_existing = "// ... existing code ...\nfn a() {}\n";
+        let req = make_req(Path::new("lib.rs"), with_existing, "update a", None, false);
+        assert!(check_edit_guards(&req, "// ... existing code ...\nfn a() { 1 }\n").is_ok());
+
+        // Introducing a second copy of an existing marker is still rejected.
+        let doubled = "// ... existing code ...\nfn a() {}\n// ... existing code ...\n";
+        assert!(check_edit_guards(&req, doubled).is_err());
+
+        // Legitimate comments are not flagged.
+        let legit = "// TODO: handle errors\n// Keep existing behavior\nfn a() {}\n";
+        let req = make_req(Path::new("lib.rs"), orig, "add comment", None, false);
+        assert!(check_edit_guards(&req, legit).is_ok());
+    }
+
+    #[test]
+    fn guard_truncation_checks_thresholds_small_files_and_ranges() {
+        let big: String = (1..=50)
+            .map(|i| format!("let line_{i:02} = \"value_{i:02}\";\n"))
+            .collect();
+        assert!(big.lines().count() == 50 && big.chars().count() >= 400);
+
+        // Drop >60% chars and >50% lines (keep 15 of 50 lines = 70% loss).
+        let truncated: String = big.lines().take(15).map(|l| format!("{l}\n")).collect();
+        let req = make_req(Path::new("big.rs"), &big, "edit one line", None, false);
+        let err = check_edit_guards(&req, &truncated).unwrap_err().to_string();
+        assert!(
+            err.contains("truncation") && err.contains("--no-edit-guards"),
+            "got: {err}"
+        );
+
+        // Ranged edit is exempt from truncation guard.
+        let ranged = make_req(
+            Path::new("big.rs"),
+            &big,
+            "delete block",
+            Some(LineRange { start: 16, end: 50 }),
+            false,
+        );
+        assert!(check_edit_guards(&ranged, &truncated).is_ok());
+
+        // Small file (< 20 lines) is exempt even with >= 400 chars.
+        let few_lines: String = (1..=10)
+            .map(|i| format!("let v_{i} = \"{}\";\n", "a".repeat(50)))
+            .collect();
+        assert!(few_lines.lines().count() < 20 && few_lines.chars().count() >= 400);
+        let req = make_req(Path::new("small.rs"), &few_lines, "shrink", None, false);
+        assert!(check_edit_guards(&req, "let v_1 = 1;\n").is_ok());
+
+        // Short file (< 400 chars) is exempt even with >= 20 lines.
+        let short_chars: String = (1..=25).map(|i| format!("x{i}\n")).collect();
+        assert!(short_chars.lines().count() >= 20 && short_chars.chars().count() < 400);
+        let req = make_req(Path::new("short.txt"), &short_chars, "shrink", None, false);
+        assert!(check_edit_guards(&req, "x1\n").is_ok());
+
+        // Dropping >50% lines but <=60% chars passes (both thresholds required).
+        let compact: String = (1..=20)
+            .map(|i| format!("let dense_{i:02} = \"{}\";\n", "b".repeat(45)))
+            .collect();
+        let req = make_req(Path::new("big.rs"), &big, "compact", None, false);
+        assert!(check_edit_guards(&req, &compact).is_ok());
+    }
+
+    #[test]
+    fn guard_dropped_imports_covers_languages_and_exemptions() {
+        let cases = [
+            ("a.rs", "use std::fs;\nfn main() {}\n", "fn main() {}\n"),
+            (
+                "a.ts",
+                "import { foo } from './foo';\nexport const x = 1;\n",
+                "export const x = 2;\n",
+            ),
+            (
+                "a.js",
+                "const fs = require('fs');\nconsole.log(1);\n",
+                "console.log(2);\n",
+            ),
+            (
+                "a.py",
+                "from pathlib import Path\ndef run():\n    return 1\n",
+                "def run():\n    return 2\n",
+            ),
+            (
+                "a.go",
+                "package main\nimport \"fmt\"\nfunc main() {}\n",
+                "package main\nfunc main() {}\n",
+            ),
+            (
+                "A.java",
+                "import java.util.List;\nclass A {}\n",
+                "class A {}\n",
+            ),
+        ];
+
+        for (file, orig, dropped) in cases {
+            let req = make_req(Path::new(file), orig, "update body", None, false);
+            let err = check_edit_guards(&req, dropped).unwrap_err().to_string();
+            assert!(
+                err.contains("dropped imports") && err.contains("--no-edit-guards"),
+                "file `{file}` error: {err}"
+            );
+
+            // Instruction mentioning removing imports is exempt.
+            let allowed = make_req(Path::new(file), orig, "remove unused imports", None, false);
+            assert!(
+                check_edit_guards(&allowed, dropped).is_ok(),
+                "file `{file}` should allow explicit import removal"
+            );
+
+            // Ranged edit is exempt.
+            let ranged = make_req(
+                Path::new(file),
+                orig,
+                "update body",
+                Some(LineRange { start: 1, end: 1 }),
+                false,
+            );
+            assert!(check_edit_guards(&ranged, dropped).is_ok());
+        }
+
+        // Unrelated "remove" + English verb "use" does NOT bypass the guard.
+        let rs_req = make_req(
+            Path::new("a.rs"),
+            "use std::fs;\nfn main() {}\n",
+            "remove helper and use a constant",
+            None,
+            false,
+        );
+        assert!(check_edit_guards(&rs_req, "fn main() {}\n").is_err());
+
+        // Non-source extensions are exempt.
+        let txt_req = make_req(
+            Path::new("notes.txt"),
+            "import something\nhello\n",
+            "update",
+            None,
+            false,
+        );
+        assert!(check_edit_guards(&txt_req, "hello\n").is_ok());
+    }
+
+    #[tokio::test]
+    async fn skip_safety_guards_bypasses_post_merge_but_keeps_empty_and_length_checks() {
+        let orig = "use std::fs;\nfn main() {}\n";
+
+        // Guard rejects by default.
+        let (client, _) =
+            crate::test_support::mock_client("```rs\n// ... existing code ...\nfn main() {}\n```");
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, false),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("placeholder marker"), "got: {err}");
+
+        // Opt-out allows it.
+        let (client, _) =
+            crate::test_support::mock_client("```rs\n// ... existing code ...\nfn main() {}\n```");
+        let out = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, true),
+        )
+        .await
+        .unwrap();
+        assert!(out.new_content.contains("// ... existing code ..."));
+
+        // Opt-out still rejects empty whole-file output.
+        let (client, _) = crate::test_support::mock_client("```rs\n\n```");
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, true),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("empty file"), "got: {err}");
     }
 }

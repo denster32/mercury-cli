@@ -259,7 +259,8 @@ fn tool_list() -> Value {
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."}
                 },
                 "required": ["files", "instruction"]
             },
@@ -354,6 +355,8 @@ struct EditArgs {
     verify: Option<String>,
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    skip_safety_guards: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -519,6 +522,7 @@ async fn call_tool(
                         lines: parsed.lines.clone(),
                         regex: parsed.regex.clone(),
                         symbol: parsed.symbol.clone(),
+                        skip_safety_guards: parsed.skip_safety_guards,
                     },
                 })
                 .collect();
