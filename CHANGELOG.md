@@ -25,6 +25,8 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
+- `mercury --json` output for `gen`, `providers`, and `doctor` now includes an additive top-level `ok` boolean (`!truncated` for `gen`, `true` for `providers`, and whether any provider answered for `doctor`), matching `edit`, `fill`, `batch`, `bench`, and `init`. MCP `mercury_generate` and `mercury_batch` also emit top-level `ok` in `structuredContent` (matching `!isError`) and declare `ok` as required in their `outputSchema`.
+- Malformed `--extra` flags, invalid `batch` JSONL lines (syntax errors, conflicting selectors, `code` + `schema`, invalid `schema` values, empty `edit` instructions, and empty `gen` prompts), and empty `edit -i` instructions (inline or piped via `-`) now exit with code `2` (usage error) and emit `{ "ok": false, "error": ... }` under `--json`. MCP `mercury_edit` and `mercury_generate` also reject empty instructions and prompts before calling a provider.
 - `mercury --json batch` now prints one JSON object, `{"ok", "results", "verify"}` (`verify` only when `--verify` ran), like `edit --json`. Bare `mercury batch` still prints one JSON line per job with verify status on stderr.
 - Empty `gen` prompts and multi-file `edit --lines` now return exit code `2` (usage error) instead of `1`, and emit the JSON error envelope on stdout under `--json`.
 - `mercury batch` and `mercury mcp` now validate job and tool arguments with strict typed `serde` deserialization (`deny_unknown_fields`), rejecting unknown keys, op-mismatched batch keys, mistyped values, and non-object MCP `arguments` before dispatching any provider request.
