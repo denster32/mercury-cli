@@ -1109,8 +1109,20 @@ pub fn extract_and_validate_json(raw: &str, validator: &jsonschema::Validator) -
 }
 
 pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    prepare_gen_with_context(req, &context)
+}
+
+pub(crate) fn prepare_gen_with_context(
+    req: &GenRequest,
+    context: &[(&str, &str)],
+) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
-    for (path, body) in &req.context {
+    for (path, body) in context {
         user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
     }
     user.push_str(&req.prompt);
@@ -1147,7 +1159,20 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
-    let (messages, opts) = prepare_gen(req);
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    generate_with_context(client, req, &context).await
+}
+
+pub(crate) async fn generate_with_context(
+    client: &Client,
+    req: &GenRequest,
+    context: &[(&str, &str)],
+) -> Result<GenResult> {
+    let (messages, opts) = prepare_gen_with_context(req, context);
     let c = client.chat(&messages, &opts).await?;
     let output = if let Some(schema) = &req.schema {
         if c.truncated() {
@@ -1447,7 +1472,7 @@ pub struct EditOutcome {
     pub meta: Meta,
 }
 
-fn context_block(context: &[(String, String)]) -> String {
+fn context_block(context: &[(&str, &str)]) -> String {
     let mut s = String::new();
     for (path, body) in context {
         s.push_str(&format!(
@@ -1468,9 +1493,21 @@ pub struct PreparedEdit<'a> {
 }
 
 pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    prepare_edit_with_context(req, &context)
+}
+
+pub(crate) fn prepare_edit_with_context<'a>(
+    req: &EditRequest<'a>,
+    context: &[(&str, &str)],
+) -> Result<PreparedEdit<'a>> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
-    let ctx = context_block(req.context);
+    let ctx = context_block(context);
 
     let (user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
         None => (
@@ -1531,8 +1568,21 @@ pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
 }
 
 pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    edit_with_context(client, req, &context).await
+}
+
+pub(crate) async fn edit_with_context(
+    client: &Client,
+    req: &EditRequest<'_>,
+    context: &[(&str, &str)],
+) -> Result<EditOutcome> {
     let display = req.path.display().to_string();
-    let prepared = prepare_edit(req)?;
+    let prepared = prepare_edit_with_context(req, context)?;
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     if c.truncated() {
         bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol.");
@@ -1599,6 +1649,18 @@ pub struct PreparedFill<'a> {
 }
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    prepare_fill_with_context(req, &context)
+}
+
+pub(crate) fn prepare_fill_with_context<'a>(
+    req: &FillRequest<'a>,
+    context: &[(&str, &str)],
+) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
     if req.marker.trim().is_empty() {
         bail!("{display}: marker cannot be empty or whitespace-only");
@@ -1615,7 +1677,7 @@ pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     }
 
     let lang = fence_lang(req.path);
-    let ctx = context_block(req.context);
+    let ctx = context_block(context);
     let mut holes = Vec::with_capacity(hits.len());
     let system = compose_system(Some(FILL_SYSTEM), req.instructions, req.system)
         .expect("FILL_SYSTEM is always present");
@@ -1706,16 +1768,28 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
-    fill_with_concurrency(client, req, crate::ops::RunOptions::default().concurrency).await
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    fill_with_context(
+        client,
+        req,
+        &context,
+        crate::ops::RunOptions::default().concurrency,
+    )
+    .await
 }
 
-pub(crate) async fn fill_with_concurrency(
+pub(crate) async fn fill_with_context(
     client: &Client,
     req: &FillRequest<'_>,
+    context: &[(&str, &str)],
     concurrency: usize,
 ) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
-    let prepared = prepare_fill(req)?;
+    let prepared = prepare_fill_with_context(req, context)?;
     let multi = prepared.holes.len() > 1;
     let hole_results =
         crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {

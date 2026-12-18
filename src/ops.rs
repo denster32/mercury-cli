@@ -365,7 +365,10 @@ fn dry_run_one(
     client: &Client,
     job: &FileJob,
     original: &str,
+    context: &[(&str, &str)],
     opts: &RunOptions,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
 ) -> Result<DryRunPreview> {
     match &job.task {
         FileTask::Edit {
@@ -387,18 +390,21 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_edit(&EditRequest {
-                path: &job.path,
-                original,
-                instruction,
-                range,
-                context: &opts.context,
-                instructions,
-                system: system.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-                skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-            })?;
+            let prepared = tasks::prepare_edit_with_context(
+                &EditRequest {
+                    path: &job.path,
+                    original,
+                    instruction,
+                    range,
+                    context: &[],
+                    instructions,
+                    system: system.as_deref(),
+                    temperature,
+                    max_tokens,
+                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+                },
+                context,
+            )?;
             let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
             Ok(DryRunPreview {
                 estimate,
@@ -416,17 +422,20 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_fill(&FillRequest {
-                path: &job.path,
-                original,
-                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                hint: hint.as_deref(),
-                context: &opts.context,
-                instructions,
-                system: system.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-            })?;
+            let prepared = tasks::prepare_fill_with_context(
+                &FillRequest {
+                    path: &job.path,
+                    original,
+                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                    hint: hint.as_deref(),
+                    context: &[],
+                    instructions,
+                    system: system.as_deref(),
+                    temperature,
+                    max_tokens,
+                },
+                context,
+            )?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -473,12 +482,44 @@ fn dry_run_one(
 }
 
 async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+    let context: Vec<(&str, &str)> = opts
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    run_one_with_context(
+        client,
+        job,
+        &context,
+        opts,
+        opts.temperature,
+        opts.max_tokens,
+    )
+    .await
+}
+
+pub(crate) async fn run_one_with_context(
+    client: &Client,
+    job: &FileJob,
+    context: &[(&str, &str)],
+    opts: &RunOptions,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
     if opts.dry_run {
-        return match dry_run_one(client, job, &original, opts) {
+        return match dry_run_one(
+            client,
+            job,
+            &original,
+            context,
+            opts,
+            temperature,
+            max_tokens,
+        ) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
@@ -511,20 +552,21 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            tasks::edit(
+            tasks::edit_with_context(
                 client,
                 &EditRequest {
                     path: &job.path,
                     original: &original,
                     instruction,
                     range,
-                    context: &opts.context,
+                    context: &[],
                     instructions,
                     system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
+                    temperature,
+                    max_tokens,
                     skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
                 },
+                context,
             )
             .await
             .map(|o| (o.new_content, o.meta))
@@ -538,19 +580,20 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            tasks::fill_with_concurrency(
+            tasks::fill_with_context(
                 client,
                 &FillRequest {
                     path: &job.path,
                     original: &original,
                     marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                     hint: hint.as_deref(),
-                    context: &opts.context,
+                    context: &[],
                     instructions,
                     system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
+                    temperature,
+                    max_tokens,
                 },
+                context,
                 opts.concurrency,
             )
             .await
