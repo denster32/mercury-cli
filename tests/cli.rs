@@ -6226,17 +6226,27 @@ fn mcp_tools_expand_directory_and_glob_context_files() {
     // Only the 3 valid calls should have hit the stub provider.
     assert_eq!(stub.count(), 3);
     let reqs = stub.requests.lock().unwrap();
-    let edit_prompt = user_prompt(&reqs[0]);
+    // MCP calls run concurrently, so match each request by its content rather
+    // than by arrival order.
+    let prompts: Vec<String> = reqs.iter().map(user_prompt).collect();
+    let find = |needle: &str| {
+        prompts
+            .iter()
+            .find(|p| p.contains(needle))
+            .unwrap_or_else(|| panic!("no request containing {needle:?}: {prompts:?}"))
+            .clone()
+    };
+    let edit_prompt = find("edit_me.rs");
     assert!(edit_prompt.contains("const A: i32 = 1;"));
     assert!(edit_prompt.contains("const B: i32 = 2;"));
     assert!(!edit_prompt.contains("skip me"));
 
-    let fill_prompt = user_prompt(&reqs[1]);
+    let fill_prompt = find("fill_me.rs");
     assert!(fill_prompt.contains("const A: i32 = 1;"));
     assert!(fill_prompt.contains("const B: i32 = 2;"));
     assert!(fill_prompt.contains("skip me"));
 
-    let gen_prompt = user_prompt(&reqs[2]);
+    let gen_prompt = find("use ctx");
     assert!(gen_prompt.contains("const A: i32 = 1;"));
     assert!(gen_prompt.contains("const B: i32 = 2;"));
     assert!(!gen_prompt.contains("skip me"));
