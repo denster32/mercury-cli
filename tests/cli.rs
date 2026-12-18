@@ -7103,3 +7103,236 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
     }
     assert!(!dir.path().join(".mercury.toml").exists());
 }
+
+fn parse_help_subcommands(help: &str) -> Vec<String> {
+    let mut subcommands = Vec::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        if line.trim() == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if !in_commands {
+            continue;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if line.starts_with("  ") && !line.starts_with("   ") {
+            if let Some(name) = line.split_whitespace().next() {
+                if name != "help" {
+                    subcommands.push(name.to_string());
+                }
+            }
+        }
+    }
+    subcommands
+}
+
+fn parse_help_long_flags(help: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut in_options = false;
+    for line in help.lines() {
+        if line.trim() == "Options:" {
+            in_options = true;
+            continue;
+        }
+        if !in_options {
+            continue;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        for tok in line.split_whitespace() {
+            let trimmed = tok.trim_end_matches(',');
+            if trimmed.starts_with("--")
+                && trimmed.len() > 2
+                && trimmed != "--help"
+                && trimmed != "--version"
+                && trimmed
+                    .chars()
+                    .skip(2)
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                flags.push(trimmed.to_string());
+                break;
+            }
+        }
+    }
+    flags
+}
+
+fn extract_markdown_section<'a>(doc: &'a str, heading: &str) -> Option<&'a str> {
+    let start = doc.find(heading)?;
+    let rest = &doc[start + heading.len()..];
+    let end = rest
+        .find("\n#### ")
+        .into_iter()
+        .chain(rest.find("\n### "))
+        .chain(rest.find("\n## "))
+        .min()
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+#[test]
+fn docs_mcp_tool_schemas_match_tools_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "default = \"local\"\nfallback = []\n");
+    let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tools = resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list should return a tools array");
+    assert!(!tools.is_empty(), "tools/list returned no tools");
+
+    let guide_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/AGENT_GUIDE.md");
+    let guide = std::fs::read_to_string(&guide_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", guide_path.display()));
+
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool must have a string name");
+        let heading = format!("#### `{name}`");
+        let section = extract_markdown_section(&guide, &heading).unwrap_or_else(|| {
+            panic!("docs/AGENT_GUIDE.md is missing a section headed `{heading}`")
+        });
+
+        let documented: std::collections::BTreeSet<&str> = section
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("| `")?;
+                let end = rest.find("` |")?;
+                Some(&rest[..end])
+            })
+            .collect();
+
+        let properties = tool["inputSchema"]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("MCP tool `{name}` missing inputSchema.properties"));
+
+        for param in properties.keys() {
+            assert!(
+                documented.contains(param.as_str()),
+                "docs/AGENT_GUIDE.md is missing MCP parameter `{param}` in the `{name}` table"
+            );
+        }
+        for doc_param in &documented {
+            assert!(
+                properties.contains_key(*doc_param),
+                "docs/AGENT_GUIDE.md documents unknown MCP parameter `{doc_param}` in the `{name}` table"
+            );
+        }
+    }
+}
+
+#[test]
+fn docs_cli_subcommands_and_flags_match_help() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let docs: [(&str, String); 3] = [
+        "README.md",
+        "docs/AGENT_GUIDE.md",
+        "skills/mercury/SKILL.md",
+    ]
+    .map(|rel| {
+        let body = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        (rel, body)
+    });
+
+    let top_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .arg("--help")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let top_help = String::from_utf8(top_help_out.stdout).unwrap();
+
+    let subcommands = parse_help_subcommands(&top_help);
+    assert!(
+        !subcommands.is_empty(),
+        "failed to parse subcommands from `mercury --help`"
+    );
+    for subcmd in &subcommands {
+        let needle = format!("mercury {subcmd}");
+        for (rel, body) in &docs {
+            assert!(
+                body.contains(&needle),
+                "{rel} is missing shipped CLI subcommand `{subcmd}` (expected `{needle}`)"
+            );
+        }
+    }
+
+    let global_flags = parse_help_long_flags(&top_help);
+    assert!(
+        !global_flags.is_empty(),
+        "failed to parse global flags from `mercury --help`"
+    );
+    for flag in &global_flags {
+        assert!(
+            docs[0].1.contains(flag),
+            "README.md is missing shipped global CLI flag `{flag}`"
+        );
+    }
+
+    let edit_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["edit", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let edit_flags = parse_help_long_flags(&String::from_utf8(edit_help_out.stdout).unwrap());
+
+    let gen_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["gen", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let gen_flags = parse_help_long_flags(&String::from_utf8(gen_help_out.stdout).unwrap());
+
+    let key_flags = [
+        "--lines",
+        "--regex",
+        "--symbol",
+        "--context",
+        "--max-tokens",
+        "--no-edit-guards",
+        "--write",
+        "--verify",
+        "--verify-timeout",
+        "--code",
+        "--schema",
+        "--stream",
+        "--output",
+        "--profile",
+        "--config",
+        "--max-cost",
+        "--extra",
+        "--color",
+        "--dry-run",
+        "--json",
+    ];
+    for flag in key_flags {
+        let flag_str = flag.to_string();
+        assert!(
+            global_flags.contains(&flag_str)
+                || edit_flags.contains(&flag_str)
+                || gen_flags.contains(&flag_str),
+            "expected key flag `{flag}` to be present in CLI --help output"
+        );
+        for (rel, body) in &docs {
+            assert!(
+                body.contains(flag),
+                "{rel} is missing key CLI flag `{flag}`"
+            );
+        }
+    }
+}
