@@ -17,6 +17,7 @@ use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, Meta};
+use crate::UsageError;
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(
@@ -556,19 +557,27 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
 /// nearest existing ancestor is not a directory.
 pub fn validate_output_path(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
-        bail!("output path is empty");
+        return Err(UsageError::new("output path is empty").into());
     }
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\")) {
-        bail!("{}: output path is a directory", path.display());
+        return Err(
+            UsageError::new(format!("{}: output path is a directory", path.display())).into(),
+        );
     }
     if path.file_name().is_none() {
-        bail!("{}: output path has no file name", path.display());
+        return Err(
+            UsageError::new(format!("{}: output path has no file name", path.display())).into(),
+        );
     }
     match std::fs::metadata(path) {
         Ok(meta) => {
             if meta.is_dir() {
-                bail!("{}: output path is a directory", path.display());
+                return Err(UsageError::new(format!(
+                    "{}: output path is a directory",
+                    path.display()
+                ))
+                .into());
             }
             return Ok(());
         }
@@ -588,21 +597,23 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
         match std::fs::metadata(ancestor) {
             Ok(meta) => {
                 if !meta.is_dir() {
-                    bail!(
+                    return Err(UsageError::new(format!(
                         "{}: parent path {} is not a directory",
                         path.display(),
                         ancestor.display()
-                    );
+                    ))
+                    .into());
                 }
                 return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if std::fs::symlink_metadata(ancestor).is_ok() {
-                    bail!(
+                    return Err(UsageError::new(format!(
                         "{}: parent path {} is not a directory",
                         path.display(),
                         ancestor.display()
-                    );
+                    ))
+                    .into());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
@@ -1372,8 +1383,13 @@ fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex
         }
     }
     re.push('$');
-    regex_lite::Regex::new(&re)
-        .with_context(|| format!("invalid context glob pattern `{}`", raw_pattern.display()))
+    regex_lite::Regex::new(&re).map_err(|e| {
+        UsageError::new(format!(
+            "invalid context glob pattern `{}`: {e}",
+            raw_pattern.display()
+        ))
+        .into()
+    })
 }
 
 fn is_dot_segment(seg: &str) -> bool {
@@ -1390,8 +1406,13 @@ fn compile_segment_regex(seg: &str, raw_pattern: &Path) -> Result<regex_lite::Re
         compile_non_dot_segment(&chars, &mut re);
     }
     re.push('$');
-    regex_lite::Regex::new(&re)
-        .with_context(|| format!("invalid context glob pattern `{}`", raw_pattern.display()))
+    regex_lite::Regex::new(&re).map_err(|e| {
+        UsageError::new(format!(
+            "invalid context glob pattern `{}`: {e}",
+            raw_pattern.display()
+        ))
+        .into()
+    })
 }
 
 struct GlobPlan {
@@ -1730,22 +1751,34 @@ mod tests {
     fn validate_output_path_checks_targets_without_touching_disk() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Empty and nameless paths fail.
-        assert!(validate_output_path(Path::new("")).is_err());
-        assert!(validate_output_path(Path::new(".")).is_err());
-        assert!(validate_output_path(Path::new("..")).is_err());
-        assert!(validate_output_path(Path::new("sub/")).is_err());
+        // Empty and nameless paths fail with UsageError.
+        for bad in [
+            Path::new(""),
+            Path::new("."),
+            Path::new(".."),
+            Path::new("sub/"),
+        ] {
+            let err = validate_output_path(bad).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for {}, got: {err:#}",
+                bad.display()
+            );
+        }
 
-        // Existing directory fails.
+        // Existing directory fails with UsageError.
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
-        assert!(validate_output_path(&sub).is_err());
+        let err = validate_output_path(&sub).unwrap_err();
+        assert!(err.chain().any(|c| c.is::<UsageError>()));
 
-        // Non-directory ancestor fails.
+        // Non-directory ancestor fails with UsageError.
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "not a dir").unwrap();
-        assert!(validate_output_path(&blocker.join("child.rs")).is_err());
-        assert!(validate_output_path(&blocker.join("deep/child.rs")).is_err());
+        for bad in [blocker.join("child.rs"), blocker.join("deep/child.rs")] {
+            let err = validate_output_path(&bad).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()));
+        }
 
         // Missing parent directories are allowed and not created by validation.
         let missing_parent = dir.path().join("will_not_be_created");
@@ -1756,18 +1789,34 @@ mod tests {
         // Existing regular file is allowed.
         assert!(validate_output_path(&blocker).is_ok());
 
-        // Symlink pointing to a directory fails via metadata lookup.
+        // Symlink pointing to a directory fails via metadata lookup with UsageError.
         #[cfg(unix)]
         {
             let link_to_dir = dir.path().join("link_to_dir");
             std::os::unix::fs::symlink(&sub, &link_to_dir).unwrap();
-            assert!(validate_output_path(&link_to_dir).is_err());
+            let err = validate_output_path(&link_to_dir).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()));
 
             let link_to_file = dir.path().join("link_to_file");
             std::os::unix::fs::symlink(&blocker, &link_to_file).unwrap();
             assert!(validate_output_path(&link_to_file).is_ok());
-            assert!(validate_output_path(&link_to_file.join("nested.rs")).is_err());
+            let err = validate_output_path(&link_to_file.join("nested.rs")).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()));
         }
+    }
+
+    #[test]
+    fn glob_to_regex_invalid_character_range_returns_usage_error() {
+        let err = glob_to_regex("[z-a]", Path::new("[z-a]")).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError for invalid glob, got: {err:#}"
+        );
+        assert!(
+            err.to_string()
+                .contains("invalid context glob pattern `[z-a]`"),
+            "got: {err}"
+        );
     }
 
     #[cfg(unix)]
