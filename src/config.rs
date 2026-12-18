@@ -6,7 +6,7 @@
 //! anything from a local SGLang server running a diffusion LLM to OpenRouter
 //! can be plugged in without code changes.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +74,131 @@ impl Provider {
     }
 }
 
+/// Partial provider definition from a config file. Every field is optional so
+/// global and project configs can override or extend presets and lower layers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffusion: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_in_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_out_per_mtok: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, toml::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, BTreeMap<String, toml::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_usage_cost: Option<bool>,
+}
+
+fn resolve_api_key_env(override_val: Option<String>, inherited: Option<String>) -> Option<String> {
+    match override_val {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s),
+        None => inherited,
+    }
+}
+
+impl ProviderOverride {
+    fn merge(&mut self, over: Self) {
+        if over.base_url.is_some() {
+            self.base_url = over.base_url;
+        }
+        if over.model.is_some() {
+            self.model = over.model;
+        }
+        if over.api_key_env.is_some() {
+            self.api_key_env = over.api_key_env;
+        }
+        if over.diffusion.is_some() {
+            self.diffusion = over.diffusion;
+        }
+        if over.price_in_per_mtok.is_some() {
+            self.price_in_per_mtok = over.price_in_per_mtok;
+        }
+        if over.price_out_per_mtok.is_some() {
+            self.price_out_per_mtok = over.price_out_per_mtok;
+        }
+        if over.timeout_secs.is_some() {
+            self.timeout_secs = over.timeout_secs;
+        }
+        if over.request_usage_cost.is_some() {
+            self.request_usage_cost = over.request_usage_cost;
+        }
+        self.extra.extend(over.extra);
+        for (profile, fields) in over.profiles {
+            self.profiles.entry(profile).or_default().extend(fields);
+        }
+    }
+
+    fn apply_to(self, mut base: Provider) -> Provider {
+        let model_changed = self.model.as_deref().is_some_and(|m| m != base.model);
+        if let Some(base_url) = self.base_url {
+            base.base_url = base_url;
+        }
+        if let Some(model) = self.model {
+            base.model = model;
+        }
+        base.api_key_env = resolve_api_key_env(self.api_key_env, base.api_key_env);
+        if let Some(diffusion) = self.diffusion {
+            base.diffusion = diffusion;
+        }
+        if model_changed {
+            base.price_in_per_mtok = self.price_in_per_mtok;
+            base.price_out_per_mtok = self.price_out_per_mtok;
+        } else {
+            if self.price_in_per_mtok.is_some() {
+                base.price_in_per_mtok = self.price_in_per_mtok;
+            }
+            if self.price_out_per_mtok.is_some() {
+                base.price_out_per_mtok = self.price_out_per_mtok;
+            }
+        }
+        base.extra.extend(self.extra);
+        for (profile, fields) in self.profiles {
+            base.profiles.entry(profile).or_default().extend(fields);
+        }
+        if self.timeout_secs.is_some() {
+            base.timeout_secs = self.timeout_secs;
+        }
+        if let Some(request_usage_cost) = self.request_usage_cost {
+            base.request_usage_cost = request_usage_cost;
+        }
+        base
+    }
+
+    fn into_provider(self, name: &str) -> Result<Provider> {
+        let base_url = self
+            .base_url
+            .with_context(|| format!("provider `{name}` is missing required field `base_url`"))?;
+        let model = self
+            .model
+            .with_context(|| format!("provider `{name}` is missing required field `model`"))?;
+        Ok(Provider {
+            base_url,
+            model,
+            api_key_env: resolve_api_key_env(self.api_key_env, None),
+            diffusion: self.diffusion.unwrap_or(false),
+            price_in_per_mtok: self.price_in_per_mtok,
+            price_out_per_mtok: self.price_out_per_mtok,
+            extra: self.extra,
+            profiles: self.profiles,
+            timeout_secs: self.timeout_secs,
+            request_usage_cost: self.request_usage_cost.unwrap_or(false),
+        })
+    }
+}
+
 /// On-disk config file shape. Every field is optional so files can be partial.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,7 +216,7 @@ pub struct ConfigFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
     #[serde(default)]
-    pub providers: BTreeMap<String, Provider>,
+    pub providers: BTreeMap<String, ProviderOverride>,
 }
 
 /// Effective configuration after merging presets, files and environment.
@@ -205,7 +330,14 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     if over.max_cost_usd.is_some() {
         base.max_cost_usd = over.max_cost_usd;
     }
-    base.providers.extend(over.providers);
+    for (name, override_cfg) in over.providers {
+        match base.providers.entry(name) {
+            Entry::Occupied(mut e) => e.get_mut().merge(override_cfg),
+            Entry::Vacant(e) => {
+                e.insert(override_cfg);
+            }
+        }
+    }
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
@@ -273,21 +405,13 @@ impl Config {
     pub fn from_file(file: ConfigFile, sources: Vec<PathBuf>) -> Result<Self> {
         let local_configured = file.providers.contains_key("local");
         let mut providers = presets();
-        for (name, mut provider) in file.providers {
-            if let Some(preset) = providers.get(&name) {
-                if provider.model == preset.model {
-                    if provider.price_in_per_mtok.is_none() {
-                        provider.price_in_per_mtok = preset.price_in_per_mtok;
-                    }
-                    if provider.price_out_per_mtok.is_none() {
-                        provider.price_out_per_mtok = preset.price_out_per_mtok;
-                    }
-                    if !provider.request_usage_cost {
-                        provider.request_usage_cost = preset.request_usage_cost;
-                    }
-                }
-            }
-            providers.insert(name, provider);
+        for (name, override_cfg) in file.providers {
+            let resolved = if let Some(preset) = providers.remove(&name) {
+                override_cfg.apply_to(preset)
+            } else {
+                override_cfg.into_provider(&name)?
+            };
+            providers.insert(name, resolved);
         }
 
         let default = env::var("MERCURY_PROVIDER")
@@ -484,17 +608,11 @@ mod tests {
         let mut file = ConfigFile::default();
         file.providers.insert(
             "x".into(),
-            Provider {
-                base_url: "http://h/v1".into(),
-                model: "m".into(),
+            ProviderOverride {
+                base_url: Some("http://h/v1".into()),
+                model: Some("m".into()),
                 api_key_env: Some("MERCURY_TEST_SURELY_UNSET_KEY".into()),
-                diffusion: false,
-                price_in_per_mtok: None,
-                price_out_per_mtok: None,
-                extra: BTreeMap::new(),
-                profiles: BTreeMap::new(),
-                timeout_secs: None,
-                request_usage_cost: false,
+                ..ProviderOverride::default()
             },
         );
         let cfg = Config::from_file(file, vec![]).unwrap();
@@ -577,5 +695,229 @@ diffusion = true
         let cfg = Config::from_file(file, vec![]).unwrap();
         assert!(cfg.local_configured);
         assert!(cfg.is_provider_ready("local"));
+    }
+
+    #[test]
+    fn uncommented_starter_profile_inherits_local_preset() {
+        let uncommented = STARTER_CONFIG
+            .replace(
+                "# [providers.local.profiles.fast]",
+                "[providers.local.profiles.fast]",
+            )
+            .replace("# steps = 16", "steps = 16");
+        let file: ConfigFile = toml::from_str(&uncommented).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        assert!(cfg.local_configured);
+        assert!(cfg.is_provider_ready("local"));
+
+        let preset = &presets()["local"];
+        let local = &cfg.providers["local"];
+        assert_eq!(local.base_url, preset.base_url);
+        assert_eq!(local.model, preset.model);
+        assert_eq!(local.diffusion, preset.diffusion);
+        assert_eq!(local.price_in_per_mtok, Some(0.0));
+        assert_eq!(local.price_out_per_mtok, Some(0.0));
+        assert_eq!(local.timeout_secs, Some(300));
+        assert_eq!(
+            local.profiles["fast"].get("steps"),
+            Some(&toml::Value::Integer(16))
+        );
+    }
+
+    #[test]
+    fn partial_preset_override_inherits_auth_diffusion_and_clears_stale_prices() {
+        let toml_str = r#"
+[providers.zenmux]
+model = "custom/other-model"
+
+[providers.openrouter]
+extra = { provider = { sort = "throughput" } }
+"#;
+        let file: ConfigFile = toml::from_str(toml_str).unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+
+        let zenmux = &cfg.providers["zenmux"];
+        assert_eq!(zenmux.base_url, "https://zenmux.ai/api/v1");
+        assert_eq!(zenmux.model, "custom/other-model");
+        assert_eq!(zenmux.api_key_env.as_deref(), Some("ZENMUX_API_KEY"));
+        assert!(zenmux.diffusion);
+        assert_eq!(zenmux.price_in_per_mtok, None);
+        assert_eq!(zenmux.price_out_per_mtok, None);
+
+        let openrouter = &cfg.providers["openrouter"];
+        assert_eq!(openrouter.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(openrouter.model, "deepseek/deepseek-v4-flash");
+        assert_eq!(
+            openrouter.api_key_env.as_deref(),
+            Some("OPENROUTER_API_KEY")
+        );
+        assert!(!openrouter.diffusion);
+        assert_eq!(openrouter.price_in_per_mtok, Some(0.09));
+        assert_eq!(openrouter.price_out_per_mtok, Some(0.18));
+        assert!(openrouter.request_usage_cost);
+        assert!(openrouter.extra.contains_key("provider"));
+    }
+
+    #[test]
+    fn empty_api_key_env_clears_inherited_auth() {
+        let preset_override: ConfigFile = toml::from_str(
+            r#"
+[providers.zenmux]
+base_url = "http://127.0.0.1:4000/v1"
+api_key_env = ""
+"#,
+        )
+        .unwrap();
+        let cfg = Config::from_file(preset_override, vec![]).unwrap();
+        let zenmux = &cfg.providers["zenmux"];
+        assert_eq!(zenmux.api_key_env, None);
+        assert!(zenmux.is_ready());
+
+        let mut global: ConfigFile = toml::from_str(
+            r#"
+[providers.custom]
+base_url = "https://example.com/v1"
+model = "m"
+api_key_env = "CUSTOM_KEY"
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[providers.custom]
+api_key_env = ""
+"#,
+        )
+        .unwrap();
+        merge(&mut global, project);
+        let cfg = Config::from_file(global, vec![]).unwrap();
+        assert_eq!(cfg.providers["custom"].api_key_env, None);
+        assert!(cfg.providers["custom"].is_ready());
+    }
+
+    #[test]
+    fn merge_preserves_untouched_fields_and_deep_merges_extra_and_profiles() {
+        let mut global: ConfigFile = toml::from_str(
+            r#"
+[providers.custom]
+base_url = "https://example.com/v1"
+model = "model-a"
+api_key_env = "CUSTOM_KEY"
+diffusion = true
+timeout_secs = 120
+extra = { steps = 32, threshold = 0.9 }
+
+[providers.custom.profiles.fast]
+steps = 16
+block_length = 4
+
+[providers.custom.profiles.careful]
+steps = 64
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[providers.custom]
+model = "model-b"
+extra = { steps = 24, temperature = 0.2 }
+
+[providers.custom.profiles.fast]
+steps = 8
+"#,
+        )
+        .unwrap();
+        merge(&mut global, project);
+        let cfg = Config::from_file(global, vec![]).unwrap();
+        let custom = &cfg.providers["custom"];
+        assert_eq!(custom.base_url, "https://example.com/v1");
+        assert_eq!(custom.model, "model-b");
+        assert_eq!(custom.api_key_env.as_deref(), Some("CUSTOM_KEY"));
+        assert!(custom.diffusion);
+        assert_eq!(custom.timeout_secs, Some(120));
+        assert_eq!(custom.extra.get("steps"), Some(&toml::Value::Integer(24)));
+        assert_eq!(
+            custom.extra.get("threshold"),
+            Some(&toml::Value::Float(0.9))
+        );
+        assert_eq!(
+            custom.extra.get("temperature"),
+            Some(&toml::Value::Float(0.2))
+        );
+        assert_eq!(
+            custom.profiles["fast"].get("steps"),
+            Some(&toml::Value::Integer(8))
+        );
+        assert_eq!(
+            custom.profiles["fast"].get("block_length"),
+            Some(&toml::Value::Integer(4))
+        );
+        assert_eq!(
+            custom.profiles["careful"].get("steps"),
+            Some(&toml::Value::Integer(64))
+        );
+    }
+
+    #[test]
+    fn custom_provider_requires_base_url_and_model() {
+        let missing_model: ConfigFile = toml::from_str(
+            r#"
+[providers.fast]
+base_url = "https://openrouter.ai/api/v1"
+"#,
+        )
+        .unwrap();
+        let err = Config::from_file(missing_model, vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fast"), "expected provider name in: {err}");
+        assert!(err.contains("model"), "expected field name in: {err}");
+
+        let missing_url: ConfigFile = toml::from_str(
+            r#"
+[providers.fast]
+model = "qwen/qwen3.7-flash"
+"#,
+        )
+        .unwrap();
+        let err = Config::from_file(missing_url, vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fast"), "expected provider name in: {err}");
+        assert!(err.contains("base_url"), "expected field name in: {err}");
+
+        // Assembling base_url in global and model in project succeeds.
+        let mut global: ConfigFile = toml::from_str(
+            r#"
+[providers.fast]
+base_url = "https://openrouter.ai/api/v1"
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[providers.fast]
+model = "qwen/qwen3.7-flash"
+"#,
+        )
+        .unwrap();
+        merge(&mut global, project);
+        let cfg = Config::from_file(global, vec![]).unwrap();
+        assert_eq!(
+            cfg.providers["fast"].base_url,
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(cfg.providers["fast"].model, "qwen/qwen3.7-flash");
+    }
+
+    #[test]
+    fn provider_override_rejects_unknown_fields() {
+        let res: Result<ConfigFile, _> = toml::from_str(
+            r#"
+[providers.local]
+modle = "typo"
+"#,
+        );
+        assert!(res.is_err());
     }
 }
