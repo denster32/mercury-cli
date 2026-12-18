@@ -18,7 +18,7 @@ A small, fast worker CLI that *other* agents call to do well-specified code edit
   - A failed verify restores every file it touched.
   - Writes are atomic.
 - **Tests:** every behavior change comes with a test in `tests/cli.rs` (it runs the real binary against a stub server, so no API keys are needed) or a unit test.
-- Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo test` before pushing.
+- Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo audit` before pushing.
 
 ## Roadmap (good next PRs)
 
