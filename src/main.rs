@@ -13,7 +13,10 @@ use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::mcp;
-use mercury::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
+use mercury::ops::{
+    self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
+    VerifyReport,
+};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 use mercury::UsageError;
@@ -67,6 +70,16 @@ struct Global {
     /// Suppress the stats line on stderr.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Emit redacted HTTP diagnostics (URL, status, retries, fallbacks, error bodies) on stderr.
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "MERCURY_VERBOSE",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        conflicts_with = "quiet"
+    )]
+    verbose: bool,
     /// Stop issuing requests once this invocation has spent this many USD.
     #[arg(long, global = true)]
     max_cost: Option<f64>,
@@ -172,7 +185,10 @@ enum Command {
         apply: ApplyArgs,
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
-    Mcp,
+    Mcp {
+        #[command(flatten)]
+        timeout: VerifyTimeoutArgs,
+    },
     /// Check configuration and ping each provider.
     Doctor,
     /// Benchmark configured providers for latency, throughput, cost, and quality.
@@ -198,6 +214,13 @@ enum Command {
     },
 }
 
+#[derive(Args, Clone, Copy, Debug)]
+struct VerifyTimeoutArgs {
+    /// Seconds before the verify command is killed.
+    #[arg(long, default_value_t = ops::DEFAULT_VERIFY_TIMEOUT_SECS)]
+    verify_timeout: u64,
+}
+
 #[derive(Args, Clone)]
 struct ApplyArgs {
     /// Write changes to disk (default: print a unified diff).
@@ -206,9 +229,18 @@ struct ApplyArgs {
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write.
     #[arg(long)]
     verify: Option<String>,
-    /// Seconds before the verify command is killed.
-    #[arg(long, default_value_t = 600)]
-    verify_timeout: u64,
+    #[command(flatten)]
+    timeout: VerifyTimeoutArgs,
+}
+
+impl ApplyArgs {
+    fn into_verify_options(self) -> VerifyOptions {
+        VerifyOptions {
+            write: self.write,
+            verify: self.verify,
+            verify_timeout: Some(self.timeout.verify_timeout),
+        }
+    }
 }
 
 fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
@@ -239,22 +271,12 @@ impl Ctx {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
-            if let Some(m) = &self.g.model {
-                if p.model != *m {
-                    let is_zero_priced =
-                        p.price_in_per_mtok == Some(0.0) && p.price_out_per_mtok == Some(0.0);
-                    if !is_zero_priced {
-                        p.price_in_per_mtok = None;
-                        p.price_out_per_mtok = None;
-                    }
-                    p.model = m.clone();
-                    p.diffusion = config::looks_like_diffusion(m);
-                }
-            }
+            p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
         client.extra = extra;
+        client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
     }
 
@@ -525,7 +547,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             let schema = match schema {
-                Some(raw) => match tasks::load_schema(&raw) {
+                Some(raw) => match tasks::load_compiled_schema(&raw) {
                     Ok(s) => Some(s),
                     Err(e) => {
                         return Ok(emit_usage_error(
@@ -731,17 +753,15 @@ async fn run(cli: Cli) -> Result<u8> {
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
             let client = ctx.client()?;
-            let write = apply.write || apply.verify.is_some();
+            let verify = apply.into_verify_options();
             let opts = RunOptions {
-                write,
                 dry_run: ctx.g.dry_run,
-                verify: apply.verify,
-                verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 ..Default::default()
-            };
+            }
+            .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
             let failed = report
@@ -791,10 +811,12 @@ async fn run(cli: Cli) -> Result<u8> {
             let code = classify_exit(report.verify.as_ref(), failed == 0, any_ok, any_truncated);
             Ok(code)
         }
-        Command::Mcp => {
+        Command::Mcp { timeout } => {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
+            base.dry_run = ctx.g.dry_run;
             base.temperature = ctx.g.temperature;
+            base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
             mcp::serve(client, base).await?;
             Ok(exit::OK)
         }
@@ -831,17 +853,28 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                for r in rows {
+                let statuses: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let name = r["name"].as_str().unwrap_or("");
+                        if r["ready"].as_bool() == Some(true) {
+                            "ready".to_string()
+                        } else if name == "local" && !ctx.cfg.is_local_configured() {
+                            "not configured".to_string()
+                        } else if let Some(env_var) =
+                            r["api_key_env"].as_str().filter(|s| !s.is_empty())
+                        {
+                            format!("no ${env_var}")
+                        } else {
+                            "no key".to_string()
+                        }
+                    })
+                    .collect();
+                let status_width = statuses.iter().map(String::len).max().unwrap_or(14).max(14);
+                for (r, status) in rows.into_iter().zip(statuses) {
                     let name = r["name"].as_str().unwrap_or("");
-                    let status = if r["ready"].as_bool() == Some(true) {
-                        "ready"
-                    } else if name == "local" && !ctx.cfg.is_local_configured() {
-                        "not configured"
-                    } else {
-                        "no key"
-                    };
                     println!(
-                        "{:<12} {:<14} {:<10} {}  ({})",
+                        "{:<12} {:<status_width$} {:<10} {}  ({})",
                         name,
                         status,
                         if r["diffusion"].as_bool() == Some(true) {
@@ -878,43 +911,31 @@ async fn run_file_jobs(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
-    let write = apply.write || apply.verify.is_some();
+    let verify = apply.into_verify_options();
+    let write = verify.effective_write();
     let client = ctx.client()?;
     let opts = RunOptions {
-        write,
         dry_run: ctx.g.dry_run,
-        verify: apply.verify,
-        verify_timeout: Duration::from_secs(apply.verify_timeout),
         concurrency: ctx.concurrency(),
         context,
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
-    };
+        ..Default::default()
+    }
+    .with_overrides(&ExecOverrides::default(), Some(&verify));
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
-        Some(name) if name != "auto" => {
-            let (k, p) =
-                ctx.cfg.providers.get_key_value(name).with_context(|| {
-                    format!("unknown provider `{name}` (see `mercury providers`)")
-                })?;
-            vec![(k, p)]
-        }
-        _ => ctx.cfg.providers.iter().collect(),
-    };
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
+    let targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
     let profile = config::normalize_profile(ctx.g.profile.as_deref());
     if let Some(profile) = profile {
-        let owned: Vec<(String, config::Provider)> = targets
-            .iter()
-            .map(|(k, p)| ((*k).clone(), (*p).clone()))
-            .collect();
-        config::validate_profile(&owned, profile)?;
+        config::validate_profile(&targets, profile)?;
     }
 
     let config_files: Vec<String> = ctx
@@ -937,15 +958,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
-    let probes = targets.into_iter().map(|(name, p)| {
+    let probes = targets.into_iter().map(|(name, mut provider)| {
         let auto = &auto;
         let extra = &extra;
         async move {
-            let mut provider = p.clone();
-            if let Some(m) = &ctx.g.model {
-                provider.model = m.clone();
-                provider.diffusion = config::looks_like_diffusion(m);
-            }
+            provider.apply_model_override(ctx.g.model.as_deref());
             let mut row = json!({
                 "name": name,
                 "model": provider.model,
@@ -953,25 +970,19 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
-            if !ctx.cfg.is_provider_ready(name) {
-                if name == "local" && !ctx.cfg.is_local_configured() {
-                    row["status"] = json!("not_configured");
-                    row["detail"] =
-                        json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
-                } else {
-                    row["status"] = json!("missing_key");
-                    row["detail"] = json!(format!(
-                        "set ${}",
-                        provider.api_key_env.as_deref().unwrap_or("")
-                    ));
-                }
+            if let Some((status, detail)) = ctx
+                .cfg
+                .provider_readiness_for(&name, explicit_target)
+                .unready_status(&provider)
+            {
+                row["status"] = json!(status);
+                row["detail"] = json!(detail);
             } else {
-                provider.timeout_secs = Some(20);
-                let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-                client.max_retries = 0;
-                client.extra = extra.clone();
+                provider.timeout_secs = provider.timeout_secs.or(Some(20));
                 // Validated above; providers that lack the profile probe without it.
-                let client = client.with_optional_profile(profile).unwrap_or(client);
+                let mut client =
+                    Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile);
+                client.verbose = ctx.g.verbose;
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
@@ -995,7 +1006,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
             row["in_auto"] = json!(auto
                 .as_ref()
-                .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+                .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
             (name, row, ok)
         }
     });
@@ -1039,6 +1050,7 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         temperature: ctx.g.temperature,
         max_cost: ctx.g.max_cost,
         runs,
+        verbose: ctx.g.verbose,
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
     if ctx.g.json {
@@ -1114,9 +1126,10 @@ fn check_dry_run(
         Command::Init { .. }
         | Command::Providers
         | Command::Doctor
-        | Command::Mcp
         | Command::Completions { .. }
-        | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
+        | Command::Bench { .. } => {
+            "--dry-run is only supported for gen, edit, fill, batch, and mcp"
+        }
         Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
         _ => return None,
     };
@@ -1153,11 +1166,11 @@ fn check_usage(
         {
             "empty instruction"
         }
-        Command::Edit {
-            files,
-            lines: Some(_),
-            ..
-        } if files.len() > 1 => "--lines applies to a single file",
+        Command::Edit { files, lines, .. }
+            if tasks::validate_lines_target_count(lines.as_deref(), files.len()).is_err() =>
+        {
+            tasks::MULTI_FILE_LINES_ERR
+        }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -1259,7 +1272,9 @@ mod tests {
         ApplyArgs {
             write: false,
             verify: None,
-            verify_timeout: 600,
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
         }
     }
 
@@ -1726,7 +1741,6 @@ mod tests {
             },
             Command::Providers,
             Command::Doctor,
-            Command::Mcp,
             Command::Completions {
                 shell: clap_complete::Shell::Bash,
             },
@@ -1798,6 +1812,16 @@ mod tests {
             check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
             None
         );
+
+        let mcp_cmd = Command::Mcp {
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
+        };
+        assert_eq!(
+            check_dry_run(&mcp_cmd, true, true, &mut stdout, &mut stderr),
+            None
+        );
     }
 
     #[test]
@@ -1864,6 +1888,21 @@ mod tests {
         assert_eq!(never.global.color, ColorChoice::Never);
 
         assert!(Cli::try_parse_from(["mercury", "--color", "bogus", "providers"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_verbose_flag_and_rejects_quiet_conflict() {
+        let default_cli = Cli::try_parse_from(["mercury", "providers"]).unwrap();
+        assert!(!default_cli.global.verbose);
+
+        let short = Cli::try_parse_from(["mercury", "-v", "providers"]).unwrap();
+        assert!(short.global.verbose);
+
+        let long_after = Cli::try_parse_from(["mercury", "gen", "hi", "--verbose"]).unwrap();
+        assert!(long_after.global.verbose);
+
+        assert!(Cli::try_parse_from(["mercury", "-v", "-q", "providers"]).is_err());
+        assert!(Cli::try_parse_from(["mercury", "--verbose", "--quiet", "providers"]).is_err());
     }
 
     #[test]

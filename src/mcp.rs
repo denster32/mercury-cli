@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{
@@ -22,11 +22,28 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 
 use crate::batch;
-use crate::ops::{self, FileJob, FileTask, RunOptions};
+use crate::ops::{self, ExecOverrides, FileJob, FileTask, RunOptions, VerifyOptions};
 use crate::provider::Client;
-use crate::tasks::{self, GenRequest};
+use crate::tasks::{self, GenRequest, SchemaInput};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION];
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(ver) => SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|&supported| supported == ver)
+            .unwrap_or(PROTOCOL_VERSION),
+        None => PROTOCOL_VERSION,
+    }
+}
+
+enum McpError {
+    InvalidParams(anyhow::Error),
+    ToolExecution(anyhow::Error),
+}
 
 #[cfg(test)]
 type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
@@ -162,6 +179,37 @@ fn tool_list() -> Value {
         },
         "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
     });
+    let message_schema = json!({
+        "type": "object",
+        "properties": {
+            "role": {"type": "string"},
+            "content": {"type": "string"}
+        },
+        "required": ["role", "content"]
+    });
+    let dry_run_preview_schema = json!({
+        "type": "object",
+        "properties": {
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"},
+            "prompt_tokens": {"type": "integer"},
+            "max_completion_tokens": {"type": "integer"},
+            "cost_usd": {"type": ["number", "null"]},
+            "lines": {"type": "string"},
+            "line": {"type": "integer"},
+            "messages": {"type": "array", "items": message_schema}
+        },
+        "required": [
+            "provider",
+            "model",
+            "diffusion",
+            "prompt_tokens",
+            "max_completion_tokens",
+            "cost_usd",
+            "messages"
+        ]
+    });
     let file_report_schema = json!({
         "type": "object",
         "properties": {
@@ -172,7 +220,8 @@ fn tool_list() -> Value {
             "reverted": {"type": "boolean"},
             "diff": {"type": "string"},
             "error": {"type": "string"},
-            "meta": meta_schema
+            "meta": meta_schema,
+            "dry_run": dry_run_preview_schema
         },
         "required": ["path", "ok", "changed", "written"]
     });
@@ -180,6 +229,7 @@ fn tool_list() -> Value {
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
             "files": {"type": "array", "items": file_report_schema},
             "verify": verify_schema,
             "usage": usage_schema,
@@ -191,16 +241,27 @@ fn tool_list() -> Value {
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
             "output": {"type": "string"},
             "truncated": {"type": "boolean"},
-            "meta": meta_schema
+            "meta": meta_schema,
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"},
+            "prompt_tokens": {"type": "integer"},
+            "max_completion_tokens": {"type": "integer"},
+            "cost_usd": {"type": ["number", "null"]},
+            "lines": {"type": "string"},
+            "line": {"type": "integer"},
+            "messages": {"type": "array", "items": message_schema}
         },
-        "required": ["ok", "output", "truncated", "meta"]
+        "required": ["ok"]
     });
     let batch_schema = json!({
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
             "results": {
                 "type": "array",
                 "items": {
@@ -216,7 +277,8 @@ fn tool_list() -> Value {
                         "output": {"type": "string"},
                         "truncated": {"type": "boolean"},
                         "error": {"type": "string"},
-                        "meta": meta_schema
+                        "meta": meta_schema,
+                        "dry_run": dry_run_preview_schema
                     },
                     "required": ["id", "ok"]
                 }
@@ -259,10 +321,13 @@ fn tool_list() -> Value {
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
+                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
+                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."}
+                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
                 "required": ["files", "instruction"]
             },
@@ -285,9 +350,12 @@ fn tool_list() -> Value {
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
+                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
                 "required": ["file"]
             },
@@ -306,9 +374,11 @@ fn tool_list() -> Value {
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "code_only": {"type": "boolean", "default": false},
-                    "schema": {"type": "object", "description": "Optional JSON Schema object for structured JSON output (conflicts with code_only)."},
+                    "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model."}
                 },
                 "required": ["prompt"]
             },
@@ -325,9 +395,14 @@ fn tool_list() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "jobs": {"type": "array", "items": {"type": "object"}},
+                    "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
+                    "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
-                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."}
+                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
+                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
+                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
                 },
                 "required": ["jobs"]
             },
@@ -336,8 +411,7 @@ fn tool_list() -> Value {
     ])
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize, Serialize)]
 struct EditArgs {
     files: Vec<PathBuf>,
     instruction: String,
@@ -349,20 +423,17 @@ struct EditArgs {
     symbol: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
-    #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    write: bool,
-    #[serde(default)]
-    verify: Option<String>,
-    #[serde(default)]
-    profile: Option<String>,
+    #[serde(flatten)]
+    overrides: ExecOverrides,
+    #[serde(flatten)]
+    verify: VerifyOptions,
     #[serde(default)]
     skip_safety_guards: bool,
+    #[serde(default)]
+    dry_run: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize, Serialize)]
 struct FillArgs {
     file: PathBuf,
     #[serde(default)]
@@ -371,18 +442,15 @@ struct FillArgs {
     marker: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(flatten)]
+    overrides: ExecOverrides,
+    #[serde(flatten)]
+    verify: VerifyOptions,
     #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    write: bool,
-    #[serde(default)]
-    verify: Option<String>,
-    #[serde(default)]
-    profile: Option<String>,
+    dry_run: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GenerateArgs {
     prompt: String,
     #[serde(default)]
@@ -392,26 +460,91 @@ struct GenerateArgs {
     #[serde(default, alias = "code")]
     code_only: bool,
     #[serde(default)]
-    schema: Option<serde_json::Map<String, Value>>,
+    schema: Option<SchemaInput>,
+    #[serde(flatten)]
+    overrides: ExecOverrides,
     #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    profile: Option<String>,
+    dry_run: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize, Serialize)]
 struct BatchArgs {
     jobs: Vec<Value>,
+    #[serde(flatten)]
+    overrides: ExecOverrides,
+    #[serde(flatten)]
+    verify: VerifyOptions,
     #[serde(default)]
-    write: bool,
+    skip_safety_guards: bool,
     #[serde(default)]
-    verify: Option<String>,
-    #[serde(default)]
-    profile: Option<String>,
+    dry_run: bool,
 }
 
-fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
+trait ToolArgs: DeserializeOwned {
+    const OWN_KEYS: &'static [&'static str];
+    const HAS_VERIFY: bool;
+
+    fn is_allowed_key(key: &str) -> bool {
+        Self::OWN_KEYS.contains(&key)
+            || ExecOverrides::KEYS.contains(&key)
+            || (Self::HAS_VERIFY && VerifyOptions::KEYS.contains(&key))
+    }
+}
+
+impl ToolArgs for EditArgs {
+    const OWN_KEYS: &'static [&'static str] = &[
+        "files",
+        "instruction",
+        "lines",
+        "regex",
+        "symbol",
+        "context_files",
+        "context",
+        "skip_safety_guards",
+        "dry_run",
+    ];
+    const HAS_VERIFY: bool = true;
+}
+
+impl ToolArgs for FillArgs {
+    const OWN_KEYS: &'static [&'static str] = &[
+        "file",
+        "hint",
+        "marker",
+        "context_files",
+        "context",
+        "dry_run",
+    ];
+    const HAS_VERIFY: bool = true;
+}
+
+impl ToolArgs for GenerateArgs {
+    const OWN_KEYS: &'static [&'static str] = &[
+        "prompt",
+        "system",
+        "context_files",
+        "context",
+        "code_only",
+        "code",
+        "schema",
+        "dry_run",
+    ];
+    const HAS_VERIFY: bool = false;
+}
+
+impl ToolArgs for BatchArgs {
+    const OWN_KEYS: &'static [&'static str] = &["jobs", "skip_safety_guards", "dry_run"];
+    const HAS_VERIFY: bool = true;
+}
+
+fn parse_args<T: ToolArgs>(tool: &str, args: &Value) -> Result<T> {
+    if let Some(obj) = args.as_object() {
+        for key in obj.keys() {
+            if !T::is_allowed_key(key) {
+                anyhow::bail!("invalid arguments for `{tool}`: unknown field `{key}`");
+            }
+        }
+    }
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
 
@@ -433,7 +566,6 @@ async fn generate_with_progress(
     req: &GenRequest,
     emitter: ProgressEmitter,
 ) -> Result<tasks::GenResult> {
-    let validator = req.schema.as_ref().map(tasks::compile_schema).transpose()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let forwarder = tokio::spawn(async move {
         let mut progress = 0u64;
@@ -455,7 +587,7 @@ async fn generate_with_progress(
     });
 
     let res = {
-        let schema_mode = validator.is_some();
+        let schema_mode = req.schema.is_some();
         let mut buffered_bytes = 0usize;
         let mut sink = |delta: &str| {
             if schema_mode {
@@ -473,12 +605,12 @@ async fn generate_with_progress(
     let _ = forwarder.await;
 
     let mut r = res?;
-    if let Some(validator) = validator {
+    if let Some(schema) = &req.schema {
         // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
         if r.truncated {
             return Err(tasks::TruncatedError.into());
         }
-        r.output = tasks::extract_and_validate_json(&r.output, &validator)?;
+        r.output = tasks::extract_and_validate_json(&r.output, schema.validator())?;
     } else if req.code_only {
         r.output = tasks::extract_code(&r.output);
     }
@@ -492,25 +624,37 @@ async fn call_tool(
     progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
-) -> Result<(Value, bool)> {
+) -> std::result::Result<(Value, bool), McpError> {
     match name {
         "mercury_edit" => {
-            let parsed: EditArgs = parse_args(name, args)?;
-            let client = client.with_optional_profile(parsed.profile.as_deref())?;
+            let parsed: EditArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
             if parsed.files.is_empty() {
-                anyhow::bail!("`files` must list at least one path");
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`files` must list at least one path"
+                )));
             }
             if parsed.instruction.trim().is_empty() {
-                anyhow::bail!("empty instruction");
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "empty instruction"
+                )));
             }
             tasks::validate_edit_selectors(
                 parsed.lines.as_deref(),
                 parsed.regex.as_deref(),
                 parsed.symbol.as_deref(),
-            )?;
-            let write = parsed.write || parsed.verify.is_some();
-            let (_guard, normalized_paths) = if write {
-                locks.acquire(parsed.verify.is_some(), &parsed.files).await
+            )
+            .map_err(McpError::InvalidParams)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
+            tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
+                .map_err(McpError::InvalidParams)?;
+            let dry_run = base.dry_run || parsed.dry_run;
+            let write = parsed.verify.effective_write();
+            let (_guard, normalized_paths) = if write && !dry_run {
+                locks
+                    .acquire(parsed.verify.verify.is_some(), &parsed.files)
+                    .await
             } else {
                 (None, None)
             };
@@ -529,25 +673,31 @@ async fn call_tool(
                     },
                 })
                 .collect();
-            let opts = RunOptions {
-                write,
-                verify: parsed.verify,
-                context: ops::read_context(&parsed.context_files).await?,
-                max_tokens: parsed.max_tokens.or(base.max_tokens),
-                ..base.clone()
-            };
+            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.dry_run = dry_run;
+            opts.context = ops::read_context(&parsed.context_files)
+                .await
+                .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
-            Ok((serde_json::to_value(&report)?, report.ok))
+            let value =
+                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+            Ok((value, report.ok))
         }
         "mercury_fill" => {
-            let parsed: FillArgs = parse_args(name, args)?;
-            let client = client.with_optional_profile(parsed.profile.as_deref())?;
-            let write = parsed.write || parsed.verify.is_some();
-            let (_guard, normalized_paths) = if write {
+            let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
+            let dry_run = base.dry_run || parsed.dry_run;
+            let write = parsed.verify.effective_write();
+            let (_guard, normalized_paths) = if write && !dry_run {
                 locks
-                    .acquire(parsed.verify.is_some(), std::slice::from_ref(&parsed.file))
+                    .acquire(
+                        parsed.verify.verify.is_some(),
+                        std::slice::from_ref(&parsed.file),
+                    )
                     .await
             } else {
                 (None, None)
@@ -559,67 +709,105 @@ async fn call_tool(
                     hint: parsed.hint,
                 },
             };
-            let opts = RunOptions {
-                write,
-                verify: parsed.verify,
-                context: ops::read_context(&parsed.context_files).await?,
-                max_tokens: parsed.max_tokens.or(base.max_tokens),
-                ..base.clone()
-            };
+            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.dry_run = dry_run;
+            opts.context = ops::read_context(&parsed.context_files)
+                .await
+                .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
                     .await;
-            Ok((serde_json::to_value(&report)?, report.ok))
+            let value =
+                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+            Ok((value, report.ok))
         }
         "mercury_generate" => {
-            let parsed: GenerateArgs = parse_args(name, args)?;
+            let parsed: GenerateArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
             if parsed.prompt.trim().is_empty() {
-                anyhow::bail!("empty prompt");
+                return Err(McpError::InvalidParams(anyhow::anyhow!("empty prompt")));
             }
             if parsed.code_only && parsed.schema.is_some() {
-                anyhow::bail!("`schema` cannot be combined with `code_only`");
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`schema` cannot be combined with `code_only`"
+                )));
             }
-            let client = client.with_optional_profile(parsed.profile.as_deref())?;
-            let schema = match parsed.schema {
-                Some(map) => {
-                    let v = Value::Object(map);
-                    tasks::compile_schema(&v)?;
-                    Some(v)
-                }
-                None => None,
-            };
+            let schema = parsed
+                .schema
+                .map(SchemaInput::resolve_compiled)
+                .transpose()
+                .map_err(McpError::ToolExecution)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
+            let dry_run = base.dry_run || parsed.dry_run;
+            let opts = base.with_overrides(&parsed.overrides, None);
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
-                context: ops::read_context(&parsed.context_files).await?,
+                context: ops::read_context(&parsed.context_files)
+                    .await
+                    .map_err(McpError::ToolExecution)?,
                 code_only: parsed.code_only,
                 schema,
-                max_tokens: parsed.max_tokens.or(base.max_tokens),
-                temperature: base.temperature,
+                max_tokens: opts.max_tokens,
+                temperature: opts.temperature,
             };
+            if dry_run {
+                let (messages, chat_opts) = tasks::prepare_gen(&req);
+                let estimate = client
+                    .dry_run_charge(&messages, &chat_opts)
+                    .map_err(|e| McpError::ToolExecution(e.into()))?;
+                let preview = ops::DryRunPreview {
+                    estimate,
+                    lines: None,
+                    line: None,
+                    messages,
+                };
+                let mut val = serde_json::to_value(&preview)
+                    .map_err(|e| McpError::ToolExecution(e.into()))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("dry_run".into(), json!(true));
+                }
+                return Ok((val, true));
+            }
             let r = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter).await?,
-                None => tasks::generate(&client, &req).await?,
+                Some(emitter) => generate_with_progress(&client, &req, emitter)
+                    .await
+                    .map_err(McpError::ToolExecution)?,
+                None => tasks::generate(&client, &req)
+                    .await
+                    .map_err(McpError::ToolExecution)?,
             };
             let ok = !r.truncated;
-            let mut val = serde_json::to_value(&r)?;
+            let mut val =
+                serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".into(), json!(ok));
             }
             Ok((val, ok))
         }
         "mercury_batch" => {
-            let parsed: BatchArgs = parse_args(name, args)?;
-            let client = client.with_optional_profile(parsed.profile.as_deref())?;
-            let write = parsed.write || parsed.verify.is_some();
+            let parsed: BatchArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let client = client
+                .with_optional_profile(parsed.overrides.profile.as_deref())
+                .map_err(McpError::ToolExecution)?;
+            let dry_run = base.dry_run || parsed.dry_run;
+            let write = parsed.verify.effective_write();
             let jsonl = parsed
                 .jobs
                 .iter()
                 .map(|j| j.to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let jobs = batch::parse(&jsonl).await?;
-            let (_guard, normalized_paths) = if write {
+            let jobs = batch::parse(&jsonl).await.map_err(|e| {
+                if e.chain().any(|c| c.is::<crate::UsageError>()) {
+                    McpError::InvalidParams(e)
+                } else {
+                    McpError::ToolExecution(e)
+                }
+            })?;
+            let (_guard, normalized_paths) = if write && !dry_run {
                 let target_paths: Vec<PathBuf> = jobs
                     .iter()
                     .filter_map(|j| match j {
@@ -627,15 +815,15 @@ async fn call_tool(
                         batch::Job::Gen { .. } => None,
                     })
                     .collect();
-                locks.acquire(parsed.verify.is_some(), &target_paths).await
+                locks
+                    .acquire(parsed.verify.verify.is_some(), &target_paths)
+                    .await
             } else {
                 (None, None)
             };
-            let opts = RunOptions {
-                write,
-                verify: parsed.verify,
-                ..base.clone()
-            };
+            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
+            opts.dry_run = dry_run;
+            opts.skip_safety_guards = parsed.skip_safety_guards;
             let report = batch::run_with_report_and_normalized(
                 &client,
                 jobs,
@@ -650,12 +838,18 @@ async fn call_tool(
                     .iter()
                     .all(|r| r["ok"].as_bool().unwrap_or(false));
             let mut body = json!({ "ok": ok, "results": report.results });
+            if dry_run {
+                body["dry_run"] = json!(true);
+            }
             if let Some(v) = report.verify {
-                body["verify"] = serde_json::to_value(v)?;
+                body["verify"] =
+                    serde_json::to_value(v).map_err(|e| McpError::ToolExecution(e.into()))?;
             }
             Ok((body, ok))
         }
-        other => anyhow::bail!("unknown tool `{other}`"),
+        other => Err(McpError::InvalidParams(anyhow::anyhow!(
+            "unknown tool `{other}`"
+        ))),
     }
 }
 
@@ -686,7 +880,9 @@ async fn handle_with_locks(
         "initialize" => response(
             id,
             json!({
-                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION),
+                "protocolVersion": negotiate_protocol_version(
+                    msg["params"]["protocolVersion"].as_str()
+                ),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "mercury", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "Mercury is a fast, cheap worker model (diffusion LLM when available). \
@@ -697,11 +893,18 @@ async fn handle_with_locks(
         "ping" => response(id, json!({})),
         "tools/list" => response(id, json!({ "tools": tool_list() })),
         "tools/call" => {
-            let name = msg["params"]["name"].as_str().unwrap_or("");
+            let name_res = match msg["params"].get("name").and_then(Value::as_str) {
+                Some(name) => Ok(name),
+                None => Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "missing required string `name` in `params`"
+                ))),
+            };
             let args_res = match msg["params"].get("arguments") {
                 None => Ok(json!({})),
                 Some(v) if v.is_object() => Ok(v.clone()),
-                Some(_) => Err(anyhow::anyhow!("`arguments` must be a JSON object")),
+                Some(_) => Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`arguments` must be a JSON object"
+                ))),
             };
             let progress = stdout.and_then(|out| {
                 extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
@@ -710,9 +913,11 @@ async fn handle_with_locks(
                 })
             });
             let call_client = client.with_fresh_ledger();
-            let outcome = match args_res {
-                Ok(args) => call_tool(&call_client, base, locks, progress, name, &args).await,
-                Err(e) => Err(e),
+            let outcome = match (name_res, args_res) {
+                (Ok(name), Ok(args)) => {
+                    call_tool(&call_client, base, locks, progress, name, &args).await
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
             };
             match outcome {
                 Ok((value, ok)) => response(
@@ -723,7 +928,8 @@ async fn handle_with_locks(
                         "isError": !ok
                     }),
                 ),
-                Err(e) => response(
+                Err(McpError::InvalidParams(e)) => error(id, -32602, format!("{e:#}")),
+                Err(McpError::ToolExecution(e)) => response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": format!("{e:#}") }],
@@ -801,7 +1007,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
 pub fn default_options(concurrency: usize) -> RunOptions {
     RunOptions {
         concurrency,
-        verify_timeout: Duration::from_secs(600),
+        verify_timeout: Duration::from_secs(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
         ..Default::default()
     }
 }
@@ -1233,7 +1439,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             gen_tool["inputSchema"]["properties"]["schema"]["type"],
-            "object"
+            json!(["object", "string"])
         );
 
         let conflict = handle(
@@ -1255,8 +1461,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(conflict["result"]["isError"], true);
-        assert!(conflict["result"]["content"][0]["text"]
+        assert!(conflict.get("result").is_none());
+        assert_eq!(conflict["error"]["code"], -32602);
+        assert!(conflict["error"]["message"]
             .as_str()
             .unwrap()
             .contains("code_only"));
@@ -1279,7 +1486,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(bad_type["result"]["isError"], true);
+        assert!(bad_type.get("result").is_none());
+        assert_eq!(bad_type["error"]["code"], -32602);
     }
 
     #[tokio::test]
@@ -1324,12 +1532,370 @@ mod tests {
         .expect("conflicting selectors must fail fast before acquiring locks")
         .unwrap();
 
-        assert_eq!(reply["result"]["isError"], true);
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(reply.get("result").is_none());
+        assert_eq!(reply["error"]["code"], -32602);
+        let text = reply["error"]["message"].as_str().unwrap_or("");
         assert!(
             text.contains("specify at most one of `lines`, `regex`, or `symbol`"),
             "got: {text}"
         );
+    }
+
+    fn json_value_type(v: &Value) -> &'static str {
+        match v {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    fn schema_allows_type(schema: &Value, expected: &str) -> bool {
+        match &schema["type"] {
+            Value::String(s) => s == expected || (s == "number" && expected == "integer"),
+            Value::Array(types) => types.iter().any(|t| t.as_str() == Some(expected)),
+            _ => false,
+        }
+    }
+
+    fn assert_tool_contract<T: ToolArgs + Serialize + std::fmt::Debug>(
+        tools: &[Value],
+        tool_name: &str,
+        sample: &T,
+        aliases: &[&str],
+    ) {
+        use std::collections::BTreeSet;
+
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("missing tool `{tool_name}` in tool_list()"));
+        let input_schema = &tool["inputSchema"];
+        assert_eq!(input_schema["type"], "object");
+        assert_eq!(input_schema["additionalProperties"], false);
+
+        let props = input_schema["properties"]
+            .as_object()
+            .expect("inputSchema.properties must be an object");
+        let serialized = serde_json::to_value(sample)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let schema_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+        let struct_keys: BTreeSet<&str> = serialized.keys().map(String::as_str).collect();
+        assert_eq!(
+            struct_keys, schema_keys,
+            "tool `{tool_name}` struct fields and inputSchema properties drifted"
+        );
+
+        let alias_set: BTreeSet<&str> = aliases.iter().copied().collect();
+        for &key in &struct_keys {
+            assert!(
+                T::is_allowed_key(key),
+                "tool `{tool_name}` field `{key}` rejected by ToolArgs::is_allowed_key"
+            );
+        }
+        for &key in T::OWN_KEYS {
+            assert!(
+                struct_keys.contains(key) || alias_set.contains(key),
+                "tool `{tool_name}` OWN_KEYS entry `{key}` is neither a struct field nor a declared alias"
+            );
+        }
+
+        // Every serialized field's JSON type matches its inputSchema property type.
+        for (key, val) in &serialized {
+            let prop_schema = &props[key];
+            let actual_type = json_value_type(val);
+            assert!(
+                schema_allows_type(prop_schema, actual_type),
+                "tool `{tool_name}` field `{key}` has runtime type `{actual_type}`, incompatible with schema {prop_schema}"
+            );
+            if let Value::Array(items) = val {
+                if let Some(first) = items.first() {
+                    let item_type = json_value_type(first);
+                    assert!(
+                        schema_allows_type(&prop_schema["items"], item_type),
+                        "tool `{tool_name}` array field `{key}` item type `{item_type}` incompatible with {}",
+                        prop_schema["items"]
+                    );
+                }
+            }
+        }
+
+        // Full sample round-trips through parse_args.
+        parse_args::<T>(tool_name, &Value::Object(serialized.clone()))
+            .unwrap_or_else(|e| panic!("tool `{tool_name}` failed to parse full sample: {e:#}"));
+
+        // Minimal object containing only `required` fields parses cleanly.
+        let required: Vec<&str> = input_schema["required"]
+            .as_array()
+            .expect("inputSchema.required must be an array")
+            .iter()
+            .map(|v| v.as_str().expect("required entries must be strings"))
+            .collect();
+        let mut minimal = serde_json::Map::new();
+        for &req in &required {
+            assert!(
+                struct_keys.contains(req),
+                "tool `{tool_name}` required key `{req}` not on struct"
+            );
+            minimal.insert(req.to_string(), serialized[req].clone());
+        }
+        parse_args::<T>(tool_name, &Value::Object(minimal.clone())).unwrap_or_else(|e| {
+            panic!("tool `{tool_name}` failed to parse required-only args: {e:#}")
+        });
+
+        // Omitting any required field fails parse_args.
+        for &req in &required {
+            let mut missing = minimal.clone();
+            missing.remove(req);
+            assert!(
+                parse_args::<T>(tool_name, &Value::Object(missing)).is_err(),
+                "tool `{tool_name}` should fail when required field `{req}` is omitted"
+            );
+        }
+
+        // Unknown fields are rejected.
+        let mut with_unknown = minimal;
+        with_unknown.insert("__unknown_contract_key__".into(), json!(true));
+        let err = parse_args::<T>(tool_name, &Value::Object(with_unknown))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unknown field `__unknown_contract_key__`"),
+            "tool `{tool_name}` unexpected unknown-field error: {err}"
+        );
+    }
+
+    #[test]
+    fn mcp_tool_schemas_match_argument_structs() {
+        let tools_val = tool_list();
+        let tools = tools_val.as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+
+        let overrides = ExecOverrides {
+            max_tokens: Some(128),
+            temperature: Some(0.25),
+            profile: Some("fast".into()),
+        };
+        let verify = VerifyOptions {
+            write: true,
+            verify: Some("cargo check".into()),
+            verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
+        };
+
+        assert_tool_contract(
+            tools,
+            "mercury_edit",
+            &EditArgs {
+                files: vec![PathBuf::from("a.rs")],
+                instruction: "rename foo".into(),
+                lines: Some("1:2".into()),
+                regex: Some("foo".into()),
+                symbol: Some("bar".into()),
+                context_files: vec![PathBuf::from("ctx.rs")],
+                overrides: overrides.clone(),
+                verify: verify.clone(),
+                skip_safety_guards: true,
+                dry_run: true,
+            },
+            &["context"],
+        );
+
+        assert_tool_contract(
+            tools,
+            "mercury_fill",
+            &FillArgs {
+                file: PathBuf::from("a.rs"),
+                hint: Some("implement".into()),
+                marker: Some("MERCURY:FILL".into()),
+                context_files: vec![PathBuf::from("ctx.rs")],
+                overrides: overrides.clone(),
+                verify: verify.clone(),
+                dry_run: true,
+            },
+            &["context"],
+        );
+
+        assert_tool_contract(
+            tools,
+            "mercury_generate",
+            &GenerateArgs {
+                prompt: "hello".into(),
+                system: Some("sys".into()),
+                context_files: vec![PathBuf::from("ctx.rs")],
+                code_only: false,
+                schema: Some(SchemaInput::Object(serde_json::Map::new())),
+                overrides: overrides.clone(),
+                dry_run: true,
+            },
+            &["context", "code"],
+        );
+        // Also verify string schema path variant satisfies mercury_generate schema contract.
+        assert_tool_contract(
+            tools,
+            "mercury_generate",
+            &GenerateArgs {
+                prompt: "hello".into(),
+                system: Some("sys".into()),
+                context_files: vec![PathBuf::from("ctx.rs")],
+                code_only: false,
+                schema: Some(SchemaInput::String("schema.json".into())),
+                overrides: overrides.clone(),
+                dry_run: true,
+            },
+            &["context", "code"],
+        );
+
+        assert_tool_contract(
+            tools,
+            "mercury_batch",
+            &BatchArgs {
+                jobs: vec![json!({"op": "gen", "prompt": "hi"})],
+                overrides,
+                verify,
+                skip_safety_guards: true,
+                dry_run: true,
+            },
+            &[],
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_apply_per_call_temperature_and_schema_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_file = dir.path().join("edit.txt");
+        let fill_file = dir.path().join("fill.txt");
+        let schema_file = dir.path().join("schema.json");
+        std::fs::write(&edit_file, "old\n").unwrap();
+        std::fs::write(&fill_file, "before\n// MERCURY:FILL\nafter\n").unwrap();
+        std::fs::write(
+            &schema_file,
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#,
+        )
+        .unwrap();
+
+        let (client, recorded) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let mut base = default_options(1);
+        base.temperature = Some(0.1);
+
+        let calls = [
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [edit_file.to_string_lossy()],
+                        "instruction": "update",
+                        "temperature": 0.4
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "mercury_fill",
+                    "arguments": {
+                        "file": fill_file.to_string_lossy(),
+                        "temperature": 0.5
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "json",
+                        "schema": schema_file.to_string_lossy(),
+                        "temperature": 0.6
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [{"op": "gen", "prompt": "batch-gen"}],
+                        "temperature": 0.7
+                    }
+                }
+            }),
+        ];
+
+        for msg in &calls {
+            let reply = handle(&client, &base, msg).await.unwrap();
+            assert_eq!(
+                reply["result"]["isError"], false,
+                "unexpected error: {reply}"
+            );
+        }
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!((reqs[0]["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-5);
+        assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.5).abs() < 1e-5);
+        assert!((reqs[2]["temperature"].as_f64().unwrap() - 0.6).abs() < 1e-5);
+        assert_eq!(
+            reqs[2]["response_format"]["json_schema"]["schema"]["properties"]["ok"]["type"],
+            "boolean"
+        );
+        assert!((reqs[3]["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn mcp_per_call_verify_timeout_overrides_base_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+
+        let (client, _) = crate::test_support::mock_client("```\nnew\n```");
+        let base = default_options(1);
+
+        let verify_cmd = if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >nul"
+        } else {
+            "sleep 5"
+        };
+
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [file.to_string_lossy()],
+                        "instruction": "update",
+                        "verify": verify_cmd,
+                        "verify_timeout": 0
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], true);
+        let verify = &reply["result"]["structuredContent"]["verify"];
+        assert_eq!(verify["passed"], false);
+        assert!(
+            verify["output_tail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("timed out after 0s"),
+            "got: {verify}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
     }
 
     #[tokio::test]
@@ -1440,9 +2006,496 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(reply["result"]["isError"], true, "{name}");
-            let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(reply.get("result").is_none(), "{name}: {reply}");
+            assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
+            let text = reply["error"]["message"].as_str().unwrap_or("");
             assert!(text.contains(expected), "{name}: got {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_returns_invalid_params_for_unknown_or_missing_tool_and_empty_files() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let cases = [
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "mercury_nope", "arguments": {} }
+                }),
+                "unknown tool `mercury_nope`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "arguments": {} }
+                }),
+                "missing required string `name`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": 42, "arguments": {} }
+                }),
+                "missing required string `name`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call"
+                }),
+                "missing required string `name`",
+            ),
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_edit",
+                        "arguments": { "files": [], "instruction": "noop" }
+                    }
+                }),
+                "at least one path",
+            ),
+        ];
+
+        for (msg, expected) in cases {
+            let reply = handle(&client, &base, &msg).await.unwrap();
+            assert!(reply.get("result").is_none(), "unexpected result: {reply}");
+            assert_eq!(reply["error"]["code"], -32602, "reply: {reply}");
+            let message = reply["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in `{message}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_preserves_is_error_true_for_runtime_tool_execution_errors() {
+        let client = test_client();
+        let base = default_options(1);
+
+        // Missing context file in mercury_batch is a runtime I/O error (not UsageError).
+        let batch_io_err = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [{
+                            "op": "gen",
+                            "prompt": "hello",
+                            "context": ["/nonexistent/mercury_mcp_missing_ctx.txt"]
+                        }]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(batch_io_err.get("error").is_none(), "got: {batch_io_err}");
+        assert_eq!(batch_io_err["result"]["isError"], true);
+        let text = batch_io_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(text.contains("batch line 1"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_protocol_version_strictly() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let cases = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": { "protocolVersion": "9999-01-01" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "initialize"
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "initialize",
+                "params": { "protocolVersion": 20250618 }
+            }),
+        ];
+
+        for msg in cases {
+            let reply = handle(&client, &base, &msg).await.unwrap();
+            assert!(reply.get("error").is_none(), "unexpected error: {reply}");
+            assert_eq!(
+                reply["result"]["protocolVersion"], PROTOCOL_VERSION,
+                "for request {msg}, got reply {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mercury_generate_compiles_schema_once_without_recompiling_in_progress_path() {
+        let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let base = default_options(1);
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+
+        tasks::reset_schema_compile_count();
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "emit json",
+                        "schema": schema
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "unexpected: {reply}");
+        assert_eq!(
+            tasks::schema_compile_count(),
+            1,
+            "mercury_generate must compile the schema once, not twice"
+        );
+
+        let compiled = tasks::CompiledSchema::from_value(schema).unwrap();
+        let req = GenRequest {
+            prompt: "emit json".into(),
+            system: None,
+            context: Vec::new(),
+            code_only: false,
+            schema: Some(compiled),
+            max_tokens: None,
+            temperature: None,
+        };
+        let emitter = ProgressEmitter {
+            token: json!("tok-1"),
+            stdout: Arc::new(Mutex::new(tokio::io::stdout())),
+        };
+        tasks::reset_schema_compile_count();
+        let res = generate_with_progress(&client, &req, emitter)
+            .await
+            .unwrap();
+        assert_eq!(res.output, r#"{"ok":true}"#);
+        assert_eq!(
+            tasks::schema_compile_count(),
+            0,
+            "generate_with_progress must reuse the pre-compiled validator"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_multi_file_lines_before_acquiring_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+
+        // Hold an exclusive workspace lock to confirm multi-file `lines` fails fast without blocking.
+        let _guard = locks.acquire(true, &[]).await;
+
+        let reply = tokio::time::timeout(
+            Duration::from_millis(200),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_edit",
+                        "arguments": {
+                            "files": [a.to_string_lossy(), b.to_string_lossy()],
+                            "instruction": "noop",
+                            "lines": "1:1",
+                            "write": true
+                        }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("multi-file lines must fail fast before acquiring locks")
+        .unwrap();
+
+        assert!(reply.get("result").is_none());
+        assert_eq!(reply["error"]["code"], -32602);
+        let text = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            text.contains(tasks::MULTI_FILE_LINES_ERR),
+            "expected multi-file lines error, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_bypasses_workspace_locks_even_with_write_and_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_file = dir.path().join("edit.rs");
+        let fill_file = dir.path().join("fill.rs");
+        std::fs::write(&edit_file, "fn main() {}\n").unwrap();
+        std::fs::write(&fill_file, "fn main() {\n    // MERCURY:FILL body\n}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+
+        // Hold an exclusive verify lock on the workspace; dry-run calls must never block on it.
+        let _guard = locks.acquire(true, &[]).await;
+
+        let calls = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [edit_file.to_string_lossy()],
+                        "instruction": "rename main",
+                        "write": true,
+                        "verify": "exit 1",
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_fill",
+                    "arguments": {
+                        "file": fill_file.to_string_lossy(),
+                        "write": true,
+                        "verify": "exit 1",
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [
+                            { "id": "e1", "op": "edit", "file": edit_file.to_string_lossy(), "instruction": "rename" },
+                            { "id": "f1", "op": "fill", "file": fill_file.to_string_lossy() },
+                            { "id": "g1", "op": "gen", "prompt": "hi" }
+                        ],
+                        "write": true,
+                        "verify": "exit 1",
+                        "dry_run": true
+                    }
+                }
+            }),
+        ];
+
+        for msg in &calls {
+            let reply = tokio::time::timeout(
+                Duration::from_millis(500),
+                handle_with_locks(&client, &base, &locks, None, msg),
+            )
+            .await
+            .expect("dry_run must not block on WorkspaceLocks")
+            .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "reply: {reply}");
+            assert_eq!(
+                reply["result"]["structuredContent"]["dry_run"], true,
+                "reply: {reply}"
+            );
+            assert!(
+                reply["result"]["structuredContent"].get("verify").is_none(),
+                "dry_run must not run verify: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn base_dry_run_forces_preview_even_when_call_omits_or_sets_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let client = test_client();
+        let mut base = default_options(1);
+        base.dry_run = true;
+
+        let gen_reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": { "prompt": "say hi", "dry_run": false }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gen_reply["result"]["isError"], false);
+        assert_eq!(gen_reply["result"]["structuredContent"]["ok"], true);
+        assert_eq!(gen_reply["result"]["structuredContent"]["dry_run"], true);
+        assert_eq!(gen_reply["result"]["structuredContent"]["provider"], "stub");
+        assert!(gen_reply["result"]["structuredContent"]["messages"].is_array());
+
+        let edit_reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [file.to_string_lossy()],
+                        "instruction": "noop",
+                        "write": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(edit_reply["result"]["isError"], false);
+        assert_eq!(edit_reply["result"]["structuredContent"]["dry_run"], true);
+        assert_eq!(
+            edit_reply["result"]["structuredContent"]["files"][0]["written"],
+            false
+        );
+    }
+
+    #[tokio::test]
+    async fn mercury_batch_applies_batch_level_skip_safety_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.rs");
+        let original = (0..30)
+            .map(|i| format!("let line_{i} = \"some boilerplate content here\";\n"))
+            .collect::<String>();
+        std::fs::write(&file, &original).unwrap();
+
+        // Model deletes almost the whole file -> triggers severe truncation guard unless skipped.
+        let (client, _) = crate::test_support::mock_client("```\nlet line_0 = 1;\n```");
+        let base = default_options(1);
+
+        let blocked = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [{
+                            "id": "b1",
+                            "op": "edit",
+                            "file": file.to_string_lossy(),
+                            "instruction": "remove boilerplate"
+                        }]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert_eq!(
+            blocked["result"]["structuredContent"]["results"][0]["ok"],
+            false
+        );
+
+        let allowed = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [{
+                            "id": "b1",
+                            "op": "edit",
+                            "file": file.to_string_lossy(),
+                            "instruction": "remove boilerplate"
+                        }],
+                        "skip_safety_guards": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed["result"]["isError"], false, "reply: {allowed}");
+        assert_eq!(
+            allowed["result"]["structuredContent"]["results"][0]["ok"],
+            true
+        );
+        assert_eq!(
+            allowed["result"]["structuredContent"]["results"][0]["changed"],
+            true
+        );
     }
 }

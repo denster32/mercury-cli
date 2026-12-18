@@ -193,7 +193,8 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .env_remove("MERCURY_PROVIDER")
         .env_remove("MERCURY_MODEL")
         .env_remove("MERCURY_LOCAL_URL")
-        .env_remove("MERCURY_PROFILE");
+        .env_remove("MERCURY_PROFILE")
+        .env_remove("MERCURY_VERBOSE");
     cmd
 }
 
@@ -1307,6 +1308,194 @@ fn batch_verify_rolls_back_all_written_files() {
 }
 
 #[test]
+fn batch_stages_writes_until_all_peer_jobs_finish() {
+    use std::sync::Condvar;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fast_path = dir.path().join("fast.txt");
+    let slow_path = dir.path().join("slow.txt");
+    std::fs::write(&fast_path, "orig-fast\n").unwrap();
+    std::fs::write(&slow_path, "orig-slow\n").unwrap();
+
+    let fast_replied = Arc::new((Mutex::new(false), Condvar::new()));
+    let observed_fast_on_disk = Arc::new(Mutex::new(None::<String>));
+
+    let fast_replied_cb = Arc::clone(&fast_replied);
+    let observed_cb = Arc::clone(&observed_fast_on_disk);
+    let fast_path_cb = fast_path.clone();
+
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-fast") {
+            let (lock, cvar) = &*fast_replied_cb;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+            (200, reply("```\nupdated-fast\n```"))
+        } else {
+            let (lock, cvar) = &*fast_replied_cb;
+            let guard = lock.lock().unwrap();
+            let _ = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |replied| !*replied)
+                .unwrap();
+            // Give the fast job time to finish handling its model response.
+            thread::sleep(Duration::from_millis(150));
+            let on_disk = std::fs::read_to_string(&fast_path_cb).unwrap();
+            *observed_cb.lock().unwrap() = Some(on_disk);
+            (200, reply("```\nupdated-slow\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"fast","op":"edit","file":"fast.txt","instruction":"update fast"}
+{"id":"slow","op":"edit","file":"slow.txt","instruction":"update slow"}"#;
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "2", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        observed_fast_on_disk.lock().unwrap().as_deref(),
+        Some("orig-fast\n"),
+        "fast job must not write to disk while slow sibling job is still in flight"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fast_path).unwrap(),
+        "updated-fast\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&slow_path).unwrap(),
+        "updated-slow\n"
+    );
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "fast");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+    assert_eq!(lines[1]["id"], "slow");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["written"], true);
+}
+
+#[test]
+fn batch_context_reads_observe_pre_batch_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_path = dir.path().join("shared.txt");
+    let reader_path = dir.path().join("reader.txt");
+    std::fs::write(&shared_path, "ORIGINAL_SHARED\n").unwrap();
+    std::fs::write(&reader_path, "orig-reader\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-reader") {
+            (200, reply("```\nupdated-reader\n```"))
+        } else {
+            (200, reply("```\nUPDATED_SHARED\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"writer","op":"edit","file":"shared.txt","instruction":"rewrite shared"}
+{"id":"reader","op":"edit","file":"reader.txt","instruction":"use shared","context":["shared.txt"]}"#;
+
+    mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success();
+
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    let reader_prompt = user_prompt(&reqs[1]);
+    assert!(
+        reader_prompt.contains("ORIGINAL_SHARED"),
+        "context read should observe pre-batch content, got: {reader_prompt}"
+    );
+    assert!(
+        !reader_prompt.contains("UPDATED_SHARED"),
+        "context read must not observe peer job's staged edit, got: {reader_prompt}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&shared_path).unwrap(),
+        "UPDATED_SHARED\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&reader_path).unwrap(),
+        "updated-reader\n"
+    );
+}
+
+#[test]
+fn batch_staged_write_error_marks_only_affected_job_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let good_path = dir.path().join("good.txt");
+    let bad_path = dir.path().join("bad.txt");
+    std::fs::write(&good_path, "orig-good\n").unwrap();
+    std::fs::write(&bad_path, "orig-bad\n").unwrap();
+
+    let bad_path_cb = bad_path.clone();
+    let stub = Stub::start(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-bad") {
+            // Turn the target into a directory after read so the staged atomic write fails
+            // deterministically on every platform.
+            std::fs::remove_file(&bad_path_cb).unwrap();
+            std::fs::create_dir(&bad_path_cb).unwrap();
+            (200, reply("```\nupdated-bad\n```"))
+        } else {
+            (200, reply("```\nupdated-good\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"good","op":"edit","file":"good.txt","instruction":"update good"}
+{"id":"bad","op":"edit","file":"bad.txt","instruction":"update bad"}"#;
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        std::fs::read_to_string(&good_path).unwrap(),
+        "updated-good\n"
+    );
+    assert!(bad_path.is_dir());
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "good");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+    assert!(lines[0].get("error").is_none());
+
+    assert_eq!(lines[1]["id"], "bad");
+    assert_eq!(lines[1]["ok"], false);
+    assert_eq!(lines[1]["written"], false);
+    let err = lines[1]["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("directory"),
+        "expected directory write error, got: {err}"
+    );
+}
+
+#[test]
 fn mcp_supports_fill_generate_and_batch_options_and_verify_implies_write() {
     let dir = tempfile::tempdir().unwrap();
     let fill_orig = "fn f() {\n    // MERCURY:FILL body\n}\n";
@@ -2088,6 +2277,118 @@ fn doctor_unknown_provider_errors() {
         .assert()
         .code(1)
         .stderr(predicates::str::contains("unknown provider `nope`"));
+}
+
+#[test]
+fn providers_plain_text_names_missing_key_env_vars() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"
+[providers.custom]
+base_url = "https://example.invalid/v1"
+model = "custom-model"
+api_key_env = "MERCURY_TEST_CUSTOM_KEY"
+"#,
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_TEST_CUSTOM_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let local_line = text.lines().find(|l| l.starts_with("local")).unwrap();
+    assert!(
+        local_line.contains("not configured"),
+        "expected `not configured` in: {local_line}"
+    );
+    let zenmux_line = text.lines().find(|l| l.starts_with("zenmux")).unwrap();
+    assert!(
+        zenmux_line.contains("$ZENMUX_API_KEY"),
+        "expected `$ZENMUX_API_KEY` in: {zenmux_line}"
+    );
+    let openrouter_line = text.lines().find(|l| l.starts_with("openrouter")).unwrap();
+    assert!(
+        openrouter_line.contains("$OPENROUTER_API_KEY"),
+        "expected `$OPENROUTER_API_KEY` in: {openrouter_line}"
+    );
+    let custom_line = text.lines().find(|l| l.starts_with("custom")).unwrap();
+    assert!(
+        custom_line.contains("$MERCURY_TEST_CUSTOM_KEY"),
+        "expected `$MERCURY_TEST_CUSTOM_KEY` in: {custom_line}"
+    );
+}
+
+#[test]
+fn doctor_explicit_local_probes_default_preset_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    for use_env in [false, true] {
+        let mut cmd = mercury(dir.path(), &cfg);
+        if use_env {
+            cmd.env("MERCURY_PROVIDER", "local")
+                .args(["doctor", "--json"]);
+        } else {
+            cmd.args(["doctor", "--provider", "local", "--json"]);
+        }
+        let out = cmd.output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let providers = v["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "local");
+        assert_eq!(providers[0]["base_url"], "http://127.0.0.1:30000/v1");
+        assert_ne!(
+            providers[0]["status"], "not_configured",
+            "explicit local should probe instead of returning not_configured: {v}"
+        );
+        assert_eq!(providers[0]["in_auto"], false);
+    }
+}
+
+#[test]
+fn doctor_preserves_configured_timeout_secs() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        (200, reply("ok"))
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+[providers.slow]
+base_url = "{}"
+model = "slow-model"
+timeout_secs = 1
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["doctor", "--provider", "slow", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "slow");
+    assert_eq!(providers[0]["status"], "error");
+    assert!(
+        providers[0]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout detail when timeout_secs = 1 is preserved, got: {v}"
+    );
 }
 
 #[test]
@@ -3406,15 +3707,19 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         .collect();
     assert_eq!(replies.len(), 12);
     for r in &replies {
-        assert_eq!(
-            r["result"]["isError"], true,
-            "expected error for reply: {r}"
+        assert!(
+            r.get("result").is_none(),
+            "expected JSON-RPC error without result for reply: {r}"
         );
-        let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
-        assert!(!text.is_empty(), "expected non-empty error text: {r}");
+        assert_eq!(
+            r["error"]["code"], -32602,
+            "expected -32602 Invalid params for reply: {r}"
+        );
+        let text = r["error"]["message"].as_str().unwrap_or("");
+        assert!(!text.is_empty(), "expected non-empty error message: {r}");
     }
     let text_of = |id: i64| -> String {
-        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+        replies.iter().find(|r| r["id"] == id).unwrap()["error"]["message"]
             .as_str()
             .unwrap()
             .to_string()
@@ -3432,6 +3737,84 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "orig\n"
     );
+}
+
+#[test]
+fn mcp_initialize_negotiates_protocol_version_and_distinguishes_invalid_params_from_runtime_errors()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        // Supported protocolVersion echoes back
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+        // Unsupported older protocolVersion falls back to 2025-06-18
+        json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+        // Missing protocolVersion falls back to 2025-06-18
+        json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}),
+        // Unknown tool returns JSON-RPC -32602
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_unknown","arguments":{}}}),
+        // Missing params.name returns JSON-RPC -32602
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"arguments":{}}}),
+        // Runtime error (missing context file in mercury_batch) still returns result.isError: true
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"op":"gen","prompt":"hi","context":["does_not_exist.txt"]}]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 6);
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+
+    for id in [1, 2, 3] {
+        assert_eq!(
+            by_id(id)["result"]["protocolVersion"],
+            "2025-06-18",
+            "initialize reply {id}: {}",
+            by_id(id)
+        );
+    }
+
+    assert!(by_id(4).get("result").is_none());
+    assert_eq!(by_id(4)["error"]["code"], -32602);
+    assert!(by_id(4)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown tool `mercury_unknown`"));
+
+    assert!(by_id(5).get("result").is_none());
+    assert_eq!(by_id(5)["error"]["code"], -32602);
+    assert!(by_id(5)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("name"));
+
+    assert!(by_id(6).get("error").is_none());
+    assert_eq!(by_id(6)["result"]["isError"], true);
+    assert!(by_id(6)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("does_not_exist.txt"));
+
+    assert_eq!(stub.count(), 0, "no provider calls should be dispatched");
 }
 
 #[test]
@@ -4376,6 +4759,7 @@ fn edit_symbol_multi_file_reports_per_file_errors_without_aborting_valid_files()
 
 #[test]
 fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider() {
+    use predicates::prelude::PredicateBooleanExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.rs"),
@@ -4399,13 +4783,25 @@ fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider()
         .assert()
         .code(2);
 
-    // Ambiguous symbol lists count and candidate line numbers.
+    // Ambiguous symbol lists count and candidate line numbers with surface-neutral wording.
     mercury(dir.path(), &cfg)
         .args(["edit", "a.rs", "--symbol", "new", "-i", "x"])
         .assert()
         .code(1)
         .stderr(predicates::str::contains("matched 2 declarations"))
-        .stderr(predicates::str::contains("1, 3"));
+        .stderr(predicates::str::contains("1, 3"))
+        .stderr(predicates::str::contains("use `regex` or `lines`"))
+        .stderr(predicates::str::contains("--regex").not())
+        .stderr(predicates::str::contains("--lines").not());
+
+    // Ambiguous regex uses surface-neutral wording.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "--regex", "fn new", "-i", "x"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("matched 2 times"))
+        .stderr(predicates::str::contains("use `lines`"))
+        .stderr(predicates::str::contains("--lines").not());
 
     // Zero regex match fails without calling provider.
     mercury(dir.path(), &cfg)
@@ -4413,6 +4809,109 @@ fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider()
         .assert()
         .code(1)
         .stderr(predicates::str::contains("matched 0 times"));
+
+    // Unbalanced symbol fails before calling provider and leaves file untouched under --write.
+    let broken_src = "fn broken() {\n    let x = 1;\n";
+    std::fs::write(dir.path().join("broken.rs"), broken_src).unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "broken.rs",
+            "--symbol",
+            "broken",
+            "-i",
+            "x",
+            "--write",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unbalanced braces"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("broken.rs")).unwrap(),
+        broken_src
+    );
+
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn batch_and_mcp_ambiguity_errors_are_surface_neutral() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn dup() {}\nfn dup() {}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rs\nfn x() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Batch ambiguity errors for symbol and regex use surface-neutral selector names.
+    let jobs = [
+        json!({"id": "sym", "op": "edit", "file": "a.rs", "instruction": "x", "symbol": "dup"}),
+        json!({"id": "rx", "op": "edit", "file": "a.rs", "instruction": "x", "regex": "fn dup"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("batch")
+        .write_stdin(jobs)
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let rows: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let sym_err = rows[0]["error"].as_str().unwrap();
+    assert!(
+        sym_err.contains("use `regex` or `lines`")
+            && !sym_err.contains("--regex")
+            && !sym_err.contains("--lines"),
+        "batch symbol err: {sym_err}"
+    );
+    let rx_err = rows[1]["error"].as_str().unwrap();
+    assert!(
+        rx_err.contains("use `lines`") && !rx_err.contains("--lines"),
+        "batch regex err: {rx_err}"
+    );
+
+    // MCP ambiguity errors for symbol and regex use surface-neutral selector names.
+    let mcp_in = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","symbol":"dup"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","regex":"fn dup"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(mcp_in)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+    let mcp_sym_err = by_id(1)["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mcp_sym_err.contains("use `regex` or `lines`")
+            && !mcp_sym_err.contains("--regex")
+            && !mcp_sym_err.contains("--lines"),
+        "mcp symbol err: {mcp_sym_err}"
+    );
+    let mcp_rx_err = by_id(2)["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mcp_rx_err.contains("use `lines`") && !mcp_rx_err.contains("--lines"),
+        "mcp regex err: {mcp_rx_err}"
+    );
 
     assert_eq!(stub.count(), 0);
 }
@@ -4517,8 +5016,9 @@ fn batch_and_mcp_support_regex_and_symbol_and_reject_conflicts() {
     assert!(edit_props.get("regex").is_some());
     assert!(edit_props.get("symbol").is_some());
     assert_eq!(by_id(2)["result"]["isError"], false);
-    assert_eq!(by_id(3)["result"]["isError"], true);
-    assert!(by_id(3)["result"]["content"][0]["text"]
+    assert!(by_id(3).get("result").is_none());
+    assert_eq!(by_id(3)["error"]["code"], -32602);
+    assert!(by_id(3)["error"]["message"]
         .as_str()
         .unwrap()
         .contains("at most one"));
@@ -6217,6 +6717,31 @@ fn bench_exits_with_error_when_zero_providers_ready() {
 }
 
 #[test]
+fn bench_explicit_local_probes_default_preset_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    for use_env in [false, true] {
+        let mut cmd = mercury(dir.path(), &cfg);
+        if use_env {
+            cmd.env("MERCURY_PROVIDER", "local")
+                .args(["bench", "--json"]);
+        } else {
+            cmd.args(["bench", "--provider", "local", "--json"]);
+        }
+        let out = cmd.output().unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let providers = body["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "local");
+        assert_ne!(
+            providers[0]["status"], "not_configured",
+            "explicit local should probe instead of returning not_configured: {body}"
+        );
+    }
+}
+
+#[test]
 fn cli_gen_edit_fill_and_batch_expand_directory_and_glob_context() {
     let dir = tempfile::tempdir().unwrap();
     let types_dir = dir.path().join("types");
@@ -7345,7 +7870,6 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
         vec!["--dry-run", "init"],
         vec!["--dry-run", "providers"],
         vec!["--dry-run", "doctor"],
-        vec!["--dry-run", "mcp"],
         vec!["--dry-run", "completions", "bash"],
         vec!["--dry-run", "gen", "--stream", "hi"],
     ] {
@@ -7363,6 +7887,178 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
         assert!(body["error"].as_str().unwrap().contains("--dry-run"));
     }
     assert!(!dir.path().join(".mercury.toml").exists());
+}
+
+#[test]
+fn mcp_supports_verify_timeout_flag_per_call_overrides_and_schema_file_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_file = dir.path().join("edit.txt");
+    let fill_file = dir.path().join("fill.txt");
+    let batch_file = dir.path().join("batch.txt");
+    let schema_file = dir.path().join("schema.json");
+    std::fs::write(&edit_file, "old edit\n").unwrap();
+    std::fs::write(&fill_file, "before\n// MERCURY:FILL\nafter\n").unwrap();
+    std::fs::write(&batch_file, "old batch\n").unwrap();
+    std::fs::write(
+        &schema_file,
+        r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}"#,
+    )
+    .unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply(r#"{"answer":"ok"}"#)));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let slow_verify = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >nul"
+    } else {
+        "sleep 5"
+    };
+
+    let input = [
+        // 1. Per-call temperature on mercury_edit + startup --verify-timeout 0 kills slow verify
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["edit.txt"],
+                    "instruction": "update",
+                    "temperature": 0.35,
+                    "verify": slow_verify
+                }
+            }
+        }),
+        // 2. Per-call temperature on mercury_fill + per-call verify_timeout override (10s) lets fast verify pass
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "mercury_fill",
+                "arguments": {
+                    "file": "fill.txt",
+                    "temperature": 0.45,
+                    "verify": "exit 0",
+                    "verify_timeout": 10
+                }
+            }
+        }),
+        // 3. Per-call temperature + schema file path on mercury_generate
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "return json",
+                    "schema": schema_file.to_string_lossy(),
+                    "temperature": 0.55
+                }
+            }
+        }),
+        // 4. Missing schema file path fails identically to CLI/batch
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "return json",
+                    "schema": "does-not-exist-schema.json"
+                }
+            }
+        }),
+        // 5. Batch-level temperature + verify_timeout on mercury_batch
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "mercury_batch",
+                "arguments": {
+                    "jobs": [{"id": "b1", "op": "edit", "file": "batch.txt", "instruction": "update"}],
+                    "temperature": 0.65,
+                    "verify": slow_verify,
+                    "verify_timeout": 0
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "-t", "0.1", "mcp", "--verify-timeout", "0"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 5);
+
+    // 1: startup --verify-timeout 0 timed out and rolled back edit.txt
+    assert_eq!(replies[0]["result"]["isError"], true);
+    assert!(
+        replies[0]["result"]["structuredContent"]["verify"]["output_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out after 0s")
+    );
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), "old edit\n");
+
+    // 2: per-call verify_timeout=10 overrode startup 0s and passed
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["verify"]["passed"],
+        true
+    );
+
+    // 3: schema file path worked
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["output"],
+        r#"{"answer":"ok"}"#
+    );
+
+    // 4: missing schema file path failed without hitting provider
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(replies[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not found"));
+
+    // 5: mercury_batch verify_timeout=0 timed out and rolled back batch.txt
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert!(
+        replies[4]["result"]["structuredContent"]["verify"]["output_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out after 0s")
+    );
+    assert_eq!(std::fs::read_to_string(&batch_file).unwrap(), "old batch\n");
+
+    // Verify all 4 provider calls received their per-call temperature overrides
+    // and the generate call received the loaded schema (order-independent under JoinSet dispatch).
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    let mut temps: Vec<i64> = reqs
+        .iter()
+        .map(|r| (r["temperature"].as_f64().unwrap() * 100.0).round() as i64)
+        .collect();
+    temps.sort();
+    assert_eq!(temps, vec![35, 45, 55, 65]);
+    let schema_req = reqs
+        .iter()
+        .find(|r| r.get("response_format").is_some())
+        .expect("expected one request with response_format");
+    assert!((schema_req["temperature"].as_f64().unwrap() - 0.55).abs() < 1e-5);
+    assert_eq!(
+        schema_req["response_format"]["json_schema"]["schema"]["properties"]["answer"]["type"],
+        "string"
+    );
 }
 
 #[test]
@@ -7881,7 +8577,6 @@ fn mcp_generate_and_batch_emit_top_level_ok_matching_is_error() {
         "mercury_batch_fail",
     );
 }
-
 #[test]
 fn usage_errors_for_extra_batch_and_empty_edit_exit_2_with_json_envelope() {
     let dir = tempfile::tempdir().unwrap();
@@ -8236,6 +8931,123 @@ model = "b-model"
     let plain_stderr = String::from_utf8(plain_err.stderr).unwrap();
     assert!(plain_stderr.contains("--schema"));
     assert!(plain_stderr.contains("response_format"));
+
+    // 5. Unrelated HTTP 400 on a --schema request fails fast on primary (1 request),
+    // sends 0 requests to fallback, and prints the original error body.
+    let primary_unrelated =
+        Stub::start(|_, _| (400, json!({ "error": { "message": "prompt too long" } })));
+    let fallback_unrelated = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_unrelated = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_unrelated.url, fallback_unrelated.url
+        ),
+    );
+    let unrelated_err = mercury(dir.path(), &cfg_unrelated)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(
+        primary_unrelated.count(),
+        1,
+        "unrelated HTTP 400 on --schema must not downgrade/retry"
+    );
+    assert_eq!(
+        fallback_unrelated.count(),
+        0,
+        "unrelated HTTP 400 on --schema must not fail over to fallback"
+    );
+    let unrelated_stderr = String::from_utf8(unrelated_err.stderr).unwrap();
+    assert!(
+        unrelated_stderr.contains("prompt too long"),
+        "expected original HTTP 400 body in stderr, got: {unrelated_stderr}"
+    );
+
+    // 6. Primary rejects json_schema with structured-output 400, then returns an unrelated 400
+    // after downgrading to json_object -> stops without blind failover and preserves the detail.
+    let primary_mixed = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "json_schema not supported" } }),
+            )
+        } else {
+            (
+                400,
+                json!({ "error": { "message": "unknown extra parameter: steps" } }),
+            )
+        }
+    });
+    let fallback_mixed = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_mixed = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_mixed.url, fallback_mixed.url
+        ),
+    );
+    let mixed_err = mercury(dir.path(), &cfg_mixed)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(primary_mixed.count(), 2);
+    assert_eq!(fallback_mixed.count(), 0);
+    let mixed_stderr = String::from_utf8(mixed_err.stderr).unwrap();
+    assert!(
+        mixed_stderr.contains("unknown extra parameter: steps"),
+        "expected failing response detail in stderr, got: {mixed_stderr}"
+    );
+
+    // 7. Primary signals response_format rejection via error.param with generic message -> downgrades and succeeds.
+    let primary_param = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "invalid parameter", "param": "response_format" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_param = stub_config(dir.path(), &primary_param.url);
+    mercury(dir.path(), &cfg_param)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .success();
+    assert_eq!(primary_param.count(), 2);
 }
 
 #[test]
@@ -8410,4 +9222,814 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
 
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn mcp_dry_run_all_tools_zero_http_schema_valid_and_no_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_path = dir.path().join("a.rs");
+    let fill_path = dir.path().join("f.rs");
+    let verify_marker = dir.path().join("verify_ran.txt");
+    let edit_orig = "fn one() {\n    let x = 1;\n}\n";
+    let fill_orig = "fn f() {\n    // MERCURY:FILL body\n}\n";
+    std::fs::write(&edit_path, edit_orig).unwrap();
+    std::fs::write(&fill_path, fill_orig).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+    let touch_cmd = format!("echo ran > {}", verify_marker.display());
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"mercury_edit",
+                "arguments":{
+                    "files":["a.rs"],
+                    "instruction":"update one",
+                    "symbol":"one",
+                    "write":true,
+                    "verify":touch_cmd,
+                    "dry_run":true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"mercury_fill",
+                "arguments":{
+                    "file":"f.rs",
+                    "write":true,
+                    "verify":touch_cmd,
+                    "dry_run":true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{
+                "name":"mercury_generate",
+                "arguments":{
+                    "prompt":"hello",
+                    "max_tokens":128,
+                    "dry_run":true
+                },
+                "_meta":{"progressToken":"tok-dry-run"}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[
+                        {"id":"e1","op":"edit","file":"a.rs","instruction":"inc","symbol":"one"},
+                        {"id":"f1","op":"fill","file":"f.rs"},
+                        {"id":"g1","op":"gen","prompt":"hi","max_tokens":64}
+                    ],
+                    "write":true,
+                    "verify":touch_cmd,
+                    "dry_run":true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // No progress notifications should be emitted in dry_run mode.
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.get("method").and_then(Value::as_str) != Some("notifications/progress")),
+        "dry_run must not stream progress notifications: {frames:?}"
+    );
+
+    let reply_by_id = |id: i64| frames.iter().find(|r| r["id"] == id).unwrap();
+    let tools = reply_by_id(1)["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+
+    for (id, name) in [
+        (2, "mercury_edit"),
+        (3, "mercury_fill"),
+        (4, "mercury_generate"),
+        (5, "mercury_batch"),
+    ] {
+        let r = reply_by_id(id);
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["ok"], true, "{name}: {sc}");
+        assert_eq!(sc["dry_run"], true, "{name}: {sc}");
+        assert_matches_schema(sc, &tool(name)["outputSchema"], name);
+    }
+
+    assert_eq!(
+        reply_by_id(2)["result"]["structuredContent"]["files"][0]["dry_run"]["lines"],
+        "1:3"
+    );
+    assert_eq!(
+        reply_by_id(3)["result"]["structuredContent"]["files"][0]["dry_run"]["line"],
+        2
+    );
+    assert_eq!(
+        reply_by_id(4)["result"]["structuredContent"]["max_completion_tokens"],
+        128
+    );
+    assert!(
+        reply_by_id(4)["result"]["structuredContent"]["cost_usd"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let batch_results = reply_by_id(5)["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(batch_results.len(), 3);
+    assert_eq!(batch_results[0]["dry_run"]["lines"], "1:3");
+    assert_eq!(batch_results[1]["dry_run"]["line"], 2);
+    assert_eq!(batch_results[2]["dry_run"]["max_completion_tokens"], 64);
+
+    assert_eq!(stub.count(), 0);
+    assert!(!verify_marker.exists());
+    assert_eq!(std::fs::read_to_string(&edit_path).unwrap(), edit_orig);
+    assert_eq!(std::fs::read_to_string(&fill_path).unwrap(), fill_orig);
+}
+
+#[test]
+fn mcp_server_dry_run_flag_forces_dry_run_and_unpriced_schema_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("f.rs"),
+        "fn f() {\n    // MERCURY:FILL\n}\n",
+    )
+    .unwrap();
+
+    // Unpriced provider -> cost_usd is null; verifies schema allows ["number", "null"].
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","write":true}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"mercury_fill","arguments":{"file":"f.rs","write":true}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"mercury_generate","arguments":{"prompt":"hi"}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"g1","op":"gen","prompt":"hi"}],"write":true}}
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["mcp", "--dry-run"])
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let reply_by_id = |id: i64| frames.iter().find(|r| r["id"] == id).unwrap();
+    let tools = reply_by_id(1)["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+
+    for (id, name) in [
+        (2, "mercury_edit"),
+        (3, "mercury_fill"),
+        (4, "mercury_generate"),
+        (5, "mercury_batch"),
+    ] {
+        let r = reply_by_id(id);
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["dry_run"], true, "{name}: {sc}");
+        assert_matches_schema(sc, &tool(name)["outputSchema"], name);
+    }
+    assert!(reply_by_id(4)["result"]["structuredContent"]["cost_usd"].is_null());
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn mcp_edit_rejects_multi_file_lines_and_batch_honors_skip_safety_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let big = (0..30)
+        .map(|i| format!("let line_{i} = \"boilerplate line content\";\n"))
+        .collect::<String>();
+    std::fs::write(&a, &big).unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nlet line_0 = 1;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = [
+        // 1. Multi-file lines rejected before HTTP
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "name":"mercury_edit",
+                "arguments":{
+                    "files":["a.rs","b.rs"],
+                    "instruction":"edit",
+                    "lines":"1:2"
+                }
+            }
+        }),
+        // 2. Batch without skip_safety_guards fails severe-truncation guard
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[{"id":"j1","op":"edit","file":"a.rs","instruction":"trim"}]
+                }
+            }
+        }),
+        // 3. Batch with top-level skip_safety_guards=true succeeds and writes
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[{"id":"j1","op":"edit","file":"a.rs","instruction":"trim"}],
+                    "skip_safety_guards":true,
+                    "write":true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let reply_by_id = |id: i64| frames.iter().find(|r| r["id"] == id).unwrap();
+
+    let r1 = reply_by_id(1);
+    assert_eq!(r1["error"]["code"], -32602, "got: {r1}");
+    assert!(
+        r1["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--lines applies to a single file"),
+        "got: {r1}"
+    );
+
+    let r2 = reply_by_id(2);
+    assert_eq!(r2["result"]["isError"], true);
+    assert_eq!(r2["result"]["structuredContent"]["results"][0]["ok"], false);
+
+    let r3 = reply_by_id(3);
+    assert_eq!(r3["result"]["isError"], false, "got: {r3}");
+    assert_eq!(r3["result"]["structuredContent"]["results"][0]["ok"], true);
+    assert_eq!(
+        r3["result"]["structuredContent"]["results"][0]["written"],
+        true
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "let line_0 = 1;\n");
+    // Only calls 2 and 3 hit the stub; call 1 was rejected before any provider call.
+    assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn verbose_flag_and_env_emit_url_status_retry_and_preserve_json_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| {
+        if n == 1 {
+            (503, json!({"error": {"message": "temporary overload"}}))
+        } else {
+            (200, reply("hello world"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // -v with --json: stdout stays valid JSON, stderr gets verbose diagnostics.
+    let out = mercury(dir.path(), &cfg)
+        .args(["-v", "--json", "gen", "say hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["ok"], true);
+    assert!(
+        !stdout.contains("mercury: verbose:"),
+        "stdout must never contain verbose traces: {stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "mercury: verbose: POST {}/chat/completions",
+            stub.url
+        )),
+        "stderr missing request URL: {stderr}"
+    );
+    assert!(
+        stderr.contains("model=stub-dllm"),
+        "stderr missing model: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 503 from `stub`"),
+        "stderr missing HTTP 503 status: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: retrying `stub`"),
+        "stderr missing retry backoff trace: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 200 from `stub`"),
+        "stderr missing HTTP 200 status: {stderr}"
+    );
+
+    // MERCURY_VERBOSE=1 enables the same stderr diagnostics.
+    let env_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_VERBOSE", "1")
+        .args(["gen", "say hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let env_stderr = String::from_utf8(env_out.stderr).unwrap();
+    assert!(
+        env_stderr.contains("mercury: verbose: POST"),
+        "MERCURY_VERBOSE=1 should emit verbose traces: {env_stderr}"
+    );
+
+    // Default mode (no -v, no MERCURY_VERBOSE) emits zero verbose lines.
+    let quiet_default = mercury(dir.path(), &cfg)
+        .args(["gen", "say hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let default_stderr = String::from_utf8(quiet_default.stderr).unwrap();
+    assert!(
+        !default_stderr.contains("mercury: verbose:"),
+        "default mode must not emit verbose traces: {default_stderr}"
+    );
+}
+
+#[test]
+fn verbose_traces_fallback_cooldown_skip_and_response_format_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = Stub::start(|_, _| (503, json!({"error": "primary down"})));
+    let backup = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (400, json!({"error": "json_schema unsupported"}))
+        } else {
+            (200, reply(r#"{"name":"alice"}"#))
+        }
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+[providers.primary]
+base_url = "{p_url}"
+model = "primary-model"
+[providers.backup]
+base_url = "{b_url}"
+model = "backup-model"
+"#,
+            p_url = primary.url,
+            b_url = backup.url
+        ),
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": { "name": { "type": "string" } },
+        "required": ["name"]
+    });
+    let jobs = format!(
+        "{}\n{}\n",
+        json!({"id": "j1", "op": "gen", "prompt": "one", "schema": schema}),
+        json!({"id": "j2", "op": "gen", "prompt": "two", "schema": schema}),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-v", "-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("falling back to `backup`"),
+        "expected fallback trace in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "downgrading `response_format` from `json_schema` to `json_object` and retrying"
+        ),
+        "expected response_format downgrade trace in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("skipping provider `primary` (cooling down)"),
+        "expected cooldown skip trace on second job in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn verbose_redacts_api_key_and_prints_up_to_4096_bytes_of_error_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-super-secret-token-987654321";
+    let body_msg = format!(
+        "auth failed for {secret} {} MARKER_PAST_160_BYTES {secret} {} MARKER_PAST_4096_BYTES",
+        "a".repeat(220),
+        "b".repeat(4200),
+    );
+    let stub = Stub::start(move |_, _| (422, json!({"error": {"message": body_msg}})));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "STUB_API_KEY"
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env("STUB_API_KEY", secret)
+        .args(["-v", "--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["ok"], false);
+    let json_err = parsed["error"].as_str().unwrap();
+    assert!(
+        !json_err.contains(secret),
+        "JSON error must redact secret: {json_err}"
+    );
+    assert!(
+        !json_err.contains("MARKER_PAST_160_BYTES"),
+        "JSON error summary must remain capped at 160 chars: {json_err}"
+    );
+
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 422 body from `stub`:"),
+        "stderr missing verbose HTTP body trace: {stderr}"
+    );
+    assert!(
+        stderr.contains("MARKER_PAST_160_BYTES"),
+        "stderr verbose body should include details past 160 chars: {stderr}"
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "stderr verbose body should show [REDACTED]: {stderr}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "stderr must never leak API key: {stderr}"
+    );
+    assert!(
+        !stderr.contains("MARKER_PAST_4096_BYTES"),
+        "stderr verbose body must be capped at 4096 bytes: {stderr}"
+    );
+}
+
+#[test]
+fn verbose_conflicts_with_quiet_and_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    mercury(dir.path(), &cfg)
+        .args(["-v", "-q", "providers"])
+        .assert()
+        .code(2);
+
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_VERBOSE", "1")
+        .args(["-q", "providers"])
+        .assert()
+        .code(2);
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["-v", "-q", "--json", "providers"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parsed: Value =
+        serde_json::from_slice(&json_out.stdout).expect("--json conflict error must be valid JSON");
+    assert_eq!(parsed["ok"], false);
+}
+
+#[test]
+fn verbose_propagates_to_doctor_and_bench() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let doctor_out = mercury(dir.path(), &cfg)
+        .args(["-v", "doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let doctor_stderr = String::from_utf8(doctor_out.stderr).unwrap();
+    assert!(
+        doctor_stderr.contains(&format!(
+            "mercury: verbose: POST {}/chat/completions",
+            stub.url
+        )),
+        "doctor -v should emit verbose traces: {doctor_stderr}"
+    );
+
+    let bench_out = mercury(dir.path(), &cfg)
+        .args(["-v", "bench", "--runs", "1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let bench_stderr = String::from_utf8(bench_out.stderr).unwrap();
+    assert!(
+        bench_stderr.contains(&format!(
+            "mercury: verbose: POST {}/chat/completions",
+            stub.url
+        )),
+        "bench -v should emit verbose traces: {bench_stderr}"
+    );
+}
+
+#[test]
+fn missing_mercury_config_fails_fast_without_falling_back_to_presets() {
+    let stub = Stub::start(|_, _| (200, reply("should-not-run")));
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-config.toml");
+
+    for args in [&["providers"][..], &["gen", "hello"][..]] {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("MERCURY_CONFIG", &missing)
+            .env("MERCURY_LOCAL_URL", &stub.url)
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("missing-config.toml"));
+    }
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn valid_mercury_config_trims_and_merges_project_config() {
+    let stub = Stub::start(|_, _| (200, reply("merged-env")));
+    let dir = tempfile::tempdir().unwrap();
+    let global_cfg = dir.path().join("custom-global.toml");
+    std::fs::write(
+        &global_cfg,
+        format!(
+            r#"default = "custom"
+max_cost_usd = 0.50
+[providers.custom]
+base_url = "{}"
+model = "model-from-global"
+price_in_per_mtok = 0.1
+price_out_per_mtok = 0.2
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".mercury.toml"),
+        r#"[providers.custom]
+model = "model-from-project"
+"#,
+    )
+    .unwrap();
+
+    let padded = format!("  {}  ", global_cfg.display());
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("MERCURY_CONFIG", &padded)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["gen", "q"])
+        .assert()
+        .success()
+        .stdout("merged-env\n");
+    assert_eq!(stub.last()["model"], "model-from-project");
+}
+
+#[test]
+fn empty_mercury_config_init_global_uses_xdg_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let expected = xdg.join("mercury").join("config.toml");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_CONFIG", "")
+        .args(["init", "--global"])
+        .assert()
+        .success();
+    assert!(
+        expected.is_file(),
+        "expected starter config at {}",
+        expected.display()
+    );
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_CONFIG", "   ")
+        .args(["init", "--global", "--force"])
+        .assert()
+        .success();
+    assert!(expected.is_file());
+}
+
+#[test]
+fn empty_mercury_local_url_leaves_local_unconfigured_with_default_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+
+    for blank in ["", "   "] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_LOCAL_URL", blank)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(["--json", "providers"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let local = v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "local")
+            .unwrap();
+        assert_eq!(local["ready"], false);
+        assert_eq!(local["base_url"], "http://127.0.0.1:30000/v1");
+
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_LOCAL_URL", blank)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(["gen", "q"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("no provider is ready"));
+    }
+}
+
+#[test]
+fn invalid_config_fields_fail_fast_at_load_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("max_cost_zero", "max_cost_usd = 0\n", "max_cost_usd"),
+        ("max_cost_neg", "max_cost_usd = -1\n", "max_cost_usd"),
+        ("max_cost_nan", "max_cost_usd = nan\n", "max_cost_usd"),
+        (
+            "blank_base_url",
+            "[providers.zenmux]\nbase_url = \"   \"\n",
+            "base_url",
+        ),
+        (
+            "non_http_base_url",
+            "[providers.custom]\nbase_url = \"ftp://example.com/v1\"\nmodel = \"m\"\n",
+            "base_url",
+        ),
+        (
+            "blank_model",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"   \"\n",
+            "model",
+        ),
+        (
+            "empty_fallback_auto",
+            "default = \"auto\"\nfallback = []\n",
+            "fallback",
+        ),
+    ];
+
+    for (name, body, expected_field) in cases {
+        let cfg_path = dir.path().join(format!("{name}.toml"));
+        std::fs::write(&cfg_path, body).unwrap();
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .args(["--config", cfg_path.to_str().unwrap(), "gen", "hello"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(expected_field));
+    }
 }
