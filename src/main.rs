@@ -551,7 +551,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             let schema = match schema {
-                Some(raw) => match tasks::load_schema(&raw) {
+                Some(raw) => match tasks::load_compiled_schema(&raw) {
                     Ok(s) => Some(s),
                     Err(e) => {
                         return Ok(emit_usage_error(
