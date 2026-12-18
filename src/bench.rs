@@ -95,6 +95,7 @@ async fn probe_provider(
     mut provider: Provider,
     opts: &BenchOptions,
     ledger: Arc<Ledger>,
+    explicit_target: bool,
 ) -> BenchRow {
     provider.apply_model_override(opts.model.as_deref());
     let applied_profile = config::normalize_profile(opts.profile.as_deref())
@@ -108,7 +109,10 @@ async fn probe_provider(
         ..Default::default()
     };
 
-    if let Some((st, msg)) = cfg.provider_readiness(&name).unready_status(&provider) {
+    if let Some((st, msg)) = cfg
+        .provider_readiness_for(&name, explicit_target)
+        .unready_status(&provider)
+    {
         row.status = st.into();
         row.detail = Some(msg);
         return row;
@@ -174,6 +178,7 @@ async fn probe_provider(
 
 /// Run the micro-benchmark concurrently against all selected providers.
 pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport> {
+    let explicit_target = matches!(opts.provider.as_deref(), Some(name) if name != "auto");
     let targets = cfg.select_providers(opts.provider.as_deref())?;
     if let Some(pr) = config::normalize_profile(opts.profile.as_deref()) {
         config::validate_profile(&targets, pr)?;
@@ -181,7 +186,7 @@ pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport>
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
     let probes = targets
         .into_iter()
-        .map(|(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger)));
+        .map(|(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target));
     let providers = futures::future::join_all(probes).await;
     let (probed, passed, _) = summarize(&providers);
     Ok(BenchReport {
