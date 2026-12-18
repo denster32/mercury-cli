@@ -1,0 +1,367 @@
+//! Built-in provider micro-benchmark (`mercury bench`).
+//!
+//! Probes each ready provider concurrently with a tiny self-contained code edit
+//! and reports latency, throughput, token usage, cost, and quality pass status.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::config::{self, Config, Provider};
+use crate::provider::{ChatOptions, Client, Ledger, Message, Usage};
+use crate::tasks;
+
+pub const BENCH_MAX_TOKENS: u32 = 256;
+
+const BENCH_SYSTEM: &str = "You are a precise code-editing engine. Apply the requested change \
+and nothing else. Output the complete updated code in a single fenced code block.";
+
+const BENCH_PROMPT: &str =
+    "Rename the function `add` to `sum_pair` and keep the body unchanged.\n\n\
+```rust\n\
+pub fn add(a: i32, b: i32) -> i32 {\n\
+    a + b\n\
+}\n\
+```";
+
+#[derive(Debug, Clone)]
+pub struct BenchOptions {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub extra: serde_json::Map<String, Value>,
+    pub temperature: Option<f32>,
+    pub max_cost: Option<f64>,
+    pub runs: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BenchRow {
+    pub name: String,
+    pub model: String,
+    pub diffusion: bool,
+    pub profile: Option<String>,
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub quality_ok: Option<bool>,
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchReport {
+    pub ok: bool,
+    pub runs: u32,
+    pub spent_usd: f64,
+    pub providers: Vec<BenchRow>,
+}
+
+/// Deterministic sanity check on the built-in micro-probe output.
+pub fn check_quality(raw: &str, truncated: bool) -> bool {
+    if truncated {
+        return false;
+    }
+    let code = tasks::extract_code(raw);
+    let trimmed = code.trim();
+    !trimmed.is_empty()
+        && trimmed.contains("fn sum_pair")
+        && trimmed.contains("a + b")
+        && !trimmed.contains("fn add(")
+}
+
+fn median_u64(values: &mut [u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    Some(if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2
+    })
+}
+
+fn apply_model_override(p: &mut Provider, model: Option<&str>) {
+    let Some(m) = model.filter(|m| p.model != *m) else {
+        return;
+    };
+    if !(p.price_in_per_mtok == Some(0.0) && p.price_out_per_mtok == Some(0.0)) {
+        p.price_in_per_mtok = None;
+        p.price_out_per_mtok = None;
+    }
+    p.model = m.to_string();
+    p.diffusion = config::looks_like_diffusion(m);
+}
+
+async fn probe_provider(
+    cfg: &Config,
+    name: &str,
+    p: &Provider,
+    opts: &BenchOptions,
+    ledger: Arc<Ledger>,
+) -> BenchRow {
+    let mut provider = p.clone();
+    apply_model_override(&mut provider, opts.model.as_deref());
+    let applied_profile = config::normalize_profile(opts.profile.as_deref())
+        .filter(|pr| provider.profiles.contains_key(*pr))
+        .map(str::to_string);
+    let mut row = BenchRow {
+        name: name.into(),
+        model: provider.model.clone(),
+        diffusion: provider.diffusion,
+        profile: applied_profile.clone(),
+        ..Default::default()
+    };
+
+    if !cfg.is_provider_ready(name) {
+        let (st, msg) = if name == "local" && !cfg.is_local_configured() {
+            (
+                "not_configured",
+                "set MERCURY_LOCAL_URL or add [providers.local] in config".into(),
+            )
+        } else {
+            (
+                "missing_key",
+                format!("set ${}", provider.api_key_env.as_deref().unwrap_or("")),
+            )
+        };
+        row.status = st.into();
+        row.detail = Some(msg);
+        return row;
+    }
+
+    provider.timeout_secs = provider.timeout_secs.or(Some(30));
+    let mut client = Client::new(vec![(name.into(), provider)], ledger);
+    client.max_retries = 0;
+    client.extra = opts.extra.clone();
+    let client = client
+        .with_optional_profile(applied_profile.as_deref())
+        .unwrap_or(client);
+
+    let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
+    let chat_opts = ChatOptions {
+        max_tokens: Some(BENCH_MAX_TOKENS),
+        temperature: Some(opts.temperature.unwrap_or(0.0)),
+        ..Default::default()
+    };
+    let (mut latencies, mut tps_samples) = (Vec::new(), Vec::new());
+    let (mut usage, mut any_truncated, mut all_quality) = (Usage::default(), false, true);
+    for _ in 0..opts.runs {
+        match client.chat(&messages, &chat_opts).await {
+            Ok(c) => {
+                let trunc = c.truncated();
+                any_truncated |= trunc;
+                all_quality &= check_quality(&c.text, trunc);
+                latencies.push(c.latency_ms);
+                if let Some(tps) = c.tokens_per_sec() {
+                    tps_samples.push(tps);
+                }
+                usage.add(&c.usage);
+            }
+            Err(e) => {
+                row.status = "error".into();
+                row.detail = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    row.latency_ms = median_u64(&mut latencies);
+    row.tokens_per_sec = (!tps_samples.is_empty())
+        .then(|| tps_samples.iter().sum::<f64>() / tps_samples.len() as f64);
+    row.cost_usd = usage.cost_usd;
+    if !latencies.is_empty() {
+        row.prompt_tokens = Some(usage.prompt_tokens);
+        row.completion_tokens = Some(usage.completion_tokens);
+        row.truncated = Some(any_truncated);
+        row.quality_ok = Some(row.detail.is_none() && all_quality);
+    }
+    if row.detail.is_none() {
+        row.status = match (any_truncated, all_quality) {
+            (true, _) => "truncated",
+            (false, true) => "ok",
+            (false, false) => "quality_failed",
+        }
+        .into();
+    }
+    row
+}
+
+/// Run the micro-benchmark concurrently against all selected providers.
+pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport> {
+    let targets: Vec<(&String, &Provider)> = match opts.provider.as_deref() {
+        Some(name) if name != "auto" => {
+            let (k, p) = cfg
+                .providers
+                .get_key_value(name)
+                .with_context(|| format!("unknown provider `{name}` (see `mercury providers`)"))?;
+            vec![(k, p)]
+        }
+        _ => cfg.providers.iter().collect(),
+    };
+    if let Some(pr) = config::normalize_profile(opts.profile.as_deref()) {
+        let owned: Vec<_> = targets
+            .iter()
+            .map(|(k, p)| ((*k).clone(), (*p).clone()))
+            .collect();
+        config::validate_profile(&owned, pr)?;
+    }
+    let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
+    let probes = targets
+        .into_iter()
+        .map(|(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger)));
+    let providers = futures::future::join_all(probes).await;
+    let (probed, passed, _) = summarize(&providers);
+    Ok(BenchReport {
+        ok: probed > 0 && passed == probed,
+        runs: opts.runs,
+        spent_usd: ledger.spent(),
+        providers,
+    })
+}
+
+/// Returns `(probed_count, passed_count, completed_count)`.
+pub fn summarize(rows: &[BenchRow]) -> (usize, usize, usize) {
+    rows.iter()
+        .fold((0, 0, 0), |(p, ok, comp), r| match r.status.as_str() {
+            "not_configured" | "missing_key" => (p, ok, comp),
+            "ok" => (p + 1, ok + 1, comp + 1),
+            "quality_failed" | "truncated" => (p + 1, ok, comp + 1),
+            _ => (p + 1, ok, comp),
+        })
+}
+
+/// Format a benchmark report as an aligned plain-text table.
+pub fn format_table(report: &BenchReport) -> String {
+    const H: [&str; 7] = [
+        "PROVIDER", "STATUS", "LATENCY", "TOK/S", "COST", "QUALITY", "PROFILE",
+    ];
+    let rows: Vec<[String; 7]> = report
+        .providers
+        .iter()
+        .map(|r| {
+            [
+                r.name.clone(),
+                r.status.clone(),
+                r.latency_ms.map_or("-".into(), |ms| format!("{ms}ms")),
+                r.tokens_per_sec.map_or("-".into(), |t| format!("{t:.1}")),
+                r.cost_usd.map_or("-".into(), |c| format!("${c:.4}")),
+                r.quality_ok
+                    .map_or("-", |ok| if ok { "pass" } else { "fail" })
+                    .into(),
+                r.profile.clone().unwrap_or_else(|| "-".into()),
+            ]
+        })
+        .collect();
+    let mut w = H.map(str::len);
+    for row in &rows {
+        for (width, cell) in w.iter_mut().zip(row) {
+            *width = (*width).max(cell.len());
+        }
+    }
+    let fmt = |cols: &[&str], detail: Option<&str>| {
+        let mut s = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| match i + 1 < cols.len() || detail.is_some() {
+                true => format!("{c:<width$}", width = w[i]),
+                false => (*c).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("  ");
+        if let Some(d) = detail {
+            s.push_str(&format!("  {d}"));
+        }
+        format!("{s}\n")
+    };
+    let mut out = fmt(&H, None);
+    for (row, r) in rows.iter().zip(&report.providers) {
+        let cols: Vec<&str> = row.iter().map(String::as_str).collect();
+        out.push_str(&fmt(&cols, r.detail.as_deref()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_quality_validates_rename_truncation_and_empty_output() {
+        let good = "```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```";
+        assert!(check_quality(good, false));
+        assert!(!check_quality(good, true));
+
+        let with_think = format!("<think>rename add</think>\n{good}");
+        assert!(check_quality(&with_think, false));
+
+        let unfenced = "pub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}";
+        assert!(check_quality(unfenced, false));
+
+        let unchanged = "```rust\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```";
+        assert!(!check_quality(unchanged, false));
+        assert!(!check_quality("", false));
+        assert!(!check_quality("   \n  ", false));
+        assert!(!check_quality("```rust\nfn sum_pair() {}\n```", false));
+    }
+
+    #[test]
+    fn median_u64_handles_empty_odd_and_even() {
+        assert_eq!(median_u64(&mut []), None);
+        assert_eq!(median_u64(&mut [42]), Some(42));
+        assert_eq!(median_u64(&mut [30, 10, 20]), Some(20));
+        assert_eq!(median_u64(&mut [40, 10, 30, 20]), Some(25));
+    }
+
+    #[test]
+    fn format_table_aligns_columns_and_includes_detail() {
+        let ok_row = BenchRow {
+            name: "local".into(),
+            model: "llada".into(),
+            diffusion: true,
+            profile: Some("fast".into()),
+            status: "ok".into(),
+            latency_ms: Some(42),
+            tokens_per_sec: Some(500.0),
+            prompt_tokens: Some(40),
+            completion_tokens: Some(21),
+            cost_usd: Some(0.0002),
+            quality_ok: Some(true),
+            truncated: Some(false),
+            detail: None,
+        };
+        let missing = BenchRow {
+            name: "zenmux".into(),
+            model: "llada-2.1".into(),
+            diffusion: true,
+            status: "missing_key".into(),
+            detail: Some("set $ZENMUX_API_KEY".into()),
+            ..Default::default()
+        };
+        let report = BenchReport {
+            ok: true,
+            runs: 1,
+            spent_usd: 0.0002,
+            providers: vec![ok_row, missing],
+        };
+        let table = format_table(&report);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("PROVIDER"));
+        assert!(lines[1].contains("42ms"));
+        assert!(lines[1].contains("500.0"));
+        assert!(lines[1].contains("$0.0002"));
+        assert!(lines[1].contains("pass"));
+        assert!(lines[1].contains("fast"));
+        assert!(lines[2].contains("missing_key"));
+        assert!(lines[2].contains("set $ZENMUX_API_KEY"));
+    }
+}

@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ops::{self, CancelSignal, FileJob, FileTask, RunOptions, VerifyReport};
+use crate::ops::{self, CancelSignal, DryRunPreview, FileJob, FileTask, RunOptions, VerifyReport};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
@@ -43,6 +43,8 @@ enum RawJob {
         temperature: Option<f32>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default)]
+        skip_safety_guards: bool,
     },
     Fill {
         #[serde(default)]
@@ -69,6 +71,8 @@ enum RawJob {
         system: Option<String>,
         #[serde(default, alias = "code_only")]
         code: bool,
+        #[serde(default)]
+        schema: Option<Value>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
         #[serde(default)]
@@ -123,17 +127,14 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 max_tokens,
                 temperature,
                 profile,
+                skip_safety_guards,
             } => {
-                if usize::from(lines.is_some())
-                    + usize::from(regex.is_some())
-                    + usize::from(symbol.is_some())
-                    > 1
-                {
-                    bail!(
-                        "batch line {}: specify at most one of `lines`, `regex`, or `symbol`",
-                        n + 1
-                    );
-                }
+                tasks::validate_edit_selectors(
+                    lines.as_deref(),
+                    regex.as_deref(),
+                    symbol.as_deref(),
+                )
+                .map_err(|e| anyhow!("batch line {}: {e}", n + 1))?;
                 Job::File {
                     id: id.unwrap_or_else(default_id),
                     job: FileJob {
@@ -143,6 +144,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                             lines,
                             regex,
                             symbol,
+                            skip_safety_guards,
                         },
                     },
                     context,
@@ -176,24 +178,45 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 prompt,
                 system,
                 code,
+                schema,
                 context,
                 max_tokens,
                 temperature,
                 profile,
-            } => Job::Gen {
-                id: id.unwrap_or_else(default_id),
-                req: GenRequest {
-                    prompt,
-                    system,
-                    context: ops::read_context(&context)
-                        .await
-                        .with_context(|| format!("batch line {}", n + 1))?,
-                    code_only: code,
-                    max_tokens,
-                    temperature,
-                },
-                profile,
-            },
+            } => {
+                if code && schema.is_some() {
+                    bail!(
+                        "batch line {}: `schema` cannot be combined with `code`",
+                        n + 1
+                    );
+                }
+                let schema = match schema {
+                    None => None,
+                    Some(Value::Object(map)) => Some(Value::Object(map)),
+                    Some(Value::String(s)) => Some(
+                        tasks::load_schema(&s).with_context(|| format!("batch line {}", n + 1))?,
+                    ),
+                    Some(_) => bail!(
+                        "batch line {}: `schema` must be a JSON object or path to a JSON schema file",
+                        n + 1
+                    ),
+                };
+                Job::Gen {
+                    id: id.unwrap_or_else(default_id),
+                    req: GenRequest {
+                        prompt,
+                        system,
+                        context: ops::read_context(&context)
+                            .await
+                            .with_context(|| format!("batch line {}", n + 1))?,
+                        code_only: code,
+                        schema,
+                        max_tokens,
+                        temperature,
+                    },
+                    profile,
+                }
+            }
         };
         jobs.push(job);
     }
@@ -235,6 +258,15 @@ async fn revert_batch_files(
 
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
+    run_with_report_and_normalized(client, jobs, opts, None).await
+}
+
+pub(crate) async fn run_with_report_and_normalized(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    normalized_file_paths: Option<&[PathBuf]>,
+) -> BatchReport {
     let cancel = opts.cancel.as_ref();
     let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
     let base_per_job = RunOptions {
@@ -246,11 +278,19 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
     let mut dup_iter = if opts.write {
-        ops::duplicate_targets(jobs.iter().filter_map(|j| match j {
-            Job::File { job, .. } => Some(job.path.as_path()),
-            Job::Gen { .. } => None,
-        }))
-        .await
+        let file_paths: Vec<PathBuf> = jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::File { job, .. } => Some(job.path.clone()),
+                Job::Gen { .. } => None,
+            })
+            .collect();
+        match normalized_file_paths {
+            Some(normalized) if normalized.len() == file_paths.len() => {
+                ops::duplicate_targets_from_normalized(&file_paths, normalized)
+            }
+            _ => ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await,
+        }
     } else {
         Vec::new()
     }
@@ -262,11 +302,13 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::Gen { .. } => None,
         })
         .collect();
-    let total = jobs.len() as u64 + u64::from(opts.write && opts.verify.is_some());
+    let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
+    let total = jobs.len() as u64 + u64::from(has_verify);
     let completed = Arc::new(AtomicU64::new(0));
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let outcomes_fut = ops::run_unordered_in_order(
         jobs.into_iter().zip(dups),
-        opts.concurrency,
+        concurrency,
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
             let completed = Arc::clone(&completed);
@@ -290,19 +332,14 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         profile,
                     } => {
                         let label = job_label(&id);
-                        let scoped_res = match profile.as_deref().filter(|p| !p.is_empty()) {
-                            Some(p) => client.with_profile(p).map(Some),
-                            None => Ok(None),
-                        };
-                        match scoped_res {
+                        match client.with_optional_profile(profile.as_deref()) {
                             Err(e) => (
                                 json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                 None,
                                 label,
                                 false,
                             ),
-                            Ok(scoped) => {
-                                let job_client = scoped.as_ref().unwrap_or(client);
+                            Ok(job_client) => {
                                 let ctx_err = if context.is_empty() {
                                     None
                                 } else {
@@ -330,26 +367,32 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                                     }
                                     let path = job.path.clone();
                                     let mut report =
-                                        ops::run_jobs(job_client, &[job], &per_job).await;
+                                        ops::run_jobs(&job_client, &[job], &per_job).await;
                                     if report.files.is_empty() {
-                                        return (
+                                        (
                                             json!({ "id": id, "ok": false, "error": "cancelled" }),
                                             None,
-                                        );
+                                            label,
+                                            false,
+                                        )
+                                    } else {
+                                        let file = report.files.remove(0);
+                                        let ok = file.ok;
+                                        let pending = (should_write
+                                            && !opts.dry_run
+                                            && file.ok
+                                            && file.changed)
+                                            .then(|| {
+                                                (
+                                                    path,
+                                                    file.new_content.clone().unwrap_or_default(),
+                                                    file.original().unwrap_or_default().to_string(),
+                                                )
+                                            });
+                                        let mut v = serde_json::to_value(&file).unwrap_or_default();
+                                        v["id"] = id;
+                                        (v, pending, label, ok)
                                     }
-                                    let file = report.files.remove(0);
-                                    let ok = file.ok;
-                                    let pending =
-                                        (should_write && file.ok && file.changed).then(|| {
-                                            (
-                                                path,
-                                                file.new_content.clone().unwrap_or_default(),
-                                                file.original().unwrap_or_default().to_string(),
-                                            )
-                                        });
-                                    let mut v = serde_json::to_value(&file).unwrap_or_default();
-                                    v["id"] = id;
-                                    (v, pending, label, ok)
                                 }
                             }
                         }
@@ -360,19 +403,14 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         profile,
                     } => {
                         let label = job_label(&id);
-                        let scoped_res = match profile.as_deref().filter(|p| !p.is_empty()) {
-                            Some(p) => client.with_profile(p).map(Some),
-                            None => Ok(None),
-                        };
-                        match scoped_res {
+                        match client.with_optional_profile(profile.as_deref()) {
                             Err(e) => (
                                 json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                 None,
                                 label,
                                 false,
                             ),
-                            Ok(scoped) => {
-                                let job_client = scoped.as_ref().unwrap_or(client);
+                            Ok(job_client) => {
                                 if !opts.context.is_empty() {
                                     req.context.extend(opts.context.iter().cloned());
                                 }
@@ -382,18 +420,41 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                                 if req.max_tokens.is_none() {
                                     req.max_tokens = opts.max_tokens;
                                 }
-                                let (v, ok) = match tasks::generate(job_client, &req).await {
-                                    Ok(r) => (
-                                        json!({
-                                            "id": id, "ok": !r.truncated, "output": r.output,
-                                            "truncated": r.truncated, "meta": r.meta
-                                        }),
-                                        !r.truncated,
-                                    ),
-                                    Err(e) => (
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                        false,
-                                    ),
+                                let (v, ok) = if opts.dry_run {
+                                    let (messages, chat_opts) = tasks::prepare_gen(&req);
+                                    match job_client.dry_run_charge(&messages, &chat_opts) {
+                                        Ok(estimate) => (
+                                            json!({
+                                                "id": id,
+                                                "ok": true,
+                                                "dry_run": DryRunPreview {
+                                                    estimate,
+                                                    lines: None,
+                                                    line: None,
+                                                    messages,
+                                                },
+                                            }),
+                                            true,
+                                        ),
+                                        Err(e) => (
+                                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                            false,
+                                        ),
+                                    }
+                                } else {
+                                    match tasks::generate(&job_client, &req).await {
+                                        Ok(r) => (
+                                            json!({
+                                                "id": id, "ok": !r.truncated, "output": r.output,
+                                                "truncated": r.truncated, "meta": r.meta
+                                            }),
+                                            !r.truncated,
+                                        ),
+                                        Err(e) => (
+                                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                            false,
+                                        ),
+                                    }
                                 };
                                 (v, None, label, ok)
                             }
@@ -433,7 +494,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
     let mut verify = None;
-    if opts.write && !is_cancelled() {
+    if opts.write && !opts.dry_run && !is_cancelled() {
         for (idx, path, new_content, original) in pending_writes {
             if is_cancelled() {
                 break;
@@ -695,66 +756,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_with_report_reverts_all_written_files_concurrently_on_failed_verify() {
-        use std::collections::BTreeMap;
         use std::time::Duration;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
 
-        use crate::config::Provider;
         use crate::provider::Ledger;
+        use crate::test_support::{stub_provider, MockServer};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let resp = json!({
-                "model": "stub",
-                "choices": [{ "message": { "role": "assistant", "content": "updated\n" }, "finish_reason": "stop" }],
-                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-            })
-            .to_string();
-            let http = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                resp.len()
-            );
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let http = http.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let mut body = vec![0; len];
-                    let _ = reader.read_exact(&mut body).await;
-                    let _ = stream.write_all(http.as_bytes()).await;
-                });
-            }
-        });
-
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(30),
-            request_usage_cost: false,
-        };
+        let server = MockServer::start_ok("updated\n");
+        let mut provider = stub_provider(&server.url);
+        provider.timeout_secs = Some(30);
         let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
 
         let dir = tempfile::tempdir().unwrap();
@@ -773,6 +782,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 },
                 context: Vec::new(),
@@ -823,52 +833,12 @@ mod tests {
     #[tokio::test]
     async fn run_resolves_per_job_profiles_and_isolates_unknown_profile() {
         use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
 
-        use crate::config::Provider;
         use crate::provider::Ledger;
+        use crate::test_support::{stub_provider, MockServer};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = recorded.clone();
-
-        tokio::spawn(async move {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).await.unwrap();
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                recorded_srv.lock().unwrap().push(req);
-                let resp = json!({
-                    "model": "stub",
-                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
-                    "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-                })
-                .to_string();
-                let http = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                    resp.len()
-                );
-                stream.write_all(http.as_bytes()).await.unwrap();
-            }
-        });
+        let server = MockServer::start_ok("ok");
+        let recorded = server.recorded;
 
         let mut extra = BTreeMap::new();
         extra.insert("steps".into(), toml::Value::Integer(32));
@@ -882,18 +852,9 @@ mod tests {
         profiles.insert("fast".into(), fast);
         profiles.insert("careful".into(), careful);
 
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra,
-            profiles,
-            timeout_secs: None,
-            request_usage_cost: false,
-        };
+        let mut provider = stub_provider(&server.url);
+        provider.extra = extra;
+        provider.profiles = profiles;
         let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None))
             .with_profile("fast")
             .unwrap();
@@ -986,6 +947,107 @@ mod tests {
         assert!(
             err.contains("batch line 1") && err.contains("at most one"),
             "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_gen_schema_object_and_file_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema_path = dir.path().join("user.schema.json");
+        std::fs::write(
+            &schema_path,
+            r#"{"type":"object","properties":{"name":{"type":"string"}}}"#,
+        )
+        .unwrap();
+
+        let input = format!(
+            "{}\n{}",
+            json!({"id": "obj", "op": "gen", "prompt": "p", "schema": {"type": "object"}}),
+            json!({"id": "file", "op": "gen", "prompt": "p", "schema": schema_path}),
+        );
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        match &jobs[0] {
+            Job::Gen { req, .. } => assert_eq!(req.schema, Some(json!({"type": "object"}))),
+            _ => panic!("expected Job::Gen"),
+        }
+        match &jobs[1] {
+            Job::Gen { req, .. } => {
+                assert_eq!(
+                    req.schema.as_ref().unwrap()["properties"]["name"]["type"],
+                    "string"
+                );
+            }
+            _ => panic!("expected Job::Gen"),
+        }
+
+        let conflict = parse(
+            &json!({"op": "gen", "prompt": "p", "code": true, "schema": {"type": "object"}})
+                .to_string(),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            conflict.contains("batch line 1") && conflict.contains("schema"),
+            "got: {conflict}"
+        );
+
+        let bad_type = parse(&json!({"op": "gen", "prompt": "p", "schema": [1, 2]}).to_string())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            bad_type.contains("batch line 1") && bad_type.contains("JSON object"),
+            "got: {bad_type}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_skip_safety_guards_on_edit_and_rejects_on_other_ops() {
+        let jobs = parse(
+            "{\"id\":\"a\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\"}\n\
+             {\"id\":\"b\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"skip_safety_guards\":true}",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &jobs[0],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        skip_safety_guards: false,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &jobs[1],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        skip_safety_guards: true,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(
+            parse("{\"op\":\"fill\",\"file\":\"a.rs\",\"skip_safety_guards\":true}")
+                .await
+                .is_err()
+        );
+        assert!(
+            parse("{\"op\":\"gen\",\"prompt\":\"p\",\"skip_safety_guards\":true}")
+                .await
+                .is_err()
         );
     }
 }

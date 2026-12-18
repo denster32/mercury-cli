@@ -5,13 +5,15 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use mercury::batch;
+use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::mcp;
-use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
+use mercury::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 
@@ -37,6 +39,14 @@ struct Cli {
     global: Global,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Args, Clone)]
@@ -73,6 +83,12 @@ struct Global {
     /// every provider that defines it; others run with their defaults.
     #[arg(long, global = true, env = "MERCURY_PROFILE", value_name = "PROFILE")]
     profile: Option<String>,
+    /// When to colorize diff output (auto, always, never). Respects NO_COLOR in auto mode.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
+    /// Preview resolved targets, prompts, and estimated cost without calling a model or modifying files.
+    #[arg(long, global = true)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -80,7 +96,7 @@ enum Command {
     /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
     Gen {
         prompt: Option<String>,
-        /// Context file to include (repeatable).
+        /// Context file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// System prompt.
@@ -89,11 +105,17 @@ enum Command {
         /// Return only the code from the first fenced block.
         #[arg(long)]
         code: bool,
+        /// Enforce structured JSON output matching a JSON Schema (file path or inline JSON object).
+        #[arg(long, value_name = "SCHEMA_OR_FILE", conflicts_with_all = ["code", "stream"])]
+        schema: Option<String>,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code or --json.
-        #[arg(long, conflicts_with = "code")]
+        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, or --output.
+        #[arg(long, conflicts_with_all = ["code", "schema"])]
         stream: bool,
+        /// Write generated output atomically to this file (refuses truncated or empty output).
+        #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
+        output: Option<PathBuf>,
     },
     /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
     Edit {
@@ -111,12 +133,15 @@ enum Command {
         /// Only rewrite the declaration block for this symbol name.
         #[arg(long, conflicts_with_all = ["lines", "regex"])]
         symbol: Option<String>,
-        /// Read-only reference file to include (repeatable).
+        /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports).
+        #[arg(long)]
+        no_edit_guards: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -128,7 +153,7 @@ enum Command {
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER)]
         marker: String,
-        /// Read-only reference file to include (repeatable).
+        /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         #[arg(long)]
@@ -139,6 +164,9 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
+        #[arg(long)]
+        no_edit_guards: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -146,6 +174,12 @@ enum Command {
     Mcp,
     /// Check configuration and ping each provider.
     Doctor,
+    /// Benchmark configured providers for latency, throughput, cost, and quality.
+    Bench {
+        /// Number of probe runs per provider (reports median latency and average throughput).
+        #[arg(long, default_value_t = 1)]
+        runs: u32,
+    },
     /// List configured providers.
     Providers,
     /// Write a starter config (./.mercury.toml, or the global config with --global).
@@ -220,10 +254,7 @@ impl Ctx {
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
         client.extra = extra;
-        if let Some(profile) = self.g.profile.as_deref().filter(|p| !p.is_empty()) {
-            client = client.with_profile(profile)?;
-        }
-        Ok(client)
+        client.with_optional_profile(self.g.profile.as_deref())
     }
 
     fn concurrency(&self) -> usize {
@@ -235,6 +266,16 @@ impl Ctx {
             eprintln!("mercury: {line}");
         }
     }
+}
+
+#[derive(Serialize)]
+struct GenJsonOutput<'a> {
+    #[serde(flatten)]
+    result: &'a tasks::GenResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<bool>,
 }
 
 fn fmt_cost(c: Option<f64>) -> String {
@@ -285,7 +326,40 @@ fn classify_exit(
     }
 }
 
+fn no_color_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => is_tty && !no_color,
+    }
+}
+
+fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
+    let target = if let Some(r) = &p.lines {
+        format!(" (lines {r})")
+    } else if let Some(l) = p.line {
+        format!(" (line {l})")
+    } else {
+        String::new()
+    };
+    let e = &p.estimate;
+    format!(
+        "dry-run {label}{target} · {}/{}{} · ~{} in + <={} out tok · {}",
+        e.provider,
+        e.model,
+        if e.diffusion { " (diffusion)" } else { "" },
+        e.prompt_tokens,
+        e.max_completion_tokens,
+        fmt_cost(e.cost_usd),
+    )
+}
+
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+    let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
         println!(
             "{}",
@@ -295,26 +369,53 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         for f in &report.files {
             if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
+            } else if let Some(p) = &f.dry_run {
+                println!("{}", fmt_dry_run_summary(&f.path, p));
             } else if !write {
                 if f.changed {
-                    print!("{}", f.diff);
+                    if color {
+                        print!("{}", tasks::colorize_diff(&f.diff));
+                    } else {
+                        print!("{}", f.diff);
+                    }
                 } else {
                     eprintln!("mercury: no change to {}", f.path);
                 }
             } else if f.reverted {
                 eprintln!("mercury: reverted {}", f.path);
             } else if f.written {
-                eprintln!("mercury: wrote {}", f.path);
+                let (added, removed) = tasks::diff_stats(&f.diff);
+                eprintln!("mercury: wrote {} +{added}/-{removed}", f.path);
             } else if !f.changed {
                 eprintln!("mercury: no change to {}", f.path);
             }
         }
         print_verify_status(report.verify.as_ref());
     }
-    let first = report.files.iter().find_map(|f| f.meta.as_ref());
-    if let Some(m) = first {
+    if report.dry_run {
+        if let Some(p) = report.files.iter().find_map(|f| f.dry_run.as_ref()) {
+            ctx.stats(&format!(
+                "dry-run: {} file(s) · {}/{}{} · ~{} in + <={} out tok · {}",
+                report.files.len(),
+                p.estimate.provider,
+                p.estimate.model,
+                if p.estimate.diffusion {
+                    " (diffusion)"
+                } else {
+                    ""
+                },
+                report.usage.prompt_tokens,
+                report.usage.completion_tokens,
+                fmt_cost(report.usage.cost_usd),
+            ));
+        }
+    } else if let Some(m) = report.files.iter().find_map(|f| f.meta.as_ref()) {
+        let (added, removed) = report.files.iter().fold((0usize, 0usize), |(a, r), f| {
+            let (fa, fr) = tasks::diff_stats(&f.diff);
+            (a + fa, r + fr)
+        });
         ctx.stats(&format!(
-            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {}",
+            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {} · +{added}/-{removed}",
             report.files.len(),
             m.provider,
             m.model,
@@ -387,8 +488,10 @@ async fn run(cli: Cli) -> Result<u8> {
             context,
             system,
             code,
+            schema,
             max_tokens,
             stream,
+            output,
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
@@ -415,15 +518,50 @@ async fn run(cli: Cli) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            let schema = match schema {
+                Some(raw) => match tasks::load_schema(&raw) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        return Ok(emit_usage_error(
+                            &format!("{e:#}"),
+                            ctx.g.json,
+                            &mut std::io::stdout(),
+                            &mut std::io::stderr(),
+                        ));
+                    }
+                },
+                None => None,
+            };
             let client = ctx.client()?;
             let req = GenRequest {
                 prompt,
                 system,
                 context: ops::read_context(&context).await?,
                 code_only: code,
+                schema,
                 max_tokens,
                 temperature: ctx.g.temperature,
             };
+            if ctx.g.dry_run {
+                let (messages, chat_opts) = tasks::prepare_gen(&req);
+                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+                let preview = DryRunPreview {
+                    estimate,
+                    lines: None,
+                    line: None,
+                    messages,
+                };
+                if ctx.g.json {
+                    let mut val = serde_json::to_value(&preview)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("dry_run".into(), json!(true));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("{}", fmt_dry_run_summary("gen", &preview));
+                }
+                return Ok(exit::OK);
+            }
             let r = if stream {
                 let mut ends_with_newline = true;
                 let mut print = |delta: &str| {
@@ -441,8 +579,36 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 tasks::generate(&client, &req).await?
             };
+            let mut output_meta: Option<(String, bool)> = None;
+            if let Some(output_path) = output {
+                let display = output_path.display().to_string();
+                let mut written = false;
+                if !r.truncated {
+                    if r.output.trim().is_empty() {
+                        bail!("{display}: model returned empty output; refusing to write");
+                    }
+                    ops::write_atomic(&output_path, &r.output).await?;
+                    written = true;
+                }
+                output_meta = Some((display, written));
+            }
             if ctx.g.json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                let (output_path, written) = match &output_meta {
+                    Some((path, written)) => (Some(path.clone()), Some(*written)),
+                    None => (None, None),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&GenJsonOutput {
+                        result: &r,
+                        output_path,
+                        written,
+                    })?
+                );
+            } else if let Some((path, written)) = &output_meta {
+                if *written {
+                    ctx.stats(&format!("wrote {path}"));
+                }
             } else if !stream {
                 println!("{}", r.output);
             }
@@ -460,7 +626,13 @@ async fn run(cli: Cli) -> Result<u8> {
                 fmt_cost(r.meta.usage.cost_usd),
             ));
             if r.truncated {
-                ctx.stats("warning: output hit max_tokens and was cut off");
+                if let Some((path, _)) = &output_meta {
+                    ctx.stats(&format!(
+                        "warning: output hit max_tokens and was cut off; {path} not written"
+                    ));
+                } else {
+                    ctx.stats("warning: output hit max_tokens and was cut off");
+                }
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
@@ -473,6 +645,7 @@ async fn run(cli: Cli) -> Result<u8> {
             symbol,
             context,
             max_tokens,
+            no_edit_guards,
             apply,
         } => {
             let instruction = if instruction == "-" {
@@ -489,6 +662,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         lines: lines.clone(),
                         regex: regex.clone(),
                         symbol: symbol.clone(),
+                        skip_safety_guards: no_edit_guards,
                     },
                 })
                 .collect();
@@ -525,7 +699,11 @@ async fn run(cli: Cli) -> Result<u8> {
             )
             .await
         }
-        Command::Batch { file, apply } => {
+        Command::Batch {
+            file,
+            no_edit_guards,
+            apply,
+        } => {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -537,10 +715,12 @@ async fn run(cli: Cli) -> Result<u8> {
             let write = apply.write || apply.verify.is_some();
             let opts = RunOptions {
                 write,
+                dry_run: ctx.g.dry_run,
                 verify: apply.verify,
                 verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
+                skip_safety_guards: no_edit_guards,
                 ..Default::default()
             };
             let started = std::time::Instant::now();
@@ -554,6 +734,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 // One object, like `edit --json`: verify lands in the payload, not on stderr.
                 let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
                 let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
+                if ctx.g.dry_run {
+                    body["dry_run"] = json!(true);
+                }
                 if let Some(v) = &report.verify {
                     body["verify"] = serde_json::to_value(v)?;
                 }
@@ -564,11 +747,23 @@ async fn run(cli: Cli) -> Result<u8> {
                 }
                 print_verify_status(report.verify.as_ref());
             }
-            ctx.stats(&format!(
-                "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
-                started.elapsed().as_secs_f64(),
-                client.ledger.spent()
-            ));
+            if ctx.g.dry_run {
+                let est_cost = report
+                    .results
+                    .iter()
+                    .filter_map(|r| r["dry_run"]["cost_usd"].as_f64())
+                    .reduce(|a, b| a + b);
+                ctx.stats(&format!(
+                    "dry-run batch: {n} job(s), {failed} failed · {}",
+                    fmt_cost(est_cost)
+                ));
+            } else {
+                ctx.stats(&format!(
+                    "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
+                    started.elapsed().as_secs_f64(),
+                    client.ledger.spent()
+                ));
+            }
             let any_ok = report
                 .results
                 .iter()
@@ -649,6 +844,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
+        Command::Bench { runs } => run_bench(&ctx, runs).await,
         Command::Init { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
@@ -666,12 +862,14 @@ async fn run_file_jobs(
     let client = ctx.client()?;
     let opts = RunOptions {
         write,
+        dry_run: ctx.g.dry_run,
         verify: apply.verify,
         verify_timeout: Duration::from_secs(apply.verify_timeout),
         concurrency: ctx.concurrency(),
         context,
         temperature: ctx.g.temperature,
         max_tokens,
+        skip_safety_guards: false,
         ..Default::default()
     };
     let report = ops::run_jobs(&client, &jobs, &opts).await;
@@ -691,7 +889,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     };
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
-    let profile = ctx.g.profile.as_deref().filter(|p| !p.is_empty());
+    let profile = config::normalize_profile(ctx.g.profile.as_deref());
     if let Some(profile) = profile {
         let owned: Vec<(String, config::Provider)> = targets
             .iter()
@@ -750,17 +948,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 }
             } else {
                 provider.timeout_secs = Some(20);
-                let has_profile = profile.is_some_and(|pr| provider.profiles.contains_key(pr));
                 let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
                 client.max_retries = 0;
                 client.extra = extra.clone();
                 // Validated above; providers that lack the profile probe without it.
-                if let Some(scoped) = profile
-                    .filter(|_| has_profile)
-                    .and_then(|pr| client.with_profile(pr).ok())
-                {
-                    client = scoped;
-                }
+                let client = client.with_optional_profile(profile).unwrap_or(client);
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
@@ -818,6 +1010,36 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     Ok(if any_ok { exit::OK } else { exit::ERROR })
 }
 
+async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
+    let opts = BenchOptions {
+        provider: ctx.g.provider.clone(),
+        model: ctx.g.model.clone(),
+        profile: ctx.g.profile.clone(),
+        extra: parse_extra(&ctx.g.extra)?,
+        temperature: ctx.g.temperature,
+        max_cost: ctx.g.max_cost,
+        runs,
+    };
+    let report = bench::run_bench(&ctx.cfg, &opts).await?;
+    if ctx.g.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", bench::format_table(&report));
+    }
+    let (probed, passed, completed) = bench::summarize(&report.providers);
+    ctx.stats(&format!(
+        "bench: {passed}/{probed} passed · {runs} run(s) · spent ${:.4}",
+        report.spent_usd
+    ));
+    Ok(if report.ok {
+        exit::OK
+    } else if completed > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
+}
+
 fn println_if(cond: bool, s: &str) {
     if cond {
         println!("{s}");
@@ -848,6 +1070,29 @@ fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut
         let _ = writeln!(stderr, "mercury: {msg}");
     }
     exit::USAGE
+}
+
+fn check_dry_run(
+    command: &Command,
+    dry_run: bool,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Option<u8> {
+    if !dry_run {
+        return None;
+    }
+    let msg = match command {
+        Command::Init { .. }
+        | Command::Providers
+        | Command::Doctor
+        | Command::Mcp
+        | Command::Completions { .. }
+        | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
+        Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
+        _ => return None,
+    };
+    Some(emit_usage_error(msg, json, stdout, stderr))
 }
 
 fn check_usage(
@@ -885,6 +1130,7 @@ fn check_usage(
         {
             "batch needs a JSONL file or jobs on stdin"
         }
+        Command::Bench { runs: 0 } => "--runs must be at least 1",
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -909,6 +1155,15 @@ async fn main() -> ExitCode {
             err.exit();
         }
     };
+    if let Some(code) = check_dry_run(
+        &cli.command,
+        cli.global.dry_run,
+        cli.global.json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ) {
+        return ExitCode::from(code);
+    }
     if let Some(code) = check_usage(
         &cli.command,
         std::io::stdin().is_terminal(),
@@ -963,8 +1218,10 @@ mod tests {
                 context: Vec::new(),
                 system: None,
                 code: false,
+                schema: None,
                 max_tokens: None,
                 stream: false,
+                output: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -985,8 +1242,10 @@ mod tests {
                 context: Vec::new(),
                 system: None,
                 code: false,
+                schema: None,
                 max_tokens: None,
                 stream: false,
+                output: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -1007,24 +1266,30 @@ mod tests {
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1055,8 +1320,10 @@ mod tests {
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1100,6 +1367,7 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             max_tokens: None,
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1144,6 +1412,7 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             max_tokens: None,
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1176,6 +1445,7 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             max_tokens: None,
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1193,6 +1463,7 @@ mod tests {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
                 file,
+                no_edit_guards: false,
                 apply: dummy_apply(),
             };
             let mut stdout = Vec::new();
@@ -1229,6 +1500,7 @@ mod tests {
 
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1346,6 +1618,136 @@ mod tests {
     }
 
     #[test]
+    fn bench_zero_runs_returns_usage_in_json_and_plain_modes() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(
+                &Command::Bench { runs: 0 },
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "--runs must be at least 1");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(
+                &Command::Bench { runs: 0 },
+                false,
+                false,
+                &mut stdout,
+                &mut stderr
+            ),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&stderr).unwrap(),
+            "mercury: --runs must be at least 1\n"
+        );
+        assert_eq!(
+            check_usage(
+                &Command::Bench { runs: 1 },
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn check_dry_run_rejects_non_model_commands_and_stream() {
+        let disallowed = [
+            Command::Init {
+                global: false,
+                force: false,
+            },
+            Command::Providers,
+            Command::Doctor,
+            Command::Mcp,
+            Command::Completions {
+                shell: clap_complete::Shell::Bash,
+            },
+            Command::Bench { runs: 1 },
+        ];
+        for cmd in &disallowed {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_dry_run(cmd, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert!(std::str::from_utf8(&stderr)
+                .unwrap()
+                .contains("--dry-run is only supported"));
+
+            stdout.clear();
+            stderr.clear();
+            assert_eq!(
+                check_dry_run(cmd, true, true, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert!(v["error"]
+                .as_str()
+                .unwrap()
+                .contains("--dry-run is only supported"));
+
+            assert_eq!(
+                check_dry_run(cmd, false, true, &mut stdout, &mut stderr),
+                None
+            );
+        }
+
+        let stream_gen = Command::Gen {
+            prompt: Some("hi".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+            stream: true,
+            output: None,
+            schema: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_dry_run(&stream_gen, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(std::str::from_utf8(&stderr)
+            .unwrap()
+            .contains("--dry-run cannot be combined with --stream"));
+
+        let normal_gen = Command::Gen {
+            prompt: Some("hi".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+            stream: false,
+            output: None,
+            schema: None,
+        };
+        assert_eq!(
+            check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
+            None
+        );
+    }
+
+    #[test]
     fn completions_rejects_json_and_allows_plain_mode() {
         let cmd = Command::Completions {
             shell: clap_complete::Shell::Bash,
@@ -1376,5 +1778,38 @@ mod tests {
         );
         assert!(stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn should_color_respects_choice_tty_and_no_color() {
+        assert!(should_color(ColorChoice::Auto, true, false));
+        assert!(!should_color(ColorChoice::Auto, false, false));
+        assert!(!should_color(ColorChoice::Auto, true, true));
+        assert!(!should_color(ColorChoice::Auto, false, true));
+
+        assert!(should_color(ColorChoice::Always, true, false));
+        assert!(should_color(ColorChoice::Always, false, false));
+        assert!(should_color(ColorChoice::Always, true, true));
+        assert!(should_color(ColorChoice::Always, false, true));
+
+        assert!(!should_color(ColorChoice::Never, true, false));
+        assert!(!should_color(ColorChoice::Never, false, false));
+        assert!(!should_color(ColorChoice::Never, true, true));
+        assert!(!should_color(ColorChoice::Never, false, true));
+    }
+
+    #[test]
+    fn cli_parses_color_flag_globally() {
+        let default_cli = Cli::try_parse_from(["mercury", "providers"]).unwrap();
+        assert_eq!(default_cli.global.color, ColorChoice::Auto);
+
+        let always = Cli::try_parse_from(["mercury", "--color", "always", "providers"]).unwrap();
+        assert_eq!(always.global.color, ColorChoice::Always);
+
+        let never = Cli::try_parse_from(["mercury", "edit", "a.rs", "-i", "x", "--color", "never"])
+            .unwrap();
+        assert_eq!(never.global.color, ColorChoice::Never);
+
+        assert!(Cli::try_parse_from(["mercury", "--color", "bogus", "providers"]).is_err());
     }
 }
