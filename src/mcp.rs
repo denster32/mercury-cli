@@ -780,25 +780,12 @@ pub fn default_options(concurrency: usize) -> RunOptions {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::config::Provider;
     use crate::provider::Ledger;
 
     fn test_client() -> Arc<Client> {
-        let provider = Provider {
-            base_url: "http://127.0.0.1:1/v1".into(),
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(1),
-            request_usage_cost: false,
-        };
+        let mut provider = crate::test_support::stub_provider("http://127.0.0.1:1/v1");
+        provider.timeout_secs = Some(1);
         Arc::new(Client::new(
             vec![("stub".into(), provider)],
             Ledger::new(None),
