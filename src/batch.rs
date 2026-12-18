@@ -67,6 +67,8 @@ enum RawJob {
         system: Option<String>,
         #[serde(default, alias = "code_only")]
         code: bool,
+        #[serde(default)]
+        schema: Option<Value>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
         #[serde(default)]
@@ -174,24 +176,45 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 prompt,
                 system,
                 code,
+                schema,
                 context,
                 max_tokens,
                 temperature,
                 profile,
-            } => Job::Gen {
-                id: id.unwrap_or_else(default_id),
-                req: GenRequest {
-                    prompt,
-                    system,
-                    context: ops::read_context(&context)
-                        .await
-                        .with_context(|| format!("batch line {}", n + 1))?,
-                    code_only: code,
-                    max_tokens,
-                    temperature,
-                },
-                profile,
-            },
+            } => {
+                if code && schema.is_some() {
+                    bail!(
+                        "batch line {}: `schema` cannot be combined with `code`",
+                        n + 1
+                    );
+                }
+                let schema = match schema {
+                    None => None,
+                    Some(Value::Object(map)) => Some(Value::Object(map)),
+                    Some(Value::String(s)) => Some(
+                        tasks::load_schema(&s).with_context(|| format!("batch line {}", n + 1))?,
+                    ),
+                    Some(_) => bail!(
+                        "batch line {}: `schema` must be a JSON object or path to a JSON schema file",
+                        n + 1
+                    ),
+                };
+                Job::Gen {
+                    id: id.unwrap_or_else(default_id),
+                    req: GenRequest {
+                        prompt,
+                        system,
+                        context: ops::read_context(&context)
+                            .await
+                            .with_context(|| format!("batch line {}", n + 1))?,
+                        code_only: code,
+                        schema,
+                        max_tokens,
+                        temperature,
+                    },
+                    profile,
+                }
+            }
         };
         jobs.push(job);
     }
@@ -854,6 +877,61 @@ mod tests {
         assert!(
             err.contains("batch line 1") && err.contains("at most one"),
             "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_gen_schema_object_and_file_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema_path = dir.path().join("user.schema.json");
+        std::fs::write(
+            &schema_path,
+            r#"{"type":"object","properties":{"name":{"type":"string"}}}"#,
+        )
+        .unwrap();
+
+        let input = format!(
+            "{}\n{}",
+            json!({"id": "obj", "op": "gen", "prompt": "p", "schema": {"type": "object"}}),
+            json!({"id": "file", "op": "gen", "prompt": "p", "schema": schema_path}),
+        );
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        match &jobs[0] {
+            Job::Gen { req, .. } => assert_eq!(req.schema, Some(json!({"type": "object"}))),
+            _ => panic!("expected Job::Gen"),
+        }
+        match &jobs[1] {
+            Job::Gen { req, .. } => {
+                assert_eq!(
+                    req.schema.as_ref().unwrap()["properties"]["name"]["type"],
+                    "string"
+                );
+            }
+            _ => panic!("expected Job::Gen"),
+        }
+
+        let conflict = parse(
+            &json!({"op": "gen", "prompt": "p", "code": true, "schema": {"type": "object"}})
+                .to_string(),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            conflict.contains("batch line 1") && conflict.contains("schema"),
+            "got: {conflict}"
+        );
+
+        let bad_type = parse(&json!({"op": "gen", "prompt": "p", "schema": [1, 2]}).to_string())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            bad_type.contains("batch line 1") && bad_type.contains("JSON object"),
+            "got: {bad_type}"
         );
     }
 }

@@ -273,6 +273,7 @@ fn tool_list() -> Value {
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}},
                     "code_only": {"type": "boolean", "default": false},
+                    "schema": {"type": "object", "description": "Optional JSON Schema object for structured JSON output (conflicts with code_only)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
@@ -355,6 +356,8 @@ struct GenerateArgs {
     context_files: Vec<PathBuf>,
     #[serde(default, alias = "code")]
     code_only: bool,
+    #[serde(default)]
+    schema: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     max_tokens: Option<u32>,
     #[serde(default)]
@@ -467,6 +470,9 @@ async fn call_tool(
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args)?;
+            if parsed.code_only && parsed.schema.is_some() {
+                anyhow::bail!("`schema` cannot be combined with `code_only`");
+            }
             let scoped = scoped_client(client, parsed.profile.as_deref())?;
             let client = scoped.as_ref().unwrap_or(client);
             let req = GenRequest {
@@ -474,6 +480,7 @@ async fn call_tool(
                 system: parsed.system,
                 context: ops::read_context(&parsed.context_files).await?,
                 code_only: parsed.code_only,
+                schema: parsed.schema.map(Value::Object),
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 temperature: base.temperature,
             };
@@ -926,5 +933,68 @@ mod tests {
         })
         .await
         .expect("sorted path locking must not deadlock");
+    }
+
+    #[tokio::test]
+    async fn generate_schema_conflicts_with_code_only_and_rejects_non_object() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let tools = tool_list();
+        let gen_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mercury_generate")
+            .unwrap();
+        assert_eq!(
+            gen_tool["inputSchema"]["properties"]["schema"]["type"],
+            "object"
+        );
+
+        let conflict = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "hi",
+                        "code_only": true,
+                        "schema": {"type": "object"}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict["result"]["isError"], true);
+        assert!(conflict["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("code_only"));
+
+        let bad_type = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "hi",
+                        "schema": [1, 2]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_type["result"]["isError"], true);
     }
 }

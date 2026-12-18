@@ -6,8 +6,9 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
+use serde_json::{json, Value};
 use similar::TextDiff;
 
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
@@ -454,6 +455,7 @@ pub struct GenRequest {
     pub system: Option<String>,
     pub context: Vec<(String, String)>,
     pub code_only: bool,
+    pub schema: Option<Value>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
 }
@@ -465,6 +467,54 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
+/// Load a JSON Schema from an inline JSON object string or a file path.
+pub fn load_schema(input: &str) -> Result<Value> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("schema cannot be empty");
+    }
+    let value: Value = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).context("invalid JSON schema")?
+    } else {
+        let path = Path::new(input);
+        if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading schema file `{input}`"))?;
+            serde_json::from_str(&text)
+                .with_context(|| format!("invalid JSON in schema file `{input}`"))?
+        } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            v
+        } else {
+            bail!("schema file `{input}` not found (and input is not a JSON object)");
+        }
+    };
+    if !value.is_object() {
+        bail!("schema must be a JSON object");
+    }
+    Ok(value)
+}
+
+fn extract_json(raw: &str) -> Result<String> {
+    let stripped = strip_think(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        bail!("model returned empty output when JSON was expected");
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    let fenced = extract_code(raw);
+    let candidate = fenced.trim();
+    if !candidate.is_empty() && candidate != trimmed {
+        match serde_json::from_str::<Value>(candidate) {
+            Ok(_) => return Ok(candidate.to_string()),
+            Err(e) => bail!("model did not return valid JSON: {e}"),
+        }
+    }
+    let err = serde_json::from_str::<Value>(trimmed).unwrap_err();
+    bail!("model did not return valid JSON: {err}");
+}
+
 fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
     for (path, body) in &req.context {
@@ -473,15 +523,30 @@ fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     user.push_str(&req.prompt);
     if req.code_only {
         user.push_str("\n\nRespond with code only, in a single fenced code block.");
+    } else if req.schema.is_some() {
+        user.push_str(
+            "\n\nRespond with valid JSON only, matching the requested schema, with no surrounding prose or markdown.",
+        );
     }
     let mut messages = Vec::new();
     if let Some(s) = &req.system {
         messages.push(Message::system(s.clone()));
     }
     messages.push(Message::user(user));
+    let response_format = req.schema.as_ref().map(|schema| {
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "output",
+                "strict": true,
+                "schema": schema,
+            }
+        })
+    });
     let opts = ChatOptions {
         max_tokens: Some(req.max_tokens.unwrap_or(4096)),
         temperature: req.temperature,
+        response_format,
         ..Default::default()
     };
     (messages, opts)
@@ -490,7 +555,12 @@ fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
     let (messages, opts) = gen_messages(req);
     let c = client.chat(&messages, &opts).await?;
-    let output = if req.code_only {
+    let output = if req.schema.is_some() {
+        if c.truncated() {
+            bail!("model output was cut off (finish_reason=length); refusing truncated JSON");
+        }
+        extract_json(&c.text)?
+    } else if req.code_only {
         extract_code(&c.text)
     } else {
         strip_think(&c.text).trim().to_string()
@@ -1231,5 +1301,90 @@ class Loader:
             many.contains("matched 2 declarations") && many.contains("3, 6"),
             "got: {many}"
         );
+    }
+
+    #[test]
+    fn load_schema_accepts_inline_and_file_and_rejects_invalid() {
+        let inline =
+            load_schema(r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#).unwrap();
+        assert_eq!(inline["type"], "object");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("user.schema.json");
+        std::fs::write(&file, r#"{"type":"object","required":["name"]}"#).unwrap();
+        let loaded = load_schema(file.to_str().unwrap()).unwrap();
+        assert_eq!(loaded["required"], json!(["name"]));
+
+        let arr_file = dir.path().join("arr.json");
+        std::fs::write(&arr_file, "[1, 2]").unwrap();
+        assert!(load_schema(arr_file.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+
+        assert!(load_schema("[1, 2, 3]")
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+        assert!(load_schema("123")
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+        assert!(load_schema("{bad json").is_err());
+        assert!(load_schema("/nonexistent/does_not_exist.schema.json").is_err());
+        assert!(load_schema("   ").is_err());
+    }
+
+    #[test]
+    fn gen_messages_sets_openai_json_schema_response_format() {
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        let req = GenRequest {
+            prompt: "emit status".into(),
+            system: None,
+            context: Vec::new(),
+            code_only: false,
+            schema: Some(schema.clone()),
+            max_tokens: None,
+            temperature: None,
+        };
+        let (msgs, opts) = gen_messages(&req);
+        assert!(msgs[0].content.contains("valid JSON only"));
+        assert_eq!(
+            opts.response_format,
+            Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "output",
+                    "strict": true,
+                    "schema": schema,
+                }
+            }))
+        );
+    }
+
+    #[test]
+    fn extract_json_handles_raw_think_fenced_and_invalid() {
+        assert_eq!(extract_json(r#"  {"a": 1}  "#).unwrap(), r#"{"a": 1}"#);
+        assert_eq!(
+            extract_json("<think>hmm</think>\n{\"a\": 1}").unwrap(),
+            r#"{"a": 1}"#
+        );
+        assert_eq!(
+            extract_json("```json\n{\"a\": 1}\n```").unwrap(),
+            r#"{"a": 1}"#
+        );
+        assert_eq!(
+            extract_json("<think>plan</think>\n```json\n[1, 2]\n```").unwrap(),
+            "[1, 2]"
+        );
+        // Valid JSON containing triple backticks should not be corrupted by fence extraction.
+        let with_ticks = "{\"snippet\": \"```\\nhi\\n```\"}";
+        assert_eq!(extract_json(with_ticks).unwrap(), with_ticks);
+
+        assert!(extract_json("").is_err());
+        assert!(extract_json("<think>only thinking</think>").is_err());
+        assert!(extract_json("Here is some prose").is_err());
+        assert!(extract_json("{\"a\": ").is_err());
+        assert!(extract_json("```json\n{\"a\": }\n```").is_err());
     }
 }
