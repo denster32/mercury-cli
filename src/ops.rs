@@ -293,7 +293,8 @@ fn dry_run_one(
             symbol,
             skip_safety_guards,
         } => {
-            let range = tasks::resolve_edit_range(
+            let range = tasks::resolve_edit_range_for_path(
+                Some(&job.path),
                 original,
                 lines.as_deref(),
                 regex.as_deref(),
@@ -362,7 +363,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             symbol,
             skip_safety_guards,
         } => {
-            let range = match tasks::resolve_edit_range(
+            let range = match tasks::resolve_edit_range_for_path(
+                Some(&job.path),
                 &original,
                 lines.as_deref(),
                 regex.as_deref(),

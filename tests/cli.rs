@@ -4376,6 +4376,7 @@ fn edit_symbol_multi_file_reports_per_file_errors_without_aborting_valid_files()
 
 #[test]
 fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider() {
+    use predicates::prelude::PredicateBooleanExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("a.rs"),
@@ -4399,13 +4400,25 @@ fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider()
         .assert()
         .code(2);
 
-    // Ambiguous symbol lists count and candidate line numbers.
+    // Ambiguous symbol lists count and candidate line numbers with surface-neutral wording.
     mercury(dir.path(), &cfg)
         .args(["edit", "a.rs", "--symbol", "new", "-i", "x"])
         .assert()
         .code(1)
         .stderr(predicates::str::contains("matched 2 declarations"))
-        .stderr(predicates::str::contains("1, 3"));
+        .stderr(predicates::str::contains("1, 3"))
+        .stderr(predicates::str::contains("use `regex` or `lines`"))
+        .stderr(predicates::str::contains("--regex").not())
+        .stderr(predicates::str::contains("--lines").not());
+
+    // Ambiguous regex uses surface-neutral wording.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "--regex", "fn new", "-i", "x"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("matched 2 times"))
+        .stderr(predicates::str::contains("use `lines`"))
+        .stderr(predicates::str::contains("--lines").not());
 
     // Zero regex match fails without calling provider.
     mercury(dir.path(), &cfg)
@@ -4413,6 +4426,109 @@ fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider()
         .assert()
         .code(1)
         .stderr(predicates::str::contains("matched 0 times"));
+
+    // Unbalanced symbol fails before calling provider and leaves file untouched under --write.
+    let broken_src = "fn broken() {\n    let x = 1;\n";
+    std::fs::write(dir.path().join("broken.rs"), broken_src).unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "broken.rs",
+            "--symbol",
+            "broken",
+            "-i",
+            "x",
+            "--write",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unbalanced braces"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("broken.rs")).unwrap(),
+        broken_src
+    );
+
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn batch_and_mcp_ambiguity_errors_are_surface_neutral() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn dup() {}\nfn dup() {}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rs\nfn x() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Batch ambiguity errors for symbol and regex use surface-neutral selector names.
+    let jobs = [
+        json!({"id": "sym", "op": "edit", "file": "a.rs", "instruction": "x", "symbol": "dup"}),
+        json!({"id": "rx", "op": "edit", "file": "a.rs", "instruction": "x", "regex": "fn dup"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("batch")
+        .write_stdin(jobs)
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let rows: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let sym_err = rows[0]["error"].as_str().unwrap();
+    assert!(
+        sym_err.contains("use `regex` or `lines`")
+            && !sym_err.contains("--regex")
+            && !sym_err.contains("--lines"),
+        "batch symbol err: {sym_err}"
+    );
+    let rx_err = rows[1]["error"].as_str().unwrap();
+    assert!(
+        rx_err.contains("use `lines`") && !rx_err.contains("--lines"),
+        "batch regex err: {rx_err}"
+    );
+
+    // MCP ambiguity errors for symbol and regex use surface-neutral selector names.
+    let mcp_in = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","symbol":"dup"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","regex":"fn dup"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(mcp_in)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+    let mcp_sym_err = by_id(1)["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mcp_sym_err.contains("use `regex` or `lines`")
+            && !mcp_sym_err.contains("--regex")
+            && !mcp_sym_err.contains("--lines"),
+        "mcp symbol err: {mcp_sym_err}"
+    );
+    let mcp_rx_err = by_id(2)["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mcp_rx_err.contains("use `lines`") && !mcp_rx_err.contains("--lines"),
+        "mcp regex err: {mcp_rx_err}"
+    );
 
     assert_eq!(stub.count(), 0);
 }
