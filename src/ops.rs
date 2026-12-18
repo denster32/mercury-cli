@@ -78,29 +78,42 @@ fn normalize_target_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// For each path, the duplicate-target error if an earlier path in the list
-/// resolves to the same file (relative aliases, `..`, symlinks). Two jobs
-/// writing one file would race and the later write would silently win.
-pub fn duplicate_targets<'a>(
-    paths: impl IntoIterator<Item = &'a Path>,
-) -> Vec<Option<DuplicateTargetError>> {
+fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
     let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
     paths
         .into_iter()
         .map(|path| {
-            let canonical = normalize_target_path(path);
+            let canonical = normalize_target_path(&path);
             if let Some(first) = seen.get(&canonical) {
                 Some(DuplicateTargetError {
                     canonical,
                     first: first.clone(),
-                    second: path.to_path_buf(),
+                    second: path,
                 })
             } else {
-                seen.insert(canonical, path.to_path_buf());
+                seen.insert(canonical, path);
                 None
             }
         })
         .collect()
+}
+
+/// For each path, the duplicate-target error if an earlier path in the list
+/// resolves to the same file (relative aliases, `..`, symlinks). Two jobs
+/// writing one file would race and the later write would silently win.
+pub async fn duplicate_targets<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Vec<Option<DuplicateTargetError>> {
+    let owned: Vec<PathBuf> = paths.into_iter().map(Path::to_path_buf).collect();
+    if owned.len() < 2 {
+        return vec![None; owned.len()];
+    }
+    let len = owned.len();
+    match tokio::task::spawn_blocking(move || duplicate_targets_sync(owned)).await {
+        Ok(dups) => dups,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => vec![None; len],
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -714,7 +727,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
-        duplicate_targets(jobs.iter().map(|j| j.path.as_path()))
+        duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await
     } else {
         vec![None; jobs.len()]
     };
@@ -783,15 +796,15 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
 }
 
 /// Read `--context` files as (path, body) pairs.
-pub fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
-    paths
-        .iter()
-        .map(|p| {
-            std::fs::read_to_string(p)
-                .map(|s| (p.display().to_string(), s))
-                .with_context(|| format!("reading context file {}", p.display()))
-        })
-        .collect()
+pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let body = tokio::fs::read_to_string(p)
+            .await
+            .with_context(|| format!("reading context file {}", p.display()))?;
+        out.push((p.display().to_string(), body));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -970,6 +983,57 @@ mod tests {
         assert_eq!(lines[0].len(), MAX_VERIFY_LINE_BYTES);
         assert!(lines[0].bytes().all(|b| b == b'x'));
         assert_eq!(lines[1], "hello \u{FFFD}\u{FFFD} world");
+    }
+
+    #[tokio::test]
+    async fn read_context_preserves_order_and_error_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "first").unwrap();
+        std::fs::write(&b, "second").unwrap();
+
+        let got = read_context(&[a.clone(), b.clone()]).await.unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (a.display().to_string(), "first".to_string()),
+                (b.display().to_string(), "second".to_string()),
+            ]
+        );
+
+        let missing = dir.path().join("missing.txt");
+        let err = read_context(&[a, missing.clone()]).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("reading context file {}", missing.display())),
+            "got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_targets_detects_aliases_in_input_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("target.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let alias = sub.join("..").join("target.rs");
+        let other = dir.path().join("other.rs");
+        std::fs::write(&other, "fn other() {}\n").unwrap();
+
+        assert!(duplicate_targets(std::iter::empty()).await.is_empty());
+        assert_eq!(duplicate_targets([file.as_path()]).await.len(), 1);
+
+        let dups = duplicate_targets([file.as_path(), other.as_path(), alias.as_path()]).await;
+        assert_eq!(dups.len(), 3);
+        assert!(dups[0].is_none());
+        assert!(dups[1].is_none());
+        let err = dups[2]
+            .as_ref()
+            .expect("alias should be flagged as duplicate");
+        assert_eq!(err.first, file);
+        assert_eq!(err.second, alias);
     }
 
     #[tokio::test]

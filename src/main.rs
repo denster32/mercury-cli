@@ -381,7 +381,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let req = GenRequest {
                 prompt,
                 system,
-                context: ops::read_context(&context)?,
+                context: ops::read_context(&context).await?,
                 code_only: code,
                 max_tokens,
                 temperature: ctx.g.temperature,
@@ -456,7 +456,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     },
                 })
                 .collect();
-            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, None).await
+            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context).await?, None).await
         }
         Command::Fill {
             file,
@@ -473,7 +473,14 @@ async fn run(cli: Cli) -> Result<u8> {
                     hint,
                 },
             }];
-            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, max_tokens).await
+            run_file_jobs(
+                &ctx,
+                jobs,
+                apply,
+                ops::read_context(&context).await?,
+                max_tokens,
+            )
+            .await
         }
         Command::Batch { file, apply } => {
             let input = match file {
@@ -487,7 +494,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     read_stdin()?
                 }
             };
-            let jobs = batch::parse(&input)?;
+            let jobs = batch::parse(&input).await?;
             let n = jobs.len();
             let client = ctx.client()?;
             let write = apply.write || apply.verify.is_some();
