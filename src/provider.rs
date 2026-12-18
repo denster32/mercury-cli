@@ -1,6 +1,7 @@
 //! OpenAI-compatible chat client with timeouts, jittered retries, `Retry-After`
 //! support, provider fallback and a shared spend ledger.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -559,6 +560,38 @@ impl Ledger {
 /// Default duration to skip a provider after a transport failure.
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Default duration to retain learned provider capability downgrades.
+pub const DEFAULT_CAPABILITY_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RfStage {
+    None,
+    JsonObject,
+    JsonSchema,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CapabilityKey {
+    base_url: String,
+    model: String,
+}
+
+impl CapabilityKey {
+    fn from_provider(provider: &Provider) -> Self {
+        Self {
+            base_url: provider.base_url.trim_end_matches('/').to_string(),
+            model: provider.model.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedCapabilities {
+    stream_options_supported: bool,
+    max_rf_stage: RfStage,
+    expires_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -569,8 +602,11 @@ pub struct Client {
     pub extra: serde_json::Map<String, Value>,
     profile: Option<String>,
     pub cooldown: Duration,
+    pub capability_ttl: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     pub verbose: bool,
+    structured_cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
+    capabilities: Arc<Mutex<HashMap<CapabilityKey, CachedCapabilities>>>,
 }
 
 #[derive(Deserialize)]
@@ -817,6 +853,8 @@ impl Client {
             .build()
             .expect("building HTTP client");
         let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
+        let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
+        let capabilities = Arc::new(Mutex::new(HashMap::new()));
         Self {
             http,
             candidates,
@@ -826,8 +864,11 @@ impl Client {
             extra: serde_json::Map::new(),
             profile: None,
             cooldown: DEFAULT_COOLDOWN,
+            capability_ttl: DEFAULT_CAPABILITY_TTL,
             cooldowns,
             verbose: false,
+            structured_cooldowns,
+            capabilities,
         }
     }
 
@@ -976,16 +1017,22 @@ impl Client {
     /// Mark `body` as streaming. Asks for usage in the final chunk unless the
     /// caller set `stream_options` themselves; `null` or `false` drops the field
     /// so it is never sent as a literal. Returns whether it was injected here.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_stream_body(body: &mut Value) -> bool {
+        Self::apply_stream_body_with_options(body, true)
+    }
+
+    fn apply_stream_body_with_options(body: &mut Value, inject_stream_options: bool) -> bool {
         let Some(obj) = body.as_object_mut() else {
             return false;
         };
         obj.insert("stream".into(), json!(true));
         match obj.get("stream_options") {
-            None => {
+            None if inject_stream_options => {
                 obj.insert("stream_options".into(), json!({ "include_usage": true }));
                 true
             }
+            None => false,
             Some(Value::Null) | Some(Value::Bool(false)) => {
                 obj.remove("stream_options");
                 false
@@ -1005,21 +1052,93 @@ impl Client {
             extra: self.extra.clone(),
             profile: self.profile.clone(),
             cooldown: self.cooldown,
+            capability_ttl: self.capability_ttl,
             cooldowns: self.cooldowns.clone(),
             verbose: self.verbose,
+            structured_cooldowns: self.structured_cooldowns.clone(),
+            capabilities: self.capabilities.clone(),
         }
     }
 
-    fn cooldown_skip_mask(&self) -> Vec<bool> {
+    fn cached_capabilities(&self, key: &CapabilityKey) -> (bool, RfStage) {
+        let now = Instant::now();
+        let mut map = self.capabilities.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(key).copied() {
+            if entry.expires_at > now {
+                return (entry.stream_options_supported, entry.max_rf_stage);
+            }
+            map.remove(key);
+        }
+        (true, RfStage::JsonSchema)
+    }
+
+    fn record_stream_options_unsupported(&self, key: CapabilityKey) {
+        if self.capability_ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = now + self.capability_ttl;
+        let mut map = self.capabilities.lock().unwrap_or_else(|e| e.into_inner());
+        let max_rf_stage = map
+            .get(&key)
+            .filter(|e| e.expires_at > now)
+            .map_or(RfStage::JsonSchema, |e| e.max_rf_stage);
+        map.insert(
+            key,
+            CachedCapabilities {
+                stream_options_supported: false,
+                max_rf_stage,
+                expires_at,
+            },
+        );
+    }
+
+    fn record_max_rf_stage(&self, key: CapabilityKey, stage: RfStage) {
+        if self.capability_ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = now + self.capability_ttl;
+        let mut map = self.capabilities.lock().unwrap_or_else(|e| e.into_inner());
+        let (stream_options_supported, prev_stage) = map
+            .get(&key)
+            .filter(|e| e.expires_at > now)
+            .map_or((true, RfStage::JsonSchema), |e| {
+                (e.stream_options_supported, e.max_rf_stage)
+            });
+        map.insert(
+            key,
+            CachedCapabilities {
+                stream_options_supported,
+                max_rf_stage: prev_stage.min(stage),
+                expires_at,
+            },
+        );
+    }
+
+    fn cooldown_skip_mask(&self, structured: bool) -> Vec<bool> {
         if self.candidates.len() <= 1 {
             return vec![false; self.candidates.len()];
         }
         let now = Instant::now();
-        let slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        let flags: Vec<bool> = slots
-            .iter()
-            .map(|until| until.is_some_and(|t| t > now))
-            .collect();
+        let mut flags: Vec<bool> = {
+            let slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+            slots
+                .iter()
+                .map(|until| until.is_some_and(|t| t > now))
+                .collect()
+        };
+        if structured {
+            let slots = self
+                .structured_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (flag, until) in flags.iter_mut().zip(slots.iter()) {
+                if until.is_some_and(|t| t > now) {
+                    *flag = true;
+                }
+            }
+        }
         if flags.iter().all(|&s| s) {
             vec![false; self.candidates.len()]
         } else {
@@ -1037,6 +1156,27 @@ impl Client {
 
     fn clear_cooldown(&self, idx: usize) {
         let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = None;
+        }
+    }
+
+    fn record_structured_cooldown(&self, idx: usize) {
+        let until = Instant::now() + self.cooldown;
+        let mut slots = self
+            .structured_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(until);
+        }
+    }
+
+    fn clear_structured_cooldown(&self, idx: usize) {
+        let mut slots = self
+            .structured_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = slots.get_mut(idx) {
             *slot = None;
         }
@@ -1072,7 +1212,8 @@ impl Client {
         opts: &ChatOptions,
         mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
-        let skip = self.cooldown_skip_mask();
+        let structured = opts.response_format.is_some();
+        let skip = self.cooldown_skip_mask(structured);
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
@@ -1142,13 +1283,14 @@ impl Client {
             match result {
                 Ok(mut c) => {
                     self.clear_cooldown(idx);
+                    if structured {
+                        self.clear_structured_cooldown(idx);
+                    }
                     c.fell_back_from = passed_over;
                     return Ok(c);
                 }
                 Err(e)
-                    if (e.is_transport()
-                        || (opts.response_format.is_some()
-                            && e.is_structured_output_rejection()))
+                    if (e.is_transport() || (structured && e.is_structured_output_rejection()))
                         && !emitted =>
                 {
                     if let Some(outer) = sink.as_deref_mut() {
@@ -1156,6 +1298,8 @@ impl Client {
                     }
                     if e.is_transport() {
                         self.record_cooldown(idx);
+                    } else if structured && e.is_structured_output_rejection() {
+                        self.record_structured_cooldown(idx);
                     }
                     if self.verbose {
                         let next = self.candidates[idx + 1..]
@@ -1249,18 +1393,15 @@ impl Client {
             merged.extra = extra;
             Self::build_body(provider, messages, &merged)
         };
+        let cap_key = CapabilityKey::from_provider(provider);
+        let (stream_options_supported, max_rf_stage) = self.cached_capabilities(&cap_key);
         let mut injected_stream_options = false;
         if sink.is_some() {
-            injected_stream_options = Self::apply_stream_body(&mut body);
-        }
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum RfStage {
-            None,
-            JsonSchema,
-            JsonObject,
+            injected_stream_options =
+                Self::apply_stream_body_with_options(&mut body, stream_options_supported);
         }
         let mut rf_stage = if opts.response_format.is_some() {
-            match body
+            let requested_stage = match body
                 .get("response_format")
                 .and_then(|v| v.get("type"))
                 .and_then(Value::as_str)
@@ -1268,7 +1409,22 @@ impl Client {
                 Some("json_schema") => RfStage::JsonSchema,
                 Some(_) => RfStage::JsonObject,
                 None => RfStage::None,
+            };
+            let clamped = requested_stage.min(max_rf_stage);
+            if clamped != requested_stage {
+                if let Some(obj) = body.as_object_mut() {
+                    match clamped {
+                        RfStage::JsonObject => {
+                            obj.insert("response_format".into(), json!({ "type": "json_object" }));
+                        }
+                        RfStage::None => {
+                            obj.remove("response_format");
+                        }
+                        RfStage::JsonSchema => {}
+                    }
+                }
             }
+            clamped
         } else {
             RfStage::None
         };
@@ -1351,6 +1507,7 @@ impl Client {
                         self.trace(format_args!(
                             "provider `{name}` returned HTTP 400; stripping `stream_options` and retrying"
                         ));
+                        self.record_stream_options_unsupported(cap_key.clone());
                         if let Some(obj) = body.as_object_mut() {
                             obj.remove("stream_options");
                         }
@@ -1386,6 +1543,7 @@ impl Client {
                                 RfStage::None => {}
                             }
                         }
+                        self.record_max_rf_stage(cap_key.clone(), rf_stage);
                         continue;
                     }
                     if self.verbose {
@@ -2970,5 +3128,371 @@ mod tests {
         assert_eq!(with_unknown.max_retries, 0);
         assert_eq!(with_unknown.extra, extra);
         assert_eq!(with_unknown.profile(), None);
+    }
+
+    fn schema_chat_options() -> ChatOptions {
+        ChatOptions {
+            response_format: Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "output",
+                    "strict": true,
+                    "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+                }
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_cache_remembers_stream_options_across_profile_and_ledger_clones() {
+        let server = MockServer::start_with_handler(|_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            if req.get("stream_options").is_some() {
+                (
+                    400,
+                    json!({"error": {"message": "stream_options unsupported"}}),
+                )
+            } else {
+                (200, ok_completion_body("streamed"))
+            }
+        });
+        let mut p = cooldown_provider(&server.url);
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("temperature".into(), toml::Value::Float(0.2));
+        p.profiles.insert("fast".into(), fast);
+
+        let mut client = Client::new(vec![("primary".into(), p)], Ledger::new(None));
+        client.max_retries = 0;
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // First call probes stream_options -> 400 -> retries without stream_options -> 200.
+        let mut sink = |_: &str| {};
+        let c1 = client.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(c1.text, "streamed");
+        assert_eq!(server.count(), 2);
+
+        // Second call through with_profile shares the capability cache: 1 POST, no stream_options.
+        let profiled = client.with_profile("fast").unwrap();
+        let c2 = profiled.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(c2.text, "streamed");
+        assert_eq!(server.count(), 3);
+
+        // Third call through with_fresh_ledger shares the capability cache: 1 POST, no stream_options.
+        let fresh = client.with_fresh_ledger();
+        let c3 = fresh.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(c3.text, "streamed");
+        assert_eq!(server.count(), 4);
+
+        let reqs = server.recorded.lock().unwrap();
+        assert!(reqs[0].get("stream_options").is_some());
+        assert!(reqs[1].get("stream_options").is_none());
+        assert!(reqs[2].get("stream_options").is_none());
+        assert!(reqs[3].get("stream_options").is_none());
+    }
+
+    #[tokio::test]
+    async fn capability_cache_clamps_response_format_to_json_object_and_none() {
+        // 1. Server rejects json_schema, accepts json_object.
+        let obj_server = MockServer::start_with_handler(|_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            let rf_type = req
+                .get("response_format")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str);
+            if rf_type == Some("json_schema") {
+                (
+                    400,
+                    json!({"error": {"message": "json_schema unsupported"}}),
+                )
+            } else {
+                (200, ok_completion_body(r#"{"ok":true}"#))
+            }
+        });
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&obj_server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+
+        let msgs = [Message::user("hi")];
+        let opts = schema_chat_options();
+        client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(obj_server.count(), 2);
+
+        // Second call via with_fresh_ledger starts directly at json_object (1 POST).
+        client.with_fresh_ledger().chat(&msgs, &opts).await.unwrap();
+        assert_eq!(obj_server.count(), 3);
+        {
+            let reqs = obj_server.recorded.lock().unwrap();
+            assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+            assert_eq!(reqs[1]["response_format"]["type"], "json_object");
+            assert_eq!(reqs[2]["response_format"]["type"], "json_object");
+        }
+
+        // 2. Server rejects all response_format.
+        let strip_server = MockServer::start_with_handler(|_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            if req.get("response_format").is_some() {
+                (
+                    400,
+                    json!({"error": {"message": "response_format unsupported"}}),
+                )
+            } else {
+                (200, ok_completion_body(r#"{"ok":true}"#))
+            }
+        });
+        let mut p = cooldown_provider(&strip_server.url);
+        p.profiles
+            .insert("p".into(), std::collections::BTreeMap::new());
+        let mut client2 = Client::new(vec![("primary".into(), p)], Ledger::new(None));
+        client2.max_retries = 0;
+
+        client2.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(strip_server.count(), 3);
+
+        // Second call via with_profile starts directly at RfStage::None (1 POST, omitted).
+        client2
+            .with_profile("p")
+            .unwrap()
+            .chat(&msgs, &opts)
+            .await
+            .unwrap();
+        assert_eq!(strip_server.count(), 4);
+        {
+            let reqs = strip_server.recorded.lock().unwrap();
+            assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+            assert_eq!(reqs[1]["response_format"]["type"], "json_object");
+            assert!(reqs[2].get("response_format").is_none());
+            assert!(reqs[3].get("response_format").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_stream_options_cache_preserves_explicit_provider_and_opts_stream_options() {
+        let server = MockServer::start_with_handler(|_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            if req.get("stream_options") == Some(&json!({ "include_usage": true })) {
+                (
+                    400,
+                    json!({"error": {"message": "include_usage true unsupported"}}),
+                )
+            } else {
+                (200, ok_completion_body("ok"))
+            }
+        });
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        let msgs = [Message::user("hi")];
+        let mut sink = |_: &str| {};
+
+        // Populate negative cache for auto-injected stream_options.
+        client
+            .chat_stream(&msgs, &ChatOptions::default(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(server.count(), 2);
+
+        // Explicit opts.extra["stream_options"] must still be sent despite negative cache.
+        let mut explicit_opts = ChatOptions::default();
+        explicit_opts
+            .extra
+            .insert("stream_options".into(), json!({ "include_usage": false }));
+        client
+            .chat_stream(&msgs, &explicit_opts, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(server.count(), 3);
+        {
+            let reqs = server.recorded.lock().unwrap();
+            assert_eq!(reqs[2]["stream_options"], json!({ "include_usage": false }));
+        }
+
+        // Explicit provider.extra["stream_options"] must also be preserved and never auto-stripped on 400.
+        let strict_server = MockServer::start(|_| (400, json!({"error": {"message": "bad"}})));
+        let mut p = cooldown_provider(&strict_server.url);
+        let mut tbl = toml::map::Map::new();
+        tbl.insert("include_usage".into(), toml::Value::Boolean(true));
+        p.extra
+            .insert("stream_options".into(), toml::Value::Table(tbl));
+        let mut p_client = Client::new(vec![("primary".into(), p)], Ledger::new(None));
+        p_client.max_retries = 0;
+        let err = p_client
+            .chat_stream(&msgs, &ChatOptions::default(), &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 400, .. }));
+        assert_eq!(
+            strict_server.count(),
+            1,
+            "caller-supplied provider.extra stream_options must not trigger auto-strip retry"
+        );
+        let reqs = strict_server.recorded.lock().unwrap();
+        assert_eq!(reqs[0]["stream_options"], json!({ "include_usage": true }));
+    }
+
+    #[tokio::test]
+    async fn capability_cache_expires_after_ttl_and_reprobes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let upgraded_bg = upgraded.clone();
+        let server = MockServer::start_with_handler(move |_, raw| {
+            if upgraded_bg.load(Ordering::SeqCst) {
+                return (200, ok_completion_body(r#"{"ok":true}"#));
+            }
+            let req: Value = serde_json::from_str(raw).unwrap();
+            if req.get("stream_options").is_some() {
+                return (400, json!({"error": {"message": "no stream_options"}}));
+            }
+            let rf_type = req
+                .get("response_format")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str);
+            if rf_type == Some("json_schema") {
+                return (400, json!({"error": {"message": "no json_schema"}}));
+            }
+            (200, ok_completion_body(r#"{"ok":true}"#))
+        });
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.capability_ttl = Duration::from_millis(50);
+
+        let msgs = [Message::user("hi")];
+        let opts = schema_chat_options();
+        let mut sink = |_: &str| {};
+
+        // Call 1: 400 on stream_options, 400 on json_schema, 200 on json_object -> 3 POSTs.
+        client.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(server.count(), 3);
+
+        // Call 2 within TTL: skips stream_options and starts at json_object -> 1 POST.
+        client.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(server.count(), 4);
+
+        // Simulate backend upgrade and wait for TTL to expire.
+        upgraded.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(75)).await;
+
+        // Call 3 after TTL: re-probes full capabilities (stream_options + json_schema) in 1 POST.
+        client.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(server.count(), 5);
+
+        let reqs = server.recorded.lock().unwrap();
+        assert!(reqs[3].get("stream_options").is_none());
+        assert_eq!(reqs[3]["response_format"]["type"], "json_object");
+        assert_eq!(reqs[4]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[4]["response_format"]["type"], "json_schema");
+    }
+
+    #[tokio::test]
+    async fn structured_400_cooldown_skips_primary_for_structured_only_and_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let primary_accepts_structured = Arc::new(AtomicBool::new(false));
+        let flag = primary_accepts_structured.clone();
+        let primary = MockServer::start_with_handler(move |_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            let prompt = req["messages"][0]["content"].as_str().unwrap_or("");
+            if prompt.contains("structured") && !flag.load(Ordering::SeqCst) {
+                (
+                    400,
+                    json!({"error": {"message": "structured request rejected"}}),
+                )
+            } else {
+                (200, ok_completion_body(r#"{"ok":true}"#))
+            }
+        });
+        let secondary = MockServer::start_ok(r#"{"ok":true}"#);
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_millis(50);
+
+        let structured_msgs = [Message::user("structured request")];
+        let unstructured_msgs = [Message::user("plain edit")];
+        let structured_opts = schema_chat_options();
+        let plain_opts = ChatOptions::default();
+
+        // 1. First structured call fails all 3 stages on primary (3 POSTs) and falls back to secondary.
+        let c1 = client
+            .chat(&structured_msgs, &structured_opts)
+            .await
+            .unwrap();
+        assert_eq!(c1.provider, "secondary");
+        assert_eq!(c1.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 3);
+        assert_eq!(secondary.count(), 1);
+
+        // 2. Second structured call via cloned Client skips primary during cooldown (0 POSTs to primary).
+        let c2 = client
+            .with_fresh_ledger()
+            .chat(&structured_msgs, &structured_opts)
+            .await
+            .unwrap();
+        assert_eq!(c2.provider, "secondary");
+        assert_eq!(c2.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 3);
+        assert_eq!(secondary.count(), 2);
+
+        // 3. Unstructured call during structured cooldown still targets primary directly.
+        let c_plain = client.chat(&unstructured_msgs, &plain_opts).await.unwrap();
+        assert_eq!(c_plain.provider, "primary");
+        assert!(c_plain.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 4);
+        assert_eq!(secondary.count(), 2);
+
+        // 4. After cooldown expires and primary recovers, structured call retries primary and clears cooldown.
+        primary_accepts_structured.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let c3 = client
+            .chat(&structured_msgs, &structured_opts)
+            .await
+            .unwrap();
+        assert_eq!(c3.provider, "primary");
+        assert!(c3.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 5);
+        assert_eq!(secondary.count(), 2);
+
+        // 5. All candidates in structured cooldown still attempts all candidates.
+        let p1 = MockServer::start(|_| (400, json!({"error": "p1 structured output unsupported"})));
+        let p2 = MockServer::start(|_| (400, json!({"error": "p2 structured output unsupported"})));
+        let mut all_bad = Client::new(
+            vec![
+                ("p1".into(), cooldown_provider(&p1.url)),
+                ("p2".into(), cooldown_provider(&p2.url)),
+            ],
+            Ledger::new(None),
+        );
+        all_bad.max_retries = 0;
+        all_bad.cooldown = Duration::from_secs(30);
+        let e1 = all_bad
+            .chat(&structured_msgs, &structured_opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(e1, ProviderError::AllFailed { attempts } if attempts.len() == 2));
+        let p1_after_first = p1.count();
+        let p2_after_first = p2.count();
+        let e2 = all_bad
+            .chat(&structured_msgs, &structured_opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(e2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
+        assert!(p1.count() > p1_after_first);
+        assert!(p2.count() > p2_after_first);
     }
 }
