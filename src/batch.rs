@@ -347,35 +347,74 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
-/// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
-pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
-    run_with_report_and_normalized(client, jobs, opts, None).await
-}
-
-enum JobOutcome {
+enum PreparedItem {
     File {
         id: Value,
         path: PathBuf,
         report: Box<FileReport>,
     },
-    Json(Value),
+    Done(Value),
 }
 
-impl JobOutcome {
+impl PreparedItem {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File { report, .. } => report.ok,
-            JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
+            PreparedItem::File { report, .. } => report.ok,
+            PreparedItem::Done(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
 }
 
-pub(crate) async fn run_with_report_and_normalized(
-    client: &Client,
-    jobs: Vec<Job>,
-    opts: &RunOptions,
-    normalized_file_paths: Option<&[PathBuf]>,
-) -> BatchReport {
+pub(crate) struct PreparedBatch {
+    items: Vec<PreparedItem>,
+}
+
+impl PreparedBatch {
+    pub(crate) fn has_changes(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item,
+                PreparedItem::File { report, .. } if report.ok && report.changed
+            )
+        })
+    }
+
+    pub(crate) fn changed_paths(&self) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                PreparedItem::File { path, report, .. } if report.ok && report.changed => {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn into_report(self) -> BatchReport {
+        BatchReport {
+            results: self.into_results(),
+            verify: None,
+        }
+    }
+
+    fn into_results(self) -> Vec<Value> {
+        self.items
+            .into_iter()
+            .map(|item| match item {
+                PreparedItem::File { id, report, .. } => {
+                    let mut v = serde_json::to_value(&*report).unwrap_or_default();
+                    v["id"] = id;
+                    v
+                }
+                PreparedItem::Done(v) => v,
+            })
+            .collect()
+    }
+}
+
+/// Phase 1: run all file-job inference and `Job::Gen` calls concurrently without writing to disk.
+pub(crate) async fn prepare(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> PreparedBatch {
     let base_per_job = RunOptions {
         write: false,
         verify: None,
@@ -391,12 +430,7 @@ pub(crate) async fn run_with_report_and_normalized(
                 Job::Gen { .. } => None,
             })
             .collect();
-        match normalized_file_paths {
-            Some(normalized) if normalized.len() == file_paths.len() => {
-                ops::duplicate_targets_from_normalized(&file_paths, normalized)
-            }
-            _ => ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await,
-        }
+        ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await
     } else {
         Vec::new()
     }
@@ -411,7 +445,7 @@ pub(crate) async fn run_with_report_and_normalized(
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let stop = AtomicBool::new(false);
     let fail_fast = opts.fail_fast;
-    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
+    let items: Vec<PreparedItem> = ops::run_unordered_in_order_with_stop(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
@@ -420,7 +454,7 @@ pub(crate) async fn run_with_report_and_normalized(
             let stop = &stop;
             async move {
                 let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
+                    Job::File { id, .. } if dup.is_some() => PreparedItem::Done(
                         json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
                     ),
                     Job::File {
@@ -439,7 +473,7 @@ pub(crate) async fn run_with_report_and_normalized(
                                 if fail_fast {
                                     stop.store(true, Ordering::Release);
                                 }
-                                return JobOutcome::Json(
+                                return PreparedItem::Done(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                 );
                             }
@@ -456,7 +490,7 @@ pub(crate) async fn run_with_report_and_normalized(
                                     if fail_fast {
                                         stop.store(true, Ordering::Release);
                                     }
-                                    return JobOutcome::Json(
+                                    return PreparedItem::Done(
                                         json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                     );
                                 }
@@ -469,12 +503,12 @@ pub(crate) async fn run_with_report_and_normalized(
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs(&job_client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        JobOutcome::File {
+                        let mut prepared = ops::prepare_jobs(&job_client, &[job], &per_job).await;
+                        let report = prepared.files.remove(0);
+                        PreparedItem::File {
                             id,
                             path,
-                            report: Box::new(file),
+                            report: Box::new(report),
                         }
                     }
                     Job::Gen {
@@ -489,7 +523,7 @@ pub(crate) async fn run_with_report_and_normalized(
                                 if fail_fast {
                                     stop.store(true, Ordering::Release);
                                 }
-                                return JobOutcome::Json(
+                                return PreparedItem::Done(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                 );
                             }
@@ -535,7 +569,7 @@ pub(crate) async fn run_with_report_and_normalized(
                                 }
                             }
                         };
-                        JobOutcome::Json(v)
+                        PreparedItem::Done(v)
                     }
                 };
                 if fail_fast && !outcome.is_ok() {
@@ -545,7 +579,7 @@ pub(crate) async fn run_with_report_and_normalized(
             }
         },
         |(job, _dup)| {
-            JobOutcome::Json(json!({
+            PreparedItem::Done(json!({
                 "id": job.id().clone(),
                 "ok": false,
                 "error": "skipped due to --fail-fast"
@@ -554,31 +588,60 @@ pub(crate) async fn run_with_report_and_normalized(
     )
     .await;
 
+    PreparedBatch { items }
+}
+
+/// Phase 2: optionally check file freshness, write changed files atomically,
+/// run `verify`, and roll back written files on verification failure.
+pub(crate) async fn commit(
+    mut prepared: PreparedBatch,
+    opts: &RunOptions,
+    check_stale: bool,
+) -> BatchReport {
     let mut verify = None;
     if opts.write && !opts.dry_run {
-        let to_write: Vec<usize> = outcomes
+        if check_stale {
+            let mut any_stale = false;
+            for item in &mut prepared.items {
+                if let PreparedItem::File { path, report, .. } = item {
+                    if report.ok && report.changed {
+                        if let Some(err) = ops::check_file_stale(path, report.original()).await {
+                            report.ok = false;
+                            report.error = Some(err);
+                            any_stale = true;
+                        }
+                    }
+                }
+            }
+            if any_stale && opts.verify.is_some() {
+                return prepared.into_report();
+            }
+        }
+
+        let to_write: Vec<usize> = prepared
+            .items
             .iter()
             .enumerate()
-            .filter_map(|(i, outcome)| match outcome {
-                JobOutcome::File { report, .. } if report.ok && report.changed => Some(i),
+            .filter_map(|(i, item)| match item {
+                PreparedItem::File { report, .. } if report.ok && report.changed => Some(i),
                 _ => None,
             })
             .collect();
         let write_results = {
             let items: Vec<(&Path, &str)> = to_write
                 .iter()
-                .map(|&i| match &outcomes[i] {
-                    JobOutcome::File { path, report, .. } => (
+                .map(|&i| match &prepared.items[i] {
+                    PreparedItem::File { path, report, .. } => (
                         path.as_path(),
                         report.new_content.as_deref().unwrap_or_default(),
                     ),
-                    JobOutcome::Json(_) => unreachable!("to_write only indexes File outcomes"),
+                    PreparedItem::Done(_) => unreachable!("to_write only indexes File items"),
                 })
                 .collect();
             ops::write_atomic_many(&items, opts.concurrency).await
         };
         for (i, res) in to_write.into_iter().zip(write_results) {
-            if let JobOutcome::File { report, .. } = &mut outcomes[i] {
+            if let PreparedItem::File { report, .. } = &mut prepared.items[i] {
                 match res {
                     Ok(()) => report.written = true,
                     Err(e) => {
@@ -591,10 +654,11 @@ pub(crate) async fn run_with_report_and_normalized(
 
         let verify_outcome = {
             let mut seen_paths: HashSet<&Path> = HashSet::new();
-            let written: Vec<(&Path, &str)> = outcomes
+            let written: Vec<(&Path, &str)> = prepared
+                .items
                 .iter()
-                .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } if report.written => {
+                .filter_map(|item| match item {
+                    PreparedItem::File { path, report, .. } if report.written => {
                         let orig = report.original()?;
                         if seen_paths.insert(path.as_path()) {
                             Some((path.as_path(), orig))
@@ -608,15 +672,18 @@ pub(crate) async fn run_with_report_and_normalized(
             ops::verify_and_rollback(opts, &written).await
         };
         if let Some(verify_outcome) = verify_outcome {
-            for outcome in &mut outcomes {
-                if let JobOutcome::File { path, report, .. } = outcome {
-                    if report.written {
+            for item in &mut prepared.items {
+                if let PreparedItem::File {
+                    path, report: file, ..
+                } = item
+                {
+                    if file.written {
                         if verify_outcome.reverted.contains(path) {
-                            report.written = false;
-                            report.reverted = true;
+                            file.written = false;
+                            file.reverted = true;
                         } else if let Some(err) = verify_outcome.failed.get(path) {
-                            report.ok = false;
-                            report.error = Some(format!("rollback failed: {err}"));
+                            file.ok = false;
+                            file.error = Some(format!("rollback failed: {err}"));
                         }
                     }
                 }
@@ -625,19 +692,16 @@ pub(crate) async fn run_with_report_and_normalized(
         }
     }
 
-    let results = outcomes
-        .into_iter()
-        .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
-                v
-            }
-            JobOutcome::Json(v) => v,
-        })
-        .collect();
+    BatchReport {
+        results: prepared.into_results(),
+        verify,
+    }
+}
 
-    BatchReport { results, verify }
+/// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
+pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
+    let prepared = prepare(client, jobs, opts).await;
+    commit(prepared, opts, false).await
 }
 
 /// Run all jobs; returns one JSON value per job in input order.
