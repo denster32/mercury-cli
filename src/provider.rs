@@ -769,6 +769,15 @@ impl Client {
         Ok(next)
     }
 
+    /// Return a scoped clone of this client when `profile` is present and
+    /// non-empty, or a clone preserving the current profile otherwise.
+    pub fn with_optional_profile(&self, profile: Option<&str>) -> anyhow::Result<Self> {
+        match crate::config::normalize_profile(profile) {
+            Some(p) => self.with_profile(p),
+            None => Ok(self.clone()),
+        }
+    }
+
     /// Estimate worst-case USD cost for a request before dispatch.
     /// Returns `None` when the provider has no configured token prices.
     fn estimate_request_cost(
@@ -1683,6 +1692,59 @@ mod tests {
         assert!((base.ledger.spent() - 0.10).abs() < 1e-9);
 
         let err = base.with_profile("turbo").err().unwrap().to_string();
+        assert!(err.contains("unknown profile `turbo`"), "got: {err}");
+        assert!(err.contains("p.careful"), "got: {err}");
+        assert!(err.contains("p.fast"), "got: {err}");
+    }
+
+    #[test]
+    fn client_with_optional_profile_handles_none_empty_override_and_unknown() {
+        let mut p = provider();
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+        let mut careful = std::collections::BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        p.profiles.insert("careful".into(), careful);
+
+        let base = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+
+        // None and empty strings keep the current profile (None on base) and share the ledger.
+        let from_none = base.with_optional_profile(None).unwrap();
+        assert_eq!(from_none.profile(), None);
+        let from_empty = base.with_optional_profile(Some("")).unwrap();
+        assert_eq!(from_empty.profile(), None);
+        from_empty.ledger.record(0.05);
+        assert!((base.ledger.spent() - 0.05).abs() < 1e-9);
+
+        // Non-empty valid profile scopes the client; None and "" inherit that parent profile.
+        let fast_client = base.with_optional_profile(Some("fast")).unwrap();
+        assert_eq!(fast_client.profile(), Some("fast"));
+        assert_eq!(
+            fast_client.with_optional_profile(None).unwrap().profile(),
+            Some("fast")
+        );
+        assert_eq!(
+            fast_client
+                .with_optional_profile(Some(""))
+                .unwrap()
+                .profile(),
+            Some("fast")
+        );
+
+        // A valid override replaces the parent profile without mutating it and shares the ledger.
+        let careful_client = fast_client.with_optional_profile(Some("careful")).unwrap();
+        assert_eq!(careful_client.profile(), Some("careful"));
+        assert_eq!(fast_client.profile(), Some("fast"));
+        careful_client.ledger.record(0.10);
+        assert!((base.ledger.spent() - 0.15).abs() < 1e-9);
+
+        // Unknown non-empty profile fails with the same validation error.
+        let err = base
+            .with_optional_profile(Some("turbo"))
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("unknown profile `turbo`"), "got: {err}");
         assert!(err.contains("p.careful"), "got: {err}");
         assert!(err.contains("p.fast"), "got: {err}");

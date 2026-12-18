@@ -254,10 +254,7 @@ impl Ctx {
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
         client.extra = extra;
-        if let Some(profile) = self.g.profile.as_deref().filter(|p| !p.is_empty()) {
-            client = client.with_profile(profile)?;
-        }
-        Ok(client)
+        client.with_optional_profile(self.g.profile.as_deref())
     }
 
     fn concurrency(&self) -> usize {
@@ -891,7 +888,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     };
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
-    let profile = ctx.g.profile.as_deref().filter(|p| !p.is_empty());
+    let profile = config::normalize_profile(ctx.g.profile.as_deref());
     if let Some(profile) = profile {
         let owned: Vec<(String, config::Provider)> = targets
             .iter()
@@ -950,17 +947,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 }
             } else {
                 provider.timeout_secs = Some(20);
-                let has_profile = profile.is_some_and(|pr| provider.profiles.contains_key(pr));
                 let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
                 client.max_retries = 0;
                 client.extra = extra.clone();
                 // Validated above; providers that lack the profile probe without it.
-                if let Some(scoped) = profile
-                    .filter(|_| has_profile)
-                    .and_then(|pr| client.with_profile(pr).ok())
-                {
-                    client = scoped;
-                }
+                let client = client.with_optional_profile(profile).unwrap_or(client);
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
