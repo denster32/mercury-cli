@@ -93,7 +93,7 @@ enum Command {
     /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
     Gen {
         prompt: Option<String>,
-        /// Context file to include (repeatable).
+        /// Context file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// System prompt.
@@ -127,7 +127,7 @@ enum Command {
         /// Only rewrite the declaration block for this symbol name.
         #[arg(long, conflicts_with_all = ["lines", "regex"])]
         symbol: Option<String>,
-        /// Read-only reference file to include (repeatable).
+        /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
@@ -144,7 +144,7 @@ enum Command {
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER)]
         marker: String,
-        /// Read-only reference file to include (repeatable).
+        /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         #[arg(long)]
