@@ -261,18 +261,7 @@ impl Ctx {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
-            if let Some(m) = &self.g.model {
-                if p.model != *m {
-                    let is_zero_priced =
-                        p.price_in_per_mtok == Some(0.0) && p.price_out_per_mtok == Some(0.0);
-                    if !is_zero_priced {
-                        p.price_in_per_mtok = None;
-                        p.price_out_per_mtok = None;
-                    }
-                    p.model = m.clone();
-                    p.diffusion = config::looks_like_diffusion(m);
-                }
-            }
+            p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
@@ -864,17 +853,28 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                for r in rows {
+                let statuses: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let name = r["name"].as_str().unwrap_or("");
+                        if r["ready"].as_bool() == Some(true) {
+                            "ready".to_string()
+                        } else if name == "local" && !ctx.cfg.is_local_configured() {
+                            "not configured".to_string()
+                        } else if let Some(env_var) =
+                            r["api_key_env"].as_str().filter(|s| !s.is_empty())
+                        {
+                            format!("no ${env_var}")
+                        } else {
+                            "no key".to_string()
+                        }
+                    })
+                    .collect();
+                let status_width = statuses.iter().map(String::len).max().unwrap_or(14).max(14);
+                for (r, status) in rows.into_iter().zip(statuses) {
                     let name = r["name"].as_str().unwrap_or("");
-                    let status = if r["ready"].as_bool() == Some(true) {
-                        "ready"
-                    } else if name == "local" && !ctx.cfg.is_local_configured() {
-                        "not configured"
-                    } else {
-                        "no key"
-                    };
                     println!(
-                        "{:<12} {:<14} {:<10} {}  ({})",
+                        "{:<12} {:<status_width$} {:<10} {}  ({})",
                         name,
                         status,
                         if r["diffusion"].as_bool() == Some(true) {
@@ -929,25 +929,13 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
-        Some(name) if name != "auto" => {
-            let (k, p) =
-                ctx.cfg.providers.get_key_value(name).with_context(|| {
-                    format!("unknown provider `{name}` (see `mercury providers`)")
-                })?;
-            vec![(k, p)]
-        }
-        _ => ctx.cfg.providers.iter().collect(),
-    };
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
+    let targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
     let profile = config::normalize_profile(ctx.g.profile.as_deref());
     if let Some(profile) = profile {
-        let owned: Vec<(String, config::Provider)> = targets
-            .iter()
-            .map(|(k, p)| ((*k).clone(), (*p).clone()))
-            .collect();
-        config::validate_profile(&owned, profile)?;
+        config::validate_profile(&targets, profile)?;
     }
 
     let config_files: Vec<String> = ctx
@@ -970,15 +958,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
-    let probes = targets.into_iter().map(|(name, p)| {
+    let probes = targets.into_iter().map(|(name, mut provider)| {
         let auto = &auto;
         let extra = &extra;
         async move {
-            let mut provider = p.clone();
-            if let Some(m) = &ctx.g.model {
-                provider.model = m.clone();
-                provider.diffusion = config::looks_like_diffusion(m);
-            }
+            provider.apply_model_override(ctx.g.model.as_deref());
             let mut row = json!({
                 "name": name,
                 "model": provider.model,
@@ -986,25 +970,18 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
-            if !ctx.cfg.is_provider_ready(name) {
-                if name == "local" && !ctx.cfg.is_local_configured() {
-                    row["status"] = json!("not_configured");
-                    row["detail"] =
-                        json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
-                } else {
-                    row["status"] = json!("missing_key");
-                    row["detail"] = json!(format!(
-                        "set ${}",
-                        provider.api_key_env.as_deref().unwrap_or("")
-                    ));
-                }
+            if let Some((status, detail)) = ctx
+                .cfg
+                .provider_readiness_for(&name, explicit_target)
+                .unready_status(&provider)
+            {
+                row["status"] = json!(status);
+                row["detail"] = json!(detail);
             } else {
-                provider.timeout_secs = Some(20);
-                let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
-                client.max_retries = 0;
-                client.extra = extra.clone();
+                provider.timeout_secs = provider.timeout_secs.or(Some(20));
                 // Validated above; providers that lack the profile probe without it.
-                let client = client.with_optional_profile(profile).unwrap_or(client);
+                let client =
+                    Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile);
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
@@ -1028,7 +1005,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
             row["in_auto"] = json!(auto
                 .as_ref()
-                .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+                .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
             (name, row, ok)
         }
     });
