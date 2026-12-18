@@ -2329,3 +2329,388 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+fn two_profile_config(dir: &Path, url: &str) -> PathBuf {
+    write_config(
+        dir,
+        &format!(
+            r#"default = "dllm"
+fallback = ["dllm"]
+[providers.dllm]
+base_url = "{url}"
+model = "llada"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+extra = {{ threshold = 0.9 }}
+[providers.dllm.profiles.fast]
+steps = 8
+block_length = 4
+[providers.dllm.profiles.careful]
+steps = 64
+careful_only = true
+"#
+        ),
+    )
+}
+
+#[test]
+fn batch_per_job_profile_overrides_without_leaking_startup_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("File `a.rs`") {
+            (200, reply("```rust\nfn a_new() {}\n```"))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = two_profile_config(dir.path(), &stub.url);
+    let jobs = [
+        json!({"id": "careful_gen", "op": "gen", "prompt": "p1", "profile": "careful"}),
+        json!({"id": "fast_edit", "op": "edit", "file": "a.rs", "instruction": "rename", "profile": "fast"}),
+        json!({"id": "inherit_startup", "op": "gen", "prompt": "p2"}),
+        json!({"id": "bad_profile", "op": "gen", "prompt": "p3", "profile": "turbo"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--profile",
+            "fast",
+            "--extra",
+            "cli_knob=7",
+            "-j",
+            "1",
+            "batch",
+        ])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["id"], "careful_gen");
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["id"], "fast_edit");
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(results[2]["id"], "inherit_startup");
+    assert_eq!(results[2]["ok"], true);
+    assert_eq!(results[3]["id"], "bad_profile");
+    assert_eq!(results[3]["ok"], false);
+    assert!(results[3]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown profile `turbo`"));
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    // Job 1: careful profile resolved from base — no `block_length` leaked from startup `--profile fast`.
+    assert_eq!(reqs[0]["steps"], 64);
+    assert_eq!(reqs[0]["careful_only"], true);
+    assert_eq!(reqs[0]["threshold"], 0.9);
+    assert_eq!(reqs[0]["cli_knob"], 7);
+    assert!(reqs[0].get("block_length").is_none());
+
+    // Job 2: fast profile — no `careful_only`.
+    assert_eq!(reqs[1]["steps"], 8);
+    assert_eq!(reqs[1]["block_length"], 4);
+    assert_eq!(reqs[1]["threshold"], 0.9);
+    assert_eq!(reqs[1]["cli_knob"], 7);
+    assert!(reqs[1].get("careful_only").is_none());
+
+    // Job 3: omitted profile inherits startup `--profile fast`.
+    assert_eq!(reqs[2]["steps"], 8);
+    assert_eq!(reqs[2]["block_length"], 4);
+    assert_eq!(reqs[2]["cli_knob"], 7);
+    assert!(reqs[2].get("careful_only").is_none());
+}
+
+#[test]
+fn mcp_advertises_and_applies_profile_per_call_and_edit_max_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("edit.rs"), "fn old() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("fill.rs"),
+        "fn f() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("File `edit.rs`") {
+            (200, reply("```rust\nfn new() {}\n```"))
+        } else if prompt.contains("File `fill.rs`") {
+            (200, reply("```rust\n    let x = 1;\n```"))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = two_profile_config(dir.path(), &stub.url);
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["edit.rs"],"instruction":"rename","profile":"careful","max_tokens":333}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"fill.rs","profile":"careful"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"inherit-startup"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"profile":"careful","jobs":[{"id":"b1","op":"gen","prompt":"batch-inherit-careful"},{"id":"b2","op":"gen","prompt":"batch-override-fast","profile":"fast"}]}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"bad","profile":"turbo"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"profile":"turbo","jobs":[{"op":"gen","prompt":"x"}]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--profile",
+            "fast",
+            "--extra",
+            "cli_knob=7",
+            "-j",
+            "1",
+            "mcp",
+        ])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+
+    // tools/list advertises `profile` on all 4 tools and `max_tokens` on `mercury_edit`.
+    let tools = by_id(1)["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let props = &tool["inputSchema"]["properties"];
+        assert!(
+            props.get("profile").is_some(),
+            "missing profile on {}",
+            tool["name"]
+        );
+        if tool["name"] == "mercury_edit" {
+            assert!(props.get("max_tokens").is_some());
+        }
+    }
+
+    assert_eq!(by_id(2)["result"]["isError"], false);
+    assert_eq!(by_id(3)["result"]["isError"], false);
+    assert_eq!(by_id(4)["result"]["isError"], false);
+    assert_eq!(by_id(5)["result"]["isError"], false);
+    assert_eq!(by_id(6)["result"]["isError"], true);
+    assert!(by_id(6)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unknown profile `turbo`"));
+    assert_eq!(by_id(7)["result"]["isError"], true);
+    assert!(by_id(7)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("unknown profile `turbo`"));
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    let find_req = |needle: &str| -> &Value {
+        reqs.iter()
+            .find(|r| user_prompt(r).contains(needle))
+            .unwrap_or_else(|| panic!("missing request containing {needle:?}"))
+    };
+
+    let edit_req = find_req("File `edit.rs`");
+    assert_eq!(edit_req["steps"], 64);
+    assert_eq!(edit_req["careful_only"], true);
+    assert_eq!(edit_req["cli_knob"], 7);
+    assert_eq!(edit_req["max_tokens"], 333);
+    assert!(edit_req.get("block_length").is_none());
+
+    let fill_req = find_req("File `fill.rs`");
+    assert_eq!(fill_req["steps"], 64);
+    assert_eq!(fill_req["careful_only"], true);
+    assert!(fill_req.get("block_length").is_none());
+
+    let gen_req = find_req("inherit-startup");
+    assert_eq!(gen_req["steps"], 8);
+    assert_eq!(gen_req["block_length"], 4);
+    assert!(gen_req.get("careful_only").is_none());
+
+    let b1_req = find_req("batch-inherit-careful");
+    assert_eq!(b1_req["steps"], 64);
+    assert_eq!(b1_req["careful_only"], true);
+    assert!(b1_req.get("block_length").is_none());
+
+    let b2_req = find_req("batch-override-fast");
+    assert_eq!(b2_req["steps"], 8);
+    assert_eq!(b2_req["block_length"], 4);
+    assert!(b2_req.get("careful_only").is_none());
+}
+
+#[test]
+fn edit_max_tokens_honored_in_cli_and_batch_with_budget_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn b() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Explicit --max-tokens on `mercury edit`.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "rename", "--max-tokens", "321"])
+        .assert()
+        .success();
+    assert_eq!(stub.last()["max_tokens"], 321);
+
+    // Omitted --max-tokens falls back to completion_budget (1024 floor for small file).
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "rename"])
+        .assert()
+        .success();
+    assert_eq!(stub.last()["max_tokens"], 1024);
+
+    // Per-job `max_tokens` on an edit job in `mercury batch`.
+    let job = json!({"id": "e1", "op": "edit", "file": "a.rs", "instruction": "rename", "max_tokens": 444}).to_string();
+    mercury(dir.path(), &cfg)
+        .arg("batch")
+        .write_stdin(job)
+        .assert()
+        .success();
+    assert_eq!(stub.last()["max_tokens"], 444);
+}
+
+#[test]
+fn doctor_validates_and_forwards_profile_and_extra() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = two_profile_config(dir.path(), &stub.url);
+
+    // Unknown profile fails fast before any probe is sent.
+    mercury(dir.path(), &cfg)
+        .args(["doctor", "--profile", "turbo"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unknown profile `turbo`"));
+    assert_eq!(stub.count(), 0);
+
+    // Malformed --extra fails fast before any probe is sent.
+    mercury(dir.path(), &cfg)
+        .args(["doctor", "--extra", "bad"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("--extra expects KEY=VALUE"));
+    assert_eq!(stub.count(), 0);
+
+    // Valid --profile and --extra reach the probe request body with --extra winning.
+    mercury(dir.path(), &cfg)
+        .args([
+            "doctor",
+            "--profile",
+            "fast",
+            "--extra",
+            "steps=12",
+            "--extra",
+            "probe_flag=true",
+        ])
+        .assert()
+        .success();
+    assert_eq!(stub.count(), 1);
+    let req = stub.last();
+    assert_eq!(req["steps"], 12);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["threshold"], 0.9);
+    assert_eq!(req["probe_flag"], true);
+}
+
+#[test]
+fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = [
+        json!({"id": "e1", "op": "edit", "file": "a.txt", "instruction": "update"}),
+        json!({"id": "g1", "op": "gen", "prompt": "hi"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    // 1. `--json --verify` (passing) emits a single JSON object `{ok, results, verify}` on stdout.
+    let pass_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "exit 0"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pass_body: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_body["ok"], true);
+    assert_eq!(pass_body["results"].as_array().unwrap().len(), 2);
+    assert_eq!(pass_body["verify"]["passed"], true);
+    assert_eq!(pass_body["verify"]["command"], "exit 0");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "new\n"
+    );
+
+    // 2. `--json --verify` (failing) rolls back, exits 3, and reports `ok: false` + `verify.passed: false`.
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let fail_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "echo boom && exit 1"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let fail_body: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_body["ok"], false);
+    assert_eq!(fail_body["results"][0]["written"], false);
+    assert_eq!(fail_body["results"][0]["reverted"], true);
+    assert_eq!(fail_body["verify"]["passed"], false);
+    assert!(fail_body["verify"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("boom"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "old\n"
+    );
+
+    // 3. Bare `batch --verify` without `--json` preserves per-job JSONL lines on stdout.
+    let jsonl_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--verify", "exit 0"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(jsonl_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[1]["id"], "g1");
+    assert!(String::from_utf8(jsonl_out.stderr)
+        .unwrap()
+        .contains("verify passed"));
+}

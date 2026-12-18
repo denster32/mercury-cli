@@ -355,6 +355,7 @@ pub struct EditRequest<'a> {
     pub range: Option<LineRange>,
     pub context: &'a [(String, String)],
     pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -381,7 +382,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     let lang = fence_lang(req.path);
     let ctx = context_block(req.context);
 
-    let (user, splice, max_tokens): (String, Option<Splice>, u32) = match req.range {
+    let (user, splice, budget): (String, Option<Splice>, u32) = match req.range {
         None => (
             format!(
                 "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
@@ -425,7 +426,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     };
 
     let opts = ChatOptions {
-        max_tokens: Some(max_tokens),
+        max_tokens: Some(req.max_tokens.unwrap_or(budget)),
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
@@ -797,6 +798,7 @@ mod tests {
                 range: None,
                 context: &[],
                 temperature: None,
+                max_tokens: None,
             },
         )
         .await
@@ -821,6 +823,7 @@ mod tests {
                 range: Some(LineRange { start: 2, end: 2 }),
                 context: &[],
                 temperature: None,
+                max_tokens: None,
             },
         )
         .await

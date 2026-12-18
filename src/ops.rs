@@ -134,6 +134,7 @@ pub struct RunOptions {
     pub context: Vec<(String, String)>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -223,6 +224,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     range,
                     context: &opts.context,
                     temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
                 },
             )
             .await
@@ -663,6 +665,20 @@ where
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     let started = Instant::now();
+    let resolved = match client.with_profile(opts.profile.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let files = jobs.iter().map(|j| failed(&j.path, &msg)).collect();
+            return RunReport {
+                ok: false,
+                files,
+                verify: None,
+                usage: Usage::default(),
+                wall_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
         duplicate_targets(jobs.iter().map(|j| j.path.as_path()))
@@ -671,6 +687,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     };
     let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), opts.concurrency, |i| {
         let dup = dups[i].clone();
+        let client = &resolved;
         async move {
             match dup {
                 Some(e) => failed(&jobs[i].path, e),

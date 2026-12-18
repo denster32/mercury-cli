@@ -6,6 +6,17 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- Per-job `profile` selection in `mercury batch` JSONL and per-call `profile` on all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`). Each override resolves cleanly from base provider settings without leaking fields from a startup `--profile`, while keeping CLI `--extra` highest precedence.
+- `mercury batch --json` emits a single JSON envelope `{ "ok", "results", "verify" }` on stdout (omitting `verify` when unused), matching `mercury_batch` and `edit`/`fill --json`. Bare `mercury batch` keeps per-job JSONL stdout unchanged.
+- `mercury edit --max-tokens` and `max_tokens` on `mercury_edit`.
+
+### Fixed
+
+- Edit jobs in `mercury batch` now forward per-job `max_tokens` instead of dropping it in favor of the automatic completion budget.
+- `mercury doctor` now honors `--profile` and `--extra`, failing fast on unknown profiles or malformed `--extra` values and sending valid overrides in every probe request.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.

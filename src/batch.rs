@@ -46,6 +46,8 @@ struct RawJob {
     max_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 pub enum Job {
@@ -55,10 +57,12 @@ pub enum Job {
         context: Vec<PathBuf>,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
+        profile: Option<String>,
     },
     Gen {
         id: Value,
         req: GenRequest,
+        profile: Option<String>,
     },
 }
 
@@ -97,6 +101,7 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                 context: raw.context,
                 max_tokens: raw.max_tokens,
                 temperature: raw.temperature,
+                profile: raw.profile,
             },
             "fill" => Job::File {
                 id,
@@ -110,6 +115,7 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                 context: raw.context,
                 max_tokens: raw.max_tokens,
                 temperature: raw.temperature,
+                profile: raw.profile,
             },
             "gen" => Job::Gen {
                 id,
@@ -125,6 +131,7 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                     max_tokens: raw.max_tokens,
                     temperature: raw.temperature,
                 },
+                profile: raw.profile,
             },
             other => bail!(
                 "batch line {}: unknown op `{other}` (expected edit, fill or gen)",
@@ -177,6 +184,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         context,
                         max_tokens,
                         temperature,
+                        profile,
                     } => {
                         if !context.is_empty() {
                             match ops::read_context(&context) {
@@ -195,6 +203,9 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         if temperature.is_some() {
                             per_job.temperature = temperature;
                         }
+                        if profile.as_deref().is_some_and(|p| !p.is_empty()) {
+                            per_job.profile = profile;
+                        }
                         let path = job.path.clone();
                         let mut report = ops::run_jobs(client, &[job], &per_job).await;
                         let file = report.files.remove(0);
@@ -207,7 +218,11 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         v["id"] = id;
                         (v, written_original)
                     }
-                    Job::Gen { id, mut req } => {
+                    Job::Gen {
+                        id,
+                        mut req,
+                        profile,
+                    } => {
                         if !opts.context.is_empty() {
                             req.context.extend(opts.context.iter().cloned());
                         }
@@ -217,7 +232,20 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         if req.max_tokens.is_none() {
                             req.max_tokens = opts.max_tokens;
                         }
-                        let v = match tasks::generate(client, &req).await {
+                        let effective_profile = profile
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .or(opts.profile.as_deref());
+                        let job_client = match client.with_profile(effective_profile) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                    None,
+                                );
+                            }
+                        };
+                        let v = match tasks::generate(&job_client, &req).await {
                             Ok(r) => json!({
                                 "id": id, "ok": !r.truncated, "output": r.output,
                                 "truncated": r.truncated, "meta": r.meta
@@ -317,12 +345,13 @@ mod tests {
         let jobs = parse(&line).unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
-            Job::Gen { id, req } => {
+            Job::Gen { id, req, profile } => {
                 assert_eq!(id, "g1");
                 assert_eq!(req.context.len(), 1);
                 assert_eq!(req.context[0].1, "context body");
                 assert_eq!(req.max_tokens, Some(512));
                 assert_eq!(req.temperature, Some(0.25));
+                assert_eq!(profile.as_deref(), None);
             }
             _ => panic!("expected Job::Gen"),
         }

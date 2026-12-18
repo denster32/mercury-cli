@@ -40,6 +40,8 @@ fn tool_list() -> Value {
                     "instruction": {"type": "string", "description": "Precise description of the change."},
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the edit."},
+                    "profile": {"type": "string", "description": "Sampler profile name defined on the configured provider."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."}
                 },
@@ -61,6 +63,7 @@ fn tool_list() -> Value {
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
+                    "profile": {"type": "string", "description": "Sampler profile name defined on the configured provider."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."}
                 },
@@ -78,7 +81,8 @@ fn tool_list() -> Value {
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}},
                     "code_only": {"type": "boolean", "default": false},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."}
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
+                    "profile": {"type": "string", "description": "Sampler profile name defined on the configured provider."}
                 },
                 "required": ["prompt"]
             }
@@ -92,6 +96,7 @@ fn tool_list() -> Value {
                 "type": "object",
                 "properties": {
                     "jobs": {"type": "array", "items": {"type": "object"}},
+                    "profile": {"type": "string", "description": "Default sampler profile name for jobs in this batch (overridden by per-job `profile`)."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."}
                 },
@@ -131,6 +136,14 @@ async fn call_tool(
 ) -> Result<(Value, bool)> {
     let verify = str_arg(args, "verify").map(String::from);
     let write = args.get("write").and_then(Value::as_bool).unwrap_or(false) || verify.is_some();
+    let call_client = if matches!(
+        name,
+        "mercury_edit" | "mercury_fill" | "mercury_generate" | "mercury_batch"
+    ) {
+        client.with_profile(str_arg(args, "profile"))?
+    } else {
+        anyhow::bail!("unknown tool `{name}`");
+    };
     match name {
         "mercury_edit" => {
             let instruction = str_arg(args, "instruction")
@@ -153,9 +166,10 @@ async fn call_tool(
                 write,
                 verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
+                max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 ..base.clone()
             };
-            let report = ops::run_jobs(client, &jobs, &opts).await;
+            let report = ops::run_jobs(&call_client, &jobs, &opts).await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
@@ -175,7 +189,7 @@ async fn call_tool(
                 max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 ..base.clone()
             };
-            let report = ops::run_jobs(client, &[job], &opts).await;
+            let report = ops::run_jobs(&call_client, &[job], &opts).await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_generate" => {
@@ -192,7 +206,7 @@ async fn call_tool(
                 max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 temperature: base.temperature,
             };
-            let r = tasks::generate(client, &req).await?;
+            let r = tasks::generate(&call_client, &req).await?;
             let ok = !r.truncated;
             Ok((serde_json::to_value(&r)?, ok))
         }
@@ -212,7 +226,7 @@ async fn call_tool(
                 verify,
                 ..base.clone()
             };
-            let report = batch::run_with_report(client, parsed, &opts).await;
+            let report = batch::run_with_report(&call_client, parsed, &opts).await;
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
             let ok = verify_ok
                 && report
@@ -225,7 +239,7 @@ async fn call_tool(
             }
             Ok((body, ok))
         }
-        other => anyhow::bail!("unknown tool `{other}`"),
+        _ => unreachable!(),
     }
 }
 

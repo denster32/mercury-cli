@@ -108,6 +108,8 @@ enum Command {
         /// Read-only reference file to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        #[arg(long)]
+        max_tokens: Option<u32>,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -127,7 +129,7 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL.
+    /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (or one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
         #[command(flatten)]
@@ -187,9 +189,6 @@ struct Ctx {
 impl Ctx {
     fn client(&self) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
-        if let Some(profile) = self.g.profile.as_deref().filter(|p| !p.is_empty()) {
-            config::apply_profile(&mut candidates, profile)?;
-        }
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
             if let Some(m) = &self.g.model {
@@ -200,7 +199,7 @@ impl Ctx {
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
         client.extra = extra;
-        Ok(client)
+        client.with_profile(self.g.profile.as_deref())
     }
 
     fn concurrency(&self) -> usize {
@@ -362,6 +361,7 @@ async fn run(cli: Cli) -> Result<u8> {
             instruction,
             lines,
             context,
+            max_tokens,
             apply,
         } => {
             let instruction = if instruction == "-" {
@@ -386,7 +386,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     },
                 })
                 .collect();
-            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, None).await
+            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context)?, max_tokens).await
         }
         Command::Fill {
             file,
@@ -431,21 +431,35 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
-            let mut failed = 0;
-            for r in &report.results {
-                if !r["ok"].as_bool().unwrap_or(false) {
-                    failed += 1;
+            let failed = report
+                .results
+                .iter()
+                .filter(|r| !r["ok"].as_bool().unwrap_or(false))
+                .count();
+            let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
+            let ok = failed == 0 && verify_ok;
+            if ctx.g.json {
+                let mut body = json!({
+                    "ok": ok,
+                    "results": report.results,
+                });
+                if let Some(v) = &report.verify {
+                    body["verify"] = serde_json::to_value(v)?;
                 }
-                println!("{r}");
-            }
-            if let Some(v) = &report.verify {
-                if v.passed {
-                    eprintln!("mercury: verify passed: {}", v.command);
-                } else {
-                    eprintln!(
-                        "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                        v.command, v.output_tail
-                    );
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                for r in &report.results {
+                    println!("{r}");
+                }
+                if let Some(v) = &report.verify {
+                    if v.passed {
+                        eprintln!("mercury: verify passed: {}", v.command);
+                    } else {
+                        eprintln!(
+                            "mercury: verify FAILED ({}), all changes rolled back:\n{}",
+                            v.command, v.output_tail
+                        );
+                    }
                 }
             }
             ctx.stats(&format!(
@@ -595,22 +609,32 @@ async fn run_file_jobs(
         context,
         temperature: ctx.g.temperature,
         max_tokens,
+        profile: None,
     };
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
+    let extra = parse_extra(&ctx.g.extra)?;
+    let mut targets: Vec<(String, config::Provider)> = match ctx.g.provider.as_deref() {
         Some(name) if name != "auto" => {
             let (k, p) =
                 ctx.cfg.providers.get_key_value(name).with_context(|| {
                     format!("unknown provider `{name}` (see `mercury providers`)")
                 })?;
-            vec![(k, p)]
+            vec![(k.clone(), p.clone())]
         }
-        _ => ctx.cfg.providers.iter().collect(),
+        _ => ctx
+            .cfg
+            .providers
+            .iter()
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect(),
     };
+    if let Some(profile) = ctx.g.profile.as_deref().filter(|p| !p.is_empty()) {
+        config::apply_profile(&mut targets, profile)?;
+    }
 
     let config_files: Vec<String> = ctx
         .cfg
@@ -632,10 +656,10 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
-    let probes = targets.into_iter().map(|(name, p)| {
+    let probes = targets.into_iter().map(|(name, mut provider)| {
         let auto = &auto;
+        let extra = &extra;
         async move {
-            let mut provider = p.clone();
             if let Some(m) = &ctx.g.model {
                 provider.model = m.clone();
                 provider.diffusion = config::looks_like_diffusion(m);
@@ -647,7 +671,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
-            if !ctx.cfg.is_provider_ready(name) {
+            if !ctx.cfg.is_provider_ready(&name) {
                 if name == "local" && !ctx.cfg.is_local_configured() {
                     row["status"] = json!("not_configured");
                     row["detail"] =
@@ -663,6 +687,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 provider.timeout_secs = Some(20);
                 let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
                 client.max_retries = 0;
+                client.extra = extra.clone();
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
@@ -686,7 +711,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
             row["in_auto"] = json!(auto
                 .as_ref()
-                .is_some_and(|a| a.iter().any(|(n, _)| n == name)));
+                .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
             (name, row, ok)
         }
     });

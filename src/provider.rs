@@ -501,7 +501,9 @@ pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    base_candidates: Vec<(String, Provider)>,
     candidates: Vec<(String, Provider)>,
+    default_profile: Option<String>,
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
@@ -665,7 +667,9 @@ impl Client {
         let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         Self {
             http,
+            base_candidates: candidates.clone(),
             candidates,
+            default_profile: None,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
@@ -703,7 +707,9 @@ impl Client {
     pub fn with_fresh_ledger(&self) -> Self {
         Self {
             http: self.http.clone(),
+            base_candidates: self.base_candidates.clone(),
             candidates: self.candidates.clone(),
+            default_profile: self.default_profile.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
@@ -711,6 +717,30 @@ impl Client {
             cooldown: self.cooldown,
             cooldowns: self.cooldowns.clone(),
         }
+    }
+
+    /// Return a client with `profile` resolved against the unmutated base
+    /// candidates, sharing the HTTP pool, spend ledger, and cooldown state.
+    /// CLI `--extra` overrides remain highest precedence. When `profile` is
+    /// `None` or empty, the client's current default profile is kept.
+    pub fn with_profile(&self, profile: Option<&str>) -> anyhow::Result<Self> {
+        let Some(name) = profile.filter(|p| !p.is_empty()) else {
+            return Ok(self.clone());
+        };
+        let mut candidates = self.base_candidates.clone();
+        crate::config::apply_profile(&mut candidates, name)?;
+        Ok(Self {
+            http: self.http.clone(),
+            base_candidates: self.base_candidates.clone(),
+            candidates,
+            default_profile: Some(name.to_string()),
+            ledger: self.ledger.clone(),
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+            extra: self.extra.clone(),
+            cooldown: self.cooldown,
+            cooldowns: self.cooldowns.clone(),
+        })
     }
 
     fn cooldown_skip_mask(&self) -> Vec<bool> {
@@ -1336,6 +1366,62 @@ mod tests {
         fresh.ledger.record(0.02);
         assert!((client.ledger.spent() - 0.04).abs() < 1e-9);
         assert!((fresh.ledger.spent() - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn client_with_profile_resolves_from_base_without_leaking_startup_profile() {
+        let mut p = provider();
+        p.extra.insert("threshold".into(), toml::Value::Float(0.9));
+        let mut fast = BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        fast.insert("fast_only".into(), toml::Value::Boolean(true));
+        let mut careful = BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        p.profiles.insert("fast".into(), fast);
+        p.profiles.insert("careful".into(), careful);
+
+        let mut base = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+        base.extra.insert("cli_knob".into(), json!(99));
+        let startup = base.with_profile(Some("fast")).unwrap();
+        assert_eq!(startup.default_profile.as_deref(), Some("fast"));
+        assert_eq!(
+            startup.candidates()[0].1.extra.get("steps"),
+            Some(&toml::Value::Integer(8))
+        );
+        assert_eq!(
+            startup.candidates()[0].1.extra.get("fast_only"),
+            Some(&toml::Value::Boolean(true))
+        );
+
+        // Switching to `careful` must not leak `fast_only` from startup `--profile fast`.
+        let careful_client = startup.with_profile(Some("careful")).unwrap();
+        assert_eq!(careful_client.default_profile.as_deref(), Some("careful"));
+        assert_eq!(
+            careful_client.candidates()[0].1.extra.get("steps"),
+            Some(&toml::Value::Integer(64))
+        );
+        assert_eq!(
+            careful_client.candidates()[0].1.extra.get("threshold"),
+            Some(&toml::Value::Float(0.9))
+        );
+        assert!(!careful_client.candidates()[0]
+            .1
+            .extra
+            .contains_key("fast_only"));
+        assert_eq!(careful_client.extra.get("cli_knob"), Some(&json!(99)));
+        // Shared ledger and cooldowns handles.
+        assert!(Arc::ptr_eq(&startup.ledger, &careful_client.ledger));
+        assert!(Arc::ptr_eq(&startup.cooldowns, &careful_client.cooldowns));
+
+        // `None` or empty string preserves the active default profile.
+        let kept = startup.with_profile(None).unwrap();
+        assert_eq!(kept.default_profile.as_deref(), Some("fast"));
+        let kept_empty = startup.with_profile(Some("")).unwrap();
+        assert_eq!(kept_empty.default_profile.as_deref(), Some("fast"));
+
+        // Unknown profile fails cleanly.
+        let err = startup.with_profile(Some("turbo")).err().unwrap();
+        assert!(err.to_string().contains("unknown profile `turbo`"));
     }
 
     #[test]
