@@ -16,8 +16,13 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
 - Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`, `profile`, `schema`, `regex`, `symbol`, `skip_safety_guards`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`, `--no-edit-guards`)
 - Generate text/code: `mercury gen --code "..."`, `mercury gen --schema schema.json -o out.json "..."` (`-o/--output` writes atomically), or `mercury gen --stream "..."` (SSE plain text; incompatible with `--code`, `--schema`, `--json`, `--output`, and `--dry-run`)
+<<<<<<< HEAD
 - Inspect and setup: `mercury providers` (list providers/profiles), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury init` (write starter config), `mercury completions <SHELL>`
 - MCP stdio server: `mercury mcp` (accepts global flags including `--dry-run`; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`, all supporting per-call `dry_run`; `mercury_batch` also supports batch-level `skip_safety_guards`; `mercury_generate` streams `notifications/progress` when `_meta.progressToken` is set and dry-run is off)
+=======
+- Inspect and setup: `mercury providers` (list providers with pricing, timeouts, missing key env vars, and profiles; pass `-v`/`--verbose` for `extra` and profile parameter values; `--json` adds `price_in_per_mtok`, `price_out_per_mtok`, `request_usage_cost`, `timeout_secs`, `extra`, `profile_params`), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury init` (write starter config), `mercury completions <SHELL>`
+- MCP stdio server: `mercury mcp` (accepts global flags; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`; `mercury_generate` streams `notifications/progress` when `_meta.progressToken` is set)
+>>>>>>> pr/160
 
 Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--color auto|always|never`, `--dry-run` (pre-flight preview without calling a model or modifying files), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
