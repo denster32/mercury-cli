@@ -69,7 +69,8 @@ git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs
 mercury gen --stream "explain this stack trace" < trace.txt       # print tokens as they arrive
 
-# Batch: many independent jobs from JSONL, run concurrently, one JSON result per line.
+# Batch: many independent jobs from JSONL, run concurrently, one JSON result per line
+# (with --json: one object with ok, results and verify).
 mercury batch jobs.jsonl --write
 mercury batch jobs.jsonl --verify "cargo check"
 

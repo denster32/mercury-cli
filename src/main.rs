@@ -133,7 +133,7 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL.
+    /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
         #[command(flatten)]
@@ -518,14 +518,25 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
-            let mut failed = 0;
-            for r in &report.results {
-                if !r["ok"].as_bool().unwrap_or(false) {
-                    failed += 1;
+            let failed = report
+                .results
+                .iter()
+                .filter(|r| !r["ok"].as_bool().unwrap_or(false))
+                .count();
+            if ctx.g.json {
+                // One object, like `edit --json`: verify lands in the payload, not on stderr.
+                let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
+                let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
+                if let Some(v) = &report.verify {
+                    body["verify"] = serde_json::to_value(v)?;
                 }
-                println!("{r}");
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                for r in &report.results {
+                    println!("{r}");
+                }
+                print_verify_status(report.verify.as_ref());
             }
-            print_verify_status(report.verify.as_ref());
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),
