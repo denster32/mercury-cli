@@ -39,6 +39,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Fixed
 
+- `mercury bench` now displays a `MODEL` column right after `PROVIDER` in plain-text output, tracks additive `completed_runs` per provider in `--json`, computes `quality_ok` strictly from completed runs (rendering `error (k/N)` in plain-text `STATUS` when a multi-run probe stops early), prints the shared quick-fix setup hints below the plain-text table when zero providers are ready, and honors `-j` / `--concurrency` (and config `concurrency`) while preserving provider order.
 - Streaming requests drop `stream_options` when it is set to `null` or `false` instead of sending the literal, and a provider priced at zero no longer fails a `--max-cost` run when it omits `usage`.
 - `mercury doctor` now honors `--profile` and `--extra` in its probe requests, and rejects an unknown profile or a malformed `--extra` before sending any probe. Before, it ignored both.
 - TTY stdin usage errors for `edit -i -`, `batch`, and `gen -` now emit the JSON error envelope on stdout under `--json` instead of plain text on stderr.
