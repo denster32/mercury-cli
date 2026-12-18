@@ -175,7 +175,18 @@ fn tool_list() -> Value {
             "passed": {"type": "boolean"},
             "exit_code": {"type": ["integer", "null"]},
             "duration_ms": {"type": "integer"},
-            "output_tail": {"type": "string"}
+            "output_tail": {"type": "string"},
+            "revert_errors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "error": {"type": "string"}
+                    },
+                    "required": ["path", "error"]
+                }
+            }
         },
         "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
     });
@@ -320,6 +331,7 @@ fn tool_list() -> Value {
                     "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
@@ -335,29 +347,36 @@ fn tool_list() -> Value {
         },
         {
             "name": "mercury_fill",
-            "description": "Infill a hole in a file. Put a line containing MERCURY:FILL (optionally \
+            "description": "Infill one or more marked holes across one or more files. Put lines containing MERCURY:FILL (optionally \
     followed by a hint, e.g. `// MERCURY:FILL validate the input and return errors`) where code \
-    should go; the worker writes the code for that line using the surrounding file as context. \
+    should go; the worker writes the code for each line concurrently using the surrounding file as context. \
+    Pass either `file` (single path) or `files` (array of paths), not both. \
     Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
-    automatically if it fails (implies write=true).",
+    all files automatically if it fails (implies write=true).",
             "annotations": write_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "file": {"type": "string"},
+                    "file": {"type": "string", "description": "Single file path to fill (relative to the server's working directory; mutually exclusive with `files`)."},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "File paths to fill in parallel (relative to the server's working directory; mutually exclusive with `file`)."},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
-                "required": ["file"]
+                "required": [],
+                "oneOf": [
+                    {"required": ["file"]},
+                    {"required": ["files"]}
+                ]
             },
             "outputSchema": run_report_schema
         },
@@ -373,6 +392,7 @@ fn tool_list() -> Value {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "code_only": {"type": "boolean", "default": false},
                     "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
@@ -423,6 +443,8 @@ struct EditArgs {
     symbol: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -435,13 +457,18 @@ struct EditArgs {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct FillArgs {
-    file: PathBuf,
+    #[serde(default)]
+    file: Option<PathBuf>,
+    #[serde(default)]
+    files: Option<Vec<PathBuf>>,
     #[serde(default)]
     hint: Option<String>,
     #[serde(default)]
     marker: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -457,6 +484,8 @@ struct GenerateArgs {
     system: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(default, alias = "code")]
     code_only: bool,
     #[serde(default)]
@@ -500,6 +529,7 @@ impl ToolArgs for EditArgs {
         "symbol",
         "context_files",
         "context",
+        "include_ignored",
         "skip_safety_guards",
         "dry_run",
     ];
@@ -509,11 +539,13 @@ impl ToolArgs for EditArgs {
 impl ToolArgs for FillArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "file",
+        "files",
         "hint",
         "marker",
         "context_files",
         "context",
         "dry_run",
+        "include_ignored",
     ];
     const HAS_VERIFY: bool = true;
 }
@@ -524,6 +556,7 @@ impl ToolArgs for GenerateArgs {
         "system",
         "context_files",
         "context",
+        "include_ignored",
         "code_only",
         "code",
         "schema",
@@ -675,9 +708,14 @@ async fn call_tool(
                 .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
-            opts.context = ops::read_context(&parsed.context_files)
-                .await
-                .map_err(McpError::ToolExecution)?;
+            opts.context = ops::read_context_with_options(
+                &parsed.context_files,
+                ops::ContextOptions {
+                    include_ignored: parsed.include_ignored,
+                },
+            )
+            .await
+            .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
@@ -687,35 +725,59 @@ async fn call_tool(
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let files = match (parsed.file, parsed.files) {
+                (Some(file), None) => vec![file],
+                (None, Some(files)) => {
+                    if files.is_empty() {
+                        return Err(McpError::InvalidParams(anyhow::anyhow!(
+                            "`files` must list at least one path"
+                        )));
+                    }
+                    files
+                }
+                (Some(_), Some(_)) => {
+                    return Err(McpError::InvalidParams(anyhow::anyhow!(
+                        "pass either `file` or `files`, not both"
+                    )));
+                }
+                (None, None) => {
+                    return Err(McpError::InvalidParams(anyhow::anyhow!(
+                        "missing required `file` or `files` argument"
+                    )));
+                }
+            };
             let client = client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
                 .map_err(McpError::ToolExecution)?;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
             let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(
-                        parsed.verify.verify.is_some(),
-                        std::slice::from_ref(&parsed.file),
-                    )
-                    .await
+                locks.acquire(parsed.verify.verify.is_some(), &files).await
             } else {
                 (None, None)
             };
-            let job = FileJob {
-                path: parsed.file.clone(),
-                task: FileTask::Fill {
-                    marker: parsed.marker,
-                    hint: parsed.hint,
-                },
-            };
+            let jobs: Vec<FileJob> = files
+                .into_iter()
+                .map(|path| FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: parsed.marker.clone(),
+                        hint: parsed.hint.clone(),
+                    },
+                })
+                .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
-            opts.context = ops::read_context(&parsed.context_files)
-                .await
-                .map_err(McpError::ToolExecution)?;
+            opts.context = ops::read_context_with_options(
+                &parsed.context_files,
+                ops::ContextOptions {
+                    include_ignored: parsed.include_ignored,
+                },
+            )
+            .await
+            .map_err(McpError::ToolExecution)?;
             let report =
-                ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
+                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
             let value =
                 serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
@@ -744,9 +806,14 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
-                context: ops::read_context(&parsed.context_files)
-                    .await
-                    .map_err(McpError::ToolExecution)?,
+                context: ops::read_context_with_options(
+                    &parsed.context_files,
+                    ops::ContextOptions {
+                        include_ignored: parsed.include_ignored,
+                    },
+                )
+                .await
+                .map_err(McpError::ToolExecution)?,
                 code_only: parsed.code_only,
                 schema,
                 max_tokens: opts.max_tokens,
@@ -1699,6 +1766,7 @@ mod tests {
                 regex: Some("foo".into()),
                 symbol: Some("bar".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
@@ -1711,10 +1779,12 @@ mod tests {
             tools,
             "mercury_fill",
             &FillArgs {
-                file: PathBuf::from("a.rs"),
+                file: Some(PathBuf::from("a.rs")),
+                files: Some(vec![PathBuf::from("b.rs")]),
                 hint: Some("implement".into()),
                 marker: Some("MERCURY:FILL".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 dry_run: true,
@@ -1729,6 +1799,7 @@ mod tests {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 code_only: false,
                 schema: Some(SchemaInput::Object(serde_json::Map::new())),
                 overrides: overrides.clone(),
@@ -1744,6 +1815,7 @@ mod tests {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 code_only: false,
                 schema: Some(SchemaInput::String("schema.json".into())),
                 overrides: overrides.clone(),

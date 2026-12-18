@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -54,6 +54,7 @@ enum ColorChoice {
 }
 
 #[derive(Args, Clone)]
+#[command(next_help_heading = "Global Options")]
 struct Global {
     /// Provider name (local, zenmux, openrouter, or one from config). Default: config, else auto.
     #[arg(short, long, global = true, env = "MERCURY_PROVIDER")]
@@ -61,7 +62,7 @@ struct Global {
     /// Override the provider's model id.
     #[arg(short, long, global = true, env = "MERCURY_MODEL")]
     model: Option<String>,
-    /// Use this config file instead of the global + project config.
+    /// Use this config file instead of the global + project config (for `init`, write to this path).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Emit machine-readable JSON on stdout.
@@ -113,6 +114,9 @@ enum Command {
         /// Context file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
@@ -150,6 +154,9 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -159,10 +166,11 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill the line containing the marker (default MERCURY:FILL) with generated code.
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
     Fill {
-        file: PathBuf,
-        /// What belongs in the hole (else: text after the marker on its line).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER, value_parser = non_empty_marker)]
@@ -170,6 +178,9 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -181,6 +192,12 @@ enum Command {
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
         #[arg(long)]
         no_edit_guards: bool,
+        /// Atomically write original JSONL lines for failed, skipped, or verify-reverted jobs to this path (empty file when all succeed; skipped in --dry-run).
+        #[arg(long, value_name = "PATH")]
+        failed_out: Option<PathBuf>,
+        /// Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish).
+        #[arg(long)]
+        fail_fast: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -197,12 +214,19 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         runs: u32,
     },
-    /// List configured providers.
+    /// List configured providers (with -v, also extra request fields and profile values).
     Providers,
-    /// Write a starter config (./.mercury.toml, or the global config with --global).
+    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
+    },
+    /// Write a starter config (./.mercury.toml, --config PATH, or the global config with --global).
     Init {
+        /// Write to the global user config (~/.config/mercury/config.toml) instead of ./.mercury.toml.
         #[arg(long)]
         global: bool,
+        /// Overwrite the target config file if it already exists.
         #[arg(long)]
         force: bool,
     },
@@ -212,6 +236,14 @@ enum Command {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigCommand {
+    /// Show merged settings, effective sources, and redacted provider config (default).
+    Show,
+    /// Show resolved config file paths and whether they exist.
+    Path,
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -315,12 +347,29 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
     if let Some(v) = verify {
         if v.passed {
             let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
-        } else {
+        } else if v.revert_errors.is_empty() {
             let _ = writeln!(
                 stderr,
                 "mercury: verify FAILED ({}), all changes rolled back:\n{}",
                 v.command, v.output_tail
             );
+        } else {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED ({}), rollback FAILED for {} file(s):",
+                v.command,
+                v.revert_errors.len()
+            );
+            for err in &v.revert_errors {
+                let _ = writeln!(
+                    stderr,
+                    "mercury: rollback failed for {}: {}",
+                    err.path, err.error
+                );
+            }
+            if !v.output_tail.is_empty() {
+                let _ = writeln!(stderr, "{}", v.output_tail);
+            }
         }
     }
 }
@@ -462,8 +511,36 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
-fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
-    let path = if global {
+fn cli_command() -> clap::Command {
+    let mut cmd = Cli::command();
+    let hidden_dry_run = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "dry_run")
+        .expect("global --dry-run arg must exist")
+        .clone()
+        .hide(true);
+    let hidden_json = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "json")
+        .expect("global --json arg must exist")
+        .clone()
+        .hide(true);
+    for name in ["init", "providers", "doctor", "mcp", "completions", "bench"] {
+        cmd = cmd.mut_subcommand(name, |sub| sub.arg(hidden_dry_run.clone()));
+    }
+    cmd.mut_subcommand("completions", |sub| sub.arg(hidden_json.clone()))
+}
+
+fn run_init(
+    global: bool,
+    force: bool,
+    config_path: Option<PathBuf>,
+    json: bool,
+    quiet: bool,
+) -> Result<u8> {
+    let path = if let Some(path) = config_path {
+        path
+    } else if global {
         config::global_config_path().context("cannot locate a home directory")?
     } else {
         PathBuf::from(config::PROJECT_CONFIG_NAME)
@@ -488,20 +565,32 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
         );
     } else {
         println!("wrote {}", path.display());
+        if !quiet {
+            println!(
+                "\nNext steps:\n  1. Set a provider key or local server URL (or uncomment a provider in {}):\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
+                path.display()
+            );
+        }
     }
     Ok(exit::OK)
 }
 
 async fn run(cli: Cli) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force } => return run_init(global, force, cli.global.json),
-        Command::Completions { shell } => {
-            clap_complete::generate(
-                shell,
-                &mut Cli::command(),
-                "mercury",
-                &mut std::io::stdout(),
+        Command::Init { global, force } => {
+            return run_init(
+                global,
+                force,
+                cli.global.config,
+                cli.global.json,
+                cli.global.quiet,
             );
+        }
+        Command::Config {
+            action: Some(ConfigCommand::Path),
+        } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut cli_command(), "mercury", &mut std::io::stdout());
             return Ok(exit::OK);
         }
         _ => {}
@@ -514,6 +603,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Gen {
             prompt,
             context,
+            include_ignored,
             system,
             code,
             schema,
@@ -567,7 +657,11 @@ async fn run(cli: Cli) -> Result<u8> {
             let req = GenRequest {
                 prompt,
                 system,
-                context: ops::read_context(&context).await?,
+                context: ops::read_context_with_options(
+                    &context,
+                    ops::ContextOptions { include_ignored },
+                )
+                .await?,
                 code_only: code,
                 schema,
                 max_tokens,
@@ -677,6 +771,7 @@ async fn run(cli: Cli) -> Result<u8> {
             regex,
             symbol,
             context,
+            include_ignored,
             max_tokens,
             no_edit_guards,
             apply,
@@ -694,6 +789,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -711,31 +807,37 @@ async fn run(cli: Cli) -> Result<u8> {
                 &ctx,
                 jobs,
                 apply,
-                ops::read_context(&context).await?,
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?,
                 max_tokens,
             )
             .await
         }
         Command::Fill {
-            file,
+            files,
             hint,
             marker,
             context,
+            include_ignored,
             max_tokens,
             apply,
         } => {
-            let jobs = vec![FileJob {
-                path: file,
-                task: FileTask::Fill {
-                    marker: Some(marker),
-                    hint,
-                },
-            }];
+            let jobs = files
+                .into_iter()
+                .map(|path| FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: Some(marker.clone()),
+                        hint: hint.clone(),
+                    },
+                })
+                .collect();
             run_file_jobs(
                 &ctx,
                 jobs,
                 apply,
-                ops::read_context(&context).await?,
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?,
                 max_tokens,
             )
             .await
@@ -743,6 +845,8 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Batch {
             file,
             no_edit_guards,
+            failed_out,
+            fail_fast,
             apply,
         } => {
             let input = match file {
@@ -752,6 +856,11 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
+            let raw_lines: Vec<String> = if failed_out.is_some() && !ctx.g.dry_run {
+                jobs.iter().map(|j| j.raw_line().to_string()).collect()
+            } else {
+                Vec::new()
+            };
             let client = ctx.client()?;
             let verify = apply.into_verify_options();
             let opts = RunOptions {
@@ -759,11 +868,18 @@ async fn run(cli: Cli) -> Result<u8> {
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
+                fail_fast,
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
+            if let Some(path) = failed_out.as_deref().filter(|_| !ctx.g.dry_run) {
+                let content = batch::failed_jsonl(&raw_lines, &report.results);
+                ops::write_atomic(path, &content)
+                    .await
+                    .with_context(|| format!("writing --failed-out {}", path.display()))?;
+            }
             let failed = report
                 .results
                 .iter()
@@ -821,6 +937,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Providers => {
+            let verbose = ctx.g.verbose;
             let rows: Vec<Value> = ctx
                 .cfg
                 .providers
@@ -834,6 +951,12 @@ async fn run(cli: Cli) -> Result<u8> {
                         "api_key_env": p.api_key_env,
                         "profiles": p.profiles.keys().collect::<Vec<_>>(),
                         "ready": ctx.cfg.is_provider_ready(name),
+                        "price_in_per_mtok": p.price_in_per_mtok,
+                        "price_out_per_mtok": p.price_out_per_mtok,
+                        "request_usage_cost": p.request_usage_cost,
+                        "timeout_secs": p.timeout_secs,
+                        "extra": p.extra,
+                        "profile_params": p.profiles,
                     })
                 })
                 .collect();
@@ -853,55 +976,95 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                let statuses: Vec<String> = rows
+                let entries: Vec<(&String, &config::Provider, String)> = ctx
+                    .cfg
+                    .providers
                     .iter()
-                    .map(|r| {
-                        let name = r["name"].as_str().unwrap_or("");
-                        if r["ready"].as_bool() == Some(true) {
+                    .map(|(name, p)| {
+                        let status = if ctx.cfg.is_provider_ready(name) {
                             "ready".to_string()
                         } else if name == "local" && !ctx.cfg.is_local_configured() {
                             "not configured".to_string()
-                        } else if let Some(env_var) =
-                            r["api_key_env"].as_str().filter(|s| !s.is_empty())
+                        } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty())
                         {
-                            format!("no ${env_var}")
+                            format!("no ${var}")
                         } else {
                             "no key".to_string()
-                        }
+                        };
+                        (name, p, status)
                     })
                     .collect();
-                let status_width = statuses.iter().map(String::len).max().unwrap_or(14).max(14);
-                for (r, status) in rows.into_iter().zip(statuses) {
-                    let name = r["name"].as_str().unwrap_or("");
+                let status_width = entries
+                    .iter()
+                    .map(|(_, _, status)| status.len())
+                    .max()
+                    .unwrap_or(14)
+                    .max(14);
+                for (name, p, status) in entries {
+                    let mut meta = vec![format_provider_pricing(p)];
+                    if p.request_usage_cost {
+                        meta.push("usage-cost".to_string());
+                    }
+                    if let Some(secs) = p.timeout_secs {
+                        meta.push(format!("timeout {secs}s"));
+                    }
                     println!(
-                        "{:<12} {:<status_width$} {:<10} {}  ({})",
+                        "{:<12} {:<status_width$} {:<10} {}  ({})  {}",
                         name,
                         status,
-                        if r["diffusion"].as_bool() == Some(true) {
-                            "diffusion"
-                        } else {
-                            "autoreg"
-                        },
-                        r["model"].as_str().unwrap_or(""),
-                        r["base_url"].as_str().unwrap_or(""),
+                        if p.diffusion { "diffusion" } else { "autoreg" },
+                        p.model,
+                        p.base_url,
+                        meta.join("  "),
                     );
-                    let profiles: Vec<&str> = r["profiles"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(Value::as_str).collect())
-                        .unwrap_or_default();
-                    if !profiles.is_empty() {
+                    if !p.profiles.is_empty() {
+                        let profiles: Vec<&str> = p.profiles.keys().map(String::as_str).collect();
                         println!("{:<12} profiles: {}", "", profiles.join(", "));
+                    }
+                    if verbose {
+                        if !p.extra.is_empty() {
+                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
+                        }
+                        for (prof_name, fields) in &p.profiles {
+                            if !fields.is_empty() {
+                                println!(
+                                    "{:<12} profile {prof_name}: {}",
+                                    "",
+                                    format_toml_map(fields)
+                                );
+                            }
+                        }
                     }
                 }
             }
             Ok(exit::OK)
         }
+        Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
+            ConfigCommand::Show => run_config_show(&ctx),
+            ConfigCommand::Path => unreachable!("handled before config load"),
+        },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
         Command::Init { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
     }
+}
+
+fn format_provider_pricing(p: &config::Provider) -> String {
+    match (p.price_in_per_mtok, p.price_out_per_mtok) {
+        (Some(pin), Some(pout)) => format!("${pin:.2}/${pout:.2}"),
+        (Some(pin), None) => format!("${pin:.2}/?"),
+        (None, Some(pout)) => format!("?/${pout:.2}"),
+        (None, None) => "unpriced".to_string(),
+    }
+}
+
+fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn run_file_jobs(
@@ -926,6 +1089,167 @@ async fn run_file_jobs(
     .with_overrides(&ExecOverrides::default(), Some(&verify));
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))
+}
+
+#[derive(Serialize)]
+struct ConfigPathJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    paths: &'a config::ConfigPathsReport,
+}
+
+#[derive(Serialize)]
+struct ConfigShowJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    report: &'a config::ConfigReport,
+}
+
+fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
+    if entry.active {
+        "active"
+    } else if entry.exists {
+        "exists (ignored)"
+    } else if entry.path.is_some() {
+        "missing"
+    } else {
+        "unavailable"
+    }
+}
+
+fn run_config_path(explicit: Option<&std::path::Path>, json_out: bool) -> Result<u8> {
+    let cwd = std::env::current_dir().ok();
+    let paths = config::resolve_paths(explicit, cwd.as_deref());
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigPathJson {
+                ok: true,
+                paths: &paths,
+            })?
+        );
+    } else {
+        if let Some(ref e) = paths.explicit {
+            println!(
+                "explicit: {}  ({})",
+                e.path.as_deref().unwrap_or("(none)"),
+                format_path_status(e)
+            );
+        }
+        println!(
+            "global:   {}  ({})",
+            paths.global.path.as_deref().unwrap_or("(unavailable)"),
+            format_path_status(&paths.global)
+        );
+        println!(
+            "project:  {}  ({})",
+            paths.project.path.as_deref().unwrap_or("(unavailable)"),
+            format_path_status(&paths.project)
+        );
+    }
+    Ok(exit::OK)
+}
+
+fn run_config_show(ctx: &Ctx) -> Result<u8> {
+    let cwd = std::env::current_dir().ok();
+    let report = ctx.cfg.inspect(ctx.g.config.as_deref(), cwd.as_deref());
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigShowJson {
+                ok: true,
+                report: &report,
+            })?
+        );
+    } else {
+        let src = |k: &str| {
+            report
+                .setting_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!(
+            "sources:       {}",
+            if report.sources.is_empty() {
+                "(none, using built-in presets)".to_string()
+            } else {
+                report.sources.join(", ")
+            }
+        );
+        println!("default:       {}  [{}]", report.default, src("default"));
+        println!(
+            "fallback:      {}  [{}]",
+            report.fallback.join(" → "),
+            src("fallback")
+        );
+        println!(
+            "concurrency:   {}  [{}]",
+            report.concurrency,
+            src("concurrency")
+        );
+        println!(
+            "max_cost_usd:  {}  [{}]",
+            report
+                .max_cost_usd
+                .map(|c| format!("${c:.4}"))
+                .unwrap_or_else(|| "none".to_string()),
+            src("max_cost_usd")
+        );
+        println!("\nproviders:");
+        for p in report.providers.values() {
+            let status = if p.ready {
+                "ready"
+            } else if p.name == "local" && !report.local_configured {
+                "not configured"
+            } else {
+                "no key"
+            };
+            println!(
+                "  {:<12} {:<14} {:<10} {}  ({})  [{}]",
+                p.name,
+                status,
+                if p.diffusion { "diffusion" } else { "autoreg" },
+                p.model,
+                p.base_url,
+                p.source,
+            );
+            let mut details = Vec::new();
+            match &p.api_key_env {
+                Some(env_name) => details.push(format!(
+                    "auth: ${env_name} ({})",
+                    if p.api_key_set { "set" } else { "unset" }
+                )),
+                None => details.push("auth: none".to_string()),
+            }
+            if let Some(t) = p.timeout_secs {
+                details.push(format!("timeout: {t}s"));
+            }
+            if p.price_in_per_mtok.is_some() || p.price_out_per_mtok.is_some() {
+                details.push(format!(
+                    "price: ${:.2}/${:.2} per Mtok",
+                    p.price_in_per_mtok.unwrap_or(0.0),
+                    p.price_out_per_mtok.unwrap_or(0.0)
+                ));
+            }
+            if p.request_usage_cost {
+                details.push("usage_cost: true".to_string());
+            }
+            println!("    {}", details.join("   "));
+            if !p.extra.is_empty() {
+                println!("    extra: {}", serde_json::to_string(&p.extra)?);
+            }
+            if !p.profiles.is_empty() {
+                let profiles: Vec<String> = p
+                    .profiles
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", serde_json::to_string(v).unwrap_or_default()))
+                    .collect();
+                println!("    profiles: {}", profiles.join(", "));
+            }
+        }
+    }
+    Ok(exit::OK)
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
@@ -1036,9 +1360,13 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }))?
         );
     } else if !any_ok {
-        println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
+        print_no_provider_hints();
     }
     Ok(if any_ok { exit::OK } else { exit::ERROR })
+}
+
+fn print_no_provider_hints() {
+    println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
 }
 
 async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
@@ -1051,14 +1379,18 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         max_cost: ctx.g.max_cost,
         runs,
         verbose: ctx.g.verbose,
+        concurrency: ctx.concurrency(),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
+    let (probed, passed, completed) = bench::summarize(&report.providers);
     if ctx.g.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", bench::format_table(&report));
+        if probed == 0 {
+            print_no_provider_hints();
+        }
     }
-    let (probed, passed, completed) = bench::summarize(&report.providers);
     ctx.stats(&format!(
         "bench: {passed}/{probed} passed · {runs} run(s) · spent ${:.4}",
         report.spent_usd
@@ -1125,6 +1457,7 @@ fn check_dry_run(
     let msg = match command {
         Command::Init { .. }
         | Command::Providers
+        | Command::Config { .. }
         | Command::Doctor
         | Command::Completions { .. }
         | Command::Bench { .. } => {
@@ -1140,10 +1473,14 @@ fn check_usage(
     command: &Command,
     stdin_is_terminal: bool,
     json: bool,
+    has_config: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
     let msg = match command {
+        Command::Init { global: true, .. } if has_config => {
+            "init cannot combine --config with --global"
+        }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
@@ -1206,7 +1543,10 @@ fn handle_run_error(
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match cli_command()
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
@@ -1236,6 +1576,7 @@ async fn main() -> ExitCode {
         &cli.command,
         std::io::stdin().is_terminal(),
         cli.global.json,
+        cli.global.config.is_some(),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ) {
@@ -1284,6 +1625,7 @@ mod tests {
             let cmd = Command::Gen {
                 prompt,
                 context: Vec::new(),
+                include_ignored: false,
                 system: None,
                 code: false,
                 schema: None,
@@ -1293,7 +1635,7 @@ mod tests {
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, true, &mut stdout, &mut stderr);
+            let code = check_usage(&cmd, true, true, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stderr.is_empty());
             let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -1308,6 +1650,7 @@ mod tests {
             let cmd = Command::Gen {
                 prompt,
                 context: Vec::new(),
+                include_ignored: false,
                 system: None,
                 code: false,
                 schema: None,
@@ -1317,7 +1660,7 @@ mod tests {
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, false, &mut stdout, &mut stderr);
+            let code = check_usage(&cmd, true, false, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stdout.is_empty());
             assert_eq!(
@@ -1332,6 +1675,7 @@ mod tests {
         let no_prompt = Command::Gen {
             prompt: None,
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1342,6 +1686,7 @@ mod tests {
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1352,6 +1697,7 @@ mod tests {
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1362,19 +1708,26 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&no_prompt, false, true, &mut stdout, &mut stderr),
+            check_usage(&no_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&dash_prompt, false, true, &mut stdout, &mut stderr),
+            check_usage(&dash_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&with_prompt, true, true, &mut stdout, &mut stderr),
+            check_usage(&with_prompt, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&Command::Providers, true, true, &mut stdout, &mut stderr),
+            check_usage(
+                &Command::Providers,
+                true,
+                true,
+                false,
+                &mut stdout,
+                &mut stderr
+            ),
             None
         );
         assert!(stdout.is_empty());
@@ -1386,6 +1739,7 @@ mod tests {
         let cmd = Command::Gen {
             prompt: Some("   ".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             schema: None,
@@ -1396,7 +1750,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1406,7 +1760,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -1418,7 +1772,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1434,6 +1788,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            include_ignored: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1441,7 +1796,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1451,7 +1806,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -1463,7 +1818,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1479,6 +1834,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            include_ignored: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1486,7 +1842,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&multi, false, true, &mut stdout, &mut stderr),
+            check_usage(&multi, false, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1496,7 +1852,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&multi, false, false, &mut stdout, &mut stderr),
+            check_usage(&multi, false, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -1512,6 +1868,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            include_ignored: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1519,7 +1876,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&single, false, true, &mut stdout, &mut stderr),
+            check_usage(&single, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1532,12 +1889,14 @@ mod tests {
             let cmd = Command::Batch {
                 file,
                 no_edit_guards: false,
+                failed_out: None,
+                fail_fast: false,
                 apply: dummy_apply(),
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+                check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stderr.is_empty());
@@ -1547,7 +1906,7 @@ mod tests {
 
             stdout.clear();
             assert_eq!(
-                check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+                check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stdout.is_empty());
@@ -1559,7 +1918,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+                check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
                 None
             );
             assert!(stdout.is_empty());
@@ -1569,12 +1928,14 @@ mod tests {
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
             no_edit_guards: false,
+            failed_out: None,
+            fail_fast: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&with_file, true, true, &mut stdout, &mut stderr),
+            check_usage(&with_file, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1588,6 +1949,7 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 1 }),
             duration_ms: 42,
             output_tail: "test failed".into(),
+            revert_errors: Vec::new(),
         }
     }
 
@@ -1608,6 +1970,20 @@ mod tests {
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), all changes rolled back:\ntest failed\n"
+        );
+
+        let mut partial = sample_verify(false);
+        partial.revert_errors.push(ops::RevertError {
+            path: "src/lib.rs".into(),
+            error: "permission denied".into(),
+        });
+        let mut buf = Vec::new();
+        write_verify_status(Some(&partial), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test), rollback FAILED for 1 file(s):\n\
+             mercury: rollback failed for src/lib.rs: permission denied\n\
+             test failed\n"
         );
     }
 
@@ -1694,6 +2070,7 @@ mod tests {
                 &Command::Bench { runs: 0 },
                 false,
                 true,
+                false,
                 &mut stdout,
                 &mut stderr
             ),
@@ -1708,6 +2085,7 @@ mod tests {
         assert_eq!(
             check_usage(
                 &Command::Bench { runs: 0 },
+                false,
                 false,
                 false,
                 &mut stdout,
@@ -1725,6 +2103,7 @@ mod tests {
                 &Command::Bench { runs: 1 },
                 false,
                 true,
+                false,
                 &mut stdout,
                 &mut stderr
             ),
@@ -1781,6 +2160,7 @@ mod tests {
         let stream_gen = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             max_tokens: None,
@@ -1801,6 +2181,7 @@ mod tests {
         let normal_gen = Command::Gen {
             prompt: Some("hi".into()),
             context: Vec::new(),
+            include_ignored: false,
             system: None,
             code: false,
             max_tokens: None,
@@ -1832,7 +2213,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -1846,11 +2227,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&cmd, false, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -1990,6 +2371,7 @@ mod tests {
                 regex: None,
                 symbol: None,
                 context: Vec::new(),
+                include_ignored: false,
                 max_tokens: None,
                 no_edit_guards: false,
                 apply: dummy_apply(),
@@ -1998,7 +2380,7 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, true, &mut stdout, &mut stderr),
+                    check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stderr.is_empty());
@@ -2008,7 +2390,7 @@ mod tests {
 
                 stdout.clear();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, false, &mut stdout, &mut stderr),
+                    check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stdout.is_empty());
@@ -2066,5 +2448,49 @@ mod tests {
         assert_eq!(v["truncated"], true);
         assert!(v.get("output_path").is_none());
         assert!(v.get("written").is_none());
+    }
+
+    #[test]
+    fn init_rejects_config_combined_with_global() {
+        let cmd = Command::Init {
+            global: true,
+            force: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "init cannot combine --config with --global");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(&cmd, false, false, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: init cannot combine --config with --global\n"
+        );
+
+        let local_init = Command::Init {
+            global: false,
+            force: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&local_init, false, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            None
+        );
     }
 }
