@@ -13,6 +13,7 @@ pub mod bench;
 pub mod config;
 pub mod logs;
 pub mod mcp;
+pub mod mcp_setup;
 pub mod ops;
 pub mod provider;
 pub mod tasks;
