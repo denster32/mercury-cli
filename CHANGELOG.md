@@ -6,6 +6,12 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Changed
+
+- `mercury batch` and `mercury mcp` now validate job and tool arguments with strict typed `serde` deserialization (`deny_unknown_fields`), rejecting unknown keys, op-mismatched batch keys, mistyped values, and non-object MCP `arguments` before dispatching any provider request.
+- All MCP tool `inputSchema` definitions now declare `"additionalProperties": false`.
+- Cross-surface field aliases are accepted without silent drops: `context`/`context_files` across batch and MCP tools, and `code`/`code_only` across `batch` `gen` jobs and `mercury_generate`.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.

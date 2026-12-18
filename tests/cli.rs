@@ -2329,3 +2329,222 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+#[test]
+fn mcp_tools_list_declares_additional_properties_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for tool in tools {
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"],
+            json!(false),
+            "tool {} must set additionalProperties: false",
+            tool["name"]
+        );
+    }
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        // Unknown key on mercury_edit
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","line":"1:1"}}}),
+        // Mistyped lines on mercury_edit
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","lines":[10, 20]}}}),
+        // Mistyped verify on mercury_edit
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","verify":["cargo", "check"]}}}),
+        // Mistyped write on mercury_edit
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","write":"true"}}}),
+        // Mistyped context_files on mercury_edit
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","context_files":"src/lib.rs"}}}),
+        // Mistyped max_tokens on mercury_fill
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.txt","max_tokens":"512"}}}),
+        // Unknown key on mercury_generate
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi","write":true}}}),
+        // Unknown key on mercury_batch
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[],"extra":1}}}),
+        // Op-mismatched key inside mercury_batch job
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"op":"gen","prompt":"hi","lines":"1:5"}]}}}),
+        // Non-object arguments (array)
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mercury_generate","arguments":["hi"]}}),
+        // Non-object arguments (null)
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"mercury_generate","arguments":null}}),
+        // Omitted arguments treated as empty object (fails missing required field)
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mercury_generate"}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 12);
+    for r in &replies {
+        assert_eq!(
+            r["result"]["isError"], true,
+            "expected error for reply: {r}"
+        );
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!text.is_empty(), "expected non-empty error text: {r}");
+    }
+    let text_of = |id: i64| -> String {
+        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(text_of(1).contains("unknown field `line`"));
+    assert!(text_of(7).contains("unknown field `write`"));
+    assert!(text_of(8).contains("unknown field `extra`"));
+    assert!(text_of(9).contains("batch line 1"));
+    assert!(text_of(9).contains("unknown field `lines`"));
+    assert!(text_of(10).contains("JSON object"));
+    assert!(text_of(11).contains("JSON object"));
+    assert!(text_of(12).contains("missing field `prompt`"));
+    assert_eq!(stub.count(), 0, "no provider calls should be dispatched");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig\n"
+    );
+}
+
+#[test]
+fn mcp_accepts_context_and_code_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ref.txt"), "ALIAS_CTX_MARKER\n").unwrap();
+    std::fs::write(dir.path().join("e.txt"), "old\n").unwrap();
+    std::fs::write(dir.path().join("f.py"), "def f():\n    # MERCURY:FILL\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```python\nreturn 1\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["e.txt"],"instruction":"x","context":["ref.txt"]}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"f.py","context":["ref.txt"]}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"write code","context":["ref.txt"],"code":true}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+    for r in &replies {
+        assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
+    }
+    // mercury_generate with code: true strips fences and returns raw code
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["output"],
+        "return 1"
+    );
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    for req in &reqs {
+        assert!(
+            user_prompt(req).contains("ALIAS_CTX_MARKER"),
+            "expected context alias to be included in prompt"
+        );
+    }
+}
+
+#[test]
+fn batch_rejects_unknown_and_op_mismatched_keys_before_provider_call() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Misspelled `line` on line 2
+    let jobs_typo = "{\"op\":\"gen\",\"prompt\":\"ok\"}\n\
+                     {\"op\":\"edit\",\"file\":\"a.txt\",\"instruction\":\"x\",\"line\":\"1:1\"}";
+    mercury(dir.path(), &cfg)
+        .args(["batch", "--write"])
+        .write_stdin(jobs_typo)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("batch line 2"))
+        .stderr(predicates::str::contains("unknown field `line`"));
+
+    // Op-mismatched `lines` on `gen`
+    let jobs_mismatch = "{\"op\":\"gen\",\"prompt\":\"ok\",\"lines\":\"1:5\"}";
+    mercury(dir.path(), &cfg)
+        .args(["batch"])
+        .write_stdin(jobs_mismatch)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("batch line 1"))
+        .stderr(predicates::str::contains("unknown field `lines`"));
+
+    assert_eq!(stub.count(), 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "orig\n"
+    );
+}
+
+#[test]
+fn batch_accepts_code_only_and_context_files_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ctx.txt"), "BATCH_ALIAS_CTX\n").unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn hi() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"g","op":"gen","prompt":"hi","code_only":true,"context_files":["ctx.txt"]}
+{"id":"e","op":"edit","file":"a.txt","instruction":"x","context_files":["ctx.txt"]}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["output"], "fn hi() {}");
+    assert_eq!(lines[1]["ok"], true);
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(user_prompt(&reqs[0]).contains("BATCH_ALIAS_CTX"));
+    assert!(user_prompt(&reqs[1]).contains("BATCH_ALIAS_CTX"));
+}
