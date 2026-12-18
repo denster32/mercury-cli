@@ -193,7 +193,8 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .env_remove("MERCURY_PROVIDER")
         .env_remove("MERCURY_MODEL")
         .env_remove("MERCURY_LOCAL_URL")
-        .env_remove("MERCURY_PROFILE");
+        .env_remove("MERCURY_PROFILE")
+        .env_remove("MERCURY_VERBOSE");
     cmd
 }
 
@@ -9564,6 +9565,289 @@ fn mcp_edit_rejects_multi_file_lines_and_batch_honors_skip_safety_guards() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "let line_0 = 1;\n");
     // Only calls 2 and 3 hit the stub; call 1 was rejected before any provider call.
     assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn verbose_flag_and_env_emit_url_status_retry_and_preserve_json_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| {
+        if n == 1 {
+            (503, json!({"error": {"message": "temporary overload"}}))
+        } else {
+            (200, reply("hello world"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // -v with --json: stdout stays valid JSON, stderr gets verbose diagnostics.
+    let out = mercury(dir.path(), &cfg)
+        .args(["-v", "--json", "gen", "say hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["ok"], true);
+    assert!(
+        !stdout.contains("mercury: verbose:"),
+        "stdout must never contain verbose traces: {stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "mercury: verbose: POST {}/chat/completions",
+            stub.url
+        )),
+        "stderr missing request URL: {stderr}"
+    );
+    assert!(
+        stderr.contains("model=stub-dllm"),
+        "stderr missing model: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 503 from `stub`"),
+        "stderr missing HTTP 503 status: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: retrying `stub`"),
+        "stderr missing retry backoff trace: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 200 from `stub`"),
+        "stderr missing HTTP 200 status: {stderr}"
+    );
+
+    // MERCURY_VERBOSE=1 enables the same stderr diagnostics.
+    let env_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_VERBOSE", "1")
+        .args(["gen", "say hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let env_stderr = String::from_utf8(env_out.stderr).unwrap();
+    assert!(
+        env_stderr.contains("mercury: verbose: POST"),
+        "MERCURY_VERBOSE=1 should emit verbose traces: {env_stderr}"
+    );
+
+    // Default mode (no -v, no MERCURY_VERBOSE) emits zero verbose lines.
+    let quiet_default = mercury(dir.path(), &cfg)
+        .args(["gen", "say hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let default_stderr = String::from_utf8(quiet_default.stderr).unwrap();
+    assert!(
+        !default_stderr.contains("mercury: verbose:"),
+        "default mode must not emit verbose traces: {default_stderr}"
+    );
+}
+
+#[test]
+fn verbose_traces_fallback_cooldown_skip_and_response_format_downgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = Stub::start(|_, _| (503, json!({"error": "primary down"})));
+    let backup = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (400, json!({"error": "json_schema unsupported"}))
+        } else {
+            (200, reply(r#"{"name":"alice"}"#))
+        }
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+[providers.primary]
+base_url = "{p_url}"
+model = "primary-model"
+[providers.backup]
+base_url = "{b_url}"
+model = "backup-model"
+"#,
+            p_url = primary.url,
+            b_url = backup.url
+        ),
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": { "name": { "type": "string" } },
+        "required": ["name"]
+    });
+    let jobs = format!(
+        "{}\n{}\n",
+        json!({"id": "j1", "op": "gen", "prompt": "one", "schema": schema}),
+        json!({"id": "j2", "op": "gen", "prompt": "two", "schema": schema}),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-v", "-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("falling back to `backup`"),
+        "expected fallback trace in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "downgrading `response_format` from `json_schema` to `json_object` and retrying"
+        ),
+        "expected response_format downgrade trace in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("skipping provider `primary` (cooling down)"),
+        "expected cooldown skip trace on second job in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn verbose_redacts_api_key_and_prints_up_to_4096_bytes_of_error_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-super-secret-token-987654321";
+    let body_msg = format!(
+        "auth failed for {secret} {} MARKER_PAST_160_BYTES {secret} {} MARKER_PAST_4096_BYTES",
+        "a".repeat(220),
+        "b".repeat(4200),
+    );
+    let stub = Stub::start(move |_, _| (422, json!({"error": {"message": body_msg}})));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "STUB_API_KEY"
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env("STUB_API_KEY", secret)
+        .args(["-v", "--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must remain valid JSON");
+    assert_eq!(parsed["ok"], false);
+    let json_err = parsed["error"].as_str().unwrap();
+    assert!(
+        !json_err.contains(secret),
+        "JSON error must redact secret: {json_err}"
+    );
+    assert!(
+        !json_err.contains("MARKER_PAST_160_BYTES"),
+        "JSON error summary must remain capped at 160 chars: {json_err}"
+    );
+
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 422 body from `stub`:"),
+        "stderr missing verbose HTTP body trace: {stderr}"
+    );
+    assert!(
+        stderr.contains("MARKER_PAST_160_BYTES"),
+        "stderr verbose body should include details past 160 chars: {stderr}"
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "stderr verbose body should show [REDACTED]: {stderr}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "stderr must never leak API key: {stderr}"
+    );
+    assert!(
+        !stderr.contains("MARKER_PAST_4096_BYTES"),
+        "stderr verbose body must be capped at 4096 bytes: {stderr}"
+    );
+}
+
+#[test]
+fn verbose_conflicts_with_quiet_and_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    mercury(dir.path(), &cfg)
+        .args(["-v", "-q", "providers"])
+        .assert()
+        .code(2);
+
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_VERBOSE", "1")
+        .args(["-q", "providers"])
+        .assert()
+        .code(2);
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["-v", "-q", "--json", "providers"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parsed: Value =
+        serde_json::from_slice(&json_out.stdout).expect("--json conflict error must be valid JSON");
+    assert_eq!(parsed["ok"], false);
+}
+
+#[test]
+fn verbose_propagates_to_doctor_and_bench() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let doctor_out = mercury(dir.path(), &cfg)
+        .args(["-v", "doctor"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let doctor_stderr = String::from_utf8(doctor_out.stderr).unwrap();
+    assert!(
+        doctor_stderr.contains(&format!(
+            "mercury: verbose: POST {}/chat/completions",
+            stub.url
+        )),
+        "doctor -v should emit verbose traces: {doctor_stderr}"
+    );
+
+    let bench_out = mercury(dir.path(), &cfg)
+        .args(["-v", "bench", "--runs", "1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let bench_stderr = String::from_utf8(bench_out.stderr).unwrap();
+    assert!(
+        bench_stderr.contains(&format!(
+            "mercury: verbose: POST {}/chat/completions",
+            stub.url
+        )),
+        "bench -v should emit verbose traces: {bench_stderr}"
+    );
 }
 
 #[test]

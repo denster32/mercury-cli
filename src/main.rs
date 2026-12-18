@@ -70,6 +70,16 @@ struct Global {
     /// Suppress the stats line on stderr.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Emit redacted HTTP diagnostics (URL, status, retries, fallbacks, error bodies) on stderr.
+    #[arg(
+        short,
+        long,
+        global = true,
+        env = "MERCURY_VERBOSE",
+        value_parser = clap::builder::BoolishValueParser::new(),
+        conflicts_with = "quiet"
+    )]
+    verbose: bool,
     /// Stop issuing requests once this invocation has spent this many USD.
     #[arg(long, global = true)]
     max_cost: Option<f64>,
@@ -266,6 +276,7 @@ impl Ctx {
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
         client.extra = extra;
+        client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
     }
 
@@ -969,8 +980,9 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             } else {
                 provider.timeout_secs = provider.timeout_secs.or(Some(20));
                 // Validated above; providers that lack the profile probe without it.
-                let client =
+                let mut client =
                     Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile);
+                client.verbose = ctx.g.verbose;
                 let opts = ChatOptions {
                     max_tokens: Some(8),
                     temperature: Some(0.0),
@@ -1038,6 +1050,7 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         temperature: ctx.g.temperature,
         max_cost: ctx.g.max_cost,
         runs,
+        verbose: ctx.g.verbose,
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
     if ctx.g.json {
@@ -1875,6 +1888,21 @@ mod tests {
         assert_eq!(never.global.color, ColorChoice::Never);
 
         assert!(Cli::try_parse_from(["mercury", "--color", "bogus", "providers"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_verbose_flag_and_rejects_quiet_conflict() {
+        let default_cli = Cli::try_parse_from(["mercury", "providers"]).unwrap();
+        assert!(!default_cli.global.verbose);
+
+        let short = Cli::try_parse_from(["mercury", "-v", "providers"]).unwrap();
+        assert!(short.global.verbose);
+
+        let long_after = Cli::try_parse_from(["mercury", "gen", "hi", "--verbose"]).unwrap();
+        assert!(long_after.global.verbose);
+
+        assert!(Cli::try_parse_from(["mercury", "-v", "-q", "providers"]).is_err());
+        assert!(Cli::try_parse_from(["mercury", "--verbose", "--quiet", "providers"]).is_err());
     }
 
     #[test]
