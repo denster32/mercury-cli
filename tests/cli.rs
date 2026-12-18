@@ -3440,11 +3440,13 @@ fn mcp_accepts_context_and_code_aliases() {
         .success()
         .get_output()
         .clone();
-    let replies: Vec<Value> = String::from_utf8(out.stdout)
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    // Concurrent dispatch may reply out of order.
+    replies.sort_by_key(|r| r["id"].as_i64());
     assert_eq!(replies.len(), 3);
     for r in &replies {
         assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
@@ -4502,6 +4504,50 @@ fn batch_and_mcp_support_regex_and_symbol_and_reject_conflicts() {
         .as_str()
         .unwrap()
         .contains("at most one"));
+}
+
+#[test]
+fn doctor_validates_and_forwards_profile_and_extra() {
+    let dir = tempfile::tempdir().unwrap();
+    let dllm = Stub::start(|_, _| (200, reply("ok")));
+    let plain = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = profile_config(dir.path(), &dllm.url, &plain.url);
+
+    // Unknown profile fails before any probe is sent.
+    mercury(dir.path(), &cfg)
+        .args(["doctor", "--profile", "turbo"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unknown profile `turbo`"));
+    // Malformed --extra fails before any probe is sent.
+    mercury(dir.path(), &cfg)
+        .args(["doctor", "--extra", "bad"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("KEY=VALUE"));
+    assert_eq!(dllm.count() + plain.count(), 0);
+
+    // A valid profile reaches the providers that define it, and --extra wins.
+    mercury(dir.path(), &cfg)
+        .args([
+            "doctor",
+            "--profile",
+            "fast",
+            "--extra",
+            "steps=12",
+            "--extra",
+            "probe_flag=true",
+        ])
+        .assert()
+        .success();
+    let req = dllm.last();
+    assert_eq!(req["steps"], 12);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["threshold"], 0.9);
+    assert_eq!(req["probe_flag"], true);
+    let req = plain.last();
+    assert!(req.get("block_length").is_none());
+    assert_eq!(req["probe_flag"], true);
 }
 
 #[test]
