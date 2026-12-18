@@ -1307,6 +1307,194 @@ fn batch_verify_rolls_back_all_written_files() {
 }
 
 #[test]
+fn batch_stages_writes_until_all_peer_jobs_finish() {
+    use std::sync::Condvar;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fast_path = dir.path().join("fast.txt");
+    let slow_path = dir.path().join("slow.txt");
+    std::fs::write(&fast_path, "orig-fast\n").unwrap();
+    std::fs::write(&slow_path, "orig-slow\n").unwrap();
+
+    let fast_replied = Arc::new((Mutex::new(false), Condvar::new()));
+    let observed_fast_on_disk = Arc::new(Mutex::new(None::<String>));
+
+    let fast_replied_cb = Arc::clone(&fast_replied);
+    let observed_cb = Arc::clone(&observed_fast_on_disk);
+    let fast_path_cb = fast_path.clone();
+
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-fast") {
+            let (lock, cvar) = &*fast_replied_cb;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+            (200, reply("```\nupdated-fast\n```"))
+        } else {
+            let (lock, cvar) = &*fast_replied_cb;
+            let guard = lock.lock().unwrap();
+            let _ = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |replied| !*replied)
+                .unwrap();
+            // Give the fast job time to finish handling its model response.
+            thread::sleep(Duration::from_millis(150));
+            let on_disk = std::fs::read_to_string(&fast_path_cb).unwrap();
+            *observed_cb.lock().unwrap() = Some(on_disk);
+            (200, reply("```\nupdated-slow\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"fast","op":"edit","file":"fast.txt","instruction":"update fast"}
+{"id":"slow","op":"edit","file":"slow.txt","instruction":"update slow"}"#;
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "2", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        observed_fast_on_disk.lock().unwrap().as_deref(),
+        Some("orig-fast\n"),
+        "fast job must not write to disk while slow sibling job is still in flight"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fast_path).unwrap(),
+        "updated-fast\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&slow_path).unwrap(),
+        "updated-slow\n"
+    );
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "fast");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+    assert_eq!(lines[1]["id"], "slow");
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[1]["written"], true);
+}
+
+#[test]
+fn batch_context_reads_observe_pre_batch_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_path = dir.path().join("shared.txt");
+    let reader_path = dir.path().join("reader.txt");
+    std::fs::write(&shared_path, "ORIGINAL_SHARED\n").unwrap();
+    std::fs::write(&reader_path, "orig-reader\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-reader") {
+            (200, reply("```\nupdated-reader\n```"))
+        } else {
+            (200, reply("```\nUPDATED_SHARED\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"writer","op":"edit","file":"shared.txt","instruction":"rewrite shared"}
+{"id":"reader","op":"edit","file":"reader.txt","instruction":"use shared","context":["shared.txt"]}"#;
+
+    mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success();
+
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    let reader_prompt = user_prompt(&reqs[1]);
+    assert!(
+        reader_prompt.contains("ORIGINAL_SHARED"),
+        "context read should observe pre-batch content, got: {reader_prompt}"
+    );
+    assert!(
+        !reader_prompt.contains("UPDATED_SHARED"),
+        "context read must not observe peer job's staged edit, got: {reader_prompt}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&shared_path).unwrap(),
+        "UPDATED_SHARED\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&reader_path).unwrap(),
+        "updated-reader\n"
+    );
+}
+
+#[test]
+fn batch_staged_write_error_marks_only_affected_job_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let good_path = dir.path().join("good.txt");
+    let bad_path = dir.path().join("bad.txt");
+    std::fs::write(&good_path, "orig-good\n").unwrap();
+    std::fs::write(&bad_path, "orig-bad\n").unwrap();
+
+    let bad_path_cb = bad_path.clone();
+    let stub = Stub::start(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-bad") {
+            // Turn the target into a directory after read so the staged atomic write fails
+            // deterministically on every platform.
+            std::fs::remove_file(&bad_path_cb).unwrap();
+            std::fs::create_dir(&bad_path_cb).unwrap();
+            (200, reply("```\nupdated-bad\n```"))
+        } else {
+            (200, reply("```\nupdated-good\n```"))
+        }
+    });
+
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = r#"{"id":"good","op":"edit","file":"good.txt","instruction":"update good"}
+{"id":"bad","op":"edit","file":"bad.txt","instruction":"update bad"}"#;
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        std::fs::read_to_string(&good_path).unwrap(),
+        "updated-good\n"
+    );
+    assert!(bad_path.is_dir());
+
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "good");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+    assert!(lines[0].get("error").is_none());
+
+    assert_eq!(lines[1]["id"], "bad");
+    assert_eq!(lines[1]["ok"], false);
+    assert_eq!(lines[1]["written"], false);
+    let err = lines[1]["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("directory"),
+        "expected directory write error, got: {err}"
+    );
+}
+
+#[test]
 fn mcp_supports_fill_generate_and_batch_options_and_verify_implies_write() {
     let dir = tempfile::tempdir().unwrap();
     let fill_orig = "fn f() {\n    // MERCURY:FILL body\n}\n";
@@ -8524,6 +8712,123 @@ model = "b-model"
     let plain_stderr = String::from_utf8(plain_err.stderr).unwrap();
     assert!(plain_stderr.contains("--schema"));
     assert!(plain_stderr.contains("response_format"));
+
+    // 5. Unrelated HTTP 400 on a --schema request fails fast on primary (1 request),
+    // sends 0 requests to fallback, and prints the original error body.
+    let primary_unrelated =
+        Stub::start(|_, _| (400, json!({ "error": { "message": "prompt too long" } })));
+    let fallback_unrelated = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_unrelated = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_unrelated.url, fallback_unrelated.url
+        ),
+    );
+    let unrelated_err = mercury(dir.path(), &cfg_unrelated)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(
+        primary_unrelated.count(),
+        1,
+        "unrelated HTTP 400 on --schema must not downgrade/retry"
+    );
+    assert_eq!(
+        fallback_unrelated.count(),
+        0,
+        "unrelated HTTP 400 on --schema must not fail over to fallback"
+    );
+    let unrelated_stderr = String::from_utf8(unrelated_err.stderr).unwrap();
+    assert!(
+        unrelated_stderr.contains("prompt too long"),
+        "expected original HTTP 400 body in stderr, got: {unrelated_stderr}"
+    );
+
+    // 6. Primary rejects json_schema with structured-output 400, then returns an unrelated 400
+    // after downgrading to json_object -> stops without blind failover and preserves the detail.
+    let primary_mixed = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "json_schema not supported" } }),
+            )
+        } else {
+            (
+                400,
+                json!({ "error": { "message": "unknown extra parameter: steps" } }),
+            )
+        }
+    });
+    let fallback_mixed = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_mixed = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_mixed.url, fallback_mixed.url
+        ),
+    );
+    let mixed_err = mercury(dir.path(), &cfg_mixed)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(primary_mixed.count(), 2);
+    assert_eq!(fallback_mixed.count(), 0);
+    let mixed_stderr = String::from_utf8(mixed_err.stderr).unwrap();
+    assert!(
+        mixed_stderr.contains("unknown extra parameter: steps"),
+        "expected failing response detail in stderr, got: {mixed_stderr}"
+    );
+
+    // 7. Primary signals response_format rejection via error.param with generic message -> downgrades and succeeds.
+    let primary_param = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "invalid parameter", "param": "response_format" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_param = stub_config(dir.path(), &primary_param.url);
+    mercury(dir.path(), &cfg_param)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .success();
+    assert_eq!(primary_param.count(), 2);
 }
 
 #[test]
