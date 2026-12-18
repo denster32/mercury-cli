@@ -190,7 +190,12 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 }
                 let schema = match schema {
                     None => None,
-                    Some(Value::Object(map)) => Some(Value::Object(map)),
+                    Some(Value::Object(map)) => {
+                        let v = Value::Object(map);
+                        tasks::compile_schema(&v)
+                            .with_context(|| format!("batch line {}", n + 1))?;
+                        Some(v)
+                    }
                     Some(Value::String(s)) => Some(
                         tasks::load_schema(&s).with_context(|| format!("batch line {}", n + 1))?,
                     ),

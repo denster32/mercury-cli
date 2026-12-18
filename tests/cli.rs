@@ -6342,16 +6342,16 @@ fn gen_schema_rejects_invalid_empty_and_truncated_model_json() {
     let cfg = stub_config(dir.path(), &stub.url);
     let schema = r#"{"type":"object","properties":{"name":{"type":"string"}}}"#;
 
-    for expected in [
-        "valid JSON",
-        "valid JSON",
-        "empty output",
-        "finish_reason=length",
+    for (expected, code) in [
+        ("valid JSON", 1),
+        ("valid JSON", 1),
+        ("empty output", 1),
+        ("finish_reason=length", 4),
     ] {
         let out = mercury(dir.path(), &cfg)
             .args(["gen", "--schema", schema, "make json"])
             .assert()
-            .code(1)
+            .code(code)
             .get_output()
             .clone();
         assert!(
@@ -7102,4 +7102,447 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
         assert!(body["error"].as_str().unwrap().contains("--dry-run"));
     }
     assert!(!dir.path().join(".mercury.toml").exists());
+}
+
+#[test]
+fn gen_schema_draft_2020_12_defs_ref_validation_and_malformed_schema_fail_fast() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("good-account") {
+            (
+                200,
+                reply(r#"{"kind":"pro","billing":{"plan":"annual","seats":5}}"#),
+            )
+        } else if prompt.contains("bad-ref") {
+            (
+                200,
+                reply(r#"{"kind":"pro","billing":{"plan":"annual","seats":"five"}}"#),
+            )
+        } else {
+            (200, reply(r#"{"kind":"pro"}"#))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Malformed schemas fail fast with exit code 2 without contacting the provider.
+    for bad_schema in [
+        r#"{"type":"not-a-type"}"#,
+        r#"{"type":"object","required":"name"}"#,
+        r#"{"$ref":"https://example.com/external.schema.json"}"#,
+    ] {
+        mercury(dir.path(), &cfg)
+            .args(["gen", "--schema", bad_schema, "valid"])
+            .assert()
+            .code(2);
+    }
+    assert_eq!(
+        stub.count(),
+        0,
+        "malformed schemas must fail before any HTTP request"
+    );
+
+    // 2. Draft 2020-12 schema with $defs, $ref, and if/then.
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": {
+            "billing": {
+                "type": "object",
+                "properties": {
+                    "plan": { "enum": ["monthly", "annual"] },
+                    "seats": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["plan", "seats"],
+                "additionalProperties": false
+            }
+        },
+        "type": "object",
+        "properties": {
+            "kind": { "enum": ["free", "pro"] },
+            "billing": { "$ref": "#/$defs/billing" }
+        },
+        "required": ["kind"],
+        "if": { "properties": { "kind": { "const": "pro" } } },
+        "then": { "required": ["billing"] }
+    });
+    let schema_path = dir.path().join("account.schema.json");
+    std::fs::write(&schema_path, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+
+    // Conforming JSON passes and prompt embeds the schema JSON.
+    let ok_out = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "good-account",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(parsed["billing"]["seats"], 5);
+    assert!(
+        user_prompt(&stub.last()).contains("\"$defs\""),
+        "prompt should embed schema JSON"
+    );
+
+    // Violating $ref field fails with exit 1, reports instance path, and does not write -o.
+    let out_file = dir.path().join("account.json");
+    let bad_ref = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "-o",
+            out_file.to_str().unwrap(),
+            "bad-ref account",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(bad_ref.stdout.is_empty());
+    let stderr = String::from_utf8(bad_ref.stderr).unwrap();
+    assert!(
+        stderr.contains("/billing/seats"),
+        "expected instance path /billing/seats, got: {stderr}"
+    );
+    assert!(!out_file.exists(), "invalid JSON must not be written to -o");
+
+    // Violating conditional `if`/`then` fails with exit 1.
+    let bad_cond = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "missing-billing",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(bad_cond.stdout.is_empty());
+    let cond_stderr = String::from_utf8(bad_cond.stderr).unwrap();
+    assert!(
+        cond_stderr.contains("billing"),
+        "expected conditional violation mentioning billing, got: {cond_stderr}"
+    );
+}
+
+#[test]
+fn gen_schema_http_400_downgrades_response_format_and_fails_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#;
+
+    // 1. Primary rejects json_schema with HTTP 400, accepts json_object -> succeeds on primary.
+    let primary_json_obj = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "json_schema not supported" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_obj = stub_config(dir.path(), &primary_json_obj.url);
+    let out = mercury(dir.path(), &cfg_obj)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"ok": true})
+    );
+    {
+        let reqs = primary_json_obj.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+        assert_eq!(reqs[1]["response_format"]["type"], "json_object");
+    }
+
+    // 2. Primary rejects all response_format with HTTP 400, accepts omitted -> succeeds on primary.
+    let primary_strip = Stub::start(|req, _| {
+        if req.get("response_format").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "response_format unsupported" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_strip = stub_config(dir.path(), &primary_strip.url);
+    mercury(dir.path(), &cfg_strip)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .success();
+    {
+        let reqs = primary_strip.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+        assert_eq!(reqs[1]["response_format"]["type"], "json_object");
+        assert!(reqs[2].get("response_format").is_none());
+    }
+
+    // 3. Primary always returns HTTP 400 -> schema request fails over to healthy fallback.
+    let primary_always_400 = Stub::start(|_, _| {
+        (
+            400,
+            json!({ "error": { "message": "structured request rejected" } }),
+        )
+    });
+    let fallback_ok = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_failover = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_always_400.url, fallback_ok.url
+        ),
+    );
+    let failover_out = mercury(dir.path(), &cfg_failover)
+        .args(["--json", "gen", "--schema", schema, "status"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let env: Value = serde_json::from_slice(&failover_out.stdout).unwrap();
+    assert_eq!(env["output"], r#"{"ok":true}"#);
+    assert_eq!(env["meta"]["provider"], "backup");
+    assert_eq!(env["meta"]["fell_back_from"], json!(["primary"]));
+    assert_eq!(primary_always_400.count(), 3);
+    assert_eq!(fallback_ok.count(), 1);
+    assert_eq!(
+        fallback_ok.last()["response_format"]["type"],
+        "json_schema",
+        "fallback provider should receive the original response_format"
+    );
+
+    // 4. Non-schema HTTP 400 does NOT fail over to fallback, and mentions --schema/response_format.
+    let primary_400_plain =
+        Stub::start(|_, _| (400, json!({ "error": { "message": "prompt too long" } })));
+    let fallback_unused = Stub::start(|_, _| (200, reply("should not be used")));
+    let cfg_plain = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_400_plain.url, fallback_unused.url
+        ),
+    );
+    let plain_err = mercury(dir.path(), &cfg_plain)
+        .args(["gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(primary_400_plain.count(), 1);
+    assert_eq!(
+        fallback_unused.count(),
+        0,
+        "non-schema HTTP 400 must not fail over"
+    );
+    let plain_stderr = String::from_utf8(plain_err.stderr).unwrap();
+    assert!(plain_stderr.contains("--schema"));
+    assert!(plain_stderr.contains("response_format"));
+}
+
+#[test]
+fn gen_schema_truncated_exits_4_without_writing_output_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{
+                    "message": { "role": "assistant", "content": r#"{"name":"Ada""# },
+                    "finish_reason": "length"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            }),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = r#"{"type":"object","properties":{"name":{"type":"string"}}}"#;
+    let out_file = dir.path().join("result.json");
+
+    // Plain mode -> exit 4, -o not created.
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--schema",
+            schema,
+            "-o",
+            out_file.to_str().unwrap(),
+            "make user",
+        ])
+        .assert()
+        .code(4);
+    assert!(
+        !out_file.exists(),
+        "truncated schema output must not create -o"
+    );
+
+    // --json mode with pre-existing file -> exit 4, existing file untouched, JSON error envelope.
+    std::fs::write(&out_file, "existing").unwrap();
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "gen",
+            "--schema",
+            schema,
+            "-o",
+            out_file.to_str().unwrap(),
+            "make user",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let env: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(env["ok"], false);
+    assert!(env["error"]
+        .as_str()
+        .unwrap()
+        .contains("finish_reason=length"));
+    assert_eq!(
+        std::fs::read_to_string(&out_file).unwrap(),
+        "existing",
+        "truncated schema output must leave existing -o untouched"
+    );
+}
+
+#[test]
+fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("wrong-type") {
+            (200, sse(&[r#"{"user":{"age":"#, r#""thirty"}}"#], "stop"))
+        } else {
+            (
+                200,
+                sse(
+                    &["```json\n", r#"{"user":{"age":"#, "30}}", "\n```"],
+                    "stop",
+                ),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = json!({
+        "$defs": {
+            "user": {
+                "type": "object",
+                "properties": { "age": { "type": "integer" } },
+                "required": ["age"]
+            }
+        },
+        "type": "object",
+        "properties": { "user": { "$ref": "#/$defs/user" } },
+        "required": ["user"]
+    });
+    let call = |id: u64, prompt: &str, schema_val: &Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": prompt, "schema": schema_val },
+                "_meta": { "progressToken": format!("tok-{id}") }
+            }
+        })
+        .to_string()
+    };
+    let bad_schema = json!({"type": "not-a-valid-type"});
+    let stdin = format!(
+        "{}\n{}\n{}\n",
+        call(1, "valid user", &schema),
+        call(2, "wrong-type user", &schema),
+        call(3, "malformed schema", &bad_schema),
+    );
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let frames: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    let progress_notes: Vec<&Value> = frames
+        .iter()
+        .filter(|f| f["method"] == "notifications/progress")
+        .collect();
+    assert!(!progress_notes.is_empty());
+    for note in &progress_notes {
+        let msg = note["params"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("bytes"),
+            "schema progress notifications should report byte counts, got: {msg}"
+        );
+        for forbidden in ["```", "user", "age", "thirty", "30", "{"] {
+            assert!(
+                !msg.contains(forbidden),
+                "schema progress notification leaked raw model text `{forbidden}`: {msg}"
+            );
+        }
+    }
+
+    let r1 = frames.iter().find(|r| r["id"] == 1).unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+    assert_eq!(
+        r1["result"]["structuredContent"]["output"],
+        r#"{"user":{"age":30}}"#
+    );
+
+    let r2 = frames.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(r2["result"]["isError"], true);
+    let r2_err = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        r2_err.contains("/user/age"),
+        "expected instance path /user/age in MCP error, got: {r2_err}"
+    );
+
+    let r3 = frames.iter().find(|r| r["id"] == 3).unwrap();
+    assert_eq!(r3["result"]["isError"], true);
+    assert!(r3["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("invalid JSON schema"));
+
+    // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
+    assert_eq!(stub.count(), 2);
 }

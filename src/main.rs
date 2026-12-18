@@ -1181,7 +1181,12 @@ async fn main() -> ExitCode {
             } else {
                 eprintln!("mercury: error: {e:#}");
             }
-            ExitCode::from(exit::ERROR)
+            let code = if e.chain().any(|cause| cause.is::<tasks::TruncatedError>()) {
+                exit::PARTIAL
+            } else {
+                exit::ERROR
+            };
+            ExitCode::from(code)
         }
     }
 }

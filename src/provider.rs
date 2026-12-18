@@ -194,7 +194,7 @@ fn fmt_http(
             "upstream service failed (HTTP {status}){suffix}. Retry or check {provider} health."
         ),
         400 => format!(
-            "rejected the request (HTTP 400){suffix}. Check prompt size or `extra` fields."
+            "rejected the request (HTTP 400){suffix}. Check prompt size, `--schema` / `response_format` support, or `extra` fields."
         ),
         _ => format!(
             "returned HTTP {status}{suffix}. Check provider config or run `mercury doctor`."
@@ -1024,11 +1024,18 @@ impl Client {
                     c.fell_back_from = passed_over;
                     return Ok(c);
                 }
-                Err(e) if e.is_transport() && !emitted => {
+                Err(e)
+                    if (e.is_transport()
+                        || (opts.response_format.is_some()
+                            && matches!(e, ProviderError::Http { status: 400, .. })))
+                        && !emitted =>
+                {
                     if let Some(outer) = sink.as_deref_mut() {
                         outer.reset();
                     }
-                    self.record_cooldown(idx);
+                    if e.is_transport() {
+                        self.record_cooldown(idx);
+                    }
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
                 }
@@ -1109,6 +1116,25 @@ impl Client {
         if sink.is_some() {
             injected_stream_options = Self::apply_stream_body(&mut body);
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RfStage {
+            None,
+            JsonSchema,
+            JsonObject,
+        }
+        let mut rf_stage = if opts.response_format.is_some() {
+            match body
+                .get("response_format")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("json_schema") => RfStage::JsonSchema,
+                Some(_) => RfStage::JsonObject,
+                None => RfStage::None,
+            }
+        } else {
+            RfStage::None
+        };
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
@@ -1175,6 +1201,25 @@ impl Client {
                             obj.remove("stream_options");
                         }
                         injected_stream_options = false;
+                        continue;
+                    }
+                    if status == 400 && rf_stage != RfStage::None {
+                        if let Some(obj) = body.as_object_mut() {
+                            match rf_stage {
+                                RfStage::JsonSchema => {
+                                    obj.insert(
+                                        "response_format".into(),
+                                        json!({ "type": "json_object" }),
+                                    );
+                                    rf_stage = RfStage::JsonObject;
+                                }
+                                RfStage::JsonObject => {
+                                    obj.remove("response_format");
+                                    rf_stage = RfStage::None;
+                                }
+                                RfStage::None => {}
+                            }
+                        }
                         continue;
                     }
                     let wait = retry_after(&resp);
@@ -1992,6 +2037,8 @@ mod tests {
         let s400 = mk(400, "context too long");
         assert!(s400.contains("HTTP 400"));
         assert!(s400.contains("prompt size"));
+        assert!(s400.contains("--schema"));
+        assert!(s400.contains("response_format"));
         assert!(s400.contains("extra"));
     }
 
