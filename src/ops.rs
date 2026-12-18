@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -830,10 +831,25 @@ pub(crate) async fn prepare_jobs(
 /// Phase 2: optionally check file freshness, write changed files atomically,
 /// run `verify`, and roll back on verification failure.
 pub(crate) async fn commit_jobs(
-    mut prepared: PreparedJobs,
+    prepared: PreparedJobs,
     opts: &RunOptions,
     check_stale: bool,
 ) -> RunReport {
+    commit_jobs_with_writer(prepared, opts, check_stale, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn commit_jobs_with_writer<F>(
+    mut prepared: PreparedJobs,
+    opts: &RunOptions,
+    check_stale: bool,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
     let mut verify = None;
     if opts.write {
         if check_stale {
@@ -849,13 +865,31 @@ pub(crate) async fn commit_jobs(
                 return prepared.into_report();
             }
         }
-        for f in prepared.files.iter_mut().filter(|f| f.ok && f.changed) {
-            let content = f.new_content.as_deref().unwrap_or_default();
-            match write_atomic(Path::new(&f.path), content).await {
-                Ok(()) => f.written = true,
+        let to_write: Vec<usize> = prepared
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.ok && f.changed)
+            .map(|(i, _)| i)
+            .collect();
+        let write_results = {
+            let items: Vec<(&Path, &str)> = to_write
+                .iter()
+                .map(|&i| {
+                    (
+                        Path::new(&prepared.files[i].path),
+                        prepared.files[i].new_content.as_deref().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            write_atomic_many_with(&items, opts.concurrency, writer).await
+        };
+        for (i, res) in to_write.into_iter().zip(write_results) {
+            match res {
+                Ok(()) => prepared.files[i].written = true,
                 Err(e) => {
-                    f.ok = false;
-                    f.error = Some(format!("{e:#}"));
+                    prepared.files[i].ok = false;
+                    prepared.files[i].error = Some(format!("{e:#}"));
                 }
             }
         }
@@ -897,8 +931,23 @@ pub(crate) async fn commit_jobs(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
+    run_jobs_with_writer(client, jobs, opts, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn run_jobs_with_writer<F>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
     let prepared = prepare_jobs(client, jobs, opts).await;
-    commit_jobs(prepared, opts, false).await
+    commit_jobs_with_writer(prepared, opts, false, writer).await
 }
 
 /// Read `--context` files as (path, body) pairs.
@@ -1434,6 +1483,105 @@ mod tests {
             assert_eq!(f.path, job.path.display().to_string(), "index {i}");
             assert!(f.ok && f.changed && f.written && !f.reverted);
             assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_overlaps_forward_writes_and_respects_concurrency_bounds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs = Vec::new();
+        for i in 0..8 {
+            let p = dir.path().join(format!("f-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            jobs.push(FileJob {
+                path: p,
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                },
+            });
+        }
+        let client = spawn_edit_stub("updated\n", None).await;
+
+        // With concurrency = 4, four forward writes must overlap
+        // (barrier of 4 would time out otherwise) and never exceed 4 in flight.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let opts = RunOptions {
+            write: true,
+            concurrency: 4,
+            ..Default::default()
+        };
+        let report = run_jobs_with_writer(&client, &jobs, &opts, |path, content| {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let barrier = barrier.clone();
+            Box::pin(async move {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                    .await
+                    .expect("expected 4 concurrent forward writes to overlap");
+                let res = write_atomic(path, content).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                res
+            })
+        })
+        .await;
+
+        assert!(report.ok);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 4);
+        assert_eq!(report.files.len(), 8);
+        for (i, (job, f)) in jobs.iter().zip(report.files.iter()).enumerate() {
+            assert_eq!(f.path, job.path.display().to_string(), "index {i}");
+            assert!(f.ok && f.changed && f.written && !f.reverted);
+            assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+        }
+
+        // With concurrency = 0 or 1, forward writes must stay strictly serial (max_in_flight == 1).
+        for bound in [0usize, 1] {
+            for (i, job) in jobs[..4].iter().enumerate() {
+                std::fs::write(&job.path, format!("original-{i}\n")).unwrap();
+            }
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let opts = RunOptions {
+                write: true,
+                concurrency: bound,
+                ..Default::default()
+            };
+            let report = run_jobs_with_writer(&client, &jobs[..4], &opts, |path, content| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                Box::pin(async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let res = write_atomic(path, content).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    res
+                })
+            })
+            .await;
+            assert!(report.ok);
+            assert_eq!(
+                max_in_flight.load(Ordering::SeqCst),
+                1,
+                "concurrency={bound} must stay bounded at 1"
+            );
+            assert_eq!(report.files.len(), 4);
+            for (i, (job, f)) in jobs[..4].iter().zip(report.files.iter()).enumerate() {
+                assert_eq!(f.path, job.path.display().to_string(), "index {i}");
+                assert!(f.ok && f.changed && f.written && !f.reverted);
+                assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+            }
         }
     }
 

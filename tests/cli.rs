@@ -5056,3 +5056,131 @@ fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
         .unwrap()
         .contains("verify passed"));
 }
+
+#[test]
+fn completions_generates_scripts_for_supported_shells_and_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let cases = [
+        ("bash", "_mercury()"),
+        ("zsh", "#compdef mercury"),
+        ("fish", "complete -c mercury"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ];
+
+    let mut bash_script = String::new();
+    for (shell, expected_marker) in cases {
+        let out = mercury(dir.path(), &cfg)
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        assert!(
+            out.stderr.is_empty(),
+            "expected empty stderr for {shell}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(expected_marker),
+            "expected {expected_marker:?} in {shell} completions, got:\n{stdout}"
+        );
+        if shell == "bash" {
+            bash_script = stdout;
+        }
+    }
+
+    // `mercury completion <SHELL>` alias matches `mercury completions <SHELL>`.
+    let alias_out = mercury(dir.path(), &cfg)
+        .args(["completion", "bash"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(alias_out.stderr.is_empty());
+    assert_eq!(String::from_utf8(alias_out.stdout).unwrap(), bash_script);
+}
+
+#[test]
+fn completions_rejects_invalid_shell_and_json_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    // Unknown shell exits with usage code 2 in plain mode.
+    let invalid_plain = mercury(dir.path(), &cfg)
+        .args(["completions", "bogus"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(invalid_plain.stdout.is_empty());
+    assert!(!invalid_plain.stderr.is_empty());
+
+    // Unknown shell with --json exits with usage code 2 and emits JSON error envelope on stdout.
+    let invalid_json = mercury(dir.path(), &cfg)
+        .args(["--json", "completions", "bogus"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(invalid_json.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&invalid_json.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(!v["error"].as_str().unwrap_or("").is_empty());
+
+    // Combining completions with --json (before or after subcommand) exits 2 with JSON error envelope.
+    for args in [
+        &["--json", "completions", "bash"][..],
+        &["completions", "bash", "--json"][..],
+    ] {
+        let out = mercury(dir.path(), &cfg)
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(
+            v["error"],
+            "completions prints a shell script; it cannot be combined with --json"
+        );
+    }
+}
+
+#[test]
+fn completions_succeeds_with_malformed_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".mercury.toml"), "not valid toml = [[[").unwrap();
+    let bad_cfg = write_config(dir.path(), "also invalid toml = [[[");
+
+    // Works without --config when project .mercury.toml is malformed.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env_remove("MERCURY_CONFIG")
+        .args(["completions", "bash"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("_mercury()"));
+
+    // Also works when --config points to a malformed file.
+    let out_flag = mercury(dir.path(), &bad_cfg)
+        .args(["completions", "zsh"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out_flag.stderr.is_empty());
+    assert!(String::from_utf8(out_flag.stdout)
+        .unwrap()
+        .contains("#compdef mercury"));
+}
