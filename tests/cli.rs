@@ -2329,3 +2329,296 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+#[test]
+fn edit_regex_rewrites_only_matching_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = "header\nconst TIMEOUT = 10;\nconst RETRIES = 3;\nfooter\n";
+    std::fs::write(dir.path().join("cfg.ts"), original).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```ts\nconst TIMEOUT = 30;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "cfg.ts",
+            "--regex",
+            r"const TIMEOUT = \d+;",
+            "-i",
+            "set timeout to 30",
+            "--write",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cfg.ts")).unwrap(),
+        "header\nconst TIMEOUT = 30;\nconst RETRIES = 3;\nfooter\n"
+    );
+    assert!(user_prompt(&stub.last()).contains("REGION to rewrite (lines 2-2)"));
+}
+
+#[test]
+fn edit_symbol_targets_blocks_in_rust_go_ts_and_python() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("cfg.rs"),
+        "const A: u8 = 1;\n\npub fn parse_config(s: &str) -> bool {\n    let b = \"}\";\n    !s.is_empty()\n}\n\nconst B: u8 = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cfg.go"),
+        "package cfg\n\nfunc (s *Svc) ParseConfig(x string) bool {\n\treturn x != \"}\"\n}\n\nfunc other() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cfg.ts"),
+        "export const keep = 1;\nexport function parseConfig(x: string): boolean {\n  return x.length > 0;\n}\nexport const tail = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cfg.py"),
+        "TOP = 1\n\ndef parse_config(path: str) -> dict:\n    if not path:\n        return {}\n\n    return {\"path\": path}\n\nBOTTOM = 2\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("cfg.rs") {
+            (
+                200,
+                reply("```rs\npub fn parse_config(s: &str) -> bool {\n    s.len() > 1\n}\n```"),
+            )
+        } else if p.contains("cfg.go") {
+            (
+                200,
+                reply("```go\nfunc (s *Svc) ParseConfig(x string) bool {\n\treturn len(x) > 0\n}\n```"),
+            )
+        } else if p.contains("cfg.ts") {
+            (
+                200,
+                reply("```ts\nexport function parseConfig(x: string): boolean {\n  return x.trim().length > 0;\n}\n```"),
+            )
+        } else {
+            (
+                200,
+                reply("```py\ndef parse_config(path: str) -> dict:\n    return {\"ok\": bool(path)}\n```"),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    for (file, sym, expected_range, expected_kept) in [
+        ("cfg.rs", "parse_config", "lines 3-6", "const B: u8 = 2;\n"),
+        ("cfg.go", "ParseConfig", "lines 3-5", "func other() {}\n"),
+        (
+            "cfg.ts",
+            "parseConfig",
+            "lines 2-4",
+            "export const tail = 2;\n",
+        ),
+        ("cfg.py", "parse_config", "lines 3-7", "BOTTOM = 2\n"),
+    ] {
+        mercury(dir.path(), &cfg)
+            .args(["edit", file, "--symbol", sym, "-i", "update", "--write"])
+            .assert()
+            .success();
+        assert!(
+            user_prompt(&stub.last()).contains(expected_range),
+            "{file}: expected {expected_range} in prompt"
+        );
+        let content = std::fs::read_to_string(dir.path().join(file)).unwrap();
+        assert!(content.ends_with(expected_kept), "{file}: {content:?}");
+    }
+}
+
+#[test]
+fn edit_symbol_multi_file_reports_per_file_errors_without_aborting_valid_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("good.rs"), "fn target() {\n    1\n}\n").unwrap();
+    std::fs::write(dir.path().join("missing.rs"), "fn other() {}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rs\nfn target() {\n    2\n}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "good.rs",
+            "missing.rs",
+            "--symbol",
+            "target",
+            "-i",
+            "return 2",
+            "--write",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], true);
+    assert_eq!(report["files"][0]["written"], true);
+    assert_eq!(report["files"][1]["ok"], false);
+    assert!(report["files"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("matched 0 declarations"));
+    assert_eq!(stub.count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("good.rs")).unwrap(),
+        "fn target() {\n    2\n}\n"
+    );
+}
+
+#[test]
+fn edit_conflicting_zero_and_ambiguous_selectors_fail_without_calling_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn new() {}\nfn keep() {}\nfn new() {}\n",
+    )
+    .unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rs\nfn x() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Conflicting CLI flags fail fast with exit code 2.
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit", "a.rs", "--lines", "1:1", "--regex", "new", "-i", "x",
+        ])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit", "a.rs", "--regex", "new", "--symbol", "new", "-i", "x",
+        ])
+        .assert()
+        .code(2);
+
+    // Ambiguous symbol lists count and candidate line numbers.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "--symbol", "new", "-i", "x"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("matched 2 declarations"))
+        .stderr(predicates::str::contains("1, 3"));
+
+    // Zero regex match fails without calling provider.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "--regex", "does_not_exist", "-i", "x"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("matched 0 times"));
+
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn batch_and_mcp_support_regex_and_symbol_and_reject_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "const TOP: i32 = 0;\nfn target() {\n    1\n}\nconst BOT: i32 = 9;\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.txt"), "one\ntwo = 2\nthree\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("a.rs") {
+            (200, reply("```rs\nfn target() {\n    42\n}\n```"))
+        } else {
+            (200, reply("```\ntwo = 22\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Batch with symbol and regex.
+    let jobs = [
+        json!({"id": "s", "op": "edit", "file": "a.rs", "instruction": "return 42", "symbol": "target"}),
+        json!({"id": "r", "op": "edit", "file": "b.txt", "instruction": "set 22", "regex": r"two = \d+"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        "const TOP: i32 = 0;\nfn target() {\n    42\n}\nconst BOT: i32 = 9;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "one\ntwo = 22\nthree\n"
+    );
+
+    // Batch with conflicting selectors fails before provider call.
+    let before = stub.count();
+    let bad_batch = json!({
+        "id": "bad",
+        "op": "edit",
+        "file": "a.rs",
+        "instruction": "x",
+        "lines": "1:2",
+        "symbol": "target"
+    })
+    .to_string();
+    mercury(dir.path(), &cfg)
+        .arg("batch")
+        .write_stdin(bad_batch)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("at most one"));
+    assert_eq!(stub.count(), before);
+
+    // MCP schema exposes regex/symbol, executes symbol edit, and rejects conflicts.
+    let mcp_in = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"return 42","symbol":"target"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","regex":"target","symbol":"target"}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(mcp_in)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+    let edit_props = &by_id(1)["result"]["tools"][0]["inputSchema"]["properties"];
+    assert!(edit_props.get("regex").is_some());
+    assert!(edit_props.get("symbol").is_some());
+    assert_eq!(by_id(2)["result"]["isError"], false);
+    assert_eq!(by_id(3)["result"]["isError"], true);
+    assert!(by_id(3)["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("at most one"));
+}

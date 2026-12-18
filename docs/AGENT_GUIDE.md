@@ -7,7 +7,7 @@
 Delegate when **you already know exactly what the change is** and it is mostly mechanical:
 
 - the same change across many files (renames, API migrations, logging/import swaps, adding a field everywhere)
-- rewriting one function or region to a clear spec (`--lines START:END`)
+- rewriting one function or region to a clear spec (`--lines START:END`, `--regex PATTERN`, or `--symbol NAME`)
 - filling an obvious hole: a trait impl, a match arm per variant, a serializer, a test body
 - boilerplate, fixtures, test data, docstrings, commit messages, first drafts
 
@@ -18,6 +18,8 @@ Do it yourself when the change needs investigation, design decisions, multi-step
 ```bash
 # 1. Preview (default): prints a unified diff (or `mercury: no change to <path>` on stderr), touches nothing
 mercury edit path/a.rs path/b.rs -i "<precise instruction>"
+mercury edit path/big.rs --symbol parse_config -i "<precise instruction>"
+mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruction>"
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q"
@@ -41,7 +43,7 @@ Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `r
 - Be explicit about names, signatures and the exact transformation. "Rename `fetch_user` to `get_user`, including call sites and doc comments" beats "clean up naming".
 - Say what must not change. "Do not change public signatures."
 - Pass type definitions or interfaces as read-only context with `-c file`.
-- For large files, target a region with `--lines` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered.
+- For large files, target a region with `--lines`, `--regex`, or `--symbol` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered. `--regex` and `--symbol` also work across multiple files and fail before calling the model if a target is missing or ambiguous.
 - One instruction per call. Split unrelated changes into a batch.
 
 ## Exit codes

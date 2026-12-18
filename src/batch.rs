@@ -31,6 +31,10 @@ struct RawJob {
     #[serde(default)]
     lines: Option<String>,
     #[serde(default)]
+    regex: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
     marker: Option<String>,
     #[serde(default)]
     hint: Option<String>,
@@ -83,21 +87,35 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                 .with_context(|| format!("batch line {}: `{}` needs `file`", n + 1, raw.op))
         };
         let job = match raw.op.as_str() {
-            "edit" => Job::File {
-                id,
-                job: FileJob {
-                    path: need_file()?,
-                    task: FileTask::Edit {
-                        instruction: raw.instruction.clone().with_context(|| {
-                            format!("batch line {}: edit needs `instruction`", n + 1)
-                        })?,
-                        lines: raw.lines.clone(),
+            "edit" => {
+                if usize::from(raw.lines.is_some())
+                    + usize::from(raw.regex.is_some())
+                    + usize::from(raw.symbol.is_some())
+                    > 1
+                {
+                    bail!(
+                        "batch line {}: specify at most one of `lines`, `regex`, or `symbol`",
+                        n + 1
+                    );
+                }
+                Job::File {
+                    id,
+                    job: FileJob {
+                        path: need_file()?,
+                        task: FileTask::Edit {
+                            instruction: raw.instruction.clone().with_context(|| {
+                                format!("batch line {}: edit needs `instruction`", n + 1)
+                            })?,
+                            lines: raw.lines.clone(),
+                            regex: raw.regex.clone(),
+                            symbol: raw.symbol.clone(),
+                        },
                     },
-                },
-                context: raw.context,
-                max_tokens: raw.max_tokens,
-                temperature: raw.temperature,
-            },
+                    context: raw.context,
+                    max_tokens: raw.max_tokens,
+                    temperature: raw.temperature,
+                }
+            }
             "fill" => Job::File {
                 id,
                 job: FileJob {
@@ -298,6 +316,56 @@ mod tests {
     fn rejects_missing_fields() {
         assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
         assert!(parse("{\"op\":\"nope\"}").is_err());
+    }
+
+    #[test]
+    fn parses_regex_and_symbol_and_rejects_conflicting_selectors() {
+        let jobs = parse(
+            "{\"id\":\"r\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"regex\":\"foo\"}\n\
+             {\"id\":\"s\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"symbol\":\"bar\"}",
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            &jobs[0],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: Some(r),
+                        symbol: None,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if r == "foo"
+        ));
+        assert!(matches!(
+            &jobs[1],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: None,
+                        symbol: Some(s),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if s == "bar"
+        ));
+        let err = parse(
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":\"1:2\",\"regex\":\"foo\"}",
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.contains("batch line 1") && err.contains("at most one"),
+            "got: {err}"
+        );
     }
 
     #[test]

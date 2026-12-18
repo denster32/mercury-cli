@@ -6,6 +6,11 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- `mercury edit --regex PATTERN` and `--symbol NAME` region targeting using `regex-lite` and plain-text block heuristics (brace depth and Python indentation blocks, no tree-sitter). Both selectors work across multiple files, conflict with `--lines` and each other, and fail before any model call with match counts and candidate line numbers when zero or multiple targets match.
+- `mercury batch` edit jobs and the MCP `mercury_edit` tool now accept optional `regex` and `symbol` fields (mutually exclusive with `lines`) with the same targeting behavior as the CLI.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.

@@ -39,6 +39,8 @@ fn tool_list() -> Value {
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
                     "instruction": {"type": "string", "description": "Precise description of the change."},
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
+                    "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
+                    "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."}
@@ -139,13 +141,24 @@ async fn call_tool(
             if files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
+            let lines = str_arg(args, "lines").map(String::from);
+            let regex = str_arg(args, "regex").map(String::from);
+            let symbol = str_arg(args, "symbol").map(String::from);
+            let selectors = usize::from(lines.is_some())
+                + usize::from(regex.is_some())
+                + usize::from(symbol.is_some());
+            if selectors > 1 {
+                anyhow::bail!("specify at most one of `lines`, `regex`, or `symbol`");
+            }
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
                     task: FileTask::Edit {
                         instruction: instruction.to_string(),
-                        lines: str_arg(args, "lines").map(String::from),
+                        lines: lines.clone(),
+                        regex: regex.clone(),
+                        symbol: symbol.clone(),
                     },
                 })
                 .collect();
