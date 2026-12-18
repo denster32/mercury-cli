@@ -2240,6 +2240,7 @@ mod tests {
         assert_eq!(got[0].1.len(), MAX_CONTEXT_BYTES + 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn read_context_does_not_follow_directory_symlinks() {
         use std::os::unix::fs::symlink;
