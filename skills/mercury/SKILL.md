@@ -16,9 +16,10 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
 - Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`)
 - Generate text/code: `mercury gen --code "..."` or `mercury gen --stream "..."` (SSE plain text; incompatible with `--code` and `--json`)
+- Inspect setup: `mercury providers` (list providers and profiles) and `mercury doctor` (check config and ping providers)
 - MCP stdio server: `mercury mcp` (accepts global flags; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`)
 
-Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error, 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

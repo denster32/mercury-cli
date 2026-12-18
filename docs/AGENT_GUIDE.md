@@ -7,7 +7,7 @@
 Delegate when **you already know exactly what the change is** and it is mostly mechanical:
 
 - the same change across many files (renames, API migrations, logging/import swaps, adding a field everywhere)
-- rewriting one function or region to a clear spec (`--lines START:END`)
+- rewriting one function or region to a clear spec (`--lines START:END`, `--regex PATTERN`, or `--symbol NAME`)
 - filling an obvious hole: a trait impl, a match arm per variant, a serializer, a test body
 - boilerplate, fixtures, test data, docstrings, commit messages, first drafts
 
@@ -18,6 +18,8 @@ Do it yourself when the change needs investigation, design decisions, multi-step
 ```bash
 # 1. Preview (default): prints a unified diff (or `mercury: no change to <path>` on stderr), touches nothing
 mercury edit path/a.rs path/b.rs -i "<precise instruction>"
+mercury edit path/big.rs --symbol parse_config -i "<precise instruction>"
+mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruction>"
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
@@ -98,7 +100,9 @@ Apply one instruction to one or more files in parallel.
 |---|---|---|---|---|
 | `files` | `string[]` | yes | — | Paths to edit (relative to the server's working directory). |
 | `instruction` | `string` | yes | — | Precise description of the change. |
-| `lines` | `string` | no | — | 1-based inclusive `START:END` range; only that region is rewritten. |
+| `lines` | `string` | no | — | 1-based inclusive `START:END` range; only that region is rewritten (conflicts with `regex`/`symbol`). |
+| `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
+| `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files to include (CLI: `-c` / `--context`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
@@ -144,7 +148,7 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 - Be explicit about names, signatures and the exact transformation. "Rename `fetch_user` to `get_user`, including call sites and doc comments" beats "clean up naming".
 - Say what must not change. "Do not change public signatures."
 - Pass type definitions or interfaces as read-only context with `-c file`.
-- For large files, target a region with `--lines` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered.
+- For large files, target a region with `--lines`, `--regex`, or `--symbol` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered. `--regex` and `--symbol` also work across multiple files and fail before calling the model if a target is missing or ambiguous.
 - One instruction per call. Split unrelated changes into a batch.
 
 ## Exit codes

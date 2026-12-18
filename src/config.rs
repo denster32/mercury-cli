@@ -490,35 +490,43 @@ impl Config {
     }
 }
 
+/// Ensure at least one candidate defines `profile`, failing with a list of
+/// defined profiles otherwise.
+pub fn validate_profile(candidates: &[(String, Provider)], profile: &str) -> Result<()> {
+    if candidates
+        .iter()
+        .any(|(_, p)| p.profiles.contains_key(profile))
+    {
+        return Ok(());
+    }
+    let mut known: Vec<String> = candidates
+        .iter()
+        .flat_map(|(name, p)| p.profiles.keys().map(move |k| format!("{name}.{k}")))
+        .collect();
+    known.sort();
+    let names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
+    if known.is_empty() {
+        bail!(
+            "unknown profile `{profile}`: no profiles are defined for {}",
+            names.join(", ")
+        );
+    }
+    bail!(
+        "unknown profile `{profile}` for {} (defined: {})",
+        names.join(", "),
+        known.join(", ")
+    );
+}
+
 /// Merge the named profile's fields into `extra` for every candidate that
 /// defines it. Fails if none of them do, listing the profiles that exist.
 pub fn apply_profile(candidates: &mut [(String, Provider)], profile: &str) -> Result<()> {
-    let mut applied = false;
+    validate_profile(candidates, profile)?;
     for (_, p) in candidates.iter_mut() {
         if let Some(fields) = p.profiles.get(profile) {
             p.extra
                 .extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
-            applied = true;
         }
-    }
-    if !applied {
-        let mut known: Vec<String> = candidates
-            .iter()
-            .flat_map(|(name, p)| p.profiles.keys().map(move |k| format!("{name}.{k}")))
-            .collect();
-        known.sort();
-        let names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
-        if known.is_empty() {
-            bail!(
-                "unknown profile `{profile}`: no profiles are defined for {}",
-                names.join(", ")
-            );
-        }
-        bail!(
-            "unknown profile `{profile}` for {} (defined: {})",
-            names.join(", "),
-            known.join(", ")
-        );
     }
     Ok(())
 }
@@ -536,6 +544,8 @@ default = "auto"
 concurrency = 8
 
 # Refuse to start new requests once a single invocation has spent this much.
+# Static price_in_per_mtok / price_out_per_mtok enable pre-flight reservation;
+# request_usage_cost = true enforces the cap after each response using server-reported cost.
 # max_cost_usd = 0.50
 
 # Local diffusion LLM served by SGLang:
@@ -567,7 +577,7 @@ concurrency = 8
 # base_url = "https://openrouter.ai/api/v1"
 # model = "qwen/qwen3.7-flash"
 # api_key_env = "OPENROUTER_API_KEY"
-# request_usage_cost = true
+# request_usage_cost = true                 # enforces spend caps after each response; add static prices for pre-flight reservation
 # extra = { provider = { sort = "throughput" } }
 "#;
 
