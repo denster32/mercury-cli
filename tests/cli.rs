@@ -3948,3 +3948,265 @@ price_out_per_mtok = 0.18
         .stderr(predicates::str::contains("$0.0001"))
         .stderr(predicates::str::contains("--max-tokens"));
 }
+
+fn multi_profile_config(dir: &Path, first: &str, second: &str) -> PathBuf {
+    write_config(
+        dir,
+        &format!(
+            r#"default = "auto"
+fallback = ["dllm", "plain"]
+[providers.dllm]
+base_url = "{first}"
+model = "llada"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+extra = {{ steps = 32, threshold = 0.9 }}
+[providers.dllm.profiles.fast]
+steps = 8
+block_length = 4
+[providers.dllm.profiles.careful]
+steps = 64
+[providers.plain]
+base_url = "{second}"
+model = "ar"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#
+        ),
+    )
+}
+
+#[test]
+fn batch_per_job_profiles_fallback_and_cli_extra_precedence() {
+    let stub = Stub::start_concurrent(|req, _| {
+        let echoed = json!({
+            "steps": req.get("steps"),
+            "block_length": req.get("block_length"),
+            "threshold": req.get("threshold"),
+        })
+        .to_string();
+        (200, reply(&echoed))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = multi_profile_config(dir.path(), &stub.url, "http://127.0.0.1:9/v1");
+
+    let jsonl = [
+        json!({"id": "fast", "op": "gen", "prompt": "p1", "profile": "fast"}),
+        json!({"id": "careful", "op": "gen", "prompt": "p2", "profile": "careful"}),
+        json!({"id": "inherited", "op": "gen", "prompt": "p3"}),
+        json!({"id": "empty", "op": "gen", "prompt": "p4", "profile": ""}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--profile", "fast", "--extra", "threshold=0.5", "batch"])
+        .write_stdin(jsonl)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let results: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+
+    let parse_out = |idx: usize| -> Value {
+        assert_eq!(results[idx]["ok"], true);
+        serde_json::from_str(results[idx]["output"].as_str().unwrap()).unwrap()
+    };
+
+    // Explicit `fast`: steps=8, block_length=4, --extra threshold=0.5 wins.
+    let r_fast = parse_out(0);
+    assert_eq!(r_fast["steps"], 8);
+    assert_eq!(r_fast["block_length"], 4);
+    assert_eq!(r_fast["threshold"], 0.5);
+
+    // Explicit `careful`: steps=64, no leaked block_length, --extra threshold=0.5 wins.
+    let r_careful = parse_out(1);
+    assert_eq!(r_careful["steps"], 64);
+    assert!(r_careful["block_length"].is_null());
+    assert_eq!(r_careful["threshold"], 0.5);
+
+    // Omitted profile falls back to CLI `--profile fast`.
+    let r_inherited = parse_out(2);
+    assert_eq!(r_inherited["steps"], 8);
+    assert_eq!(r_inherited["block_length"], 4);
+    assert_eq!(r_inherited["threshold"], 0.5);
+
+    // Empty string profile falls back to CLI `--profile fast`.
+    let r_empty = parse_out(3);
+    assert_eq!(r_empty["steps"], 8);
+    assert_eq!(r_empty["block_length"], 4);
+    assert_eq!(r_empty["threshold"], 0.5);
+}
+
+#[test]
+fn batch_unknown_per_job_profile_fails_only_that_job() {
+    let stub = Stub::start_concurrent(|req, _| {
+        let echoed = json!({ "steps": req.get("steps") }).to_string();
+        (200, reply(&echoed))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = multi_profile_config(dir.path(), &stub.url, "http://127.0.0.1:9/v1");
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+
+    let jsonl = [
+        json!({"id": "ok-fast", "op": "gen", "prompt": "p1", "profile": "fast"}),
+        json!({"id": "bad-gen", "op": "gen", "prompt": "p2", "profile": "turbo"}),
+        json!({"id": "bad-edit", "op": "edit", "file": "a.txt", "instruction": "x", "profile": "turbo"}),
+        json!({"id": "ok-careful", "op": "gen", "prompt": "p3", "profile": "careful"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("batch")
+        .write_stdin(jsonl)
+        .assert()
+        .code(4)
+        .get_output()
+        .stdout
+        .clone();
+
+    let results: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+
+    assert_eq!(results[0]["id"], "ok-fast");
+    assert_eq!(results[0]["ok"], true);
+    let r0: Value = serde_json::from_str(results[0]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(r0["steps"], 8);
+
+    assert_eq!(results[1]["id"], "bad-gen");
+    assert_eq!(results[1]["ok"], false);
+    let err1 = results[1]["error"].as_str().unwrap();
+    assert!(err1.contains("unknown profile `turbo`"), "got: {err1}");
+    assert!(err1.contains("dllm.fast"), "got: {err1}");
+
+    assert_eq!(results[2]["id"], "bad-edit");
+    assert_eq!(results[2]["ok"], false);
+    let err2 = results[2]["error"].as_str().unwrap();
+    assert!(err2.contains("unknown profile `turbo`"), "got: {err2}");
+
+    assert_eq!(results[3]["id"], "ok-careful");
+    assert_eq!(results[3]["ok"], true);
+    let r3: Value = serde_json::from_str(results[3]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(r3["steps"], 64);
+}
+
+#[test]
+fn mcp_profiles_switch_without_leaking_and_reject_unknown() {
+    let stub = Stub::start_concurrent(|req, _| {
+        let echoed = json!({
+            "steps": req.get("steps"),
+            "block_length": req.get("block_length"),
+            "threshold": req.get("threshold"),
+        })
+        .to_string();
+        (200, reply(&echoed))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = multi_profile_config(dir.path(), &stub.url, "http://127.0.0.1:9/v1");
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        // Inherits startup `--profile fast`.
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"a"}}}),
+        // Overrides to `careful`.
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"b","profile":"careful"}}}),
+        // Back to startup `--profile fast` (no leak from call 4).
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"c","profile":""}}}),
+        // Batch with call-level `careful` and one per-job override to `fast`.
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"profile":"careful","jobs":[
+            {"id":"b1","op":"gen","prompt":"x"},
+            {"id":"b2","op":"gen","prompt":"y","profile":"fast"}
+        ]}}}),
+        // Unknown profile returns isError: true.
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"d","profile":"turbo"}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--profile", "fast", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+
+    // All four tools expose `profile` in inputSchema.properties.
+    let tools = by_id(2)["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+    for tool in tools {
+        assert_eq!(
+            tool["inputSchema"]["properties"]["profile"]["type"], "string",
+            "tool {} missing string profile property",
+            tool["name"]
+        );
+    }
+
+    let gen_payload = |id: i64| -> Value {
+        let res = &by_id(id)["result"];
+        assert_eq!(res["isError"], false, "call {id} failed: {res}");
+        serde_json::from_str(res["structuredContent"]["output"].as_str().unwrap()).unwrap()
+    };
+
+    let p3 = gen_payload(3);
+    assert_eq!(p3["steps"], 8);
+    assert_eq!(p3["block_length"], 4);
+
+    let p4 = gen_payload(4);
+    assert_eq!(p4["steps"], 64);
+    assert!(p4["block_length"].is_null());
+
+    let p5 = gen_payload(5);
+    assert_eq!(p5["steps"], 8);
+    assert_eq!(p5["block_length"], 4);
+
+    let r6 = &by_id(6)["result"];
+    assert_eq!(r6["isError"], false, "batch call failed: {r6}");
+    let batch_results = r6["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(batch_results.len(), 2);
+    let b1: Value = serde_json::from_str(batch_results[0]["output"].as_str().unwrap()).unwrap();
+    let b2: Value = serde_json::from_str(batch_results[1]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(b1["steps"], 64);
+    assert!(b1["block_length"].is_null());
+    assert_eq!(b2["steps"], 8);
+    assert_eq!(b2["block_length"], 4);
+
+    let r7 = &by_id(7)["result"];
+    assert_eq!(r7["isError"], true);
+    let err7 = r7["content"][0]["text"].as_str().unwrap();
+    assert!(err7.contains("unknown profile `turbo`"), "got: {err7}");
+    assert!(err7.contains("dllm.fast"), "got: {err7}");
+}

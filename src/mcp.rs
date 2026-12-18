@@ -117,7 +117,8 @@ fn tool_list() -> Value {
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."}
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
                 "required": ["files", "instruction"]
             }
@@ -139,7 +140,8 @@ fn tool_list() -> Value {
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."}
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
                 "required": ["file"]
             }
@@ -156,7 +158,8 @@ fn tool_list() -> Value {
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}},
                     "code_only": {"type": "boolean", "default": false},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."}
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
                 "required": ["prompt"]
             }
@@ -172,7 +175,8 @@ fn tool_list() -> Value {
                 "properties": {
                     "jobs": {"type": "array", "items": {"type": "object"}},
                     "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."}
+                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
+                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."}
                 },
                 "required": ["jobs"]
             }
@@ -193,6 +197,8 @@ struct EditArgs {
     write: bool,
     #[serde(default)]
     verify: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +217,8 @@ struct FillArgs {
     write: bool,
     #[serde(default)]
     verify: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,6 +233,8 @@ struct GenerateArgs {
     code_only: bool,
     #[serde(default)]
     max_tokens: Option<u32>,
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +245,16 @@ struct BatchArgs {
     write: bool,
     #[serde(default)]
     verify: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+/// A client scoped to `profile`, or `None` to keep the caller's client.
+fn scoped_client(client: &Client, profile: Option<&str>) -> Result<Option<Client>> {
+    match profile.filter(|p| !p.is_empty()) {
+        Some(p) => Ok(Some(client.with_profile(p)?)),
+        None => Ok(None),
+    }
 }
 
 fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
@@ -251,6 +271,8 @@ async fn call_tool(
     match name {
         "mercury_edit" => {
             let parsed: EditArgs = parse_args(name, args)?;
+            let scoped = scoped_client(client, parsed.profile.as_deref())?;
+            let client = scoped.as_ref().unwrap_or(client);
             if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
@@ -283,6 +305,8 @@ async fn call_tool(
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args)?;
+            let scoped = scoped_client(client, parsed.profile.as_deref())?;
+            let client = scoped.as_ref().unwrap_or(client);
             let write = parsed.write || parsed.verify.is_some();
             let _guard = if write {
                 locks
@@ -310,6 +334,8 @@ async fn call_tool(
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args)?;
+            let scoped = scoped_client(client, parsed.profile.as_deref())?;
+            let client = scoped.as_ref().unwrap_or(client);
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
@@ -324,6 +350,8 @@ async fn call_tool(
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args)?;
+            let scoped = scoped_client(client, parsed.profile.as_deref())?;
+            let client = scoped.as_ref().unwrap_or(client);
             let write = parsed.write || parsed.verify.is_some();
             let jsonl = parsed
                 .jobs

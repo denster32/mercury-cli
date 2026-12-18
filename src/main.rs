@@ -187,9 +187,6 @@ struct Ctx {
 impl Ctx {
     fn client(&self) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
-        if let Some(profile) = self.g.profile.as_deref().filter(|p| !p.is_empty()) {
-            config::apply_profile(&mut candidates, profile)?;
-        }
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
             if let Some(m) = &self.g.model {
@@ -208,6 +205,9 @@ impl Ctx {
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
         let mut client = Client::new(candidates, ledger);
         client.extra = extra;
+        if let Some(profile) = self.g.profile.as_deref().filter(|p| !p.is_empty()) {
+            client = client.with_profile(profile)?;
+        }
         Ok(client)
     }
 

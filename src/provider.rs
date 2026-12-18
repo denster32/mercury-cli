@@ -542,6 +542,7 @@ pub struct Client {
     pub max_retries: u32,
     pub base_backoff_ms: u64,
     pub extra: serde_json::Map<String, Value>,
+    profile: Option<String>,
     pub cooldown: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
 }
@@ -714,6 +715,7 @@ impl Client {
             max_retries: 2,
             base_backoff_ms: 400,
             extra: serde_json::Map::new(),
+            profile: None,
             cooldown: DEFAULT_COOLDOWN,
             cooldowns,
         }
@@ -729,6 +731,19 @@ impl Client {
             .map(|m| m.role.len() + m.content.len())
             .sum();
         ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    /// Return a scoped clone of this client that applies `profile` per request,
+    /// sharing the HTTP pool, spend ledger, and provider cooldowns.
+    pub fn with_profile(&self, profile: &str) -> anyhow::Result<Self> {
+        crate::config::validate_profile(&self.candidates, profile)?;
+        let mut next = self.clone();
+        next.profile = Some(profile.to_string());
+        Ok(next)
     }
 
     /// Estimate worst-case USD cost for a request before dispatch.
@@ -772,6 +787,7 @@ impl Client {
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
             extra: self.extra.clone(),
+            profile: self.profile.clone(),
             cooldown: self.cooldown,
             cooldowns: self.cooldowns.clone(),
         }
@@ -970,16 +986,25 @@ impl Client {
             "{}/chat/completions",
             provider.base_url.trim_end_matches('/')
         );
-        let body = if self.extra.is_empty() {
+        let profile_fields = self
+            .profile
+            .as_deref()
+            .and_then(|name| provider.profiles.get(name));
+        let mut body = if profile_fields.is_none() && self.extra.is_empty() {
             Self::build_body(provider, messages, opts)
         } else {
             let mut merged = opts.clone();
-            let mut extra = self.extra.clone();
+            let mut extra = serde_json::Map::new();
+            if let Some(fields) = profile_fields {
+                for (k, v) in fields {
+                    extra.insert(k.clone(), toml_to_json(v));
+                }
+            }
+            extra.extend(self.extra.clone());
             extra.extend(opts.extra.clone());
             merged.extra = extra;
             Self::build_body(provider, messages, &merged)
         };
-        let mut body = body;
         let mut injected_stream_options = false;
         if sink.is_some() {
             body["stream"] = json!(true);
@@ -1441,18 +1466,59 @@ mod tests {
     fn client_with_fresh_ledger_resets_spend_and_preserves_limit() {
         let ledger = Ledger::new(Some(0.05));
         ledger.record(0.04);
-        let client = Client::new(vec![("p".into(), provider())], ledger);
+        let mut p = provider();
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+        let client = Client::new(vec![("p".into(), p)], ledger)
+            .with_profile("fast")
+            .unwrap();
         let fresh = client.with_fresh_ledger();
         assert_eq!(fresh.ledger.limit_usd, Some(0.05));
         assert_eq!(fresh.ledger.spent(), 0.0);
         assert!(fresh.ledger.check().is_ok());
         assert_eq!(fresh.candidates().len(), 1);
+        assert_eq!(fresh.profile(), Some("fast"));
         assert_eq!(fresh.max_retries, client.max_retries);
         assert_eq!(fresh.base_backoff_ms, client.base_backoff_ms);
         // Recording on the fresh ledger does not affect the original.
         fresh.ledger.record(0.02);
         assert!((client.ledger.spent() - 0.04).abs() < 1e-9);
         assert!((fresh.ledger.spent() - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn client_with_profile_validates_and_shares_ledger_without_mutating_candidates() {
+        let mut p = provider();
+        p.extra.insert("steps".into(), toml::Value::Integer(32));
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+        let mut careful = std::collections::BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        p.profiles.insert("careful".into(), careful);
+
+        let base = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+        assert_eq!(base.profile(), None);
+
+        let fast_client = base.with_profile("fast").unwrap();
+        assert_eq!(fast_client.profile(), Some("fast"));
+        // Base candidate extra remains unmutated.
+        assert_eq!(
+            fast_client.candidates()[0].1.extra.get("steps"),
+            Some(&toml::Value::Integer(32))
+        );
+        // Switching from one profile to another shares the ledger and replaces the profile.
+        let careful_client = fast_client.with_profile("careful").unwrap();
+        assert_eq!(careful_client.profile(), Some("careful"));
+        assert_eq!(base.profile(), None);
+        careful_client.ledger.record(0.10);
+        assert!((base.ledger.spent() - 0.10).abs() < 1e-9);
+
+        let err = base.with_profile("turbo").err().unwrap().to_string();
+        assert!(err.contains("unknown profile `turbo`"), "got: {err}");
+        assert!(err.contains("p.careful"), "got: {err}");
+        assert!(err.contains("p.fast"), "got: {err}");
     }
 
     #[test]

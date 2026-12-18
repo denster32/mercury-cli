@@ -35,6 +35,8 @@ enum RawJob {
         max_tokens: Option<u32>,
         #[serde(default)]
         temperature: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
     },
     Fill {
         #[serde(default)]
@@ -50,6 +52,8 @@ enum RawJob {
         max_tokens: Option<u32>,
         #[serde(default)]
         temperature: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
     },
     Gen {
         #[serde(default)]
@@ -65,6 +69,8 @@ enum RawJob {
         max_tokens: Option<u32>,
         #[serde(default)]
         temperature: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
     },
 }
 
@@ -75,10 +81,12 @@ pub enum Job {
         context: Vec<PathBuf>,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
+        profile: Option<String>,
     },
     Gen {
         id: Value,
         req: GenRequest,
+        profile: Option<String>,
     },
 }
 
@@ -106,6 +114,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 context,
                 max_tokens,
                 temperature,
+                profile,
             } => Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -115,6 +124,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 context,
                 max_tokens,
                 temperature,
+                profile,
             },
             RawJob::Fill {
                 id,
@@ -124,6 +134,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 context,
                 max_tokens,
                 temperature,
+                profile,
             } => Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -133,6 +144,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 context,
                 max_tokens,
                 temperature,
+                profile,
             },
             RawJob::Gen {
                 id,
@@ -142,6 +154,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 context,
                 max_tokens,
                 temperature,
+                profile,
             } => Job::Gen {
                 id: id.unwrap_or_else(default_id),
                 req: GenRequest {
@@ -154,6 +167,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     max_tokens,
                     temperature,
                 },
+                profile,
             },
         };
         jobs.push(job);
@@ -203,7 +217,21 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         context,
                         max_tokens,
                         temperature,
+                        profile,
                     } => {
+                        let scoped = match profile.as_deref().filter(|p| !p.is_empty()) {
+                            Some(p) => match client.with_profile(p) {
+                                Ok(c) => Some(c),
+                                Err(e) => {
+                                    return (
+                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                        None,
+                                    );
+                                }
+                            },
+                            None => None,
+                        };
+                        let job_client = scoped.as_ref().unwrap_or(client);
                         if !context.is_empty() {
                             match ops::read_context(&context).await {
                                 Ok(ctx) => per_job.context.extend(ctx),
@@ -222,7 +250,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                             per_job.temperature = temperature;
                         }
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
+                        let mut report = ops::run_jobs(job_client, &[job], &per_job).await;
                         let file = report.files.remove(0);
                         let written_original = if file.written {
                             file.original().map(|o| (path, o.to_string()))
@@ -233,7 +261,24 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         v["id"] = id;
                         (v, written_original)
                     }
-                    Job::Gen { id, mut req } => {
+                    Job::Gen {
+                        id,
+                        mut req,
+                        profile,
+                    } => {
+                        let scoped = match profile.as_deref().filter(|p| !p.is_empty()) {
+                            Some(p) => match client.with_profile(p) {
+                                Ok(c) => Some(c),
+                                Err(e) => {
+                                    return (
+                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                        None,
+                                    );
+                                }
+                            },
+                            None => None,
+                        };
+                        let job_client = scoped.as_ref().unwrap_or(client);
                         if !opts.context.is_empty() {
                             req.context.extend(opts.context.iter().cloned());
                         }
@@ -243,7 +288,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         if req.max_tokens.is_none() {
                             req.max_tokens = opts.max_tokens;
                         }
-                        let v = match tasks::generate(client, &req).await {
+                        let v = match tasks::generate(job_client, &req).await {
                             Ok(r) => json!({
                                 "id": id, "ok": !r.truncated, "output": r.output,
                                 "truncated": r.truncated, "meta": r.meta
@@ -341,12 +386,13 @@ mod tests {
         let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
-            Job::Gen { id, req } => {
+            Job::Gen { id, req, profile } => {
                 assert_eq!(id, "g1");
                 assert_eq!(req.context.len(), 1);
                 assert_eq!(req.context[0].1, "context body");
                 assert_eq!(req.max_tokens, Some(512));
                 assert_eq!(req.temperature, Some(0.25));
+                assert_eq!(profile.as_deref(), None);
             }
             _ => panic!("expected Job::Gen"),
         }
@@ -575,6 +621,7 @@ mod tests {
                 context: Vec::new(),
                 max_tokens: None,
                 temperature: None,
+                profile: None,
             });
         }
 
@@ -599,5 +646,137 @@ mod tests {
                 format!("original-{i}\n")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn parses_profile_for_all_ops() {
+        let jobs = parse(
+            "{\"id\":\"e\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"profile\":\"fast\"}\n\
+             {\"id\":\"f\",\"op\":\"fill\",\"file\":\"b.rs\",\"profile\":\"careful\"}\n\
+             {\"id\":\"g\",\"op\":\"gen\",\"prompt\":\"p\",\"profile\":\"fast\"}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(matches!(&jobs[0], Job::File { profile: Some(p), .. } if p == "fast"));
+        assert!(matches!(&jobs[1], Job::File { profile: Some(p), .. } if p == "careful"));
+        assert!(matches!(&jobs[2], Job::Gen { profile: Some(p), .. } if p == "fast"));
+    }
+
+    #[tokio::test]
+    async fn run_resolves_per_job_profiles_and_isolates_unknown_profile() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = recorded.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                recorded_srv.lock().unwrap().push(req);
+                let resp = json!({
+                    "model": "stub",
+                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                stream.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("steps".into(), toml::Value::Integer(32));
+        extra.insert("threshold".into(), toml::Value::Float(0.9));
+        let mut fast = BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        fast.insert("block_length".into(), toml::Value::Integer(4));
+        let mut careful = BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        let mut profiles = BTreeMap::new();
+        profiles.insert("fast".into(), fast);
+        profiles.insert("careful".into(), careful);
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra,
+            profiles,
+            timeout_secs: None,
+            request_usage_cost: false,
+        };
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None))
+            .with_profile("fast")
+            .unwrap();
+
+        let jobs = parse(
+            "{\"id\":\"inherited\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
+             {\"id\":\"careful\",\"op\":\"gen\",\"prompt\":\"p2\",\"profile\":\"careful\"}\n\
+             {\"id\":\"bad\",\"op\":\"gen\",\"prompt\":\"p3\",\"profile\":\"turbo\"}\n\
+             {\"id\":\"empty\",\"op\":\"gen\",\"prompt\":\"p4\",\"profile\":\"\"}",
+        )
+        .await
+        .unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            ..Default::default()
+        };
+
+        let results = run(&client, jobs, &opts).await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["ok"], true);
+        assert_eq!(results[2]["ok"], false);
+        assert!(results[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown profile `turbo`"));
+        assert_eq!(results[3]["ok"], true);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        // Job 0 inherits startup `fast`.
+        assert_eq!(reqs[0]["steps"], 8);
+        assert_eq!(reqs[0]["block_length"], 4);
+        assert_eq!(reqs[0]["threshold"], 0.9);
+        // Job 1 switches to `careful` without leaking `block_length` from `fast`.
+        assert_eq!(reqs[1]["steps"], 64);
+        assert!(reqs[1].get("block_length").is_none());
+        assert_eq!(reqs[1]["threshold"], 0.9);
+        // Job 3 has empty profile -> falls back to startup `fast`.
+        assert_eq!(reqs[2]["steps"], 8);
+        assert_eq!(reqs[2]["block_length"], 4);
     }
 }
