@@ -491,8 +491,8 @@ model = "s"
         assert_eq!(f["meta"]["provider"], "secondary");
         assert_eq!(f["meta"]["fell_back_from"], json!(["primary"]));
     }
-    // Only job 0 hits primary (1 initial + 2 retries); jobs 1 and 2 skip it during cooldown.
-    assert_eq!(primary.count(), 3);
+    // Only job 0 hits primary (1 initial + 1 retry before tripping the circuit); jobs 1 and 2 skip it.
+    assert_eq!(primary.count(), 2);
     assert_eq!(secondary.count(), 3);
 }
 
