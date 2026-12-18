@@ -814,6 +814,20 @@ impl Client {
         }
     }
 
+    /// Build a single-provider, zero-retry client for diagnostic probes (`doctor`, `bench`).
+    pub fn for_probe(
+        name: String,
+        provider: Provider,
+        ledger: Arc<Ledger>,
+        extra: &serde_json::Map<String, Value>,
+        profile: Option<&str>,
+    ) -> Self {
+        let mut client = Self::new(vec![(name, provider)], ledger);
+        client.max_retries = 0;
+        client.extra = extra.clone();
+        client.with_optional_profile(profile).unwrap_or(client)
+    }
+
     pub fn candidates(&self) -> &[(String, Provider)] {
         &self.candidates
     }
@@ -2784,5 +2798,54 @@ mod tests {
             .dry_run_charge(&messages, &opts)
             .unwrap_err();
         assert!(matches!(err, ProviderError::UnpricedBudget { .. }));
+    }
+
+    #[test]
+    fn for_probe_builds_zero_retry_single_provider_client_with_optional_profile() {
+        let mut provider = Provider {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "test-model".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            request_usage_cost: false,
+            timeout_secs: Some(20),
+            extra: std::collections::BTreeMap::new(),
+            profiles: std::collections::BTreeMap::new(),
+        };
+        provider.profiles.insert(
+            "fast".into(),
+            [("steps".into(), toml::Value::Integer(16))]
+                .into_iter()
+                .collect(),
+        );
+        let mut extra = serde_json::Map::new();
+        extra.insert("temperature".into(), serde_json::json!(0.1));
+
+        let with_known = Client::for_probe(
+            "local".into(),
+            provider.clone(),
+            Ledger::new(None),
+            &extra,
+            Some("fast"),
+        );
+        assert_eq!(with_known.candidates().len(), 1);
+        assert_eq!(with_known.candidates()[0].0, "local");
+        assert_eq!(with_known.max_retries, 0);
+        assert_eq!(with_known.extra, extra);
+        assert_eq!(with_known.profile(), Some("fast"));
+
+        // Providers lacking the requested profile fall back cleanly to no profile.
+        let with_unknown = Client::for_probe(
+            "local".into(),
+            provider,
+            Ledger::new(None),
+            &extra,
+            Some("missing"),
+        );
+        assert_eq!(with_unknown.max_retries, 0);
+        assert_eq!(with_unknown.extra, extra);
+        assert_eq!(with_unknown.profile(), None);
     }
 }
