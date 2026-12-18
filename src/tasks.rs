@@ -133,6 +133,73 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
         .to_string()
 }
 
+/// Count added (`+`) and removed (`-`) lines inside hunks of a unified diff.
+/// File header lines (`--- ` / `+++ `) before the first `@@ ` header are ignored.
+pub fn diff_stats(diff: &str) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Apply ANSI styling to a unified diff while preserving `\r\n` and `\n` line endings.
+/// File headers are bold, hunk headers are cyan, additions are green, and deletions are red.
+pub fn colorize_diff(diff: &str) -> String {
+    const BOLD: &str = "\x1b[1m";
+    const RED: &str = "\x1b[31m";
+    const GREEN: &str = "\x1b[32m";
+    const CYAN: &str = "\x1b[36m";
+    const RESET: &str = "\x1b[0m";
+
+    let mut out = String::with_capacity(diff.len());
+    let mut in_hunk = false;
+    for raw in diff.split_inclusive('\n') {
+        let (body, eol) = if let Some(b) = raw.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = raw.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (raw, "")
+        };
+        let style = if body.starts_with("@@ ") {
+            in_hunk = true;
+            Some(CYAN)
+        } else if !in_hunk && (body.starts_with("--- ") || body.starts_with("+++ ")) {
+            Some(BOLD)
+        } else if in_hunk && body.starts_with('+') {
+            Some(GREEN)
+        } else if in_hunk && body.starts_with('-') {
+            Some(RED)
+        } else {
+            None
+        };
+        match style {
+            Some(code) => {
+                out.push_str(code);
+                out.push_str(body);
+                out.push_str(RESET);
+                out.push_str(eol);
+            }
+            None => out.push_str(raw),
+        }
+    }
+    out
+}
+
 /// Line range, 1-based and inclusive, parsed from `START:END`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LineRange {
@@ -1339,5 +1406,54 @@ class Loader:
             many.contains("matched 2 declarations") && many.contains("3, 6"),
             "got: {many}"
         );
+    }
+
+    #[test]
+    fn diff_stats_counts_hunk_additions_and_deletions() {
+        assert_eq!(diff_stats(""), (0, 0));
+
+        let d = unified_diff("a.rs", "one\ntwo\nthree\n", "one\ntwo_new\nthree\nfour\n");
+        assert_eq!(diff_stats(&d), (2, 1));
+
+        // Content lines starting with `-- ` / `++ ` become `--- ` / `+++ ` inside hunks
+        // and must be counted rather than mistaken for file headers.
+        let tricky = unified_diff("a.txt", "-- old\n", "++ new\n++ extra\n");
+        assert_eq!(diff_stats(&tricky), (2, 1));
+
+        // CRLF diffs and no-newline markers are handled cleanly.
+        let crlf = unified_diff("a.txt", "a\r\nb", "a\r\nc\r\nd");
+        assert_eq!(diff_stats(&crlf), (2, 1));
+    }
+
+    #[test]
+    fn colorize_diff_styles_headers_hunks_and_preserves_line_endings() {
+        assert_eq!(colorize_diff(""), "");
+
+        let d = unified_diff("x.rs", "keep\nold\n", "keep\nnew\n");
+        let colored = colorize_diff(&d);
+        assert!(colored.contains("\x1b[1m--- a/x.rs\x1b[0m\n"));
+        assert!(colored.contains("\x1b[1m+++ b/x.rs\x1b[0m\n"));
+        assert!(colored.contains("\x1b[36m@@ "));
+        assert!(colored.contains("@@\x1b[0m\n"));
+        assert!(colored.contains("\x1b[31m-old\x1b[0m\n"));
+        assert!(colored.contains("\x1b[32m+new\x1b[0m\n"));
+        // Context lines stay uncolored.
+        assert!(colored.contains("\n keep\n"));
+
+        // CRLF: ANSI reset must appear before `\r\n`.
+        let crlf = "--- a/f\r\n+++ b/f\r\n@@ -1 +1 @@\r\n--- old\r\n+++ new\r\n";
+        let colored_crlf = colorize_diff(crlf);
+        assert_eq!(
+            colored_crlf,
+            "\x1b[1m--- a/f\x1b[0m\r\n\
+             \x1b[1m+++ b/f\x1b[0m\r\n\
+             \x1b[36m@@ -1 +1 @@\x1b[0m\r\n\
+             \x1b[31m--- old\x1b[0m\r\n\
+             \x1b[32m+++ new\x1b[0m\r\n"
+        );
+
+        // Missing trailing newline on the final line is preserved.
+        let no_eof_nl = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new";
+        assert!(colorize_diff(no_eof_nl).ends_with("\x1b[32m+new\x1b[0m"));
     }
 }

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -38,6 +38,14 @@ struct Cli {
     global: Global,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Args, Clone)]
@@ -74,6 +82,9 @@ struct Global {
     /// every provider that defines it; others run with their defaults.
     #[arg(long, global = true, env = "MERCURY_PROFILE", value_name = "PROFILE")]
     profile: Option<String>,
+    /// When to colorize diff output (auto, always, never). Respects NO_COLOR in auto mode.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
 }
 
 #[derive(Subcommand)]
@@ -299,7 +310,20 @@ fn classify_exit(
     }
 }
 
+fn no_color_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
+    match choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => is_tty && !no_color,
+    }
+}
+
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+    let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
         println!(
             "{}",
@@ -311,14 +335,19 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: error: {e}");
             } else if !write {
                 if f.changed {
-                    print!("{}", f.diff);
+                    if color {
+                        print!("{}", tasks::colorize_diff(&f.diff));
+                    } else {
+                        print!("{}", f.diff);
+                    }
                 } else {
                     eprintln!("mercury: no change to {}", f.path);
                 }
             } else if f.reverted {
                 eprintln!("mercury: reverted {}", f.path);
             } else if f.written {
-                eprintln!("mercury: wrote {}", f.path);
+                let (added, removed) = tasks::diff_stats(&f.diff);
+                eprintln!("mercury: wrote {} +{added}/-{removed}", f.path);
             } else if !f.changed {
                 eprintln!("mercury: no change to {}", f.path);
             }
@@ -327,8 +356,12 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     }
     let first = report.files.iter().find_map(|f| f.meta.as_ref());
     if let Some(m) = first {
+        let (added, removed) = report.files.iter().fold((0usize, 0usize), |(a, r), f| {
+            let (fa, fr) = tasks::diff_stats(&f.diff);
+            (a + fa, r + fr)
+        });
         ctx.stats(&format!(
-            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {}",
+            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {} · +{added}/-{removed}",
             report.files.len(),
             m.provider,
             m.model,
@@ -1430,5 +1463,38 @@ mod tests {
         );
         assert!(stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn should_color_respects_choice_tty_and_no_color() {
+        assert!(should_color(ColorChoice::Auto, true, false));
+        assert!(!should_color(ColorChoice::Auto, false, false));
+        assert!(!should_color(ColorChoice::Auto, true, true));
+        assert!(!should_color(ColorChoice::Auto, false, true));
+
+        assert!(should_color(ColorChoice::Always, true, false));
+        assert!(should_color(ColorChoice::Always, false, false));
+        assert!(should_color(ColorChoice::Always, true, true));
+        assert!(should_color(ColorChoice::Always, false, true));
+
+        assert!(!should_color(ColorChoice::Never, true, false));
+        assert!(!should_color(ColorChoice::Never, false, false));
+        assert!(!should_color(ColorChoice::Never, true, true));
+        assert!(!should_color(ColorChoice::Never, false, true));
+    }
+
+    #[test]
+    fn cli_parses_color_flag_globally() {
+        let default_cli = Cli::try_parse_from(["mercury", "providers"]).unwrap();
+        assert_eq!(default_cli.global.color, ColorChoice::Auto);
+
+        let always = Cli::try_parse_from(["mercury", "--color", "always", "providers"]).unwrap();
+        assert_eq!(always.global.color, ColorChoice::Always);
+
+        let never = Cli::try_parse_from(["mercury", "edit", "a.rs", "-i", "x", "--color", "never"])
+            .unwrap();
+        assert_eq!(never.global.color, ColorChoice::Never);
+
+        assert!(Cli::try_parse_from(["mercury", "--color", "bogus", "providers"]).is_err());
     }
 }

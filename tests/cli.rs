@@ -5069,3 +5069,101 @@ fn gen_output_does_not_create_missing_parent_directories() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("mercury: error:"));
 }
+
+#[test]
+fn edit_color_flag_no_color_and_diff_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "let x = 1;\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("a.rs") {
+            (
+                200,
+                reply("```rust\nfn a() {}\nfn b_new() {}\nfn c() {}\n```"),
+            )
+        } else {
+            (200, reply("```rust\nlet x = 2;\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. `--color always` emits ANSI codes on stdout and +added/-removed stats on stderr.
+    let always = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args(["edit", "a.rs", "-i", "update", "--color", "always"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(always.stdout).unwrap();
+    let stderr = String::from_utf8(always.stderr).unwrap();
+    assert!(stdout.contains("\x1b[1m--- a/a.rs\x1b[0m"));
+    assert!(stdout.contains("\x1b[1m+++ b/a.rs\x1b[0m"));
+    assert!(stdout.contains("\x1b[36m@@ "));
+    assert!(stdout.contains("\x1b[31m-fn b() {}\x1b[0m"));
+    assert!(stdout.contains("\x1b[32m+fn b_new() {}\x1b[0m"));
+    assert!(stdout.contains("\x1b[32m+fn c() {}\x1b[0m"));
+    assert!(stderr.contains("+2/-1"), "stderr: {stderr}");
+
+    // 2. `--color never` suppresses ANSI codes.
+    let never = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args(["edit", "a.rs", "-i", "update", "--color", "never"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(never.stdout).unwrap();
+    assert!(!stdout.contains("\x1b["));
+    assert!(stdout.contains("-fn b() {}") && stdout.contains("+fn b_new() {}"));
+
+    // 3. `NO_COLOR=1` keeps default auto output uncolored.
+    let no_color = mercury(dir.path(), &cfg)
+        .env("NO_COLOR", "1")
+        .args(["edit", "a.rs", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(no_color.stdout).unwrap();
+    assert!(!stdout.contains("\x1b["));
+    assert!(stdout.contains("+fn c() {}"));
+
+    // 4. `--json` keeps `files[0].diff` plain even with `--color always`.
+    let json_out = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args([
+            "--json", "--color", "always", "edit", "a.rs", "-i", "update",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let json_diff = body["files"][0]["diff"].as_str().unwrap();
+    assert!(!json_diff.contains("\x1b["), "json diff: {json_diff:?}");
+    assert!(json_diff.contains("+fn b_new() {}"));
+
+    // 5. `--write` prints per-file `wrote` line counts and summed stderr stats across files.
+    let write_out = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args(["edit", "a.rs", "b.rs", "-i", "update", "--write"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(write_out.stderr).unwrap();
+    assert!(
+        stderr.contains("mercury: wrote a.rs +2/-1"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: wrote b.rs +1/-1"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("2 file(s)") && stderr.contains("+3/-2"),
+        "stderr: {stderr}"
+    );
+}
