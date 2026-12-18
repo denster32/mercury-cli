@@ -6,6 +6,10 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- Per-request sampler `profile` selection in `mercury batch` JSONL jobs and all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`). Each job or MCP call can pick a named profile without mutating or leaking across sibling jobs or calls, while preserving `provider.extra < profile < --extra` precedence.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.
