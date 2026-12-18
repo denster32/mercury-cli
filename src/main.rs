@@ -13,7 +13,10 @@ use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::mcp;
-use mercury::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
+use mercury::ops::{
+    self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
+    VerifyReport,
+};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 
@@ -171,7 +174,10 @@ enum Command {
         apply: ApplyArgs,
     },
     /// Serve as an MCP tool server on stdio (for Claude Code, Codex, Cursor, ...).
-    Mcp,
+    Mcp {
+        #[command(flatten)]
+        timeout: VerifyTimeoutArgs,
+    },
     /// Check configuration and ping each provider.
     Doctor,
     /// Benchmark configured providers for latency, throughput, cost, and quality.
@@ -197,6 +203,13 @@ enum Command {
     },
 }
 
+#[derive(Args, Clone, Copy, Debug)]
+struct VerifyTimeoutArgs {
+    /// Seconds before the verify command is killed.
+    #[arg(long, default_value_t = ops::DEFAULT_VERIFY_TIMEOUT_SECS)]
+    verify_timeout: u64,
+}
+
 #[derive(Args, Clone)]
 struct ApplyArgs {
     /// Write changes to disk (default: print a unified diff).
@@ -205,9 +218,18 @@ struct ApplyArgs {
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write.
     #[arg(long)]
     verify: Option<String>,
-    /// Seconds before the verify command is killed.
-    #[arg(long, default_value_t = 600)]
-    verify_timeout: u64,
+    #[command(flatten)]
+    timeout: VerifyTimeoutArgs,
+}
+
+impl ApplyArgs {
+    fn into_verify_options(self) -> VerifyOptions {
+        VerifyOptions {
+            write: self.write,
+            verify: self.verify,
+            verify_timeout: Some(self.timeout.verify_timeout),
+        }
+    }
 }
 
 fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
@@ -712,17 +734,15 @@ async fn run(cli: Cli) -> Result<u8> {
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
             let client = ctx.client()?;
-            let write = apply.write || apply.verify.is_some();
+            let verify = apply.into_verify_options();
             let opts = RunOptions {
-                write,
                 dry_run: ctx.g.dry_run,
-                verify: apply.verify,
-                verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 ..Default::default()
-            };
+            }
+            .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
             let failed = report
@@ -772,10 +792,11 @@ async fn run(cli: Cli) -> Result<u8> {
             let code = classify_exit(report.verify.as_ref(), failed == 0, any_ok, any_truncated);
             Ok(code)
         }
-        Command::Mcp => {
+        Command::Mcp { timeout } => {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
             base.temperature = ctx.g.temperature;
+            base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
             mcp::serve(client, base).await?;
             Ok(exit::OK)
         }
@@ -858,19 +879,19 @@ async fn run_file_jobs(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
-    let write = apply.write || apply.verify.is_some();
+    let verify = apply.into_verify_options();
+    let write = verify.effective_write();
     let client = ctx.client()?;
     let opts = RunOptions {
-        write,
         dry_run: ctx.g.dry_run,
-        verify: apply.verify,
-        verify_timeout: Duration::from_secs(apply.verify_timeout),
         concurrency: ctx.concurrency(),
         context,
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
-    };
+        ..Default::default()
+    }
+    .with_overrides(&ExecOverrides::default(), Some(&verify));
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))
 }
@@ -1085,7 +1106,7 @@ fn check_dry_run(
         Command::Init { .. }
         | Command::Providers
         | Command::Doctor
-        | Command::Mcp
+        | Command::Mcp { .. }
         | Command::Completions { .. }
         | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
         Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
@@ -1205,7 +1226,9 @@ mod tests {
         ApplyArgs {
             write: false,
             verify: None,
-            verify_timeout: 600,
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
         }
     }
 
@@ -1672,7 +1695,11 @@ mod tests {
             },
             Command::Providers,
             Command::Doctor,
-            Command::Mcp,
+            Command::Mcp {
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
             Command::Completions {
                 shell: clap_complete::Shell::Bash,
             },

@@ -183,6 +183,43 @@ pub struct FileJob {
     pub task: FileTask,
 }
 
+/// Default timeout in seconds for `--verify` / MCP `verify` commands.
+pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
+
+/// Per-call sampling, token, and profile overrides shared across batch and MCP.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ExecOverrides {
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+impl ExecOverrides {
+    pub const KEYS: &'static [&'static str] = &["max_tokens", "temperature", "profile"];
+}
+
+/// Per-call write and verification settings shared across CLI and MCP.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct VerifyOptions {
+    #[serde(default)]
+    pub write: bool,
+    #[serde(default)]
+    pub verify: Option<String>,
+    #[serde(default)]
+    pub verify_timeout: Option<u64>,
+}
+
+impl VerifyOptions {
+    pub const KEYS: &'static [&'static str] = &["write", "verify", "verify_timeout"];
+
+    pub fn effective_write(&self) -> bool {
+        self.write || self.verify.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
@@ -194,6 +231,31 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
+}
+
+impl RunOptions {
+    /// Merge call-level overrides and optional write/verify settings onto a base `RunOptions`.
+    pub fn with_overrides(
+        &self,
+        overrides: &ExecOverrides,
+        verify: Option<&VerifyOptions>,
+    ) -> Self {
+        let mut out = self.clone();
+        if let Some(max_tokens) = overrides.max_tokens {
+            out.max_tokens = Some(max_tokens);
+        }
+        if let Some(temperature) = overrides.temperature {
+            out.temperature = Some(temperature);
+        }
+        if let Some(v) = verify {
+            out.write = v.effective_write();
+            out.verify = v.verify.clone();
+            if let Some(timeout) = v.verify_timeout {
+                out.verify_timeout = Duration::from_secs(timeout);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2229,5 +2291,61 @@ mod order_tests {
         .await;
         assert_eq!(out, (0..9).collect::<Vec<_>>());
         assert!(started.elapsed() < Duration::from_millis(330));
+    }
+
+    #[test]
+    fn run_options_with_overrides_merges_exec_and_verify_settings() {
+        let base = RunOptions {
+            write: false,
+            verify: None,
+            verify_timeout: Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
+            concurrency: 4,
+            temperature: Some(0.2),
+            max_tokens: Some(512),
+            ..Default::default()
+        };
+
+        // Empty overrides inherit base values.
+        let inherited = base.with_overrides(&ExecOverrides::default(), None);
+        assert_eq!(inherited.temperature, Some(0.2));
+        assert_eq!(inherited.max_tokens, Some(512));
+        assert_eq!(
+            inherited.verify_timeout,
+            Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS)
+        );
+        assert!(!inherited.write);
+
+        // Overrides replace base values; verify implies write=true and preserves base timeout if unset.
+        let overrides = ExecOverrides {
+            max_tokens: Some(128),
+            temperature: Some(0.8),
+            profile: Some("fast".into()),
+        };
+        let verify_default_timeout = VerifyOptions {
+            write: false,
+            verify: Some("cargo check".into()),
+            verify_timeout: None,
+        };
+        assert!(verify_default_timeout.effective_write());
+        let merged = base.with_overrides(&overrides, Some(&verify_default_timeout));
+        assert!(merged.write);
+        assert_eq!(merged.verify.as_deref(), Some("cargo check"));
+        assert_eq!(
+            merged.verify_timeout,
+            Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS)
+        );
+        assert_eq!(merged.max_tokens, Some(128));
+        assert_eq!(merged.temperature, Some(0.8));
+
+        // Explicit verify_timeout overrides base timeout.
+        let verify_custom_timeout = VerifyOptions {
+            write: false,
+            verify: Some("cargo test".into()),
+            verify_timeout: Some(45),
+        };
+        let merged_timeout =
+            base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
+        assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
+        assert_eq!(merged_timeout.temperature, Some(0.2));
     }
 }

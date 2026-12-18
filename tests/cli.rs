@@ -7103,3 +7103,175 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
     }
     assert!(!dir.path().join(".mercury.toml").exists());
 }
+
+#[test]
+fn mcp_supports_verify_timeout_flag_per_call_overrides_and_schema_file_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_file = dir.path().join("edit.txt");
+    let fill_file = dir.path().join("fill.txt");
+    let batch_file = dir.path().join("batch.txt");
+    let schema_file = dir.path().join("schema.json");
+    std::fs::write(&edit_file, "old edit\n").unwrap();
+    std::fs::write(&fill_file, "before\n// MERCURY:FILL\nafter\n").unwrap();
+    std::fs::write(&batch_file, "old batch\n").unwrap();
+    std::fs::write(
+        &schema_file,
+        r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}"#,
+    )
+    .unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply(r#"{"answer":"ok"}"#)));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let slow_verify = if cfg!(windows) {
+        "ping -n 6 127.0.0.1 >nul"
+    } else {
+        "sleep 5"
+    };
+
+    let input = [
+        // 1. Per-call temperature on mercury_edit + startup --verify-timeout 0 kills slow verify
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["edit.txt"],
+                    "instruction": "update",
+                    "temperature": 0.35,
+                    "verify": slow_verify
+                }
+            }
+        }),
+        // 2. Per-call temperature on mercury_fill + per-call verify_timeout override (10s) lets fast verify pass
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "mercury_fill",
+                "arguments": {
+                    "file": "fill.txt",
+                    "temperature": 0.45,
+                    "verify": "exit 0",
+                    "verify_timeout": 10
+                }
+            }
+        }),
+        // 3. Per-call temperature + schema file path on mercury_generate
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "return json",
+                    "schema": schema_file.to_string_lossy(),
+                    "temperature": 0.55
+                }
+            }
+        }),
+        // 4. Missing schema file path fails identically to CLI/batch
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "return json",
+                    "schema": "does-not-exist-schema.json"
+                }
+            }
+        }),
+        // 5. Batch-level temperature + verify_timeout on mercury_batch
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "mercury_batch",
+                "arguments": {
+                    "jobs": [{"id": "b1", "op": "edit", "file": "batch.txt", "instruction": "update"}],
+                    "temperature": 0.65,
+                    "verify": slow_verify,
+                    "verify_timeout": 0
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "-t", "0.1", "mcp", "--verify-timeout", "0"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 5);
+
+    // 1: startup --verify-timeout 0 timed out and rolled back edit.txt
+    assert_eq!(replies[0]["result"]["isError"], true);
+    assert!(
+        replies[0]["result"]["structuredContent"]["verify"]["output_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out after 0s")
+    );
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), "old edit\n");
+
+    // 2: per-call verify_timeout=10 overrode startup 0s and passed
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["verify"]["passed"],
+        true
+    );
+
+    // 3: schema file path worked
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["output"],
+        r#"{"answer":"ok"}"#
+    );
+
+    // 4: missing schema file path failed without hitting provider
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(replies[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not found"));
+
+    // 5: mercury_batch verify_timeout=0 timed out and rolled back batch.txt
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert!(
+        replies[4]["result"]["structuredContent"]["verify"]["output_tail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out after 0s")
+    );
+    assert_eq!(std::fs::read_to_string(&batch_file).unwrap(), "old batch\n");
+
+    // Verify all 4 provider calls received their per-call temperature overrides
+    // and the generate call received the loaded schema (order-independent under JoinSet dispatch).
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    let mut temps: Vec<i64> = reqs
+        .iter()
+        .map(|r| (r["temperature"].as_f64().unwrap() * 100.0).round() as i64)
+        .collect();
+    temps.sort();
+    assert_eq!(temps, vec![35, 45, 55, 65]);
+    let schema_req = reqs
+        .iter()
+        .find(|r| r.get("response_format").is_some())
+        .expect("expected one request with response_format");
+    assert!((schema_req["temperature"].as_f64().unwrap() - 0.55).abs() < 1e-5);
+    assert_eq!(
+        schema_req["response_format"]["json_schema"]["schema"]["properties"]["answer"]["type"],
+        "string"
+    );
+}
