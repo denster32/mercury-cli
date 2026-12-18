@@ -8523,6 +8523,123 @@ model = "b-model"
     let plain_stderr = String::from_utf8(plain_err.stderr).unwrap();
     assert!(plain_stderr.contains("--schema"));
     assert!(plain_stderr.contains("response_format"));
+
+    // 5. Unrelated HTTP 400 on a --schema request fails fast on primary (1 request),
+    // sends 0 requests to fallback, and prints the original error body.
+    let primary_unrelated =
+        Stub::start(|_, _| (400, json!({ "error": { "message": "prompt too long" } })));
+    let fallback_unrelated = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_unrelated = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_unrelated.url, fallback_unrelated.url
+        ),
+    );
+    let unrelated_err = mercury(dir.path(), &cfg_unrelated)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(
+        primary_unrelated.count(),
+        1,
+        "unrelated HTTP 400 on --schema must not downgrade/retry"
+    );
+    assert_eq!(
+        fallback_unrelated.count(),
+        0,
+        "unrelated HTTP 400 on --schema must not fail over to fallback"
+    );
+    let unrelated_stderr = String::from_utf8(unrelated_err.stderr).unwrap();
+    assert!(
+        unrelated_stderr.contains("prompt too long"),
+        "expected original HTTP 400 body in stderr, got: {unrelated_stderr}"
+    );
+
+    // 6. Primary rejects json_schema with structured-output 400, then returns an unrelated 400
+    // after downgrading to json_object -> stops without blind failover and preserves the detail.
+    let primary_mixed = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "json_schema not supported" } }),
+            )
+        } else {
+            (
+                400,
+                json!({ "error": { "message": "unknown extra parameter: steps" } }),
+            )
+        }
+    });
+    let fallback_mixed = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+    let cfg_mixed = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary_mixed.url, fallback_mixed.url
+        ),
+    );
+    let mixed_err = mercury(dir.path(), &cfg_mixed)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(primary_mixed.count(), 2);
+    assert_eq!(fallback_mixed.count(), 0);
+    let mixed_stderr = String::from_utf8(mixed_err.stderr).unwrap();
+    assert!(
+        mixed_stderr.contains("unknown extra parameter: steps"),
+        "expected failing response detail in stderr, got: {mixed_stderr}"
+    );
+
+    // 7. Primary signals response_format rejection via error.param with generic message -> downgrades and succeeds.
+    let primary_param = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "invalid parameter", "param": "response_format" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_param = stub_config(dir.path(), &primary_param.url);
+    mercury(dir.path(), &cfg_param)
+        .args(["gen", "--schema", schema, "status"])
+        .assert()
+        .success();
+    assert_eq!(primary_param.count(), 2);
 }
 
 #[test]
