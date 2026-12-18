@@ -420,6 +420,111 @@ fn gen_reads_prompt_from_stdin() {
 }
 
 #[test]
+fn gen_combines_positional_prompt_with_piped_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "write a commit message for this diff"])
+        .write_stdin("diff --git a/a.rs b/a.rs\n+fn f() {}\n")
+        .assert()
+        .success()
+        .stdout(
+            "echo:write a commit message for this diff\n\ndiff --git a/a.rs b/a.rs\n+fn f() {}\n",
+        );
+    assert_eq!(
+        user_prompt(&stub.last()),
+        "write a commit message for this diff\n\ndiff --git a/a.rs b/a.rs\n+fn f() {}\n"
+    );
+}
+
+#[test]
+fn gen_stream_combines_positional_prompt_with_piped_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req).to_string();
+        (200, sse(&["streamed:", &prompt], "stop"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "--stream", "explain this stack trace"])
+        .write_stdin("thread 'main' panicked at src/main.rs:1:1\n")
+        .assert()
+        .success()
+        .stdout("streamed:explain this stack trace\n\nthread 'main' panicked at src/main.rs:1:1\n");
+    let req = stub.last();
+    assert_eq!(req["stream"], true);
+    assert_eq!(
+        user_prompt(&req),
+        "explain this stack trace\n\nthread 'main' panicked at src/main.rs:1:1\n"
+    );
+}
+
+#[test]
+fn gen_ignores_empty_or_whitespace_piped_stdin_with_positional_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "say hi"])
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout("echo:say hi\n");
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "say hi"])
+        .write_stdin("   \n\t\n")
+        .assert()
+        .success()
+        .stdout("echo:say hi\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn gen_with_positional_prompt_does_not_block_on_tty_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury");
+    let script = r#"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    p = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(slave)
+    try:
+        out, err = p.communicate(timeout=5)
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        rc = 124
+    sys.exit(rc)
+finally:
+    os.close(master)
+"#;
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(bin)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["-q", "gen", "say hi"])
+        .current_dir(dir.path())
+        .output()
+        .expect("python3 required for pty test");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "echo:say hi\n");
+    assert_eq!(user_prompt(&stub.last()), "say hi");
+}
+
+#[test]
 fn falls_back_when_first_provider_is_down() {
     let dir = tempfile::tempdir().unwrap();
     let dead = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1414,6 +1519,125 @@ fn init_json_emits_envelope_and_writes_config() {
         .assert()
         .success()
         .stdout("wrote .mercury.toml\n");
+}
+
+#[test]
+fn init_recovers_from_malformed_local_and_global_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let global_cfg = xdg.join("mercury").join("config.toml");
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+
+    let malformed_global = "default = \"nonexistent\"\nunknown_field = 123\n";
+    let malformed_local = "not valid toml = [[\n";
+    std::fs::write(&global_cfg, malformed_global).unwrap();
+    let local_cfg = dir.path().join(".mercury.toml");
+    std::fs::write(&local_cfg, malformed_local).unwrap();
+
+    let init_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Without --force, init fails with exit code 1 and leaves malformed local config intact.
+    let err_out = init_cmd()
+        .args(["init"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let err_stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        err_stderr.contains("already exists"),
+        "expected overwrite guard message, got: {err_stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        malformed_local
+    );
+
+    // Without --force in --json mode, error envelope is emitted on stdout with exit code 1.
+    let json_err_out = init_cmd()
+        .args(["init", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(json_err_out.stderr.is_empty());
+    let json_err: Value = serde_json::from_slice(&json_err_out.stdout).unwrap();
+    assert_eq!(json_err["ok"], false);
+    assert!(
+        json_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already exists"),
+        "expected overwrite guard in json error, got: {json_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        malformed_local
+    );
+
+    // `mercury init --force` overwrites the malformed local config even when global is malformed.
+    init_cmd()
+        .args(["init", "--force"])
+        .assert()
+        .success()
+        .stdout("wrote .mercury.toml\n");
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // Corrupt local config again and verify `mercury init --force --json`.
+    std::fs::write(&local_cfg, malformed_local).unwrap();
+    let force_json_out = init_cmd()
+        .args(["init", "--force", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&force_json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["path"], ".mercury.toml");
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // Without --force, `mercury init --global` fails with exit code 1 on malformed global config.
+    let global_err = init_cmd()
+        .args(["init", "--global"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let global_err_stderr = String::from_utf8_lossy(&global_err.stderr);
+    assert!(
+        global_err_stderr.contains("already exists"),
+        "expected overwrite guard for global config, got: {global_err_stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&global_cfg).unwrap(),
+        malformed_global
+    );
+
+    // `mercury init --global --force` overwrites the malformed global config.
+    init_cmd()
+        .args(["init", "--global", "--force"])
+        .assert()
+        .success()
+        .stdout(format!("wrote {}\n", global_cfg.display()));
+    assert_eq!(
+        std::fs::read_to_string(&global_cfg).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // After recovering both configs, normal commands like `providers` succeed.
+    init_cmd().args(["providers"]).assert().success();
 }
 
 #[test]
@@ -2547,4 +2771,204 @@ fn batch_accepts_code_only_and_context_files_aliases() {
     assert_eq!(reqs.len(), 2);
     assert!(user_prompt(&reqs[0]).contains("BATCH_ALIAS_CTX"));
     assert!(user_prompt(&reqs[1]).contains("BATCH_ALIAS_CTX"));
+}
+
+#[test]
+fn init_uncomment_starter_profile_inherits_local_preset() {
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .arg("init")
+        .assert()
+        .success();
+
+    let project_cfg = dir.path().join(".mercury.toml");
+    let starter = std::fs::read_to_string(&project_cfg).unwrap();
+    let updated = starter
+        .replace(
+            "# [providers.local.profiles.fast]",
+            "[providers.local.profiles.fast]",
+        )
+        .replace("# steps = 16", "steps = 16");
+    std::fs::write(&project_cfg, updated).unwrap();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let local = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(local["ready"], true);
+    assert_eq!(local["diffusion"], true);
+    assert_eq!(local["model"], "inclusionAI/LLaDA2.1-mini");
+    assert_eq!(local["profiles"], json!(["fast"]));
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_LOCAL_URL", &stub.url)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success()
+        .stdout("ok\n");
+    let req = stub.last();
+    assert_eq!(req["model"], "inclusionAI/LLaDA2.1-mini");
+    assert_eq!(req["steps"], 16);
+}
+
+#[test]
+fn global_and_project_config_merge_provider_fields_and_profiles() {
+    let stub = Stub::start(|_, _| (200, reply("merged")));
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("mercury")).unwrap();
+
+    std::fs::write(
+        xdg.join("mercury").join("config.toml"),
+        format!(
+            r#"default = "custom"
+[providers.custom]
+base_url = "{}"
+model = "model-a"
+api_key_env = "MERCURY_TEST_CUSTOM_KEY"
+diffusion = true
+extra = {{ steps = 32, threshold = 0.9 }}
+
+[providers.custom.profiles.fast]
+steps = 16
+block_length = 4
+
+[providers.custom.profiles.careful]
+steps = 64
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join(".mercury.toml"),
+        r#"[providers.custom]
+model = "model-b"
+extra = { steps = 24 }
+
+[providers.custom.profiles.fast]
+steps = 8
+"#,
+    )
+    .unwrap();
+
+    // Global api_key_env is preserved across project override.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_TEST_CUSTOM_KEY")
+        .args(["gen", "q"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("MERCURY_TEST_CUSTOM_KEY"));
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_TEST_CUSTOM_KEY", "secret")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let custom = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "custom")
+        .unwrap();
+    assert_eq!(custom["model"], "model-b");
+    assert_eq!(custom["diffusion"], true);
+    assert_eq!(custom["profiles"], json!(["careful", "fast"]));
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_TEST_CUSTOM_KEY", "secret")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success()
+        .stdout("merged\n");
+    let req = stub.last();
+    assert_eq!(req["model"], "model-b");
+    assert_eq!(req["steps"], 8);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["threshold"], 0.9);
+}
+
+#[test]
+fn custom_provider_missing_required_field_exits_with_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_model = write_config(
+        dir.path(),
+        r#"[providers.fast]
+base_url = "https://openrouter.ai/api/v1"
+"#,
+    );
+    mercury(dir.path(), &missing_model)
+        .args(["providers"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("fast"))
+        .stderr(predicates::str::contains("model"));
+
+    let missing_url = write_config(
+        dir.path(),
+        r#"[providers.fast]
+model = "qwen/qwen3.7-flash"
+"#,
+    );
+    mercury(dir.path(), &missing_url)
+        .args(["providers"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("fast"))
+        .stderr(predicates::str::contains("base_url"));
 }
