@@ -358,6 +358,16 @@ impl Usage {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestEstimate {
+    pub provider: String,
+    pub model: String,
+    pub diffusion: bool,
+    pub prompt_tokens: u64,
+    pub max_completion_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Completion {
     pub text: String,
@@ -734,6 +744,18 @@ impl Client {
         ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4
     }
 
+    fn estimate_completion_tokens(messages: &[Message], opts: &ChatOptions) -> u64 {
+        let input_bytes: usize = messages
+            .iter()
+            .map(|m| m.role.len() + m.content.len())
+            .sum();
+        opts.max_tokens.unwrap_or_else(|| {
+            // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
+            let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
+            est.clamp(1024, 32_000)
+        }) as u64
+    }
+
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
@@ -747,6 +769,15 @@ impl Client {
         Ok(next)
     }
 
+    /// Return a scoped clone of this client when `profile` is present and
+    /// non-empty, or a clone preserving the current profile otherwise.
+    pub fn with_optional_profile(&self, profile: Option<&str>) -> anyhow::Result<Self> {
+        match crate::config::normalize_profile(profile) {
+            Some(p) => self.with_profile(p),
+            None => Ok(self.clone()),
+        }
+    }
+
     /// Estimate worst-case USD cost for a request before dispatch.
     /// Returns `None` when the provider has no configured token prices.
     fn estimate_request_cost(
@@ -754,17 +785,61 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Option<f64> {
-        let input_bytes: usize = messages
-            .iter()
-            .map(|m| m.role.len() + m.content.len())
-            .sum();
         let prompt_tokens = Self::estimate_prompt_tokens(messages);
-        let completion_tokens = opts.max_tokens.unwrap_or_else(|| {
-            // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
-            let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
-            est.clamp(1024, 32_000)
-        }) as u64;
+        let completion_tokens = Self::estimate_completion_tokens(messages, opts);
         provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    /// Estimate prompt tokens, max completion tokens, and worst-case USD cost
+    /// for the first candidate provider without mutating the ledger or sending HTTP.
+    pub fn estimate(
+        &self,
+        messages: &[Message],
+        opts: &ChatOptions,
+    ) -> Result<RequestEstimate, ProviderError> {
+        let (name, provider) = self
+            .candidates
+            .first()
+            .ok_or_else(|| ProviderError::AllFailed {
+                attempts: Vec::new(),
+            })?;
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
+        let max_completion_tokens = Self::estimate_completion_tokens(messages, opts);
+        let cost_usd = Self::estimate_request_cost(provider, messages, opts);
+        Ok(RequestEstimate {
+            provider: name.clone(),
+            model: provider.model.clone(),
+            diffusion: provider.diffusion,
+            prompt_tokens,
+            max_completion_tokens,
+            cost_usd,
+        })
+    }
+
+    /// Estimate a request and charge its worst-case cost against the spend ledger,
+    /// enforcing `--max-cost` / `max_cost_usd` without sending any network request.
+    pub fn dry_run_charge(
+        &self,
+        messages: &[Message],
+        opts: &ChatOptions,
+    ) -> Result<RequestEstimate, ProviderError> {
+        let est = self.estimate(messages, opts)?;
+        let (name, provider) = &self.candidates[0];
+        if self.ledger.limit_usd.is_some() {
+            if let Some(estimated) = est.cost_usd {
+                let res = self.ledger.reserve(estimated)?;
+                res.commit(estimated);
+            } else if provider.request_usage_cost {
+                self.ledger.check()?;
+            } else {
+                return Err(ProviderError::UnpricedBudget {
+                    provider: name.clone(),
+                });
+            }
+        } else if let Some(estimated) = est.cost_usd {
+            self.ledger.record(estimated);
+        }
+        Ok(est)
     }
 
     /// Estimate USD cost for a completed response when the server omitted `usage`.
@@ -1623,6 +1698,59 @@ mod tests {
     }
 
     #[test]
+    fn client_with_optional_profile_handles_none_empty_override_and_unknown() {
+        let mut p = provider();
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+        let mut careful = std::collections::BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        p.profiles.insert("careful".into(), careful);
+
+        let base = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+
+        // None and empty strings keep the current profile (None on base) and share the ledger.
+        let from_none = base.with_optional_profile(None).unwrap();
+        assert_eq!(from_none.profile(), None);
+        let from_empty = base.with_optional_profile(Some("")).unwrap();
+        assert_eq!(from_empty.profile(), None);
+        from_empty.ledger.record(0.05);
+        assert!((base.ledger.spent() - 0.05).abs() < 1e-9);
+
+        // Non-empty valid profile scopes the client; None and "" inherit that parent profile.
+        let fast_client = base.with_optional_profile(Some("fast")).unwrap();
+        assert_eq!(fast_client.profile(), Some("fast"));
+        assert_eq!(
+            fast_client.with_optional_profile(None).unwrap().profile(),
+            Some("fast")
+        );
+        assert_eq!(
+            fast_client
+                .with_optional_profile(Some(""))
+                .unwrap()
+                .profile(),
+            Some("fast")
+        );
+
+        // A valid override replaces the parent profile without mutating it and shares the ledger.
+        let careful_client = fast_client.with_optional_profile(Some("careful")).unwrap();
+        assert_eq!(careful_client.profile(), Some("careful"));
+        assert_eq!(fast_client.profile(), Some("fast"));
+        careful_client.ledger.record(0.10);
+        assert!((base.ledger.spent() - 0.15).abs() < 1e-9);
+
+        // Unknown non-empty profile fails with the same validation error.
+        let err = base
+            .with_optional_profile(Some("turbo"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("unknown profile `turbo`"), "got: {err}");
+        assert!(err.contains("p.careful"), "got: {err}");
+        assert!(err.contains("p.fast"), "got: {err}");
+    }
+
+    #[test]
     fn transport_classification() {
         let e = ProviderError::Http {
             provider: "p".into(),
@@ -2337,5 +2465,65 @@ mod tests {
         assert_eq!(deltas, vec!["first ", "last"]);
         assert_eq!(completion.text, "first last");
         assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn estimate_and_dry_run_charge_match_internal_budget_math() {
+        let mut priced = Provider {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "test-model".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: Some(1.0),
+            price_out_per_mtok: Some(2.0),
+            request_usage_cost: false,
+            timeout_secs: None,
+            extra: std::collections::BTreeMap::new(),
+            profiles: std::collections::BTreeMap::new(),
+        };
+        let messages = vec![
+            Message::system("You are a helper."),
+            Message::user("Rewrite foo to bar."),
+        ];
+        let opts = ChatOptions {
+            max_tokens: Some(1000),
+            ..Default::default()
+        };
+
+        let expected_prompt = Client::estimate_prompt_tokens(&messages);
+        let expected_cost = Client::estimate_request_cost(&priced, &messages, &opts).unwrap();
+
+        // Single request within limit succeeds and matches internal estimate exactly.
+        let client = Client::new(
+            vec![("stub".into(), priced.clone())],
+            Ledger::new(Some(expected_cost * 1.5)),
+        );
+        let est = client.estimate(&messages, &opts).unwrap();
+        assert_eq!(est.provider, "stub");
+        assert_eq!(est.model, "test-model");
+        assert!(est.diffusion);
+        assert_eq!(est.prompt_tokens, expected_prompt);
+        assert_eq!(est.max_completion_tokens, 1000);
+        assert_eq!(est.cost_usd, Some(expected_cost));
+        assert_eq!(client.ledger.spent(), 0.0);
+
+        // First dry_run_charge fits under 1.5x limit; second breaches cumulative limit.
+        let charged = client.dry_run_charge(&messages, &opts).unwrap();
+        assert_eq!(charged, est);
+        let err = client.dry_run_charge(&messages, &opts).unwrap_err();
+        assert!(matches!(err, ProviderError::Budget { .. }));
+
+        // Unpriced provider reports cost_usd: None without a budget, and UnpricedBudget with one.
+        priced.price_in_per_mtok = None;
+        priced.price_out_per_mtok = None;
+        let unpriced_open = Client::new(vec![("local".into(), priced.clone())], Ledger::new(None));
+        let est_unpriced = unpriced_open.dry_run_charge(&messages, &opts).unwrap();
+        assert_eq!(est_unpriced.cost_usd, None);
+
+        let unpriced_capped = Client::new(vec![("local".into(), priced)], Ledger::new(Some(1.0)));
+        let err = unpriced_capped
+            .dry_run_charge(&messages, &opts)
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::UnpricedBudget { .. }));
     }
 }

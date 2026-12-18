@@ -110,10 +110,8 @@ async fn probe_provider(
 ) -> BenchRow {
     let mut provider = p.clone();
     apply_model_override(&mut provider, opts.model.as_deref());
-    let applied_profile = opts
-        .profile
-        .as_deref()
-        .filter(|pr| !pr.is_empty() && provider.profiles.contains_key(*pr))
+    let applied_profile = config::normalize_profile(opts.profile.as_deref())
+        .filter(|pr| provider.profiles.contains_key(*pr))
         .map(str::to_string);
     let mut row = BenchRow {
         name: name.into(),
@@ -144,12 +142,9 @@ async fn probe_provider(
     let mut client = Client::new(vec![(name.into(), provider)], ledger);
     client.max_retries = 0;
     client.extra = opts.extra.clone();
-    if let Some(scoped) = applied_profile
-        .as_deref()
-        .and_then(|pr| client.with_profile(pr).ok())
-    {
-        client = scoped;
-    }
+    let client = client
+        .with_optional_profile(applied_profile.as_deref())
+        .unwrap_or(client);
 
     let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
     let chat_opts = ChatOptions {
@@ -212,7 +207,7 @@ pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport>
         }
         _ => cfg.providers.iter().collect(),
     };
-    if let Some(pr) = opts.profile.as_deref().filter(|p| !p.is_empty()) {
+    if let Some(pr) = config::normalize_profile(opts.profile.as_deref()) {
         let owned: Vec<_> = targets
             .iter()
             .map(|(k, p)| ((*k).clone(), (*p).clone()))
