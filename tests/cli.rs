@@ -1417,6 +1417,125 @@ fn init_json_emits_envelope_and_writes_config() {
 }
 
 #[test]
+fn init_recovers_from_malformed_local_and_global_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let global_cfg = xdg.join("mercury").join("config.toml");
+    std::fs::create_dir_all(global_cfg.parent().unwrap()).unwrap();
+
+    let malformed_global = "default = \"nonexistent\"\nunknown_field = 123\n";
+    let malformed_local = "not valid toml = [[\n";
+    std::fs::write(&global_cfg, malformed_global).unwrap();
+    let local_cfg = dir.path().join(".mercury.toml");
+    std::fs::write(&local_cfg, malformed_local).unwrap();
+
+    let init_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Without --force, init fails with exit code 1 and leaves malformed local config intact.
+    let err_out = init_cmd()
+        .args(["init"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let err_stderr = String::from_utf8_lossy(&err_out.stderr);
+    assert!(
+        err_stderr.contains("already exists"),
+        "expected overwrite guard message, got: {err_stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        malformed_local
+    );
+
+    // Without --force in --json mode, error envelope is emitted on stdout with exit code 1.
+    let json_err_out = init_cmd()
+        .args(["init", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(json_err_out.stderr.is_empty());
+    let json_err: Value = serde_json::from_slice(&json_err_out.stdout).unwrap();
+    assert_eq!(json_err["ok"], false);
+    assert!(
+        json_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already exists"),
+        "expected overwrite guard in json error, got: {json_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        malformed_local
+    );
+
+    // `mercury init --force` overwrites the malformed local config even when global is malformed.
+    init_cmd()
+        .args(["init", "--force"])
+        .assert()
+        .success()
+        .stdout("wrote .mercury.toml\n");
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // Corrupt local config again and verify `mercury init --force --json`.
+    std::fs::write(&local_cfg, malformed_local).unwrap();
+    let force_json_out = init_cmd()
+        .args(["init", "--force", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&force_json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["path"], ".mercury.toml");
+    assert_eq!(
+        std::fs::read_to_string(&local_cfg).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // Without --force, `mercury init --global` fails with exit code 1 on malformed global config.
+    let global_err = init_cmd()
+        .args(["init", "--global"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let global_err_stderr = String::from_utf8_lossy(&global_err.stderr);
+    assert!(
+        global_err_stderr.contains("already exists"),
+        "expected overwrite guard for global config, got: {global_err_stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&global_cfg).unwrap(),
+        malformed_global
+    );
+
+    // `mercury init --global --force` overwrites the malformed global config.
+    init_cmd()
+        .args(["init", "--global", "--force"])
+        .assert()
+        .success()
+        .stdout(format!("wrote {}\n", global_cfg.display()));
+    assert_eq!(
+        std::fs::read_to_string(&global_cfg).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // After recovering both configs, normal commands like `providers` succeed.
+    init_cmd().args(["providers"]).assert().success();
+}
+
+#[test]
 fn json_usage_errors_emit_envelope_on_stdout() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(dir.path(), "");

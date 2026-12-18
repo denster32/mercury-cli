@@ -287,7 +287,41 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     }
 }
 
+fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
+    let path = if global {
+        config::global_config_path().context("cannot locate a home directory")?
+    } else {
+        PathBuf::from(config::PROJECT_CONFIG_NAME)
+    };
+    if path.exists() && !force {
+        bail!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, config::STARTER_CONFIG)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+            }))?
+        );
+    } else {
+        println!("wrote {}", path.display());
+    }
+    Ok(exit::OK)
+}
+
 async fn run(cli: Cli) -> Result<u8> {
+    if let Command::Init { global, force } = cli.command {
+        return run_init(global, force, cli.global.json);
+    }
+
     let cfg = Config::load(cli.global.config.as_deref())?;
     let ctx = Ctx { cfg, g: cli.global };
 
@@ -546,35 +580,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
-        Command::Init { global, force } => {
-            let path = if global {
-                config::global_config_path().context("cannot locate a home directory")?
-            } else {
-                PathBuf::from(config::PROJECT_CONFIG_NAME)
-            };
-            if path.exists() && !force {
-                bail!(
-                    "{} already exists (use --force to overwrite)",
-                    path.display()
-                );
-            }
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, config::STARTER_CONFIG)?;
-            if ctx.g.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "path": path.display().to_string(),
-                    }))?
-                );
-            } else {
-                println!("wrote {}", path.display());
-            }
-            Ok(exit::OK)
-        }
+        Command::Init { .. } => unreachable!("handled before config load"),
     }
 }
 
