@@ -6,6 +6,14 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Changed
+
+- Empty `gen` prompts and multi-file `edit --lines` now return exit code `2` (usage error) instead of `1`, and emit the JSON error envelope on stdout under `--json`.
+
+### Fixed
+
+- TTY stdin usage errors for `edit -i -`, `batch`, and `gen -` now emit the JSON error envelope on stdout under `--json` instead of plain text on stderr.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.

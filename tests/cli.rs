@@ -1494,6 +1494,84 @@ finally:
     assert_eq!(run_with_pty(&["edit", "a.txt", "-i", "-"]), 2);
     assert_eq!(run_with_pty(&["batch"]), 2);
     assert_eq!(run_with_pty(&["batch", "-"]), 2);
+    assert_eq!(run_with_pty(&["gen"]), 2);
+    assert_eq!(run_with_pty(&["gen", "-"]), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_tty_stdin_json_emits_envelope_on_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let cfg = write_config(dir.path(), "");
+    let bin = assert_cmd::cargo::cargo_bin!("mercury");
+
+    let run_with_pty = |args: &[&str]| -> (i32, Vec<u8>, Vec<u8>) {
+        let script = r#"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    p = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(slave)
+    try:
+        out, err = p.communicate(timeout=5)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        rc = 124
+    sys.stdout.buffer.write(out)
+    sys.stderr.buffer.write(err)
+    sys.exit(rc)
+finally:
+    os.close(master)
+"#;
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(bin)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("python3 required for pty test");
+        (
+            output.status.code().unwrap_or(-1),
+            output.stdout,
+            output.stderr,
+        )
+    };
+
+    for (args, expected_err) in [
+        (
+            &["--json", "edit", "a.txt", "-i", "-"][..],
+            "edit -i - needs instruction text on stdin",
+        ),
+        (
+            &["--json", "batch"][..],
+            "batch needs a JSONL file or jobs on stdin",
+        ),
+        (
+            &["--json", "batch", "-"][..],
+            "batch needs a JSONL file or jobs on stdin",
+        ),
+        (
+            &["--json", "gen", "-"][..],
+            "gen needs a PROMPT argument or text on stdin",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_with_pty(args);
+        assert_eq!(code, 2, "args: {args:?}");
+        assert!(
+            stderr.is_empty(),
+            "expected empty stderr for {args:?}, got: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], expected_err);
+    }
 }
 
 #[test]
@@ -1677,6 +1755,113 @@ fn json_usage_errors_emit_envelope_on_stdout() {
         .clone();
     assert!(out.stdout.is_empty());
     assert!(!out.stderr.is_empty());
+}
+
+#[test]
+fn empty_gen_prompt_exits_with_usage_code_and_json_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let plain_arg = mercury(dir.path(), &cfg)
+        .args(["gen", "   "])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(plain_arg.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(plain_arg.stderr).unwrap(),
+        "mercury: empty prompt\n"
+    );
+
+    let json_arg = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", ""])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(json_arg.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&json_arg.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "empty prompt");
+
+    for args in [&["--json", "gen"][..], &["--json", "gen", "-"][..]] {
+        let out = mercury(dir.path(), &cfg)
+            .args(args)
+            .write_stdin("   \t\n")
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "empty prompt");
+    }
+
+    let plain_stdin = mercury(dir.path(), &cfg)
+        .args(["gen"])
+        .write_stdin("  \n")
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(plain_stdin.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(plain_stdin.stderr).unwrap(),
+        "mercury: empty prompt\n"
+    );
+}
+
+#[test]
+fn multi_file_edit_lines_exits_with_usage_code_and_json_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let plain = mercury(dir.path(), &cfg)
+        .args(["edit", "a.txt", "b.txt", "-i", "rename", "--lines", "1:1"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(plain.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(plain.stderr).unwrap(),
+        "mercury: --lines applies to a single file\n"
+    );
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json", "edit", "a.txt", "b.txt", "-i", "rename", "--lines", "1:1",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(json_out.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "--lines applies to a single file");
+}
+
+#[test]
+fn help_mentions_exit_code_4_truncated_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let help = mercury(dir.path(), &cfg)
+        .arg("--help")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        stdout.contains("4 some jobs failed or output truncated"),
+        "expected exit-4 truncation note in --help, got:\n{stdout}"
+    );
 }
 
 #[test]
@@ -2447,6 +2632,121 @@ fn gen_stream_rejects_json_and_code() {
         .code(2);
 }
 
+#[test]
+fn gen_stream_estimates_cost_under_max_cost_when_sse_omits_usage() {
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({ "__sse": [
+                { "model": "stub-dllm", "choices": [{ "delta": { "content": "Hello" } }] },
+                { "choices": [{ "delta": { "content": " world" } }] },
+                { "choices": [{ "delta": {}, "finish_reason": "stop" }] }
+            ] }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "gen", "--stream", "say hi"])
+        .assert()
+        .success()
+        .stdout("Hello world\n")
+        .stderr(predicates::str::contains("$"));
+}
+
+#[test]
+fn gen_stream_retries_http_400_without_stream_options() {
+    let stub = Stub::start(|req, _| {
+        if req.get("stream_options").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "unknown field: stream_options" } }),
+            )
+        } else {
+            (
+                200,
+                json!({ "__sse": [
+                    { "model": "stub-dllm", "choices": [{ "delta": { "content": "retried ok" } }] },
+                    { "choices": [{ "delta": {}, "finish_reason": "stop" }] }
+                ] }),
+            )
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("retried ok\n");
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["stream"], true);
+    assert!(reqs[0].get("stream_options").is_some());
+    assert_eq!(reqs[1]["stream"], true);
+    assert!(reqs[1].get("stream_options").is_none());
+
+    // A genuine HTTP 400 after stripping stream_options still fails without falling back.
+    let bad = Stub::start(|_, _| (400, json!({ "error": { "message": "invalid prompt" } })));
+    let spare = Stub::start(|_, _| (200, sse(&["spare"], "stop")));
+    let cfg = two_provider_config(dir.path(), &bad.url, &spare.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("invalid prompt"));
+    assert_eq!(bad.count(), 2);
+    assert_eq!(spare.count(), 0);
+}
+
+#[test]
+fn gen_stream_fails_on_premature_eof_without_done_or_finish_reason() {
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "__sse": [
+                    { "model": "stub-dllm", "choices": [{ "delta": { "content": "halfway" } }] }
+                ],
+                "__no_done": true
+            }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(1)
+        .stdout("halfway\n")
+        .stderr(predicates::str::contains("prematurely"));
+}
+
+#[test]
+fn gen_stream_falls_back_after_failure_inside_think_and_resets_filter() {
+    let broken_think = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "__sse": [
+                    { "choices": [{ "delta": { "content": "<think>still thinking" } }] },
+                    { "error": { "message": "upstream reset mid-think" } }
+                ]
+            }),
+        )
+    });
+    let spare = Stub::start(|_, _| (200, sse(&["clean fallback"], "stop")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_config(dir.path(), &broken_think.url, &spare.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("clean fallback\n");
+    assert_eq!(broken_think.count(), 1);
+    assert_eq!(spare.count(), 1);
+}
+
 // ---------------------------------------------------------------- --profile
 
 fn profile_config(dir: &Path, first: &str, second: &str) -> PathBuf {
@@ -3209,4 +3509,223 @@ model = "qwen/qwen3.7-flash"
         .code(1)
         .stderr(predicates::str::contains("fast"))
         .stderr(predicates::str::contains("base_url"));
+}
+
+// ------------------------------------------------ budget fallback & usage billing
+
+#[test]
+fn request_usage_cost_preset_runs_under_max_cost_and_rejects_missing_cost() {
+    let billed = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "qwen/qwen3.7-flash",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10, "cost": 0.0025 }
+            }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "fast"
+fallback = ["fast"]
+max_cost_usd = 0.50
+[providers.fast]
+base_url = "{url}"
+model = "qwen/qwen3.7-flash"
+request_usage_cost = true
+"#,
+            url = billed.url
+        ),
+    );
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["output"], "ok");
+    let cost = v["meta"]["usage"]["cost_usd"].as_f64().unwrap();
+    assert!((cost - 0.0025).abs() < 1e-9);
+    assert_eq!(billed.last()["usage"]["include"], true);
+
+    // If the server omits usage.cost under a spend cap, mercury fails with UnpricedBudget.
+    let unbilled = Stub::start(|_, _| (200, reply("missing cost")));
+    let cfg_unbilled = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "fast"
+fallback = ["fast"]
+[providers.fast]
+base_url = "{url}"
+model = "qwen/qwen3.7-flash"
+request_usage_cost = true
+"#,
+            url = unbilled.url
+        ),
+    );
+    mercury(dir.path(), &cfg_unbilled)
+        .args(["--max-cost", "0.50", "gen", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            "cannot enforce spend limit for provider `fast`",
+        ));
+    assert_eq!(unbilled.count(), 1);
+}
+
+#[test]
+fn model_override_clears_hosted_preset_prices_but_preserves_local_zero() {
+    let stub =
+        Stub::start(|req, _| json_reply_with_model(req["model"].as_str().unwrap_or("m"), "hi"));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "zenmux"
+fallback = ["local", "zenmux", "openrouter"]
+[providers.local]
+base_url = "{url}"
+model = "inclusionAI/LLaDA2.1-mini"
+diffusion = true
+[providers.zenmux]
+base_url = "{url}"
+model = "inclusionai/llada2.1-flash"
+diffusion = true
+[providers.openrouter]
+base_url = "{url}"
+model = "deepseek/deepseek-v4-flash"
+"#,
+            url = stub.url
+        ),
+    );
+
+    // Overriding zenmux with --model clears preset token prices (cost_usd omitted when server omits cost).
+    let out = mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", "test-key")
+        .args([
+            "--provider",
+            "zenmux",
+            "--model",
+            "other/model",
+            "--json",
+            "gen",
+            "hi",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert!(v["meta"]["usage"].get("cost_usd").is_none());
+
+    // Overriding openrouter with MERCURY_MODEL also clears preset token prices.
+    let out = mercury(dir.path(), &cfg)
+        .env("OPENROUTER_API_KEY", "test-key")
+        .env("MERCURY_MODEL", "other/or-model")
+        .args(["--provider", "openrouter", "--json", "gen", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert!(v["meta"]["usage"].get("cost_usd").is_none());
+
+    // Overriding local preserves Some(0.0) pricing and succeeds under --max-cost.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--provider",
+            "local",
+            "--model",
+            "qwen3-coder",
+            "--max-cost",
+            "0.01",
+            "--json",
+            "gen",
+            "hi",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["meta"]["usage"]["cost_usd"], json!(0.0));
+}
+
+fn json_reply_with_model(model: &str, text: &str) -> (u16, Value) {
+    (
+        200,
+        json!({
+            "model": model,
+            "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+        }),
+    )
+}
+
+#[test]
+fn auto_fallback_skips_over_budget_provider_and_reports_estimates_when_all_exceed() {
+    let costly = Stub::start(|_, _| (200, reply("from zenmux")));
+    let cheap = Stub::start(|_, _| (200, reply("from openrouter")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["zenmux", "openrouter"]
+[providers.zenmux]
+base_url = "{costly}"
+model = "inclusionai/llada2.1-flash"
+diffusion = true
+price_in_per_mtok = 0.28
+price_out_per_mtok = 2.85
+[providers.openrouter]
+base_url = "{cheap}"
+model = "deepseek/deepseek-v4-flash"
+price_in_per_mtok = 0.09
+price_out_per_mtok = 0.18
+"#,
+            costly = costly.url,
+            cheap = cheap.url
+        ),
+    );
+
+    // Default gen max_tokens = 4096 -> zenmux estimates ~$0.0117 (> $0.01), openrouter ~$0.0007 (fits).
+    let out = mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", "test-key")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .args(["--max-cost", "0.01", "--json", "gen", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["output"], "from openrouter");
+    assert_eq!(v["meta"]["provider"], "openrouter");
+    assert_eq!(v["meta"]["fell_back_from"], json!(["zenmux"]));
+    assert_eq!(costly.count(), 0);
+    assert_eq!(cheap.count(), 1);
+
+    // When every candidate exceeds the cap, stderr reports each provider's estimated cost, spent, and limit.
+    mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", "test-key")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .args(["--max-cost", "0.0001", "gen", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("zenmux"))
+        .stderr(predicates::str::contains("openrouter"))
+        .stderr(predicates::str::contains("$0.0117"))
+        .stderr(predicates::str::contains("$0.0007"))
+        .stderr(predicates::str::contains("$0.0000"))
+        .stderr(predicates::str::contains("$0.0001"))
+        .stderr(predicates::str::contains("--max-tokens"));
 }
