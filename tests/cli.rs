@@ -420,6 +420,111 @@ fn gen_reads_prompt_from_stdin() {
 }
 
 #[test]
+fn gen_combines_positional_prompt_with_piped_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "write a commit message for this diff"])
+        .write_stdin("diff --git a/a.rs b/a.rs\n+fn f() {}\n")
+        .assert()
+        .success()
+        .stdout(
+            "echo:write a commit message for this diff\n\ndiff --git a/a.rs b/a.rs\n+fn f() {}\n",
+        );
+    assert_eq!(
+        user_prompt(&stub.last()),
+        "write a commit message for this diff\n\ndiff --git a/a.rs b/a.rs\n+fn f() {}\n"
+    );
+}
+
+#[test]
+fn gen_stream_combines_positional_prompt_with_piped_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req).to_string();
+        (200, sse(&["streamed:", &prompt], "stop"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "--stream", "explain this stack trace"])
+        .write_stdin("thread 'main' panicked at src/main.rs:1:1\n")
+        .assert()
+        .success()
+        .stdout("streamed:explain this stack trace\n\nthread 'main' panicked at src/main.rs:1:1\n");
+    let req = stub.last();
+    assert_eq!(req["stream"], true);
+    assert_eq!(
+        user_prompt(&req),
+        "explain this stack trace\n\nthread 'main' panicked at src/main.rs:1:1\n"
+    );
+}
+
+#[test]
+fn gen_ignores_empty_or_whitespace_piped_stdin_with_positional_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "say hi"])
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout("echo:say hi\n");
+    mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "say hi"])
+        .write_stdin("   \n\t\n")
+        .assert()
+        .success()
+        .stdout("echo:say hi\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn gen_with_positional_prompt_does_not_block_on_tty_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| (200, reply(&format!("echo:{}", user_prompt(req)))));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury");
+    let script = r#"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    p = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    os.close(slave)
+    try:
+        out, err = p.communicate(timeout=5)
+        sys.stdout.buffer.write(out)
+        sys.stderr.buffer.write(err)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        rc = 124
+    sys.exit(rc)
+finally:
+    os.close(master)
+"#;
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(bin)
+        .arg("--config")
+        .arg(&cfg)
+        .args(["-q", "gen", "say hi"])
+        .current_dir(dir.path())
+        .output()
+        .expect("python3 required for pty test");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "echo:say hi\n");
+    assert_eq!(user_prompt(&stub.last()), "say hi");
+}
+
+#[test]
 fn falls_back_when_first_provider_is_down() {
     let dir = tempfile::tempdir().unwrap();
     let dead = TcpListener::bind("127.0.0.1:0").unwrap();
