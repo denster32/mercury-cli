@@ -4755,3 +4755,482 @@ fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
         .unwrap()
         .contains("verify passed"));
 }
+
+#[test]
+fn dry_run_gen_zero_http_json_unpriced_and_budget() {
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let dir = tempfile::tempdir().unwrap();
+    let ctx_file = dir.path().join("ref.txt");
+    std::fs::write(&ctx_file, "reference context body\n").unwrap();
+
+    let priced_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+
+    // 1. Human-readable gen --dry-run
+    let out = mercury(dir.path(), &priced_cfg)
+        .args(["gen", "--dry-run", "--max-tokens", "512", "hello world"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("dry-run gen"), "stdout: {stdout}");
+    assert!(stdout.contains("stub/stub-dllm"), "stdout: {stdout}");
+    assert!(stdout.contains("<=512 out tok"), "stdout: {stdout}");
+    assert!(stdout.contains('$'), "stdout: {stdout}");
+    assert_eq!(stub.count(), 0);
+
+    // 2. JSON gen --dry-run with --context
+    let json_out = mercury(dir.path(), &priced_cfg)
+        .args([
+            "--json",
+            "--dry-run",
+            "gen",
+            "-c",
+            "ref.txt",
+            "--system",
+            "be terse",
+            "--max-tokens",
+            "256",
+            "explain",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["provider"], "stub");
+    assert_eq!(body["model"], "stub-dllm");
+    assert_eq!(body["diffusion"], true);
+    assert!(body["prompt_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(body["max_completion_tokens"], 256);
+    assert!(body["cost_usd"].as_f64().unwrap() > 0.0);
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[0]["content"], "be terse");
+    assert!(msgs[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("reference context body"));
+    assert_eq!(stub.count(), 0);
+
+    // 3. Budget violation during gen --dry-run
+    let budget_out = mercury(dir.path(), &priced_cfg)
+        .args([
+            "--json",
+            "--dry-run",
+            "--max-cost",
+            "0.000001",
+            "gen",
+            "--max-tokens",
+            "4096",
+            "hello",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let budget_body: Value = serde_json::from_slice(&budget_out.stdout).unwrap();
+    assert_eq!(budget_body["ok"], false);
+    assert!(budget_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("spend limit exceeded"));
+    assert_eq!(stub.count(), 0);
+
+    // 4. Unpriced provider reports cost_usd: null in JSON and `cost n/a` in human output
+    let unpriced_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-local"
+"#,
+            stub.url
+        ),
+    );
+    let unpriced_plain = mercury(dir.path(), &unpriced_cfg)
+        .args(["gen", "--dry-run", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(unpriced_plain.stdout)
+        .unwrap()
+        .contains("cost n/a"));
+
+    let unpriced_json = mercury(dir.path(), &unpriced_cfg)
+        .args(["--json", "gen", "--dry-run", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ubody: Value = serde_json::from_slice(&unpriced_json.stdout).unwrap();
+    assert!(ubody.get("cost_usd").is_some());
+    assert!(ubody["cost_usd"].is_null());
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn dry_run_edit_selectors_budget_and_no_writes_or_verify() {
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let a_orig = "fn alpha() {\n    let x = 1;\n}\n\nfn beta() {\n    let y = 2;\n}\n";
+    let b_orig = "fn beta() {\n    let z = 3;\n}\n";
+    std::fs::write(&a, a_orig).unwrap();
+    std::fs::write(&b, b_orig).unwrap();
+    let marker_file = dir.path().join("verify_ran.txt");
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+
+    // 1. --symbol across multiple files with --write and --verify: resolves exact line ranges,
+    // writes nothing, never runs --verify, sends 0 HTTP requests.
+    let verify_cmd = format!("echo ran > {}", marker_file.display());
+    let sym_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "--dry-run",
+            "edit",
+            "a.rs",
+            "b.rs",
+            "-i",
+            "rename y/z",
+            "--symbol",
+            "beta",
+            "--write",
+            "--verify",
+            &verify_cmd,
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let sym_body: Value = serde_json::from_slice(&sym_out.stdout).unwrap();
+    assert_eq!(sym_body["ok"], true);
+    assert_eq!(sym_body["dry_run"], true);
+    assert!(sym_body.get("verify").is_none());
+    assert_eq!(sym_body["files"][0]["dry_run"]["lines"], "5:7");
+    assert_eq!(sym_body["files"][1]["dry_run"]["lines"], "1:3");
+    assert_eq!(sym_body["files"][0]["written"], false);
+    assert!(
+        sym_body["files"][0]["dry_run"]["messages"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 2
+    );
+    assert!(!marker_file.exists());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), a_orig);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), b_orig);
+    assert_eq!(stub.count(), 0);
+
+    // 2. --lines and --regex in human-readable output
+    let lines_out = mercury(dir.path(), &cfg)
+        .args(["edit", "--dry-run", "a.rs", "-i", "fix", "--lines", "1:3"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines_str = String::from_utf8(lines_out.stdout).unwrap();
+    assert!(lines_str.contains("(lines 1:3)"), "stdout: {lines_str}");
+
+    let regex_out = mercury(dir.path(), &cfg)
+        .args(["edit", "--dry-run", "a.rs", "-i", "fix", "--regex", "let y"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let regex_str = String::from_utf8(regex_out.stdout).unwrap();
+    assert!(regex_str.contains("(lines 6:6)"), "stdout: {regex_str}");
+
+    // 3. Selector error reports local error with exit code 1 and 0 HTTP requests
+    let err_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "--dry-run",
+            "edit",
+            "a.rs",
+            "-i",
+            "fix",
+            "--symbol",
+            "nonexistent",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let err_body: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_body["ok"], false);
+    assert!(err_body["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("matched 0 declarations"));
+
+    // 4. Cumulative --max-cost allows first file and blocks second (partial exit 4)
+    let first_cost = sym_body["files"][0]["dry_run"]["cost_usd"]
+        .as_f64()
+        .unwrap();
+    let tight_limit = format!("{:.6}", first_cost * 1.2);
+    let cap_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "--dry-run",
+            "--max-cost",
+            &tight_limit,
+            "edit",
+            "a.rs",
+            "b.rs",
+            "-i",
+            "rename",
+            "--symbol",
+            "beta",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let cap_body: Value = serde_json::from_slice(&cap_out.stdout).unwrap();
+    assert_eq!(cap_body["files"][0]["ok"], true);
+    assert_eq!(cap_body["files"][1]["ok"], false);
+    assert!(cap_body["files"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("spend limit exceeded"));
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn dry_run_fill_reports_line_and_missing_marker() {
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("f.rs");
+    let orig = "fn main() {\n    // MERCURY:FILL print greeting\n}\n";
+    std::fs::write(&f, orig).unwrap();
+    let no_marker = dir.path().join("empty.rs");
+    std::fs::write(&no_marker, "fn main() {}\n").unwrap();
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+
+    let plain = mercury(dir.path(), &cfg)
+        .args(["fill", "--dry-run", "--write", "f.rs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain_str = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain_str.contains("(line 2)"), "stdout: {plain_str}");
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "--dry-run", "f.rs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["files"][0]["dry_run"]["line"], 2);
+    assert_eq!(body["files"][0]["written"], false);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+
+    let miss = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "--dry-run", "empty.rs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let miss_body: Value = serde_json::from_slice(&miss.stdout).unwrap();
+    assert_eq!(miss_body["ok"], false);
+    assert!(miss_body["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn dry_run_batch_jsonl_duplicates_and_budget() {
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let f = dir.path().join("f.rs");
+    let a_orig = "fn one() {\n    1\n}\n";
+    let f_orig = "fn hole() {\n    // MERCURY:FILL body\n}\n";
+    std::fs::write(&a, a_orig).unwrap();
+    std::fs::write(&f, f_orig).unwrap();
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+
+    let jobs = [
+        json!({"id": "e1", "op": "edit", "file": "a.rs", "instruction": "inc", "symbol": "one"}),
+        json!({"id": "f1", "op": "fill", "file": "f.rs"}),
+        json!({"id": "g1", "op": "gen", "prompt": "say hi", "max_tokens": 128}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    // 1. Bare batch --dry-run emits JSONL in input order
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", "--dry-run"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[0]["dry_run"]["lines"], "1:3");
+    assert_eq!(lines[1]["id"], "f1");
+    assert_eq!(lines[1]["dry_run"]["line"], 2);
+    assert_eq!(lines[2]["id"], "g1");
+    assert_eq!(lines[2]["dry_run"]["max_completion_tokens"], 128);
+    assert!(lines[2]["dry_run"]["messages"].as_array().unwrap().len() == 1);
+    assert_eq!(stub.count(), 0);
+
+    // 2. --json batch --dry-run wraps in single object with dry_run: true
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--dry-run"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["results"].as_array().unwrap().len(), 3);
+
+    // 3. Duplicate targets with --write during --dry-run -> exit 4 (partial)
+    let dup_jobs = [
+        json!({"id": "d1", "op": "edit", "file": "a.rs", "instruction": "first"}),
+        json!({"id": "d2", "op": "edit", "file": "./a.rs", "instruction": "second"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let dup_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--dry-run", "--write"])
+        .write_stdin(dup_jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let dup_lines: Vec<Value> = String::from_utf8(dup_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(dup_lines[0]["ok"], true);
+    assert_eq!(dup_lines[1]["ok"], false);
+    assert!(dup_lines[1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate target"));
+
+    // 4. All jobs failing budget -> exit 1
+    let fail_jobs =
+        json!({"id": "g1", "op": "gen", "prompt": "hi", "max_tokens": 4096}).to_string();
+    mercury(dir.path(), &cfg)
+        .args(["batch", "--dry-run", "--max-cost", "0.000001"])
+        .write_stdin(fail_jobs)
+        .assert()
+        .code(1);
+
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), a_orig);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), f_orig);
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn dry_run_rejects_non_model_subcommands_and_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "default = \"local\"\nfallback = []\n");
+
+    for args in [
+        vec!["--dry-run", "init"],
+        vec!["--dry-run", "providers"],
+        vec!["--dry-run", "doctor"],
+        vec!["--dry-run", "mcp"],
+        vec!["--dry-run", "gen", "--stream", "hi"],
+    ] {
+        mercury(dir.path(), &cfg).args(&args).assert().code(2);
+        let mut json_args = vec!["--json"];
+        json_args.extend(args);
+        let out = mercury(dir.path(), &cfg)
+            .args(&json_args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().unwrap().contains("--dry-run"));
+    }
+    assert!(!dir.path().join(".mercury.toml").exists());
+}

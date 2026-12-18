@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ops::{self, FileJob, FileTask, RunOptions, VerifyReport};
+use crate::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, VerifyReport};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
@@ -223,10 +223,9 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::Gen { .. } => None,
         })
         .collect();
-    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = ops::run_unordered_in_order(
-        jobs.into_iter().zip(dups),
-        opts.concurrency,
-        |(job, dup)| {
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> =
+        ops::run_unordered_in_order(jobs.into_iter().zip(dups), concurrency, |(job, dup)| {
             let mut per_job = base_per_job.clone();
             async move {
                 match job {
@@ -311,20 +310,40 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         if req.max_tokens.is_none() {
                             req.max_tokens = opts.max_tokens;
                         }
-                        let v = match tasks::generate(job_client, &req).await {
-                            Ok(r) => json!({
-                                "id": id, "ok": !r.truncated, "output": r.output,
-                                "truncated": r.truncated, "meta": r.meta
-                            }),
-                            Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        let v = if opts.dry_run {
+                            let (messages, chat_opts) = tasks::prepare_gen(&req);
+                            match job_client.dry_run_charge(&messages, &chat_opts) {
+                                Ok(estimate) => json!({
+                                    "id": id,
+                                    "ok": true,
+                                    "dry_run": DryRunPreview {
+                                        estimate,
+                                        lines: None,
+                                        line: None,
+                                        messages,
+                                    },
+                                }),
+                                Err(e) => {
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
+                                }
+                            }
+                        } else {
+                            match tasks::generate(job_client, &req).await {
+                                Ok(r) => json!({
+                                    "id": id, "ok": !r.truncated, "output": r.output,
+                                    "truncated": r.truncated, "meta": r.meta
+                                }),
+                                Err(e) => {
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
+                                }
+                            }
                         };
                         (v, None)
                     }
                 }
             }
-        },
-    )
-    .await;
+        })
+        .await;
 
     let mut results = Vec::with_capacity(outcomes.len());
     let mut written_originals: Vec<(PathBuf, String)> = Vec::new();
@@ -340,7 +359,9 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
         }
     }
 
-    let verify = {
+    let verify = if opts.dry_run {
+        None
+    } else {
         let written: Vec<(&Path, &str)> = written_originals
             .iter()
             .map(|(p, c)| (p.as_path(), c.as_str()))

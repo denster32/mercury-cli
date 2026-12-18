@@ -465,7 +465,7 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
-fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
+pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
     for (path, body) in &req.context {
         user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
@@ -488,7 +488,7 @@ fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
-    let (messages, opts) = gen_messages(req);
+    let (messages, opts) = prepare_gen(req);
     let c = client.chat(&messages, &opts).await?;
     let output = if req.code_only {
         extract_code(&c.text)
@@ -510,7 +510,7 @@ pub async fn generate_stream(
     req: &GenRequest,
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<GenResult> {
-    let (messages, opts) = gen_messages(req);
+    let (messages, opts) = prepare_gen(req);
     struct ThinkSink<'a> {
         filter: ThinkFilter,
         output: String,
@@ -660,12 +660,19 @@ fn context_block(context: &[(String, String)]) -> String {
 /// Lines before and after an edited region.
 type Splice<'a> = (Vec<&'a str>, Vec<&'a str>);
 
-pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
+pub struct PreparedEdit<'a> {
+    pub messages: Vec<Message>,
+    pub opts: ChatOptions,
+    pub range: Option<LineRange>,
+    splice: Option<Splice<'a>>,
+}
+
+pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
     let ctx = context_block(req.context);
 
-    let (user, splice, budget): (String, Option<Splice>, u32) = match req.range {
+    let (user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
         None => (
             format!(
                 "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
@@ -713,19 +720,28 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
-    let c = client
-        .chat(&[Message::system(EDIT_SYSTEM), Message::user(user)], &opts)
-        .await?;
+    Ok(PreparedEdit {
+        messages: vec![Message::system(EDIT_SYSTEM), Message::user(user)],
+        opts,
+        range: req.range,
+        splice,
+    })
+}
+
+pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
+    let display = req.path.display().to_string();
+    let prepared = prepare_edit(req)?;
+    let c = client.chat(&prepared.messages, &prepared.opts).await?;
     if c.truncated() {
         bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol.");
     }
     let body = extract_code(&c.text);
-    if body.trim().is_empty() && !req.original.trim().is_empty() && splice.is_none() {
+    if body.trim().is_empty() && !req.original.trim().is_empty() && prepared.splice.is_none() {
         bail!("{display}: model returned an empty file; refusing to apply");
     }
     let eol = detect_line_ending(req.original);
     let body = normalize_line_endings(&body, eol);
-    let new_content = match splice {
+    let new_content = match prepared.splice {
         None => match_trailing_newline(req.original, body),
         Some((before, after)) => {
             let mut parts: Vec<String> = before.iter().map(|s| s.to_string()).collect();
@@ -762,7 +778,16 @@ pub struct FillOutcome {
     pub meta: Meta,
 }
 
-pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
+pub struct PreparedFill<'a> {
+    pub messages: Vec<Message>,
+    pub opts: ChatOptions,
+    pub line: usize,
+    indent: String,
+    lines: Vec<&'a str>,
+    idx: usize,
+}
+
+pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
@@ -809,9 +834,20 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
-    let c = client
-        .chat(&[Message::system(FILL_SYSTEM), Message::user(user)], &opts)
-        .await?;
+    Ok(PreparedFill {
+        messages: vec![Message::system(FILL_SYSTEM), Message::user(user)],
+        opts,
+        line: idx + 1,
+        indent,
+        lines,
+        idx,
+    })
+}
+
+pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
+    let display = req.path.display().to_string();
+    let prepared = prepare_fill(req)?;
+    let c = client.chat(&prepared.messages, &prepared.opts).await?;
     if c.truncated() {
         bail!("{display}: fill output was cut off (finish_reason=length); raise --max-tokens");
     }
@@ -820,14 +856,21 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
         return Err(anyhow!("{display}: model returned an empty fill"));
     }
     let eol = detect_line_ending(req.original);
-    let filled = normalize_line_endings(&reindent(&filled, &indent), eol);
-    let mut parts: Vec<String> = lines[..idx].iter().map(|s| s.to_string()).collect();
+    let filled = normalize_line_endings(&reindent(&filled, &prepared.indent), eol);
+    let mut parts: Vec<String> = prepared.lines[..prepared.idx]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     parts.push(filled.clone());
-    parts.extend(lines[idx + 1..].iter().map(|s| s.to_string()));
+    parts.extend(
+        prepared.lines[prepared.idx + 1..]
+            .iter()
+            .map(|s| s.to_string()),
+    );
     Ok(FillOutcome {
         new_content: match_trailing_newline(req.original, parts.join(eol)),
         filled,
-        line: idx + 1,
+        line: prepared.line,
         meta: Meta::from(&c),
     })
 }
