@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -29,6 +29,10 @@ enum RawJob {
         instruction: String,
         #[serde(default)]
         lines: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
         #[serde(default)]
@@ -111,21 +115,40 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 file,
                 instruction,
                 lines,
+                regex,
+                symbol,
                 context,
                 max_tokens,
                 temperature,
                 profile,
-            } => Job::File {
-                id: id.unwrap_or_else(default_id),
-                job: FileJob {
-                    path: file,
-                    task: FileTask::Edit { instruction, lines },
-                },
-                context,
-                max_tokens,
-                temperature,
-                profile,
-            },
+            } => {
+                if usize::from(lines.is_some())
+                    + usize::from(regex.is_some())
+                    + usize::from(symbol.is_some())
+                    > 1
+                {
+                    bail!(
+                        "batch line {}: specify at most one of `lines`, `regex`, or `symbol`",
+                        n + 1
+                    );
+                }
+                Job::File {
+                    id: id.unwrap_or_else(default_id),
+                    job: FileJob {
+                        path: file,
+                        task: FileTask::Edit {
+                            instruction,
+                            lines,
+                            regex,
+                            symbol,
+                        },
+                    },
+                    context,
+                    max_tokens,
+                    temperature,
+                    profile,
+                }
+            }
             RawJob::Fill {
                 id,
                 file,
@@ -616,6 +639,8 @@ mod tests {
                     task: FileTask::Edit {
                         instruction: "update".into(),
                         lines: None,
+                        regex: None,
+                        symbol: None,
                     },
                 },
                 context: Vec::new(),
@@ -778,5 +803,57 @@ mod tests {
         // Job 3 has empty profile -> falls back to startup `fast`.
         assert_eq!(reqs[2]["steps"], 8);
         assert_eq!(reqs[2]["block_length"], 4);
+    }
+
+    #[tokio::test]
+    async fn parses_regex_and_symbol_and_rejects_conflicting_selectors() {
+        let jobs = parse(
+            "{\"id\":\"r\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"regex\":\"foo\"}\n\
+             {\"id\":\"s\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"symbol\":\"bar\"}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            &jobs[0],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: Some(r),
+                        symbol: None,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if r == "foo"
+        ));
+        assert!(matches!(
+            &jobs[1],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: None,
+                        symbol: Some(s),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if s == "bar"
+        ));
+        let err = parse(
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":\"1:2\",\"regex\":\"foo\"}",
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.contains("batch line 1") && err.contains("at most one"),
+            "got: {err}"
+        );
     }
 }

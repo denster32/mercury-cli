@@ -103,8 +103,14 @@ enum Command {
         #[arg(short, long)]
         instruction: String,
         /// Only rewrite this 1-based inclusive line range, START:END.
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with_all = ["regex", "symbol"])]
         lines: Option<String>,
+        /// Only rewrite the lines enclosing the unique regex match.
+        #[arg(long, conflicts_with_all = ["lines", "symbol"])]
+        regex: Option<String>,
+        /// Only rewrite the declaration block for this symbol name.
+        #[arg(long, conflicts_with_all = ["lines", "regex"])]
+        symbol: Option<String>,
         /// Read-only reference file to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
@@ -444,6 +450,8 @@ async fn run(cli: Cli) -> Result<u8> {
             files,
             instruction,
             lines,
+            regex,
+            symbol,
             context,
             apply,
         } => {
@@ -459,6 +467,8 @@ async fn run(cli: Cli) -> Result<u8> {
                     task: FileTask::Edit {
                         instruction: instruction.clone(),
                         lines: lines.clone(),
+                        regex: regex.clone(),
+                        symbol: symbol.clone(),
                     },
                 })
                 .collect();
@@ -1022,6 +1032,8 @@ mod tests {
             files: vec![PathBuf::from("a.rs")],
             instruction: "-".into(),
             lines: None,
+            regex: None,
+            symbol: None,
             context: Vec::new(),
             apply: dummy_apply(),
         };
@@ -1063,6 +1075,8 @@ mod tests {
             files: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
             instruction: "rename".into(),
             lines: Some("1:5".into()),
+            regex: None,
+            symbol: None,
             context: Vec::new(),
             apply: dummy_apply(),
         };
@@ -1092,6 +1106,8 @@ mod tests {
             files: vec![PathBuf::from("a.rs")],
             instruction: "rename".into(),
             lines: Some("1:5".into()),
+            regex: None,
+            symbol: None,
             context: Vec::new(),
             apply: dummy_apply(),
         };

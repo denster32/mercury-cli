@@ -115,6 +115,8 @@ fn tool_list() -> Value {
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
                     "instruction": {"type": "string", "description": "Precise description of the change."},
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
+                    "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
+                    "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
@@ -191,6 +193,10 @@ struct EditArgs {
     instruction: String,
     #[serde(default)]
     lines: Option<String>,
+    #[serde(default)]
+    regex: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
     #[serde(default)]
@@ -276,6 +282,12 @@ async fn call_tool(
             if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
+            let selectors = usize::from(parsed.lines.is_some())
+                + usize::from(parsed.regex.is_some())
+                + usize::from(parsed.symbol.is_some());
+            if selectors > 1 {
+                anyhow::bail!("specify at most one of `lines`, `regex`, or `symbol`");
+            }
             let write = parsed.write || parsed.verify.is_some();
             let _guard = if write {
                 locks.acquire(parsed.verify.is_some(), &parsed.files).await
@@ -291,6 +303,8 @@ async fn call_tool(
                     task: FileTask::Edit {
                         instruction: parsed.instruction.clone(),
                         lines: parsed.lines.clone(),
+                        regex: parsed.regex.clone(),
+                        symbol: parsed.symbol.clone(),
                     },
                 })
                 .collect();

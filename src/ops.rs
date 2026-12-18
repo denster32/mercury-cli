@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Usage};
-use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
+use crate::tasks::{self, EditRequest, FillRequest, Meta};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(
@@ -123,6 +123,10 @@ pub enum FileTask {
         instruction: String,
         #[serde(default)]
         lines: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
     },
     Fill {
         #[serde(default)]
@@ -222,10 +226,20 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
     let result = match &job.task {
-        FileTask::Edit { instruction, lines } => {
-            let range = match lines.as_deref().map(str::parse::<LineRange>).transpose() {
+        FileTask::Edit {
+            instruction,
+            lines,
+            regex,
+            symbol,
+        } => {
+            let range = match tasks::resolve_edit_range(
+                &original,
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+            ) {
                 Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("bad line range: {e}")),
+                Err(e) => return failed(&job.path, format!("{e:#}")),
             };
             tasks::edit(
                 client,
@@ -1310,6 +1324,8 @@ mod tests {
                 task: FileTask::Edit {
                     instruction: "update".into(),
                     lines: None,
+                    regex: None,
+                    symbol: None,
                 },
             });
         }
@@ -1341,6 +1357,8 @@ mod tests {
                 task: FileTask::Edit {
                     instruction: "update".into(),
                     lines: None,
+                    regex: None,
+                    symbol: None,
                 },
             });
         }
@@ -1381,6 +1399,8 @@ mod tests {
                     task: FileTask::Edit {
                         instruction: "update".into(),
                         lines: None,
+                        regex: None,
+                        symbol: None,
                     },
                 });
             }
