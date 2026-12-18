@@ -8698,3 +8698,268 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
 }
+
+#[test]
+fn config_show_merges_layers_attributes_sources_and_redacts_secrets() {
+    let root = tempfile::tempdir().unwrap();
+    let global_path = root.path().join("global.toml");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path = project_dir.join(".mercury.toml");
+
+    std::fs::write(
+        &global_path,
+        r#"
+default = "zenmux"
+concurrency = 4
+max_cost_usd = 2.5
+
+[providers.zenmux]
+timeout_secs = 90
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+concurrency = 12
+
+[providers.custom]
+base_url = "https://alice:topsecret@127.0.0.1:1/v1?api_key=querysecret"
+model = "custom-model"
+api_key_env = "MERCURY_TEST_SECRET_KEY"
+extra = { max_tokens = 128, api_key = "extrasecret" }
+
+[providers.custom.profiles.fast]
+steps = 16
+auth_token = "profilesecret"
+"#,
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(&project_dir)
+            .env("MERCURY_CONFIG", &global_path)
+            .env("MERCURY_PROVIDER", "custom")
+            .env("MERCURY_TEST_SECRET_KEY", "sk-do-not-leak-999")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone()
+    };
+
+    // Default `mercury config` (plain text) behaves like `mercury config show`.
+    let plain_out = run(&["config"]);
+    let plain = String::from_utf8(plain_out.stdout).unwrap();
+    assert!(plain.contains("default:       custom  [env]"), "{plain}");
+    assert!(plain.contains("concurrency:   12  [project]"), "{plain}");
+    assert!(
+        plain.contains("max_cost_usd:  $2.5000  [global]"),
+        "{plain}"
+    );
+    assert!(plain.contains("fallback:"), "{plain}");
+    assert!(plain.contains("[preset]"), "{plain}");
+    assert!(
+        plain.contains("auth: $MERCURY_TEST_SECRET_KEY (set)"),
+        "{plain}"
+    );
+    assert!(plain.contains("[REDACTED]"), "{plain}");
+    for secret in [
+        "sk-do-not-leak-999",
+        "topsecret",
+        "querysecret",
+        "extrasecret",
+        "profilesecret",
+    ] {
+        assert!(
+            !plain.contains(secret),
+            "plain config output leaked secret `{secret}`:\n{plain}"
+        );
+    }
+
+    // `mercury config show --json` emits structured, redacted report.
+    let json_out = run(&["config", "show", "--json"]);
+    let raw_json = String::from_utf8(json_out.stdout).unwrap();
+    for secret in [
+        "sk-do-not-leak-999",
+        "topsecret",
+        "querysecret",
+        "extrasecret",
+        "profilesecret",
+    ] {
+        assert!(
+            !raw_json.contains(secret),
+            "JSON config output leaked secret `{secret}`:\n{raw_json}"
+        );
+    }
+    let v: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["default"], "custom");
+    assert_eq!(v["concurrency"], 12);
+    assert_eq!(v["max_cost_usd"], 2.5);
+    assert_eq!(v["setting_sources"]["default"], "env");
+    assert_eq!(v["setting_sources"]["concurrency"], "project");
+    assert_eq!(v["setting_sources"]["max_cost_usd"], "global");
+    assert_eq!(v["setting_sources"]["fallback"], "preset");
+    assert_eq!(v["providers"]["custom"]["source"], "project");
+    assert_eq!(
+        v["providers"]["custom"]["api_key_env"],
+        "MERCURY_TEST_SECRET_KEY"
+    );
+    assert_eq!(v["providers"]["custom"]["api_key_set"], true);
+    assert_eq!(v["providers"]["custom"]["ready"], true);
+    assert_eq!(
+        v["providers"]["custom"]["base_url"],
+        "https://[REDACTED]@127.0.0.1:1/v1?api_key=[REDACTED]"
+    );
+    assert_eq!(v["providers"]["custom"]["extra"]["max_tokens"], 128);
+    assert_eq!(v["providers"]["custom"]["extra"]["api_key"], "[REDACTED]");
+    assert_eq!(v["providers"]["custom"]["profiles"]["fast"]["steps"], 16);
+    assert_eq!(
+        v["providers"]["custom"]["profiles"]["fast"]["auth_token"],
+        "[REDACTED]"
+    );
+    assert_eq!(
+        v["providers"]["zenmux"]["field_sources"]["timeout_secs"],
+        "global"
+    );
+    assert_eq!(
+        v["providers"]["zenmux"]["field_sources"]["base_url"],
+        "preset"
+    );
+}
+
+#[test]
+fn config_path_reports_missing_active_and_explicit_override() {
+    let root = tempfile::tempdir().unwrap();
+    let global_path = root.path().join("global.toml");
+    let project_dir = root.path().join("work");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path = project_dir.join(".mercury.toml");
+
+    // 1. Both global and project missing -> reported with exists: false.
+    let missing_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["config", "path", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&missing_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["global"]["exists"], false);
+    assert_eq!(v["global"]["active"], false);
+    assert_eq!(v["global"]["path"], global_path.display().to_string());
+    assert_eq!(v["project"]["exists"], false);
+    assert_eq!(v["project"]["active"], false);
+    assert_eq!(v["project"]["path"], project_path.display().to_string());
+    assert!(v.get("explicit").is_none());
+    assert_eq!(v["active_sources"], json!([]));
+
+    // 2. Both exist -> both active.
+    std::fs::write(&global_path, "concurrency = 4\n").unwrap();
+    std::fs::write(&project_path, "concurrency = 6\n").unwrap();
+    let active_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["config", "path", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&active_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["global"]["exists"], true);
+    assert_eq!(v["global"]["active"], true);
+    assert_eq!(v["project"]["exists"], true);
+    assert_eq!(v["project"]["active"], true);
+    assert_eq!(
+        v["active_sources"],
+        json!([
+            global_path.display().to_string(),
+            project_path.display().to_string()
+        ])
+    );
+
+    // 3. Explicit --config overrides global + project.
+    let explicit_path = root.path().join("explicit.toml");
+    std::fs::write(&explicit_path, "concurrency = 2\n").unwrap();
+    let explicit_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args([
+            "--config",
+            explicit_path.to_str().unwrap(),
+            "config",
+            "path",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&explicit_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["explicit"]["exists"], true);
+    assert_eq!(v["explicit"]["active"], true);
+    assert_eq!(v["global"]["active"], false);
+    assert_eq!(v["project"]["active"], false);
+    assert_eq!(
+        v["active_sources"],
+        json!([explicit_path.display().to_string()])
+    );
+
+    // And `config show --json` attributes fields from --config as `explicit`.
+    let show_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .env_remove("MERCURY_PROVIDER")
+        .args([
+            "--config",
+            explicit_path.to_str().unwrap(),
+            "config",
+            "show",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let sv: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(sv["ok"], true);
+    assert_eq!(sv["concurrency"], 2);
+    assert_eq!(sv["setting_sources"]["concurrency"], "explicit");
+    assert_eq!(sv["setting_sources"]["default"], "preset");
+}
+
+#[test]
+fn config_rejects_dry_run_with_exit_code_2() {
+    for args in [
+        &["--dry-run", "config"][..],
+        &["--dry-run", "config", "show"][..],
+        &["--dry-run", "config", "path"][..],
+    ] {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(args)
+            .assert()
+            .code(2);
+    }
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["--dry-run", "--json", "config", "show"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("--dry-run is only supported"));
+}

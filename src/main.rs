@@ -189,6 +189,11 @@ enum Command {
     },
     /// List configured providers.
     Providers,
+    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCommand>,
+    },
     /// Write a starter config (./.mercury.toml, or the global config with --global).
     Init {
         #[arg(long)]
@@ -202,6 +207,14 @@ enum Command {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigCommand {
+    /// Show merged settings, effective sources, and redacted provider config (default).
+    Show,
+    /// Show resolved config file paths and whether they exist.
+    Path,
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -495,6 +508,9 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
 async fn run(cli: Cli) -> Result<u8> {
     match cli.command {
         Command::Init { global, force } => return run_init(global, force, cli.global.json),
+        Command::Config {
+            action: Some(ConfigCommand::Path),
+        } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -884,6 +900,10 @@ async fn run(cli: Cli) -> Result<u8> {
             }
             Ok(exit::OK)
         }
+        Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
+            ConfigCommand::Show => run_config_show(&ctx),
+            ConfigCommand::Path => unreachable!("handled before config load"),
+        },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
         Command::Init { .. } | Command::Completions { .. } => {
@@ -914,6 +934,167 @@ async fn run_file_jobs(
     .with_overrides(&ExecOverrides::default(), Some(&verify));
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))
+}
+
+#[derive(Serialize)]
+struct ConfigPathJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    paths: &'a config::ConfigPathsReport,
+}
+
+#[derive(Serialize)]
+struct ConfigShowJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    report: &'a config::ConfigReport,
+}
+
+fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
+    if entry.active {
+        "active"
+    } else if entry.exists {
+        "exists (ignored)"
+    } else if entry.path.is_some() {
+        "missing"
+    } else {
+        "unavailable"
+    }
+}
+
+fn run_config_path(explicit: Option<&std::path::Path>, json_out: bool) -> Result<u8> {
+    let cwd = std::env::current_dir().ok();
+    let paths = config::resolve_paths(explicit, cwd.as_deref());
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigPathJson {
+                ok: true,
+                paths: &paths,
+            })?
+        );
+    } else {
+        if let Some(ref e) = paths.explicit {
+            println!(
+                "explicit: {}  ({})",
+                e.path.as_deref().unwrap_or("(none)"),
+                format_path_status(e)
+            );
+        }
+        println!(
+            "global:   {}  ({})",
+            paths.global.path.as_deref().unwrap_or("(unavailable)"),
+            format_path_status(&paths.global)
+        );
+        println!(
+            "project:  {}  ({})",
+            paths.project.path.as_deref().unwrap_or("(unavailable)"),
+            format_path_status(&paths.project)
+        );
+    }
+    Ok(exit::OK)
+}
+
+fn run_config_show(ctx: &Ctx) -> Result<u8> {
+    let cwd = std::env::current_dir().ok();
+    let report = ctx.cfg.inspect(ctx.g.config.as_deref(), cwd.as_deref());
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigShowJson {
+                ok: true,
+                report: &report,
+            })?
+        );
+    } else {
+        let src = |k: &str| {
+            report
+                .setting_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!(
+            "sources:       {}",
+            if report.sources.is_empty() {
+                "(none, using built-in presets)".to_string()
+            } else {
+                report.sources.join(", ")
+            }
+        );
+        println!("default:       {}  [{}]", report.default, src("default"));
+        println!(
+            "fallback:      {}  [{}]",
+            report.fallback.join(" → "),
+            src("fallback")
+        );
+        println!(
+            "concurrency:   {}  [{}]",
+            report.concurrency,
+            src("concurrency")
+        );
+        println!(
+            "max_cost_usd:  {}  [{}]",
+            report
+                .max_cost_usd
+                .map(|c| format!("${c:.4}"))
+                .unwrap_or_else(|| "none".to_string()),
+            src("max_cost_usd")
+        );
+        println!("\nproviders:");
+        for p in report.providers.values() {
+            let status = if p.ready {
+                "ready"
+            } else if p.name == "local" && !report.local_configured {
+                "not configured"
+            } else {
+                "no key"
+            };
+            println!(
+                "  {:<12} {:<14} {:<10} {}  ({})  [{}]",
+                p.name,
+                status,
+                if p.diffusion { "diffusion" } else { "autoreg" },
+                p.model,
+                p.base_url,
+                p.source,
+            );
+            let mut details = Vec::new();
+            match &p.api_key_env {
+                Some(env_name) => details.push(format!(
+                    "auth: ${env_name} ({})",
+                    if p.api_key_set { "set" } else { "unset" }
+                )),
+                None => details.push("auth: none".to_string()),
+            }
+            if let Some(t) = p.timeout_secs {
+                details.push(format!("timeout: {t}s"));
+            }
+            if p.price_in_per_mtok.is_some() || p.price_out_per_mtok.is_some() {
+                details.push(format!(
+                    "price: ${:.2}/${:.2} per Mtok",
+                    p.price_in_per_mtok.unwrap_or(0.0),
+                    p.price_out_per_mtok.unwrap_or(0.0)
+                ));
+            }
+            if p.request_usage_cost {
+                details.push("usage_cost: true".to_string());
+            }
+            println!("    {}", details.join("   "));
+            if !p.extra.is_empty() {
+                println!("    extra: {}", serde_json::to_string(&p.extra)?);
+            }
+            if !p.profiles.is_empty() {
+                let profiles: Vec<String> = p
+                    .profiles
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", serde_json::to_string(v).unwrap_or_default()))
+                    .collect();
+                println!("    profiles: {}", profiles.join(", "));
+            }
+        }
+    }
+    Ok(exit::OK)
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
@@ -1134,6 +1315,7 @@ fn check_dry_run(
     let msg = match command {
         Command::Init { .. }
         | Command::Providers
+        | Command::Config { .. }
         | Command::Doctor
         | Command::Mcp { .. }
         | Command::Completions { .. }

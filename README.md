@@ -78,6 +78,8 @@ mercury batch jobs.jsonl --verify "cargo check"
 
 # Inspect, benchmark, and shell completions.
 mercury providers
+mercury config                                                     # show merged settings, sources, and redacted provider config (alias: mercury config show)
+mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
