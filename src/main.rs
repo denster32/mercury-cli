@@ -121,6 +121,9 @@ enum Command {
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         /// Return only the code from the first fenced block.
         #[arg(long)]
         code: bool,
@@ -158,6 +161,12 @@ enum Command {
         /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Additional instructions appended to the edit system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -182,6 +191,12 @@ enum Command {
         /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Additional instructions appended to the fill system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -190,6 +205,9 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Skip project and global config instructions for all jobs in this batch.
+        #[arg(long)]
+        no_instructions: bool,
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
         #[arg(long)]
         no_edit_guards: bool,
@@ -645,6 +663,7 @@ async fn run(cli: Cli) -> Result<u8> {
             context,
             include_ignored,
             system,
+            no_instructions,
             code,
             schema,
             max_tokens,
@@ -697,6 +716,9 @@ async fn run(cli: Cli) -> Result<u8> {
             let req = GenRequest {
                 prompt,
                 system,
+                instructions: (!no_instructions)
+                    .then(|| ctx.cfg.instructions.clone())
+                    .flatten(),
                 context: ops::read_context_with_options(
                     &context,
                     ops::ContextOptions { include_ignored },
@@ -812,6 +834,8 @@ async fn run(cli: Cli) -> Result<u8> {
             symbol,
             context,
             include_ignored,
+            system,
+            no_instructions,
             max_tokens,
             no_edit_guards,
             apply,
@@ -839,6 +863,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         lines: lines.clone(),
                         regex: regex.clone(),
                         symbol: symbol.clone(),
+                        system: system.clone(),
+                        no_instructions,
                         skip_safety_guards: no_edit_guards,
                     },
                 })
@@ -859,6 +885,8 @@ async fn run(cli: Cli) -> Result<u8> {
             marker,
             context,
             include_ignored,
+            system,
+            no_instructions,
             max_tokens,
             apply,
         } => {
@@ -869,6 +897,8 @@ async fn run(cli: Cli) -> Result<u8> {
                     task: FileTask::Fill {
                         marker: Some(marker.clone()),
                         hint: hint.clone(),
+                        system: system.clone(),
+                        no_instructions,
                     },
                 })
                 .collect();
@@ -884,6 +914,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Batch {
             file,
+            no_instructions,
             no_edit_guards,
             failed_out,
             fail_fast,
@@ -906,6 +937,9 @@ async fn run(cli: Cli) -> Result<u8> {
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
+                instructions: (!no_instructions)
+                    .then(|| ctx.cfg.instructions.clone())
+                    .flatten(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
@@ -971,6 +1005,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
             base.dry_run = ctx.g.dry_run;
+            base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
             mcp::serve(client, base).await?;
@@ -1121,6 +1156,7 @@ async fn run_file_jobs(
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
+        instructions: ctx.cfg.instructions.clone(),
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
@@ -1670,6 +1706,7 @@ mod tests {
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                no_instructions: false,
                 code: false,
                 schema: None,
                 max_tokens: None,
@@ -1695,6 +1732,7 @@ mod tests {
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                no_instructions: false,
                 code: false,
                 schema: None,
                 max_tokens: None,
@@ -1720,6 +1758,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1731,6 +1770,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1742,6 +1782,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1784,6 +1825,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1832,6 +1874,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1878,6 +1922,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1912,6 +1958,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1931,6 +1979,7 @@ mod tests {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
                 file,
+                no_instructions: false,
                 no_edit_guards: false,
                 failed_out: None,
                 fail_fast: false,
@@ -1970,6 +2019,7 @@ mod tests {
 
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
+            no_instructions: false,
             no_edit_guards: false,
             failed_out: None,
             fail_fast: false,
@@ -2206,6 +2256,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             max_tokens: None,
             stream: true,
@@ -2227,6 +2278,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             max_tokens: None,
             stream: false,
@@ -2235,6 +2287,16 @@ mod tests {
         };
         assert_eq!(
             check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
+            None
+        );
+
+        let mcp_cmd = Command::Mcp {
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
+        };
+        assert_eq!(
+            check_dry_run(&mcp_cmd, true, true, &mut stdout, &mut stderr),
             None
         );
 
@@ -2416,6 +2478,8 @@ mod tests {
                 symbol: None,
                 context: Vec::new(),
                 include_ignored: false,
+                system: None,
+                no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
                 apply: dummy_apply(),

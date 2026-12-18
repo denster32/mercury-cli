@@ -10103,7 +10103,11 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.rs");
     let b = dir.path().join("b.rs");
+    // The preview call gets its own file: MCP calls run concurrently, so a
+    // preview of a.rs could otherwise race with the write to a.rs in call 2.
+    let c = dir.path().join("c.rs");
     std::fs::write(&a, "fn a() {\n    // MERCURY:FILL a_body\n}\n").unwrap();
+    std::fs::write(&c, "fn c() {\n    // MERCURY:FILL c_body\n}\n").unwrap();
     std::fs::write(
         &b,
         "fn b1() {\n    // MERCURY:FILL b1_body\n}\nfn b2() {\n    // MERCURY:FILL b2_body\n}\n",
@@ -10114,6 +10118,8 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
         let prompt = user_prompt(body);
         let code = if prompt.contains("What belongs in the hole: a_body") {
             "```rs\n1\n```"
+        } else if prompt.contains("What belongs in the hole: c_body") {
+            "```rs\n0\n```"
         } else if prompt.contains("What belongs in the hole: b1_body") {
             "```rs\n2\n```"
         } else if prompt.contains("What belongs in the hole: b2_body") {
@@ -10127,7 +10133,7 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
 
     let input = [
         // 1. Single `file` still works (preview only)
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.rs"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"c.rs"}}}),
         // 2. Multi-file `files` array with write=true fills all markers across both files
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["a.rs","b.rs"],"write":true}}}),
         // 3. Passing both `file` and `files` returns usage error
@@ -10166,6 +10172,10 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
     assert_eq!(
         r1["result"]["structuredContent"]["files"][0]["written"],
         false
+    );
+    assert_eq!(
+        std::fs::read_to_string(&c).unwrap(),
+        "fn c() {\n    // MERCURY:FILL c_body\n}\n"
     );
 
     let r2 = by_id(2);
@@ -12335,5 +12345,599 @@ fn init_mcp_cursor_and_claude_support_project_and_global_configs() {
     assert_eq!(
         claude_global_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
         secret
+    );
+}
+
+#[test]
+fn missing_instructions_file_exits_nonzero_with_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join(".mercury.toml");
+    std::fs::write(&cfg, "instructions_file = \"MISSING_RULES.md\"\n").unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "edit", "a.rs", "-i", "x"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("MISSING_RULES.md"),
+        "expected missing file path in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn project_instructions_and_system_flag_across_edit_fill_gen_batch_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let sub = dir.path().join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        dir.path().join("CONVENTIONS.md"),
+        "Always use anyhow::Context for IO errors.\n",
+    )
+    .unwrap();
+    std::fs::write(sub.join("a.rs"), "fn old() {}\n").unwrap();
+    std::fs::write(sub.join("b.rs"), "fn f() {\n    // MERCURY:FILL\n}\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("Code BEFORE the hole") {
+            (200, reply("```rs\nlet ok = true;\n```"))
+        } else if prompt.contains("Instruction:") {
+            (200, reply("```rs\nfn new_fn() {}\n```"))
+        } else {
+            (200, reply("generated"))
+        }
+    });
+
+    let cfg_path = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+instructions_file = "CONVENTIONS.md"
+instructions = "Keep changes minimal."
+
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let sys_msg = |req: &Value| -> Option<String> {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "system")
+            .and_then(|m| m["content"].as_str())
+            .map(str::to_string)
+    };
+
+    // 1. `edit` from nested subdirectory resolves CONVENTIONS.md relative to `.mercury.toml`,
+    //    appends `--system`, and still extracts fenced code cleanly.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename old to new_fn",
+            "--system",
+            "Prefer snake_case.",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"][0]["changed"], true);
+    let edit_sys = sys_msg(&stub.last()).unwrap();
+    assert!(edit_sys.starts_with("You are a precise code-editing engine"));
+    assert!(edit_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(edit_sys.contains("Keep changes minimal."));
+    assert!(edit_sys.contains("Prefer snake_case."));
+
+    // 2. `edit --no-instructions --system "..."` skips config instructions but keeps `--system`.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename old to new_fn",
+            "--no-instructions",
+            "--system",
+            "Only one-off rule.",
+        ])
+        .assert()
+        .success();
+    let edit_no_inst_sys = sys_msg(&stub.last()).unwrap();
+    assert!(edit_no_inst_sys.starts_with("You are a precise code-editing engine"));
+    assert!(!edit_no_inst_sys.contains("anyhow::Context"));
+    assert!(edit_no_inst_sys.contains("Only one-off rule."));
+
+    // 3. `fill` with project instructions + `--system` (and whitespace-only `--system` ignored).
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["fill", "b.rs", "--system", "Use let bindings."])
+        .assert()
+        .success();
+    let fill_sys = sys_msg(&stub.last()).unwrap();
+    assert!(fill_sys.starts_with("You are a code infilling engine"));
+    assert!(fill_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(fill_sys.contains("Use let bindings."));
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["fill", "b.rs", "--no-instructions", "--system", "   "])
+        .assert()
+        .success();
+    let fill_clean_sys = sys_msg(&stub.last()).unwrap();
+    assert!(fill_clean_sys.starts_with("You are a code infilling engine"));
+    assert!(!fill_clean_sys.contains("Project instructions:"));
+    assert!(!fill_clean_sys.contains("Additional instructions:"));
+
+    // 4. `gen` prepends project instructions before `--system`, and `--no-instructions` suppresses them.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["gen", "--system", "Be brief.", "hello"])
+        .assert()
+        .success();
+    let gen_sys = sys_msg(&stub.last()).unwrap();
+    let proj_idx = gen_sys
+        .find("Always use anyhow::Context for IO errors.")
+        .unwrap();
+    let sys_idx = gen_sys.find("Be brief.").unwrap();
+    assert!(proj_idx < sys_idx);
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["gen", "--no-instructions", "hello"])
+        .assert()
+        .success();
+    assert_eq!(sys_msg(&stub.last()), None);
+
+    // 5. `edit --dry-run --json` includes composed system message and reflects its token estimate.
+    let dry_with = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename",
+            "--system",
+            "Extra dry-run system rule for token counting.",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_with_v: Value = serde_json::from_slice(&dry_with.stdout).unwrap();
+    let dry_sys = dry_with_v["files"][0]["dry_run"]["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(dry_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(dry_sys.contains("Extra dry-run system rule for token counting."));
+    let tokens_with = dry_with_v["files"][0]["dry_run"]["prompt_tokens"]
+        .as_u64()
+        .unwrap();
+
+    let dry_without = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename",
+            "--no-instructions",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_without_v: Value = serde_json::from_slice(&dry_without.stdout).unwrap();
+    let tokens_without = dry_without_v["files"][0]["dry_run"]["prompt_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        tokens_with > tokens_without,
+        "expected dry-run prompt_tokens with instructions ({tokens_with}) > without ({tokens_without})"
+    );
+
+    // 6. `batch` supports per-job `system` and `no_instructions` on edit, fill, and gen.
+    let jobs_jsonl = format!(
+        "{}\n{}\n{}\n",
+        json!({"id": "e1", "op": "edit", "file": "a.rs", "instruction": "rename", "system": "Batch edit rule."}),
+        json!({"id": "f1", "op": "fill", "file": "b.rs", "no_instructions": true, "system": "Batch fill rule."}),
+        json!({"id": "g1", "op": "gen", "prompt": "hi"}),
+    );
+    let before_batch = stub.count();
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs_jsonl)
+        .assert()
+        .success();
+    let batch_reqs: Vec<Value> = {
+        let reqs = stub.requests.lock().unwrap();
+        reqs[before_batch..].to_vec()
+    };
+    assert_eq!(batch_reqs.len(), 3);
+    let e1_sys = sys_msg(&batch_reqs[0]).unwrap();
+    assert!(e1_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(e1_sys.contains("Batch edit rule."));
+    let f1_sys = sys_msg(&batch_reqs[1]).unwrap();
+    assert!(!f1_sys.contains("anyhow::Context"));
+    assert!(f1_sys.contains("Batch fill rule."));
+    let g1_sys = sys_msg(&batch_reqs[2]).unwrap();
+    assert!(g1_sys.contains("Always use anyhow::Context for IO errors."));
+
+    // 7. `mcp` passes project instructions by default and honors `system` and `no_instructions`.
+    let before_mcp = stub.count();
+    let mcp_stdin = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["a.rs"],
+                    "instruction": "rename",
+                    "system": "MCP edit rule."
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_fill",
+                "arguments": {
+                    "file": "b.rs",
+                    "no_instructions": true,
+                    "system": "MCP fill rule."
+                }
+            }
+        }),
+    );
+    let mcp_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["-j", "1", "mcp"])
+        .write_stdin(mcp_stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let mcp_frames: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mcp_frames.len(), 2);
+    assert!(mcp_frames.iter().all(|f| f["result"]["isError"] == false));
+    let mcp_reqs: Vec<Value> = {
+        let reqs = stub.requests.lock().unwrap();
+        reqs[before_mcp..].to_vec()
+    };
+    assert_eq!(mcp_reqs.len(), 2);
+    let mcp_edit_req = mcp_reqs
+        .iter()
+        .find(|r| sys_msg(r).is_some_and(|s| s.contains("MCP edit rule.")))
+        .expect("expected MCP edit request");
+    assert!(sys_msg(mcp_edit_req)
+        .unwrap()
+        .contains("Always use anyhow::Context for IO errors."));
+    let mcp_fill_req = mcp_reqs
+        .iter()
+        .find(|r| sys_msg(r).is_some_and(|s| s.contains("MCP fill rule.")))
+        .expect("expected MCP fill request");
+    assert!(!sys_msg(mcp_fill_req).unwrap().contains("anyhow::Context"));
+}
+
+#[test]
+fn batch_caches_response_format_downgrades_across_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+    let jobs: String = (0..6)
+        .map(|i| {
+            json!({
+                "id": format!("j{i}"),
+                "op": "gen",
+                "prompt": format!("job {i}"),
+                "schema": schema
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    // 1. Provider rejects json_schema with HTTP 400, accepts json_object -> 1 probe + 6 successes = 7 POSTs.
+    let stub_obj = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "json_schema unsupported" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_obj = stub_config(dir.path(), &stub_obj.url);
+    let out_obj = mercury(dir.path(), &cfg_obj)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines_obj: Vec<Value> = String::from_utf8(out_obj.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines_obj.len(), 6);
+    assert!(lines_obj.iter().all(|r| r["ok"] == true));
+    assert_eq!(
+        stub_obj.count(),
+        7,
+        "expected 1 json_schema probe + 6 cached json_object successes"
+    );
+
+    // 2. Provider rejects all response_format with HTTP 400 -> 2 probes + 6 successes = 8 POSTs.
+    let stub_strip = Stub::start(|req, _| {
+        if req.get("response_format").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "response_format unsupported" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_strip = stub_config(dir.path(), &stub_strip.url);
+    let out_strip = mercury(dir.path(), &cfg_strip)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines_strip: Vec<Value> = String::from_utf8(out_strip.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines_strip.len(), 6);
+    assert!(lines_strip.iter().all(|r| r["ok"] == true));
+    assert_eq!(
+        stub_strip.count(),
+        8,
+        "expected 2 response_format probes + 6 cached stripped successes"
+    );
+}
+
+#[test]
+fn batch_structured_400_cooldown_skips_primary_while_keeping_unstructured_on_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("structured") || req.get("response_format").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "structured requests rejected" } }),
+            )
+        } else {
+            (200, reply("plain-ok"))
+        }
+    });
+    let backup = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary.url, backup.url
+        ),
+    );
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+    let jobs = [
+        json!({"id": "s1", "op": "gen", "prompt": "structured 1", "schema": schema}),
+        json!({"id": "s2", "op": "gen", "prompt": "structured 2", "schema": schema}),
+        json!({"id": "u1", "op": "gen", "prompt": "plain 1"}),
+        json!({"id": "s3", "op": "gen", "prompt": "structured 3", "schema": schema}),
+        json!({"id": "u2", "op": "gen", "prompt": "plain 2"}),
+        json!({"id": "s4", "op": "gen", "prompt": "structured 4", "schema": schema}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 6);
+    assert!(results.iter().all(|r| r["ok"] == true));
+
+    for id in ["s1", "s2", "s3", "s4"] {
+        let r = results.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(r["meta"]["provider"], "backup");
+        assert_eq!(r["meta"]["fell_back_from"], json!(["primary"]));
+    }
+    for id in ["u1", "u2"] {
+        let r = results.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(r["meta"]["provider"], "primary");
+        assert!(r["meta"].get("fell_back_from").is_none());
+    }
+
+    // Primary sees 3 probes for s1 + 2 unstructured calls (u1, u2) = 5 POSTs (vs 14 without cooldown).
+    assert_eq!(primary.count(), 5);
+    assert_eq!(backup.count(), 4);
+}
+
+#[test]
+fn mcp_caches_stream_options_and_response_format_downgrades_across_calls() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        if req.get("stream_options").is_some() {
+            return (
+                400,
+                json!({ "error": { "message": "stream_options unsupported" } }),
+            );
+        }
+        if req.get("response_format").is_some() {
+            return (
+                400,
+                json!({ "error": { "message": "response_format unsupported" } }),
+            );
+        }
+        (200, sse(&[r#"{"ok":true}"#], "stop"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        // Keep the inherited environment (Windows sockets need SYSTEMROOT) but
+        // drop anything that could change provider selection.
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_PROFILE")
+        .env_remove("MERCURY_VERBOSE")
+        .env("HOME", dir.path())
+        .env("MERCURY_CONFIG", &cfg)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    for id in 1..=6u64 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": format!("call {id}"), "schema": schema },
+                "_meta": { "progressToken": format!("tok-{id}") }
+            }
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+
+        loop {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for MCP response id={id}");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame.get("id") == Some(&json!(id)) {
+                assert_eq!(frame["result"]["isError"], false, "frame={frame}");
+                assert_eq!(
+                    frame["result"]["structuredContent"]["output"],
+                    r#"{"ok":true}"#
+                );
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+
+    // Call 1 probes stream_options (400), json_schema (400), json_object (400), stripped (200) = 4 POSTs.
+    // Calls 2..6 reuse cached downgrades = 1 POST each -> 9 POSTs total (vs 24 without cache).
+    assert_eq!(
+        stub.count(),
+        9,
+        "expected 3 initial probes + 6 successes across sequential MCP streaming calls"
     );
 }

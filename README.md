@@ -60,6 +60,7 @@ mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a sy
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
+mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
 
 # Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
 mercury fill src/parse.rs src/format.rs --write
@@ -68,7 +69,7 @@ mercury fill app.py --hint "validate the payload and raise ValueError" -c types.
 # Gen: free-form generation (prompt from the argument or stdin).
 mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
 git diff | mercury gen "write a conventional commit message for this diff"
-mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs
+mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line
@@ -96,9 +97,9 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 
 ```jsonl
 {"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "context": ["src/types/"], "include_ignored": false, "profile": "fast"}
-{"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "symbol": "parse_config", "max_tokens": 1024}
+{"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "symbol": "parse_config", "max_tokens": 1024, "system": "Keep doc comments concise"}
 {"id": "c", "op": "edit", "file": "src/c.rs", "instruction": "update config defaults", "regex": "struct Config\\s*\\{[^}]*\\}", "skip_safety_guards": false}
-{"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512}
+{"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512, "no_instructions": true}
 {"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
 {"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
 ```
@@ -174,6 +175,8 @@ default = "auto"                          # or a provider name
 fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
+instructions = "Use anyhow::Context for IO errors."  # optional inline project rules
+instructions_file = "CONVENTIONS.md"                 # optional file resolved relative to this config
 
 [providers.local]
 base_url = "http://127.0.0.1:30000/v1"
