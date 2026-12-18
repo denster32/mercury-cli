@@ -11,13 +11,14 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, VerifyReport};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
+use crate::UsageError;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
@@ -110,8 +111,8 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let raw: RawJob =
-            serde_json::from_str(line).with_context(|| format!("batch line {}", n + 1))?;
+        let raw: RawJob = serde_json::from_str(line)
+            .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
         let default_id = || json!(jobs.len());
         let job = match raw {
             RawJob::Edit {
@@ -127,12 +128,19 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 profile,
                 skip_safety_guards,
             } => {
+                if instruction.trim().is_empty() {
+                    return Err(UsageError::new(format!(
+                        "batch line {}: empty instruction",
+                        n + 1
+                    ))
+                    .into());
+                }
                 tasks::validate_edit_selectors(
                     lines.as_deref(),
                     regex.as_deref(),
                     symbol.as_deref(),
                 )
-                .map_err(|e| anyhow!("batch line {}: {e}", n + 1))?;
+                .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
                 Job::File {
                     id: id.unwrap_or_else(default_id),
                     job: FileJob {
@@ -182,22 +190,32 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 temperature,
                 profile,
             } => {
+                if prompt.trim().is_empty() {
+                    return Err(
+                        UsageError::new(format!("batch line {}: empty prompt", n + 1)).into(),
+                    );
+                }
                 if code && schema.is_some() {
-                    bail!(
+                    return Err(UsageError::new(format!(
                         "batch line {}: `schema` cannot be combined with `code`",
                         n + 1
-                    );
+                    ))
+                    .into());
                 }
                 let schema = match schema {
                     None => None,
                     Some(Value::Object(map)) => Some(Value::Object(map)),
                     Some(Value::String(s)) => Some(
-                        tasks::load_schema(&s).with_context(|| format!("batch line {}", n + 1))?,
+                        tasks::load_schema(&s)
+                            .map_err(|e| UsageError::new(format!("batch line {}: {e:#}", n + 1)))?,
                     ),
-                    Some(_) => bail!(
-                        "batch line {}: `schema` must be a JSON object or path to a JSON schema file",
-                        n + 1
-                    ),
+                    Some(_) => {
+                        return Err(UsageError::new(format!(
+                            "batch line {}: `schema` must be a JSON object or path to a JSON schema file",
+                            n + 1
+                        ))
+                        .into());
+                    }
                 };
                 Job::Gen {
                     id: id.unwrap_or_else(default_id),
@@ -908,6 +926,40 @@ mod tests {
             parse("{\"op\":\"gen\",\"prompt\":\"p\",\"skip_safety_guards\":true}")
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_returns_usage_error_for_malformed_input_and_runtime_error_for_missing_context() {
+        let usage_cases = [
+            "not json at all",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"\"}",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"   \"}",
+            "{\"op\":\"gen\",\"prompt\":\"\"}",
+            "{\"op\":\"gen\",\"prompt\":\" \\t \"}",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":\"1:2\",\"regex\":\"foo\"}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"code\":true,\"schema\":{\"type\":\"object\"}}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"schema\":[1,2]}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"schema\":\"/nonexistent/schema.json\"}",
+        ];
+        for input in usage_cases {
+            let err = parse(input).await.err().unwrap();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for `{input}`, got: {err:#}"
+            );
+        }
+
+        // Missing context file is a runtime I/O error (exit code 1), not UsageError.
+        let io_err = parse(
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/mercury_ctx_file.txt\"]}",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            !io_err.chain().any(|c| c.is::<UsageError>()),
+            "missing context file should not be a UsageError, got: {io_err:#}"
         );
     }
 }
