@@ -226,6 +226,20 @@ impl std::str::FromStr for LineRange {
     }
 }
 
+/// Validate that at most one of `lines`, `regex`, or `symbol` is specified.
+pub fn validate_edit_selectors(
+    lines: Option<&str>,
+    regex: Option<&str>,
+    symbol: Option<&str>,
+) -> Result<()> {
+    if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
+        > 1
+    {
+        bail!("specify at most one of `lines`, `regex`, or `symbol`");
+    }
+    Ok(())
+}
+
 /// Resolve an optional `lines`, `regex`, or `symbol` selector into a 1-based
 /// inclusive [`LineRange`]. Rejects conflicting selectors, invalid patterns,
 /// and zero or ambiguous matches before any model call.
@@ -235,11 +249,7 @@ pub fn resolve_edit_range(
     regex: Option<&str>,
     symbol: Option<&str>,
 ) -> Result<Option<LineRange>> {
-    if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
-        > 1
-    {
-        bail!("specify at most one of `lines`, `regex`, or `symbol`");
-    }
+    validate_edit_selectors(lines, regex, symbol)?;
     if let Some(spec) = lines {
         return Ok(Some(
             spec.parse::<LineRange>()
@@ -1643,6 +1653,26 @@ class Loader:
             resolve_edit_range(py_src, None, None, Some("run")).unwrap(),
             Some(LineRange { start: 12, end: 13 })
         );
+    }
+
+    #[test]
+    fn validate_edit_selectors_allows_zero_or_one_and_rejects_conflicts() {
+        assert!(validate_edit_selectors(None, None, None).is_ok());
+        assert!(validate_edit_selectors(Some("1:2"), None, None).is_ok());
+        assert!(validate_edit_selectors(None, Some("foo"), None).is_ok());
+        assert!(validate_edit_selectors(None, None, Some("bar")).is_ok());
+
+        for (lines, regex, symbol) in [
+            (Some("1:2"), Some("foo"), None),
+            (Some("1:2"), None, Some("bar")),
+            (None, Some("foo"), Some("bar")),
+            (Some("1:2"), Some("foo"), Some("bar")),
+        ] {
+            let err = validate_edit_selectors(lines, regex, symbol)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "specify at most one of `lines`, `regex`, or `symbol`");
+        }
     }
 
     #[test]

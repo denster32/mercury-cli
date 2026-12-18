@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -127,16 +127,12 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 profile,
                 skip_safety_guards,
             } => {
-                if usize::from(lines.is_some())
-                    + usize::from(regex.is_some())
-                    + usize::from(symbol.is_some())
-                    > 1
-                {
-                    bail!(
-                        "batch line {}: specify at most one of `lines`, `regex`, or `symbol`",
-                        n + 1
-                    );
-                }
+                tasks::validate_edit_selectors(
+                    lines.as_deref(),
+                    regex.as_deref(),
+                    symbol.as_deref(),
+                )
+                .map_err(|e| anyhow!("batch line {}: {e}", n + 1))?;
                 Job::File {
                     id: id.unwrap_or_else(default_id),
                     job: FileJob {
