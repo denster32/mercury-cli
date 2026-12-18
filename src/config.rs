@@ -267,6 +267,29 @@ pub struct ConfigFile {
     pub providers: BTreeMap<String, ProviderOverride>,
 }
 
+/// Origin layer of an effective configuration value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSource {
+    Preset,
+    Global,
+    Project,
+    Explicit,
+    Env,
+}
+
+impl std::fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Preset => "preset",
+            Self::Global => "global",
+            Self::Project => "project",
+            Self::Explicit => "explicit",
+            Self::Env => "env",
+        })
+    }
+}
+
 /// Effective configuration after merging presets, files and environment.
 #[derive(Debug, Clone, Serialize)]
 pub struct Config {
@@ -280,6 +303,9 @@ pub struct Config {
     /// The user configured the `local` provider.
     #[serde(skip)]
     pub local_configured: bool,
+    /// Effective origin layer for each top-level setting and provider field.
+    #[serde(skip)]
+    pub setting_sources: BTreeMap<String, ConfigSource>,
 }
 
 pub const PROJECT_CONFIG_NAME: &str = ".mercury.toml";
@@ -328,19 +354,31 @@ fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
 
 /// Built-in providers. Diffusion backends come first: they are why this tool exists.
 pub fn presets() -> BTreeMap<String, Provider> {
+    let local_url = local_url_env();
+    let local_model = env::var("MERCURY_LOCAL_MODEL")
+        .ok()
+        .filter(|m| !m.is_empty());
+    presets_with_env(local_url.as_deref(), local_model.as_deref())
+}
+
+fn presets_with_env(
+    local_url: Option<&str>,
+    local_model: Option<&str>,
+) -> BTreeMap<String, Provider> {
     let mut map = BTreeMap::new();
     // Local diffusion LLM, e.g. `python -m sglang.launch_server --model-path
     // inclusionAI/LLaDA2.1-mini --dllm-algorithm LowConfidence --port 30000`.
     // Also works unchanged for vLLM, llama.cpp `llama-server`, LM Studio or Ollama
     // (`http://127.0.0.1:11434/v1`) with an autoregressive model.
-    let local_model = env::var("MERCURY_LOCAL_MODEL")
-        .ok()
-        .filter(|m| !m.is_empty())
+    let local_model = local_model
+        .map(str::to_string)
         .unwrap_or_else(|| "inclusionAI/LLaDA2.1-mini".to_string());
     map.insert(
         "local".to_string(),
         Provider {
-            base_url: local_url_env().unwrap_or_else(|| "http://127.0.0.1:30000/v1".to_string()),
+            base_url: local_url
+                .map(str::to_string)
+                .unwrap_or_else(|| "http://127.0.0.1:30000/v1".to_string()),
             diffusion: looks_like_diffusion(&local_model),
             model: local_model,
             api_key_env: None,
@@ -457,43 +495,162 @@ fn read_file(path: &Path) -> Result<ConfigFile> {
     toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
 }
 
+fn record_layer_sources(
+    setting_sources: &mut BTreeMap<String, ConfigSource>,
+    file: &ConfigFile,
+    source: ConfigSource,
+) {
+    if file.default.is_some() {
+        setting_sources.insert("default".to_string(), source);
+    }
+    if file.fallback.is_some() {
+        setting_sources.insert("fallback".to_string(), source);
+    }
+    if file.concurrency.is_some() {
+        setting_sources.insert("concurrency".to_string(), source);
+    }
+    if file.max_cost_usd.is_some() {
+        setting_sources.insert("max_cost_usd".to_string(), source);
+    }
+    for (name, p) in &file.providers {
+        setting_sources.insert(format!("providers.{name}"), source);
+        let fields = [
+            ("base_url", p.base_url.is_some()),
+            ("model", p.model.is_some()),
+            ("api_key_env", p.api_key_env.is_some()),
+            ("diffusion", p.diffusion.is_some()),
+            ("price_in_per_mtok", p.price_in_per_mtok.is_some()),
+            ("price_out_per_mtok", p.price_out_per_mtok.is_some()),
+            ("timeout_secs", p.timeout_secs.is_some()),
+            ("request_usage_cost", p.request_usage_cost.is_some()),
+            ("extra", !p.extra.is_empty()),
+            ("profiles", !p.profiles.is_empty()),
+        ];
+        for (field, present) in fields {
+            if present {
+                setting_sources.insert(format!("providers.{name}.{field}"), source);
+            }
+        }
+    }
+}
+
 impl Config {
     /// Load presets + global config + project config (+ an explicit file, if given).
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
-        let mut merged = ConfigFile::default();
-        let mut sources = Vec::new();
-
+        let mut layers = Vec::new();
         if let Some(path) = explicit {
-            merged = read_file(path)?;
-            sources.push(path.to_path_buf());
+            layers.push((
+                ConfigSource::Explicit,
+                Some(path.to_path_buf()),
+                read_file(path)?,
+            ));
         } else {
             if let Some(env_path) = mercury_config_env() {
-                merge(&mut merged, read_file(&env_path)?);
-                sources.push(env_path);
+                layers.push((
+                    ConfigSource::Global,
+                    Some(env_path.clone()),
+                    read_file(&env_path)?,
+                ));
             } else if let Some(global) = global_config_path().filter(|p| p.is_file()) {
-                merge(&mut merged, read_file(&global)?);
-                sources.push(global);
+                layers.push((
+                    ConfigSource::Global,
+                    Some(global.clone()),
+                    read_file(&global)?,
+                ));
             }
             if let Ok(cwd) = env::current_dir() {
                 if let Some(project) = find_project_config(&cwd) {
-                    merge(&mut merged, read_file(&project)?);
-                    sources.push(project);
+                    layers.push((
+                        ConfigSource::Project,
+                        Some(project.clone()),
+                        read_file(&project)?,
+                    ));
                 }
             }
         }
-        Self::from_file(merged, sources)
+        let env_provider = env::var("MERCURY_PROVIDER").ok().filter(|s| !s.is_empty());
+        let env_local_url = local_url_env();
+        let env_local_model = env::var("MERCURY_LOCAL_MODEL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Self::from_layers_with_env(
+            layers,
+            env_provider.as_deref(),
+            env_local_url.as_deref(),
+            env_local_model.as_deref(),
+        )
     }
 
     pub fn from_file(file: ConfigFile, sources: Vec<PathBuf>) -> Result<Self> {
-        if let Some(limit) = file.max_cost_usd {
+        let env_provider = env::var("MERCURY_PROVIDER").ok().filter(|s| !s.is_empty());
+        let env_local_url = local_url_env();
+        let env_local_model = env::var("MERCURY_LOCAL_MODEL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let mut cfg = Self::from_layers_with_env(
+            vec![(ConfigSource::Explicit, None, file)],
+            env_provider.as_deref(),
+            env_local_url.as_deref(),
+            env_local_model.as_deref(),
+        )?;
+        cfg.sources = sources;
+        Ok(cfg)
+    }
+
+    fn from_layers_with_env(
+        layers: Vec<(ConfigSource, Option<PathBuf>, ConfigFile)>,
+        env_provider: Option<&str>,
+        env_local_url: Option<&str>,
+        env_local_model: Option<&str>,
+    ) -> Result<Self> {
+        let mut setting_sources = BTreeMap::new();
+        for key in ["default", "fallback", "concurrency", "max_cost_usd"] {
+            setting_sources.insert(key.to_string(), ConfigSource::Preset);
+        }
+        let mut providers = presets_with_env(env_local_url, env_local_model);
+        for name in providers.keys() {
+            setting_sources.insert(format!("providers.{name}"), ConfigSource::Preset);
+            for field in [
+                "base_url",
+                "model",
+                "api_key_env",
+                "diffusion",
+                "price_in_per_mtok",
+                "price_out_per_mtok",
+                "timeout_secs",
+                "request_usage_cost",
+            ] {
+                setting_sources.insert(format!("providers.{name}.{field}"), ConfigSource::Preset);
+            }
+        }
+        if env_local_url.is_some() {
+            setting_sources.insert("providers.local".to_string(), ConfigSource::Env);
+            setting_sources.insert("providers.local.base_url".to_string(), ConfigSource::Env);
+        }
+        if env_local_model.is_some() {
+            setting_sources.insert("providers.local".to_string(), ConfigSource::Env);
+            setting_sources.insert("providers.local.model".to_string(), ConfigSource::Env);
+            setting_sources.insert("providers.local.diffusion".to_string(), ConfigSource::Env);
+        }
+
+        let mut merged = ConfigFile::default();
+        let mut sources = Vec::new();
+        for (layer_source, path, layer_file) in layers {
+            record_layer_sources(&mut setting_sources, &layer_file, layer_source);
+            merge(&mut merged, layer_file);
+            if let Some(p) = path {
+                sources.push(p);
+            }
+        }
+
+        if let Some(limit) = merged.max_cost_usd {
             if !limit.is_finite() || limit <= 0.0 {
                 bail!("config field `max_cost_usd` must be a finite number greater than 0");
             }
         }
 
-        let local_configured = file.providers.contains_key("local");
-        let mut providers = presets();
-        for (name, override_cfg) in file.providers {
+        let local_configured = merged.providers.contains_key("local");
+        for (name, override_cfg) in merged.providers {
             let resolved = if let Some(preset) = providers.remove(&name) {
                 override_cfg.apply_to(preset)
             } else {
@@ -505,12 +662,13 @@ impl Config {
             validate_provider(name, provider)?;
         }
 
-        let default = env::var("MERCURY_PROVIDER")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or(file.default)
-            .unwrap_or_else(|| "auto".to_string());
-        let fallback = file.fallback.unwrap_or_else(default_fallback);
+        let default = if let Some(p) = env_provider.filter(|s| !s.is_empty()) {
+            setting_sources.insert("default".to_string(), ConfigSource::Env);
+            p.to_string()
+        } else {
+            merged.default.unwrap_or_else(|| "auto".to_string())
+        };
+        let fallback = merged.fallback.unwrap_or_else(default_fallback);
         if default == "auto" && fallback.is_empty() {
             bail!("config field `fallback` cannot be empty when `default = \"auto\"`");
         }
@@ -522,11 +680,12 @@ impl Config {
         Ok(Self {
             default,
             fallback,
-            concurrency: file.concurrency.unwrap_or(8).max(1),
-            max_cost_usd: file.max_cost_usd,
+            concurrency: merged.concurrency.unwrap_or(8).max(1),
+            max_cost_usd: merged.max_cost_usd,
             providers,
             sources,
             local_configured,
+            setting_sources,
         })
     }
 
@@ -625,6 +784,306 @@ impl Config {
         }
         Ok(list)
     }
+
+    /// Build a redacted, offline inspection report of the merged configuration.
+    pub fn inspect(&self, explicit: Option<&Path>, cwd: Option<&Path>) -> ConfigReport {
+        let paths = resolve_paths(explicit, cwd);
+        let sources = self
+            .sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let top_keys = ["default", "fallback", "concurrency", "max_cost_usd"];
+        let setting_sources = top_keys
+            .iter()
+            .filter_map(|k| self.setting_sources.get(*k).map(|v| ((*k).to_string(), *v)))
+            .collect();
+        let providers = self
+            .providers
+            .iter()
+            .map(|(name, p)| {
+                let prefix = format!("providers.{name}.");
+                let field_sources = self
+                    .setting_sources
+                    .iter()
+                    .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|f| (f.to_string(), *v)))
+                    .collect();
+                let report = ProviderReport {
+                    name: name.clone(),
+                    source: self
+                        .setting_sources
+                        .get(&format!("providers.{name}"))
+                        .copied()
+                        .unwrap_or(ConfigSource::Preset),
+                    base_url: redact_url(&p.base_url),
+                    model: p.model.clone(),
+                    diffusion: p.diffusion,
+                    api_key_env: p.api_key_env.clone(),
+                    api_key_set: p.api_key().is_some(),
+                    ready: self.is_provider_ready(name),
+                    price_in_per_mtok: p.price_in_per_mtok,
+                    price_out_per_mtok: p.price_out_per_mtok,
+                    timeout_secs: p.timeout_secs,
+                    request_usage_cost: p.request_usage_cost,
+                    extra: redact_toml_map(&p.extra),
+                    profiles: p
+                        .profiles
+                        .iter()
+                        .map(|(k, v)| (k.clone(), redact_toml_map(v)))
+                        .collect(),
+                    field_sources,
+                };
+                (name.clone(), report)
+            })
+            .collect();
+        ConfigReport {
+            default: self.default.clone(),
+            fallback: self.fallback.clone(),
+            concurrency: self.concurrency,
+            max_cost_usd: self.max_cost_usd,
+            local_configured: self.is_local_configured(),
+            paths,
+            sources,
+            setting_sources,
+            providers,
+        }
+    }
+}
+
+pub const REDACTED: &str = "[REDACTED]";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConfigPathEntry {
+    pub path: Option<String>,
+    pub exists: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConfigPathsReport {
+    pub global: ConfigPathEntry,
+    pub project: ConfigPathEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<ConfigPathEntry>,
+    pub active_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderReport {
+    pub name: String,
+    pub source: ConfigSource,
+    pub base_url: String,
+    pub model: String,
+    pub diffusion: bool,
+    pub api_key_env: Option<String>,
+    pub api_key_set: bool,
+    pub ready: bool,
+    pub price_in_per_mtok: Option<f64>,
+    pub price_out_per_mtok: Option<f64>,
+    pub timeout_secs: Option<u64>,
+    pub request_usage_cost: bool,
+    pub extra: BTreeMap<String, serde_json::Value>,
+    pub profiles: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    pub field_sources: BTreeMap<String, ConfigSource>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigReport {
+    pub default: String,
+    pub fallback: Vec<String>,
+    pub concurrency: usize,
+    pub max_cost_usd: Option<f64>,
+    pub local_configured: bool,
+    pub paths: ConfigPathsReport,
+    pub sources: Vec<String>,
+    pub setting_sources: BTreeMap<String, ConfigSource>,
+    pub providers: BTreeMap<String, ProviderReport>,
+}
+
+/// Resolve candidate global, project, and explicit config paths without reading them.
+pub fn resolve_paths(explicit: Option<&Path>, cwd: Option<&Path>) -> ConfigPathsReport {
+    let global_path = global_config_path();
+    let global_exists = global_path.as_ref().is_some_and(|p| p.is_file());
+    let global = ConfigPathEntry {
+        path: global_path.map(|p| p.display().to_string()),
+        exists: global_exists,
+        active: explicit.is_none() && global_exists,
+    };
+
+    let project = if let Some(found) = cwd.and_then(find_project_config) {
+        ConfigPathEntry {
+            path: Some(found.display().to_string()),
+            exists: true,
+            active: explicit.is_none(),
+        }
+    } else {
+        ConfigPathEntry {
+            path: cwd.map(|d| d.join(PROJECT_CONFIG_NAME).display().to_string()),
+            exists: false,
+            active: false,
+        }
+    };
+
+    let explicit_entry = explicit.map(|p| {
+        let exists = p.is_file();
+        ConfigPathEntry {
+            path: Some(p.display().to_string()),
+            exists,
+            active: exists,
+        }
+    });
+
+    let mut active_sources = Vec::new();
+    if let Some(ref e) = explicit_entry {
+        if e.active {
+            if let Some(ref p) = e.path {
+                active_sources.push(p.clone());
+            }
+        }
+    } else {
+        if global.active {
+            if let Some(ref p) = global.path {
+                active_sources.push(p.clone());
+            }
+        }
+        if project.active {
+            if let Some(ref p) = project.path {
+                active_sources.push(p.clone());
+            }
+        }
+    }
+
+    ConfigPathsReport {
+        global,
+        project,
+        explicit: explicit_entry,
+        active_sources,
+    }
+}
+
+/// Returns true when a key name looks like it holds credentials or secrets.
+pub fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if [
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "credential",
+        "bearer",
+        "cookie",
+        "apikey",
+        "api_key",
+        "api-key",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "signing_key",
+        "signing-key",
+        "x-api-key",
+        "x_api_key",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.contains(&"auth") || words.contains(&"pwd") {
+        return true;
+    }
+    lower == "token" || words.last() == Some(&"token")
+}
+
+/// Redact URL userinfo (`https://user:pass@host`) and secret-like query parameters.
+pub fn redact_url(url: &str) -> String {
+    let mut out = if let Some(scheme_end) = url.find("://") {
+        let after_scheme = &url[scheme_end + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            format!(
+                "{}{REDACTED}{}",
+                &url[..scheme_end + 3],
+                &after_scheme[at_pos..]
+            )
+        } else {
+            url.to_string()
+        }
+    } else {
+        url.to_string()
+    };
+
+    if let Some(q_pos) = out.find('?') {
+        let after_q = &out[q_pos + 1..];
+        let (query, frag) = match after_q.find('#') {
+            Some(f) => (&after_q[..f], &after_q[f..]),
+            None => (after_q, ""),
+        };
+        let mut changed = false;
+        let parts: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((k, _)) = pair.split_once('=') {
+                    if is_secret_key(k) {
+                        changed = true;
+                        return format!("{k}={REDACTED}");
+                    }
+                }
+                pair.to_string()
+            })
+            .collect();
+        if changed {
+            out = format!("{}?{}{}", &out[..q_pos], parts.join("&"), frag);
+        }
+    }
+    out
+}
+
+fn redact_toml_value(val: &toml::Value) -> serde_json::Value {
+    match val {
+        toml::Value::String(s) => serde_json::Value::String(s.clone()),
+        toml::Value::Integer(i) => serde_json::json!(i),
+        toml::Value::Float(f) => serde_json::json!(f),
+        toml::Value::Boolean(b) => serde_json::json!(b),
+        toml::Value::Datetime(dt) => serde_json::Value::String(dt.to_string()),
+        toml::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(redact_toml_value).collect())
+        }
+        toml::Value::Table(tbl) => {
+            let map = tbl
+                .iter()
+                .map(|(k, v)| {
+                    let rv = if is_secret_key(k) {
+                        serde_json::Value::String(REDACTED.to_string())
+                    } else {
+                        redact_toml_value(v)
+                    };
+                    (k.clone(), rv)
+                })
+                .collect();
+            serde_json::Value::Object(map)
+        }
+    }
+}
+
+fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
+    map.iter()
+        .map(|(k, v)| {
+            let rv = if is_secret_key(k) {
+                serde_json::Value::String(REDACTED.to_string())
+            } else {
+                redact_toml_value(v)
+            };
+            (k.clone(), rv)
+        })
+        .collect()
 }
 
 /// Normalize an optional profile name, treating empty strings as absent.
@@ -1118,6 +1577,226 @@ modle = "typo"
             "expected UsageError for unknown profile, got: {profile_err:#}"
         );
         assert!(profile_err.to_string().contains("unknown profile `turbo`"));
+    }
+
+    #[test]
+    fn four_layer_source_attribution_tracks_preset_global_project_and_env() {
+        let global: ConfigFile = toml::from_str(
+            r#"
+default = "zenmux"
+concurrency = 4
+max_cost_usd = 1.50
+
+[providers.zenmux]
+timeout_secs = 90
+extra = { steps = 32 }
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+concurrency = 12
+
+[providers.zenmux]
+model = "custom/project-model"
+
+[providers.custom]
+base_url = "https://custom.example/v1"
+model = "custom-m"
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (ConfigSource::Global, Some(PathBuf::from("/g.toml")), global),
+                (
+                    ConfigSource::Project,
+                    Some(PathBuf::from("/p/.mercury.toml")),
+                    project,
+                ),
+            ],
+            Some("openrouter"),
+            Some("http://127.0.0.1:40000/v1"),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.default, "openrouter");
+        assert_eq!(cfg.setting_sources["default"], ConfigSource::Env);
+        assert_eq!(cfg.setting_sources["fallback"], ConfigSource::Preset);
+        assert_eq!(cfg.setting_sources["concurrency"], ConfigSource::Project);
+        assert_eq!(cfg.setting_sources["max_cost_usd"], ConfigSource::Global);
+        assert_eq!(
+            cfg.setting_sources["providers.local.base_url"],
+            ConfigSource::Env
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.local.model"],
+            ConfigSource::Preset
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.zenmux.timeout_secs"],
+            ConfigSource::Global
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.zenmux.extra"],
+            ConfigSource::Global
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.zenmux.model"],
+            ConfigSource::Project
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.zenmux.base_url"],
+            ConfigSource::Preset
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.custom"],
+            ConfigSource::Project
+        );
+        assert_eq!(
+            cfg.setting_sources["providers.openrouter"],
+            ConfigSource::Preset
+        );
+        assert_eq!(
+            cfg.sources,
+            vec![PathBuf::from("/g.toml"), PathBuf::from("/p/.mercury.toml")]
+        );
+    }
+
+    #[test]
+    fn explicit_config_source_attribution() {
+        let explicit: ConfigFile = toml::from_str(
+            r#"
+default = "openrouter"
+concurrency = 2
+"#,
+        )
+        .unwrap();
+        let cfg = Config::from_layers_with_env(
+            vec![(
+                ConfigSource::Explicit,
+                Some(PathBuf::from("/explicit.toml")),
+                explicit,
+            )],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.setting_sources["default"], ConfigSource::Explicit);
+        assert_eq!(cfg.setting_sources["concurrency"], ConfigSource::Explicit);
+        assert_eq!(cfg.setting_sources["fallback"], ConfigSource::Preset);
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo_and_secret_query_params() {
+        assert_eq!(
+            redact_url("https://user:supersecret@api.example.com:8443/v1"),
+            "https://[REDACTED]@api.example.com:8443/v1"
+        );
+        assert_eq!(
+            redact_url("https://sk-live-123@api.example.com/v1"),
+            "https://[REDACTED]@api.example.com/v1"
+        );
+        assert_eq!(
+            redact_url("https://api.example.com/v1?api_key=sk-secret&model=foo#frag"),
+            "https://api.example.com/v1?api_key=[REDACTED]&model=foo#frag"
+        );
+        assert_eq!(
+            redact_url("http://127.0.0.1:30000/v1"),
+            "http://127.0.0.1:30000/v1"
+        );
+    }
+
+    #[test]
+    fn inspect_redacts_secrets_in_extra_profiles_and_urls_while_keeping_llm_params() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+[providers.custom]
+base_url = "https://alice:hunter2@api.example.com/v1?access_token=tok-123"
+model = "test-model"
+api_key_env = "MERCURY_TEST_SURELY_UNSET_KEY"
+extra = { max_tokens = 256, api_key = "sk-raw", headers = { Authorization = "Bearer xyz", "X-Trace" = "ok" } }
+
+[providers.custom.profiles.fast]
+steps = 16
+client_secret = "shh"
+auth_token = "tok-secret"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::from_layers_with_env(
+            vec![(ConfigSource::Explicit, None, file)],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let report = cfg.inspect(None, None);
+        let custom = &report.providers["custom"];
+        assert_eq!(
+            custom.base_url,
+            "https://[REDACTED]@api.example.com/v1?access_token=[REDACTED]"
+        );
+        assert_eq!(
+            custom.api_key_env.as_deref(),
+            Some("MERCURY_TEST_SURELY_UNSET_KEY")
+        );
+        assert!(!custom.api_key_set);
+        assert_eq!(custom.extra["max_tokens"], serde_json::json!(256));
+        assert_eq!(custom.extra["api_key"], serde_json::json!(REDACTED));
+        assert_eq!(
+            custom.extra["headers"]["Authorization"],
+            serde_json::json!(REDACTED)
+        );
+        assert_eq!(custom.extra["headers"]["X-Trace"], serde_json::json!("ok"));
+        assert_eq!(custom.profiles["fast"]["steps"], serde_json::json!(16));
+        assert_eq!(
+            custom.profiles["fast"]["client_secret"],
+            serde_json::json!(REDACTED)
+        );
+        assert_eq!(
+            custom.profiles["fast"]["auth_token"],
+            serde_json::json!(REDACTED)
+        );
+    }
+
+    #[test]
+    fn resolve_paths_reports_missing_candidates_and_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_report = resolve_paths(None, Some(dir.path()));
+        assert!(!missing_report.project.exists);
+        assert!(!missing_report.project.active);
+        assert_eq!(
+            missing_report.project.path.as_deref(),
+            Some(
+                dir.path()
+                    .join(PROJECT_CONFIG_NAME)
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        let project_file = dir.path().join(PROJECT_CONFIG_NAME);
+        std::fs::write(&project_file, "concurrency = 4\n").unwrap();
+        let found_report = resolve_paths(None, Some(dir.path()));
+        assert!(found_report.project.exists);
+        assert!(found_report.project.active);
+
+        let explicit_file = dir.path().join("custom.toml");
+        std::fs::write(&explicit_file, "concurrency = 2\n").unwrap();
+        let explicit_report = resolve_paths(Some(&explicit_file), Some(dir.path()));
+        assert!(explicit_report.project.exists);
+        assert!(!explicit_report.project.active);
+        let explicit = explicit_report.explicit.as_ref().unwrap();
+        assert!(explicit.exists);
+        assert!(explicit.active);
+        assert_eq!(
+            explicit_report.active_sources,
+            vec![explicit_file.display().to_string()]
+        );
     }
 
     #[test]
