@@ -1599,24 +1599,20 @@ fn run_logs(
         Some(raw) => Some(logs::parse_since(raw, logs::now_epoch_ms())?),
         None => None,
     };
-    let entries = logs::read_entries(&path)?;
     let effective_limit = if stats {
         limit
     } else {
         Some(limit.unwrap_or(logs::DEFAULT_LIMIT))
     };
-    let filtered = logs::filter_entries(
-        entries,
-        &LogFilter {
-            provider: ctx.g.provider.as_deref(),
-            model: ctx.g.model.as_deref(),
-            since_ms,
-            limit: effective_limit,
-        },
-    );
+    let filter = LogFilter {
+        provider: ctx.g.provider.as_deref(),
+        model: ctx.g.model.as_deref(),
+        since_ms,
+        limit: effective_limit,
+    };
 
     if stats {
-        let report = logs::compute_stats(&filtered);
+        let report = logs::query_stats(&path, &filter)?;
         if ctx.g.json {
             println!(
                 "{}",
@@ -1630,17 +1626,20 @@ fn run_logs(
         } else {
             print!("{}", logs::format_stats(&report));
         }
-    } else if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "path": path.display().to_string(),
-                "entries": filtered,
-            }))?
-        );
     } else {
-        print!("{}", logs::format_entries(&filtered));
+        let filtered = logs::query_entries(&path, &filter)?;
+        if ctx.g.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "entries": filtered,
+                }))?
+            );
+        } else {
+            print!("{}", logs::format_entries(&filtered));
+        }
     }
     Ok(exit::OK)
 }
