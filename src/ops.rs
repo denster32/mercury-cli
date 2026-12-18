@@ -250,6 +250,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     range,
                     context: &opts.context,
                     temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
                 },
             )
             .await
@@ -1445,6 +1446,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_forwards_max_tokens_to_edit_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}\n").unwrap();
+        let (client, recorded) = crate::test_support::mock_client("```rs\nfn b() {}\n```");
+        let job = FileJob {
+            path: path.clone(),
+            task: FileTask::Edit {
+                instruction: "rename".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+            },
+        };
+        let opts = RunOptions {
+            max_tokens: Some(77),
+            ..Default::default()
+        };
+        let report = run_jobs(&client, std::slice::from_ref(&job), &opts).await;
+        assert!(report.ok);
+        let defaults = RunOptions::default();
+        let report = run_jobs(&client, &[job], &defaults).await;
+        assert!(report.ok);
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs[0]["max_tokens"], 77);
+        assert_ne!(reqs[1]["max_tokens"], 77);
+        assert!(reqs[1]["max_tokens"].as_u64().unwrap() > 0);
     }
 }
 

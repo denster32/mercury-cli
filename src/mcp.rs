@@ -226,6 +226,7 @@ fn tool_list() -> Value {
                     "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
@@ -314,6 +315,8 @@ struct EditArgs {
     symbol: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
     #[serde(default)]
     write: bool,
     #[serde(default)]
@@ -427,6 +430,7 @@ async fn call_tool(
                 write,
                 verify: parsed.verify,
                 context: ops::read_context(&parsed.context_files).await?,
+                max_tokens: parsed.max_tokens.or(base.max_tokens),
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &jobs, &opts).await;
