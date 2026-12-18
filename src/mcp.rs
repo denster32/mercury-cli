@@ -499,12 +499,11 @@ async fn call_tool(
             if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
-            let selectors = usize::from(parsed.lines.is_some())
-                + usize::from(parsed.regex.is_some())
-                + usize::from(parsed.symbol.is_some());
-            if selectors > 1 {
-                anyhow::bail!("specify at most one of `lines`, `regex`, or `symbol`");
-            }
+            tasks::validate_edit_selectors(
+                parsed.lines.as_deref(),
+                parsed.regex.as_deref(),
+                parsed.symbol.as_deref(),
+            )?;
             let write = parsed.write || parsed.verify.is_some();
             let (_guard, normalized_paths) = if write {
                 locks.acquire(parsed.verify.is_some(), &parsed.files).await
@@ -1278,5 +1277,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bad_type["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_conflicting_selectors_before_acquiring_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+
+        // Hold an exclusive lock on the target file to verify conflicting selectors
+        // fail fast without blocking on workspace lock acquisition.
+        let _guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+
+        let reply = tokio::time::timeout(
+            Duration::from_millis(200),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_edit",
+                        "arguments": {
+                            "files": [file.to_string_lossy()],
+                            "instruction": "noop",
+                            "lines": "1:1",
+                            "regex": "main",
+                            "write": true
+                        }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("conflicting selectors must fail fast before acquiring locks")
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("specify at most one of `lines`, `regex`, or `symbol`"),
+            "got: {text}"
+        );
     }
 }
