@@ -31,6 +31,10 @@ struct RawJob {
     #[serde(default)]
     lines: Option<String>,
     #[serde(default)]
+    regex: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
     marker: Option<String>,
     #[serde(default)]
     hint: Option<String>,
@@ -92,6 +96,8 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                             format!("batch line {}: edit needs `instruction`", n + 1)
                         })?,
                         lines: raw.lines.clone(),
+                        regex: raw.regex.clone(),
+                        symbol: raw.symbol.clone(),
                     },
                 },
                 context: raw.context,
@@ -298,6 +304,46 @@ mod tests {
     fn rejects_missing_fields() {
         assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
         assert!(parse("{\"op\":\"nope\"}").is_err());
+    }
+
+    #[test]
+    fn parses_edit_regex_and_symbol_selectors() {
+        let jobs = parse(
+            "{\"id\":\"r\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"regex\":\"foo.*\"}\n\
+             {\"id\":\"s\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"symbol\":\"bar\"}",
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            &jobs[0],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: Some(r),
+                        symbol: None,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if r == "foo.*"
+        ));
+        assert!(matches!(
+            &jobs[1],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: None,
+                        symbol: Some(s),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if s == "bar"
+        ));
     }
 
     #[test]

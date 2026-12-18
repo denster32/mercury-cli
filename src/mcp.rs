@@ -38,7 +38,9 @@ fn tool_list() -> Value {
                 "properties": {
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
                     "instruction": {"type": "string", "description": "Precise description of the change."},
-                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
+                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files). Mutually exclusive with regex and symbol."},
+                    "regex": {"type": "string", "description": "Optional regular expression selecting a unique region to rewrite (expanded to full lines). Mutually exclusive with lines and symbol."},
+                    "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, type) selecting a unique declaration to rewrite. Mutually exclusive with lines and regex."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."}
@@ -146,6 +148,8 @@ async fn call_tool(
                     task: FileTask::Edit {
                         instruction: instruction.to_string(),
                         lines: str_arg(args, "lines").map(String::from),
+                        regex: str_arg(args, "regex").map(String::from),
+                        symbol: str_arg(args, "symbol").map(String::from),
                     },
                 })
                 .collect();

@@ -7,7 +7,7 @@
 Delegate when **you already know exactly what the change is** and it is mostly mechanical:
 
 - the same change across many files (renames, API migrations, logging/import swaps, adding a field everywhere)
-- rewriting one function or region to a clear spec (`--lines START:END`)
+- rewriting one function or region to a clear spec (`--symbol NAME`, `--regex PATTERN`, or `--lines START:END`)
 - filling an obvious hole: a trait impl, a match arm per variant, a serializer, a test body
 - boilerplate, fixtures, test data, docstrings, commit messages, first drafts
 
@@ -41,7 +41,7 @@ Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `r
 - Be explicit about names, signatures and the exact transformation. "Rename `fetch_user` to `get_user`, including call sites and doc comments" beats "clean up naming".
 - Say what must not change. "Do not change public signatures."
 - Pass type definitions or interfaces as read-only context with `-c file`.
-- For large files, target a region with `--lines` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered.
+- For large files, target a region with `--symbol`, `--regex`, or `--lines` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered.
 - One instruction per call. Split unrelated changes into a batch.
 
 ## Exit codes

@@ -726,6 +726,7 @@ dependencies = [
  "libc",
  "predicates",
  "rand",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

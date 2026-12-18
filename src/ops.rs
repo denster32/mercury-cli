@@ -110,6 +110,10 @@ pub enum FileTask {
         instruction: String,
         #[serde(default)]
         lines: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
     },
     Fill {
         #[serde(default)]
@@ -203,16 +207,52 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
     }
 }
 
+fn resolve_edit_range(
+    original: &str,
+    lines: Option<&str>,
+    regex: Option<&str>,
+    symbol: Option<&str>,
+) -> Result<Option<LineRange>> {
+    let count =
+        usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some());
+    if count > 1 {
+        bail!("specify at most one region selector (`lines`, `regex`, or `symbol`)");
+    }
+    if let Some(l) = lines {
+        return l
+            .parse::<LineRange>()
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("bad line range: {e}"));
+    }
+    if let Some(pattern) = regex {
+        return tasks::resolve_regex_range(original, pattern).map(Some);
+    }
+    if let Some(name) = symbol {
+        return tasks::resolve_symbol_range(original, name).map(Some);
+    }
+    Ok(None)
+}
+
 async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
     let result = match &job.task {
-        FileTask::Edit { instruction, lines } => {
-            let range = match lines.as_deref().map(str::parse::<LineRange>).transpose() {
+        FileTask::Edit {
+            instruction,
+            lines,
+            regex,
+            symbol,
+        } => {
+            let range = match resolve_edit_range(
+                &original,
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+            ) {
                 Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("bad line range: {e}")),
+                Err(e) => return failed(&job.path, format!("{}: {e:#}", job.path.display())),
             };
             tasks::edit(
                 client,

@@ -156,6 +156,336 @@ impl std::str::FromStr for LineRange {
     }
 }
 
+fn byte_to_line(content: &str, byte_idx: usize) -> usize {
+    1 + content.as_bytes()[..byte_idx]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+}
+
+/// Resolve a regular expression to a 1-based inclusive line range covering the
+/// unique match, expanded to full enclosing lines.
+pub fn resolve_regex_range(content: &str, pattern: &str) -> Result<LineRange> {
+    let re = regex::Regex::new(pattern).map_err(|e| anyhow!("invalid regex `{pattern}`: {e}"))?;
+    let line_count = content.lines().count();
+    if line_count == 0 {
+        bail!("regex `{pattern}` matched 0 times (file is empty)");
+    }
+    let matches: Vec<regex::Match<'_>> = re.find_iter(content).collect();
+    match matches.as_slice() {
+        [] => bail!("regex `{pattern}` matched 0 times"),
+        [m] => {
+            let start = byte_to_line(content, m.start()).min(line_count);
+            let end_byte = m.end().saturating_sub(1).max(m.start());
+            let end = byte_to_line(content, end_byte).min(line_count);
+            Ok(LineRange { start, end })
+        }
+        many => {
+            let lines: Vec<String> = many
+                .iter()
+                .map(|m| byte_to_line(content, m.start()).min(line_count).to_string())
+                .collect();
+            bail!(
+                "regex `{pattern}` matched {} times (lines {}); narrow the pattern or use --lines",
+                many.len(),
+                lines.join(", ")
+            )
+        }
+    }
+}
+
+const CONTROL_KEYWORDS: &[&str] = &[
+    "if", "else", "elif", "for", "while", "switch", "case", "catch", "except", "return", "throw",
+    "new", "delete", "match", "await", "yield", "do", "try", "with", "sizeof", "typeof",
+];
+
+fn indent_len(line: &str) -> usize {
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn is_python_decl(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("def ") || t.starts_with("async def ") || t.starts_with("class ")
+}
+
+fn signature_opens_brace(lines: &[&str], start: usize) -> bool {
+    let mut paren = 0i32;
+    let mut seen_paren = false;
+    for line in lines.iter().skip(start).take(12) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            match bytes[i] {
+                b'(' => {
+                    paren += 1;
+                    seen_paren = true;
+                }
+                b')' if seen_paren => paren -= 1,
+                b'{' if seen_paren && paren <= 0 => return true,
+                b';' if seen_paren && paren <= 0 => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn attached_leading_start(lines: &[&str], decl_idx: usize) -> usize {
+    let mut start = decl_idx;
+    while start > 0 {
+        let prev = lines[start - 1].trim();
+        if prev.is_empty() {
+            break;
+        }
+        if prev.starts_with("///")
+            || prev.starts_with("//")
+            || prev.starts_with("#[")
+            || prev.starts_with('@')
+            || prev.starts_with("[[")
+            || prev.starts_with("template<")
+            || prev.starts_with("template <")
+            || (prev.starts_with('#') && !prev.starts_with("#![") && !prev.starts_with("#include"))
+        {
+            start -= 1;
+            continue;
+        }
+        if prev.ends_with("*/") {
+            let mut k = start - 1;
+            let mut found = false;
+            loop {
+                if lines[k].trim().starts_with("/*") {
+                    found = true;
+                    break;
+                }
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+            if found {
+                start = k;
+                continue;
+            }
+        }
+        break;
+    }
+    start
+}
+
+fn scan_python_end(lines: &[&str], decl_idx: usize) -> usize {
+    let base_indent = indent_len(lines[decl_idx]);
+    let mut paren = 0i32;
+    let mut header_end = decl_idx;
+    for (i, line) in lines.iter().enumerate().skip(decl_idx) {
+        header_end = i;
+        for b in line.bytes() {
+            match b {
+                b'(' | b'[' => paren += 1,
+                b')' | b']' => paren -= 1,
+                b':' if paren <= 0 => {
+                    paren = i32::MIN;
+                    break;
+                }
+                b'#' => break,
+                _ => {}
+            }
+        }
+        if paren == i32::MIN {
+            break;
+        }
+    }
+    let mut end = header_end;
+    for (i, line) in lines.iter().enumerate().skip(header_end + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent_len(line) > base_indent {
+            end = i;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_brace_end(lines: &[&str], decl_idx: usize) -> usize {
+    let (mut depth, mut seen_open, mut in_block_comment) = (0i32, false, false);
+    for (line_idx, line) in lines.iter().enumerate().skip(decl_idx) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'`' {
+                i = skip_quoted(bytes, i, bytes[i]).unwrap_or(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                let is_char_lit = (bytes.get(i + 1) == Some(&b'\\')
+                    && bytes.get(i + 3) == Some(&b'\''))
+                    || (bytes.get(i + 1).is_some_and(|&b| b != b'\'')
+                        && bytes.get(i + 2) == Some(&b'\''));
+                let looks_like_lifetime =
+                    i > 0 && matches!(bytes[i - 1], b'&' | b'<' | b'+' | b',' | b'(');
+                if is_char_lit {
+                    i += if bytes.get(i + 1) == Some(&b'\\') {
+                        4
+                    } else {
+                        3
+                    };
+                    continue;
+                } else if !looks_like_lifetime {
+                    if let Some(next) = skip_quoted(bytes, i, b'\'') {
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+            match bytes[i] {
+                b'{' => {
+                    depth += 1;
+                    seen_open = true;
+                }
+                b'}' if seen_open => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return line_idx;
+                    }
+                }
+                b';' if !seen_open => return line_idx,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    if seen_open {
+        lines.len().saturating_sub(1)
+    } else {
+        decl_idx
+    }
+}
+
+/// Resolve a plain-text symbol declaration (function, class, struct, type, etc.)
+/// to a 1-based inclusive line range, including directly attached leading doc
+/// comments or attributes.
+pub fn resolve_symbol_range(content: &str, name: &str) -> Result<LineRange> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("symbol name must not be empty");
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        bail!("symbol `{name}` not found (0 matches; file is empty)");
+    }
+    let escaped = regex::escape(name);
+    let kw_re = regex::Regex::new(&format!(
+        r#"^(?:(?:pub(?:\([^)]*\))?|export|default|declare|async|unsafe|const|static|extern(?:\s+"[^"]*")?|abstract|final|sealed|public|private|protected|internal|typedef|inline|virtual|override|readonly)\s+)*(?:(?:fn|def|function\*?|struct|enum|trait|union|class|interface|type|namespace|record|mod|macro_rules!)\s+{escaped}\b|func\s+(?:\([^)]*\)\s+)?{escaped}\b|(?:const|static)\s+{escaped}\b|(?:let|var)\s+{escaped}\b[^=]*=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>))"#
+    ))?;
+    let sig_re = regex::Regex::new(&format!(
+        r"^(?:[\w:<>,*&\[\]\s]+\s+)?(?:[\w:]+::)?{escaped}\s*(?:<[^>]*>)?\s*\("
+    ))?;
+
+    let mut hits = Vec::new();
+    let mut in_block_comment = false;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("--")
+        {
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        let is_decl = if kw_re.is_match(trimmed) {
+            true
+        } else if sig_re.is_match(trimmed) {
+            let first_word = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            !CONTROL_KEYWORDS.contains(&first_word) && signature_opens_brace(&lines, i)
+        } else {
+            false
+        };
+        if is_decl {
+            hits.push(i);
+        }
+    }
+
+    match hits.as_slice() {
+        [] => bail!("symbol `{name}` not found (0 matches)"),
+        [decl_idx] => {
+            let start_idx = attached_leading_start(&lines, *decl_idx);
+            let end_idx = if is_python_decl(lines[*decl_idx]) {
+                scan_python_end(&lines, *decl_idx)
+            } else {
+                scan_brace_end(&lines, *decl_idx)
+            };
+            Ok(LineRange {
+                start: start_idx + 1,
+                end: end_idx + 1,
+            })
+        }
+        many => {
+            let hit_lines: Vec<String> = many.iter().map(|i| (i + 1).to_string()).collect();
+            bail!(
+                "symbol `{name}` matched {} times (lines {}); use --lines or --regex to disambiguate",
+                many.len(),
+                hit_lines.join(", ")
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Meta {
     pub provider: String,
@@ -433,7 +763,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
         .chat(&[Message::system(EDIT_SYSTEM), Message::user(user)], &opts)
         .await?;
     if c.truncated() {
-        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try a --lines range.");
+        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol to target a smaller region.");
     }
     let body = extract_code(&c.text);
     if body.trim().is_empty() && !req.original.trim().is_empty() && splice.is_none() {
@@ -850,5 +1180,160 @@ mod tests {
             "fn f() {\r\n    let a = 1;\r\n    let b = 2;\r\n}\r\n"
         );
         assert_eq!(out.filled, "    let a = 1;\r\n    let b = 2;");
+    }
+
+    #[test]
+    fn regex_range_single_and_multiline_matches() {
+        let src = "line one\nstruct Config {\n    timeout: u64,\n}\nline five\n";
+        assert_eq!(
+            resolve_regex_range(src, "timeout: u64").unwrap(),
+            LineRange { start: 3, end: 3 }
+        );
+        assert_eq!(
+            resolve_regex_range(src, r"struct Config \{[\s\S]*?\}").unwrap(),
+            LineRange { start: 2, end: 4 }
+        );
+        // Trailing newline in match must not pull in the following line.
+        assert_eq!(
+            resolve_regex_range(src, "line one\n").unwrap(),
+            LineRange { start: 1, end: 1 }
+        );
+    }
+
+    #[test]
+    fn regex_range_errors_on_invalid_zero_and_ambiguous() {
+        let src = "alpha\nbeta\nalpha\n";
+        let inv = resolve_regex_range(src, "[unclosed")
+            .unwrap_err()
+            .to_string();
+        assert!(inv.contains("invalid regex"), "got: {inv}");
+
+        let zero = resolve_regex_range(src, "gamma").unwrap_err().to_string();
+        assert!(zero.contains("0 times"), "got: {zero}");
+
+        let dup = resolve_regex_range(src, "alpha").unwrap_err().to_string();
+        assert!(
+            dup.contains("2 times") && dup.contains("1, 3"),
+            "got: {dup}"
+        );
+    }
+
+    #[test]
+    fn symbol_range_brace_delimited_and_attached_docs() {
+        let rust_src = "\
+// unrelated file header
+
+/// Verifies a token.
+/// Checks expiry too.
+#[inline]
+pub async fn verify_token<'a>(tok: &'a str) -> bool {
+    let brace = \"}\"; // }
+    !tok.is_empty() && !brace.is_empty()
+}
+
+fn other() {}
+";
+        assert_eq!(
+            resolve_symbol_range(rust_src, "verify_token").unwrap(),
+            LineRange { start: 3, end: 9 }
+        );
+        assert_eq!(
+            resolve_symbol_range(rust_src, "other").unwrap(),
+            LineRange { start: 11, end: 11 }
+        );
+
+        let go_src = "\
+package auth
+
+// Verify checks a token.
+func (s *Server) Verify(tok string) bool {
+    return len(tok) > 0
+}
+";
+        assert_eq!(
+            resolve_symbol_range(go_src, "Verify").unwrap(),
+            LineRange { start: 3, end: 6 }
+        );
+
+        let ts_src = "\
+/** Formats a user. */
+export const formatUser = (name: string) => {
+    return `{${name}}`;
+};
+";
+        assert_eq!(
+            resolve_symbol_range(ts_src, "formatUser").unwrap(),
+            LineRange { start: 1, end: 4 }
+        );
+
+        let c_src = "\
+int helper(int x);
+
+static int compute(int x) {
+    if (helper(x)) {
+        return x + 1;
+    }
+    return 0;
+}
+";
+        assert_eq!(
+            resolve_symbol_range(c_src, "compute").unwrap(),
+            LineRange { start: 3, end: 8 }
+        );
+
+        let java_src = "\
+public class Auth {
+    @Override
+    public boolean verify(String tok) {
+        return tok != null;
+    }
+}
+";
+        assert_eq!(
+            resolve_symbol_range(java_src, "verify").unwrap(),
+            LineRange { start: 2, end: 5 }
+        );
+    }
+
+    #[test]
+    fn symbol_range_python_indentation_and_decorators() {
+        let py_src = "\
+# module comment
+
+# Validates payload
+@staticmethod
+def verify_token(
+    token: str,
+) -> bool:
+    if not token:
+        return False
+
+    return True
+
+
+def next_fn():
+    pass
+";
+        assert_eq!(
+            resolve_symbol_range(py_src, "verify_token").unwrap(),
+            LineRange { start: 3, end: 11 }
+        );
+        assert_eq!(
+            resolve_symbol_range(py_src, "next_fn").unwrap(),
+            LineRange { start: 14, end: 15 }
+        );
+    }
+
+    #[test]
+    fn symbol_range_errors_on_missing_and_duplicate() {
+        let src = "fn dup() {\n    1\n}\n\nfn dup() {\n    2\n}\n";
+        let miss = resolve_symbol_range(src, "absent").unwrap_err().to_string();
+        assert!(miss.contains("0 matches"), "got: {miss}");
+
+        let dup = resolve_symbol_range(src, "dup").unwrap_err().to_string();
+        assert!(
+            dup.contains("2 times") && dup.contains("1, 5"),
+            "got: {dup}"
+        );
     }
 }

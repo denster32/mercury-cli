@@ -2329,3 +2329,237 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+#[test]
+fn edit_symbol_and_regex_target_regions_across_multiple_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "fn keep_a() {}\n\n/// Auth check\npub fn verify_token(t: &str) -> bool {\n    !t.is_empty()\n}\n";
+    let b = "fn keep_b() {}\n\npub fn verify_token(t: &str) -> bool {\n    t.len() > 3\n}\n";
+    std::fs::write(dir.path().join("a.rs"), a).unwrap();
+    std::fs::write(dir.path().join("b.rs"), b).unwrap();
+
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\npub fn verify_token(t: &str) -> bool {\n    t.starts_with(\"ok_\")\n}\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "b.rs",
+            "--symbol",
+            "verify_token",
+            "-i",
+            "require ok_ prefix",
+            "--write",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        "fn keep_a() {}\n\npub fn verify_token(t: &str) -> bool {\n    t.starts_with(\"ok_\")\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.rs")).unwrap(),
+        "fn keep_b() {}\n\npub fn verify_token(t: &str) -> bool {\n    t.starts_with(\"ok_\")\n}\n"
+    );
+    assert_eq!(stub.count(), 2);
+
+    // Multi-file --regex targeting.
+    std::fs::write(
+        dir.path().join("c1.rs"),
+        "const A: i32 = 1;\nstruct Config {\n    port: u16,\n}\nconst Z: i32 = 9;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("c2.rs"),
+        "struct Config {\n    host: String,\n}\nfn tail() {}\n",
+    )
+    .unwrap();
+    let stub2 = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\nstruct Config {\n    timeout: u64,\n}\n```"),
+        )
+    });
+    let cfg2 = stub_config(dir.path(), &stub2.url);
+    mercury(dir.path(), &cfg2)
+        .args([
+            "edit",
+            "c1.rs",
+            "c2.rs",
+            "--regex",
+            r"struct Config \{[\s\S]*?\}",
+            "-i",
+            "replace fields",
+            "--write",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("c1.rs")).unwrap(),
+        "const A: i32 = 1;\nstruct Config {\n    timeout: u64,\n}\nconst Z: i32 = 9;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("c2.rs")).unwrap(),
+        "struct Config {\n    timeout: u64,\n}\nfn tail() {}\n"
+    );
+}
+
+#[test]
+fn edit_selector_conflicts_and_ambiguous_or_verify_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "fn dup() {}\nfn dup() {}\n";
+    std::fs::write(dir.path().join("dup.rs"), orig).unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn broken() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Conflicting CLI flags fail with usage exit code 2 without calling provider.
+    for args in [
+        vec![
+            "edit", "dup.rs", "-i", "x", "--lines", "1:1", "--regex", "dup",
+        ],
+        vec![
+            "edit", "dup.rs", "-i", "x", "--lines", "1:1", "--symbol", "dup",
+        ],
+        vec![
+            "edit", "dup.rs", "-i", "x", "--regex", "dup", "--symbol", "dup",
+        ],
+    ] {
+        mercury(dir.path(), &cfg).args(args).assert().code(2);
+    }
+    assert_eq!(stub.count(), 0);
+
+    // Ambiguous symbol match reports count and line numbers and leaves file untouched.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "dup.rs", "--symbol", "dup", "-i", "x", "--write"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("matched 2 times"))
+        .stderr(predicates::str::contains("1, 2"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dup.rs")).unwrap(),
+        orig
+    );
+    assert_eq!(stub.count(), 0);
+
+    // --verify failure rolls back edits made with --symbol.
+    let target = "fn keep() {}\nfn target() {\n    1\n}\n";
+    std::fs::write(dir.path().join("ok.rs"), target).unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit", "ok.rs", "--symbol", "target", "-i", "break it", "--verify", "exit 1",
+        ])
+        .assert()
+        .code(3);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ok.rs")).unwrap(),
+        target
+    );
+}
+
+#[test]
+fn batch_and_mcp_support_regex_symbol_and_reject_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.rs"),
+        "fn keep() {}\nfn target() {\n    old()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.txt"), "top\nMATCH_ME\nbottom\n").unwrap();
+    std::fs::write(dir.path().join("c.txt"), "top\nMATCH_ME\nbottom\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("a.rs") || p.contains("m.rs") {
+            (200, reply("```rust\nfn target() {\n    new()\n}\n```"))
+        } else {
+            (200, reply("```\nREPLACED\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Batch JSONL with symbol, regex, and a conflicting job.
+    let jobs = r#"{"id":"sym","op":"edit","file":"a.rs","instruction":"use new","symbol":"target"}
+{"id":"rx","op":"edit","file":"b.txt","instruction":"replace","regex":"MATCH_ME"}
+{"id":"bad","op":"edit","file":"c.txt","instruction":"x","lines":"1:1","regex":"MATCH_ME"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", "--write"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["ok"], true);
+    assert_eq!(lines[2]["ok"], false);
+    assert!(
+        lines[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("at most one region selector"),
+        "got: {:?}",
+        lines[2]["error"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        "fn keep() {}\nfn target() {\n    new()\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "top\nREPLACED\nbottom\n"
+    );
+
+    // MCP schema exposure, symbol/regex calls, and selector-conflict error.
+    std::fs::write(
+        dir.path().join("m.rs"),
+        "fn first() {}\nfn target() {\n    old()\n}\n",
+    )
+    .unwrap();
+    let mcp_in = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["m.rs"],"instruction":"use new","symbol":"target","write":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["b.txt"],"instruction":"replace","regex":"REPLACED","write":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["m.rs"],"instruction":"x","regex":"target","symbol":"target"}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(mcp_in)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    let edit_schema = &replies[0]["result"]["tools"][0]["inputSchema"]["properties"];
+    assert!(edit_schema.get("regex").is_some());
+    assert!(edit_schema.get("symbol").is_some());
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(
+        replies[3]["result"]["structuredContent"]["files"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("at most one region selector")
+    );
+}

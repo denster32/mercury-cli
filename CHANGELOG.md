@@ -6,6 +6,11 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- `mercury edit --regex PATTERN` and `--symbol NAME` region targeting across single or multiple files, using plain-text regex and declaration scanning (including directly attached leading doc comments/attributes). Rejects zero, ambiguous, or conflicting selectors without modifying files.
+- Optional `regex` and `symbol` fields on `mercury batch` edit jobs and in the `mercury_edit` MCP tool schema (additive, mutually exclusive with `lines`).
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.
