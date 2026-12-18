@@ -175,7 +175,18 @@ fn tool_list() -> Value {
             "passed": {"type": "boolean"},
             "exit_code": {"type": ["integer", "null"]},
             "duration_ms": {"type": "integer"},
-            "output_tail": {"type": "string"}
+            "output_tail": {"type": "string"},
+            "revert_errors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "error": {"type": "string"}
+                    },
+                    "required": ["path", "error"]
+                }
+            }
         },
         "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
     });
