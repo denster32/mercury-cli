@@ -711,6 +711,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {

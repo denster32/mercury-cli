@@ -2275,7 +2275,7 @@ fn doctor_unknown_provider_errors() {
     mercury(dir.path(), &cfg)
         .args(["doctor", "--provider", "nope"])
         .assert()
-        .code(1)
+        .code(2)
         .stderr(predicates::str::contains("unknown provider `nope`"));
 }
 
@@ -3142,7 +3142,7 @@ fn unknown_profile_is_an_error_that_lists_profiles() {
     mercury(dir.path(), &cfg)
         .args(["--profile", "turbo", "gen", "q"])
         .assert()
-        .code(1)
+        .code(2)
         .stderr(predicates::str::contains("unknown profile `turbo`"))
         .stderr(predicates::str::contains("dllm.fast"));
 }
@@ -5035,7 +5035,7 @@ fn doctor_validates_and_forwards_profile_and_extra() {
     mercury(dir.path(), &cfg)
         .args(["doctor", "--profile", "turbo"])
         .assert()
-        .code(1)
+        .code(2)
         .stderr(predicates::str::contains("unknown profile `turbo`"));
     // Malformed --extra fails before any probe is sent.
     mercury(dir.path(), &cfg)
@@ -5998,7 +5998,7 @@ fn gen_output_preflight_rejects_invalid_targets_before_calling_model() {
     let dir_out = mercury(dir.path(), &cfg)
         .args(["gen", "-o", "existing_dir", "Write hello"])
         .assert()
-        .code(1)
+        .code(2)
         .get_output()
         .clone();
     assert!(dir_out.stdout.is_empty());
@@ -6009,7 +6009,7 @@ fn gen_output_preflight_rejects_invalid_targets_before_calling_model() {
     let json_out = mercury(dir.path(), &cfg)
         .args(["--json", "gen", "-o", "existing_dir", "Write hello"])
         .assert()
-        .code(1)
+        .code(2)
         .get_output()
         .clone();
     let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
@@ -6020,7 +6020,7 @@ fn gen_output_preflight_rejects_invalid_targets_before_calling_model() {
     let parent_out = mercury(dir.path(), &cfg)
         .args(["gen", "-o", "blocker.txt/nested/out.rs", "Write hello"])
         .assert()
-        .code(1)
+        .code(2)
         .get_output()
         .clone();
     let parent_stderr = String::from_utf8(parent_out.stderr).unwrap();
@@ -6037,7 +6037,7 @@ fn gen_output_preflight_rejects_invalid_targets_before_calling_model() {
         let link_out = mercury(dir.path(), &cfg)
             .args(["gen", "-o", "dir_link", "Write hello"])
             .assert()
-            .code(1)
+            .code(2)
             .get_output()
             .clone();
         let link_stderr = String::from_utf8(link_out.stderr).unwrap();
@@ -10446,4 +10446,158 @@ block_length = 8
         // Only configured_diff has extra fields, so empty providers skip verbose lines cleanly.
         assert_eq!(verbose.matches("extra:").count(), 1, "{verbose}");
     }
+}
+
+#[test]
+fn deterministic_cli_usage_errors_exit_with_code_2_in_plain_and_json_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn demo() {}\n").unwrap();
+    std::fs::create_dir(dir.path().join("outdir")).unwrap();
+    std::fs::write(dir.path().join("blocker"), "file").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = profile_config(dir.path(), &stub.url, &stub.url);
+
+    let cases: &[(&[&str], &str)] = &[
+        // 1. Unknown --provider across gen, doctor, bench
+        (
+            &["--provider", "nope", "gen", "hello"],
+            "unknown provider `nope`",
+        ),
+        (&["--provider", "nope", "doctor"], "unknown provider `nope`"),
+        (&["--provider", "nope", "bench"], "unknown provider `nope`"),
+        // 2. Unknown --profile across gen, doctor, bench
+        (
+            &["--profile", "turbo", "gen", "hello"],
+            "unknown profile `turbo`",
+        ),
+        (&["--profile", "turbo", "doctor"], "unknown profile `turbo`"),
+        (&["--profile", "turbo", "bench"], "unknown profile `turbo`"),
+        // 3. Invalid gen -o paths
+        (&["gen", "-o", ".", "hello"], "output path has no file name"),
+        (
+            &["gen", "-o", "sub/", "hello"],
+            "output path is a directory",
+        ),
+        (
+            &["gen", "-o", "outdir", "hello"],
+            "output path is a directory",
+        ),
+        (&["gen", "-o", "blocker/out.rs", "hello"], "not a directory"),
+        // 4. Invalid -c context glob
+        (
+            &["gen", "-c", "[z-a]", "hello"],
+            "invalid context glob pattern `[z-a]`",
+        ),
+        // 5. Malformed edit selectors (normal and --dry-run)
+        (
+            &["edit", "a.rs", "--lines", "bad", "-i", "x"],
+            "bad line range",
+        ),
+        (
+            &["edit", "a.rs", "--lines", "5:2", "-i", "x"],
+            "bad line range",
+        ),
+        (
+            &["edit", "a.rs", "--regex", "", "-i", "x"],
+            "regex pattern cannot be empty",
+        ),
+        (
+            &["edit", "a.rs", "--regex", "[unclosed", "-i", "x"],
+            "invalid regex `[unclosed`",
+        ),
+        (
+            &["edit", "a.rs", "--symbol", "", "-i", "x"],
+            "symbol name cannot be empty",
+        ),
+        (
+            &["edit", "a.rs", "--symbol", "   ", "-i", "x"],
+            "symbol name cannot be empty",
+        ),
+        (
+            &["--dry-run", "edit", "a.rs", "--lines", "bad", "-i", "x"],
+            "bad line range",
+        ),
+        (
+            &[
+                "--dry-run",
+                "edit",
+                "a.rs",
+                "--regex",
+                "[unclosed",
+                "-i",
+                "x",
+            ],
+            "invalid regex `[unclosed`",
+        ),
+        (
+            &["--dry-run", "edit", "a.rs", "--symbol", "   ", "-i", "x"],
+            "symbol name cannot be empty",
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let plain = mercury(dir.path(), &cfg)
+            .args(*args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(
+            plain.stdout.is_empty(),
+            "expected empty stdout for plain `{args:?}`, got: {}",
+            String::from_utf8_lossy(&plain.stdout)
+        );
+        let stderr = String::from_utf8(plain.stderr).unwrap();
+        assert!(
+            stderr.contains(expected),
+            "expected `{expected}` in stderr for `{args:?}`, got: {stderr}"
+        );
+
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let json_out = mercury(dir.path(), &cfg)
+            .args(&json_args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let v: Value = serde_json::from_slice(&json_out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON for `{json_args:?}`: {e}; stdout={}",
+                String::from_utf8_lossy(&json_out.stdout)
+            )
+        });
+        assert_eq!(v["ok"], false, "args={json_args:?} json={v}");
+        assert!(
+            v.get("files").is_none(),
+            "expected top-level error envelope (not RunReport) for `{json_args:?}`, got: {v}"
+        );
+        let err = v["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains(expected),
+            "expected `{expected}` in JSON error for `{json_args:?}`, got: {err}"
+        );
+    }
+
+    // Malformed edit selector in batch JSONL also fails pre-flight with exit code 2.
+    let batch_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(r#"{"op":"edit","file":"a.rs","instruction":"x","regex":"[unclosed"}"#)
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let bv: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(bv["ok"], false);
+    assert!(bv["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid regex `[unclosed`"));
+
+    assert_eq!(
+        stub.count(),
+        0,
+        "deterministic usage errors must fail before any provider request"
+    );
 }
