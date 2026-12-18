@@ -24,8 +24,8 @@ mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruct
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
 
-# 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
-mercury fill path/file.py -c path/types.py --verify "pytest -q"
+# 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files
+mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
 
 # 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
 mercury batch jobs.jsonl --verify "cargo check -q" --failed-out failed.jsonl
@@ -144,18 +144,19 @@ Apply one instruction to one or more files in parallel.
 
 #### `mercury_fill`
 
-Infill the line containing the marker (default `MERCURY:FILL`) in a file.
+Infill one or more lines containing the marker (default `MERCURY:FILL`) across one or more files in parallel. Pass either `file` or `files`, not both.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `file` | `string` | yes | — | File path (relative to the server's working directory). |
-| `hint` | `string` | no | — | What belongs in the hole (otherwise uses text after the marker on its line). |
+| `file` | `string` | one of `file`/`files` | — | Single file path (relative to the server's working directory; mutually exclusive with `files`). |
+| `files` | `string[]` | one of `file`/`files` | — | File paths to fill in parallel (relative to the server's working directory; mutually exclusive with `file`). |
+| `hint` | `string` | no | — | What belongs in each hole (otherwise uses text after the marker on its line). |
 | `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
-| `max_tokens` | `integer` | no | — | Maximum completion tokens for the fill. |
+| `max_tokens` | `integer` | no | — | Maximum completion tokens per hole for the fill. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
-| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns a preview diff only. |
-| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts the file. Implies `write=true`. |
+| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
+| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
 | `dry_run` | `boolean` | no | `false` | Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
