@@ -41,7 +41,7 @@ mercury bench --json
 mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, and shell completions
-mercury init
+mercury init                         # writes ./.mercury.toml (or --global, or --config PATH)
 mercury providers                                 # or `mercury providers --verbose` (-v) to show extra & profile params
 mercury config                                                     # merged settings, effective sources, and redacted providers (default: show)
 mercury config show --json
@@ -55,7 +55,7 @@ Useful flags:
 - `--profile NAME` (or `MERCURY_PROFILE`): pick a sampler profile defined in config (`mercury providers` lists them)—e.g. `--profile fast` for a cheap first draft and `--profile careful` for a slower, more accurate pass.
 - `--extra KEY=VALUE` (repeatable): merge an extra field into the request body (e.g. `--extra steps=32`; values are parsed as JSON when possible).
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
-- `--config PATH`: use an explicit config file instead of global + project config.
+- `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH`; cannot be combined with `--global`).
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, and `mcp`).
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
@@ -68,7 +68,7 @@ Useful flags:
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
-- `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
+- `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`). Supported on all commands except `completions` and `gen --stream`.
 - `providers [-v|--verbose]`: list configured providers with pricing (`$in/$out` or `unpriced`), `usage-cost` billing mode, `timeout <N>s`, missing key env var names (`no $VAR`), and profile names; pass `--verbose` to also print `extra` fields and per-profile parameter values. Under `--json`, each provider object includes `name`, `base_url`, `model`, `diffusion`, `api_key_env`, `profiles`, `ready`, `price_in_per_mtok`, `price_out_per_mtok`, `request_usage_cost`, `timeout_secs`, `extra`, and `profile_params`.
 - `config [show|path]`: inspect merged settings, per-setting source attribution (`preset`, `global`, `project`, `explicit`, `env`), redacted provider config (`show`, default), or resolved global/project/explicit config paths (`path`) completely offline (supports `--json` and `--config`).
 - `bench [--runs N]`: probe every ready configured provider concurrently (bounded by `-j` / `--concurrency` or config `concurrency`, or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `completed_runs`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
