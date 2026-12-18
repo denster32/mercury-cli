@@ -1046,9 +1046,13 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }))?
         );
     } else if !any_ok {
-        println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
+        print_no_provider_hints();
     }
     Ok(if any_ok { exit::OK } else { exit::ERROR })
+}
+
+fn print_no_provider_hints() {
+    println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
 }
 
 async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
@@ -1060,14 +1064,18 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         temperature: ctx.g.temperature,
         max_cost: ctx.g.max_cost,
         runs,
+        concurrency: ctx.concurrency(),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
+    let (probed, passed, completed) = bench::summarize(&report.providers);
     if ctx.g.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print!("{}", bench::format_table(&report));
+        if probed == 0 {
+            print_no_provider_hints();
+        }
     }
-    let (probed, passed, completed) = bench::summarize(&report.providers);
     ctx.stats(&format!(
         "bench: {passed}/{probed} passed · {runs} run(s) · spent ${:.4}",
         report.spent_usd

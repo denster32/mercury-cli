@@ -6062,12 +6062,14 @@ price_out_per_mtok = 2.0
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stdout.contains("PROVIDER"));
+    assert!(stdout.contains("MODEL"));
     assert!(stdout.contains("STATUS"));
     assert!(stdout.contains("LATENCY"));
     assert!(stdout.contains("TOK/S"));
     assert!(stdout.contains("COST"));
     assert!(stdout.contains("QUALITY"));
     assert!(stdout.contains("fast"));
+    assert!(stdout.contains("llada-stub"));
     assert!(stdout.contains("pass"));
     assert!(stdout.contains("not_configured"));
     assert!(stdout.contains("missing_key"));
@@ -6092,6 +6094,7 @@ price_out_per_mtok = 2.0
     assert_eq!(fast_row["diffusion"], true);
     assert!(fast_row["profile"].is_null());
     assert_eq!(fast_row["status"], "ok");
+    assert_eq!(fast_row["completed_runs"], 1);
     assert!(fast_row["latency_ms"].is_u64());
     assert!(fast_row.get("tokens_per_sec").is_some());
     assert_eq!(fast_row["prompt_tokens"], 100);
@@ -6102,8 +6105,10 @@ price_out_per_mtok = 2.0
 
     let local_row = providers.iter().find(|p| p["name"] == "local").unwrap();
     assert_eq!(local_row["status"], "not_configured");
+    assert_eq!(local_row["completed_runs"], 0);
     let zen_row = providers.iter().find(|p| p["name"] == "zenmux").unwrap();
     assert_eq!(zen_row["status"], "missing_key");
+    assert_eq!(zen_row["completed_runs"], 0);
 }
 
 #[test]
@@ -6328,8 +6333,182 @@ fn bench_exits_with_error_when_zero_providers_ready() {
         .code(1)
         .get_output()
         .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("No provider answered. Quickest fixes:"));
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["ok"], false);
+
+    // Plain-text mode prints the status table followed by the shared setup hints and exits 1.
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("PROVIDER"));
+    assert!(stdout.contains("MODEL"));
+    assert!(stdout.contains("No provider answered. Quickest fixes:"));
+    assert!(stdout.contains("ZENMUX_API_KEY"));
+    assert!(stdout.contains("OPENROUTER_API_KEY"));
+    assert!(stdout.contains("MERCURY_LOCAL_URL"));
+}
+
+#[test]
+fn bench_mid_run_error_preserves_quality_reports_completed_runs_and_model_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass_then_err = Stub::start(|_, n| {
+        if n % 2 == 1 {
+            (200, bench_good_reply())
+        } else {
+            (500, json!({"error": {"message": "upstream boom"}}))
+        }
+    });
+    let fail_then_err = Stub::start(|_, n| {
+        if n % 2 == 1 {
+            (
+                200,
+                reply("```rust\npub fn add(a: i32, b: i32) -> i32 { a + b }\n```"),
+            )
+        } else {
+            (500, json!({"error": {"message": "second run failed"}}))
+        }
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "good"
+fallback = ["good"]
+[providers.good]
+base_url = "{}"
+model = "good-model"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+[providers.badq]
+base_url = "{}"
+model = "badq-model"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            pass_then_err.url, fail_then_err.url
+        ),
+    );
+
+    // JSON mode: completed_runs is 1, status is "error", quality_ok reflects completed run(s).
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args([
+            "bench",
+            "--runs",
+            "3",
+            "--model",
+            "override/model",
+            "--json",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
+    assert_eq!(body["runs"], 3);
+    let providers = body["providers"].as_array().unwrap();
+    let good = providers.iter().find(|p| p["name"] == "good").unwrap();
+    assert_eq!(good["model"], "override/model");
+    assert_eq!(good["status"], "error");
+    assert_eq!(good["completed_runs"], 1);
+    assert_eq!(good["quality_ok"], true);
+    assert!(good["latency_ms"].is_u64());
+    assert!(good["detail"].as_str().unwrap().contains("upstream boom"));
+
+    let badq = providers.iter().find(|p| p["name"] == "badq").unwrap();
+    assert_eq!(badq["model"], "override/model");
+    assert_eq!(badq["status"], "error");
+    assert_eq!(badq["completed_runs"], 1);
+    assert_eq!(badq["quality_ok"], false);
+
+    // Plain-text mode: table shows MODEL override, `error (1/3)` in STATUS, and `pass`/`fail` in QUALITY.
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench", "--runs", "3", "--model", "override/model"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let good_line = stdout.lines().find(|l| l.starts_with("good ")).unwrap();
+    assert!(good_line.contains("override/model"));
+    assert!(good_line.contains("error (1/3)"));
+    assert!(good_line.contains("pass"));
+    assert!(good_line.contains("upstream boom"));
+
+    let badq_line = stdout.lines().find(|l| l.starts_with("badq ")).unwrap();
+    assert!(badq_line.contains("override/model"));
+    assert!(badq_line.contains("error (1/3)"));
+    assert!(badq_line.contains("fail"));
+}
+
+#[test]
+fn bench_respects_concurrency_limit_and_preserves_provider_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let cur = Arc::clone(&in_flight);
+    let peak = Arc::clone(&max_in_flight);
+    let stub = Stub::start_concurrent(move |_, _| {
+        let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(active, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(60));
+        cur.fetch_sub(1, Ordering::SeqCst);
+        (200, bench_good_reply())
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "alpha"
+fallback = ["alpha"]
+[providers.alpha]
+base_url = "{url}"
+model = "m-alpha"
+[providers.beta]
+base_url = "{url}"
+model = "m-beta"
+[providers.gamma]
+base_url = "{url}"
+model = "m-gamma"
+"#,
+            url = stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench", "-j", "1", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), 3);
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let names: Vec<&str> = body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    let alpha_pos = names.iter().position(|&n| n == "alpha").unwrap();
+    let beta_pos = names.iter().position(|&n| n == "beta").unwrap();
+    let gamma_pos = names.iter().position(|&n| n == "gamma").unwrap();
+    assert!(alpha_pos < beta_pos && beta_pos < gamma_pos);
 }
 
 #[test]
