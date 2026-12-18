@@ -13,6 +13,7 @@ use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::mcp;
+use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
     VerifyReport,
@@ -189,12 +190,17 @@ enum Command {
     },
     /// List configured providers.
     Providers,
-    /// Write a starter config (./.mercury.toml, or the global config with --global).
+    /// Write a starter config (./.mercury.toml, or the global config with --global), or register mercury in an MCP host config with --mcp.
     Init {
+        /// Write to the global config path (~/.config/mercury/config.toml, ~/.cursor/mcp.json, or ~/.claude.json).
         #[arg(long)]
         global: bool,
+        /// Overwrite an existing config file or differing `mercury` MCP server entry.
         #[arg(long)]
         force: bool,
+        /// Register `mercury mcp` in a host MCP config (claude, codex, or cursor).
+        #[arg(long, value_enum, value_name = "HOST")]
+        mcp: Option<McpHost>,
     },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
@@ -462,7 +468,47 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
-fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
+async fn run_init(
+    global: bool,
+    force: bool,
+    mcp: Option<McpHost>,
+    dry_run: bool,
+    json: bool,
+) -> Result<u8> {
+    if let Some(host) = mcp {
+        let (report, preview_diff) = mcp_setup::run_mcp_setup(host, global, force, dry_run).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if dry_run {
+            let env_summary = if report.env_keys.is_empty() {
+                "(none)".to_string()
+            } else {
+                report.env_keys.join(", ")
+            };
+            if report.changed {
+                println!(
+                    "dry-run: would update {} (mcp: {})",
+                    report.path, report.host
+                );
+                println!("command: {} {}", report.command, report.args.join(" "));
+                println!("env keys: {env_summary}");
+                if !preview_diff.is_empty() {
+                    print!("{preview_diff}");
+                }
+            } else {
+                println!(
+                    "dry-run: {} already up to date (mcp: {})",
+                    report.path, report.host
+                );
+            }
+        } else if report.written {
+            println!("wrote {} (mcp: {})", report.path, report.host);
+        } else {
+            println!("{} already up to date (mcp: {})", report.path, report.host);
+        }
+        return Ok(exit::OK);
+    }
+
     let path = if global {
         config::global_config_path().context("cannot locate a home directory")?
     } else {
@@ -474,10 +520,7 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
             path.display()
         );
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, config::STARTER_CONFIG)?;
+    ops::write_atomic(&path, config::STARTER_CONFIG).await?;
     if json {
         println!(
             "{}",
@@ -494,7 +537,9 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
 
 async fn run(cli: Cli) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force } => return run_init(global, force, cli.global.json),
+        Command::Init { global, force, mcp } => {
+            return run_init(global, force, mcp, cli.global.dry_run, cli.global.json).await;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -1132,12 +1177,14 @@ fn check_dry_run(
         return None;
     }
     let msg = match command {
-        Command::Init { .. }
+        Command::Init { mcp: None, .. }
         | Command::Providers
         | Command::Doctor
         | Command::Mcp { .. }
         | Command::Completions { .. }
-        | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
+        | Command::Bench { .. } => {
+            "--dry-run is only supported for gen, edit, fill, batch, and init --mcp"
+        }
         Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
         _ => return None,
     };
@@ -1746,6 +1793,7 @@ mod tests {
             Command::Init {
                 global: false,
                 force: false,
+                mcp: None,
             },
             Command::Providers,
             Command::Doctor,
@@ -1823,6 +1871,16 @@ mod tests {
         };
         assert_eq!(
             check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
+            None
+        );
+
+        let init_mcp = Command::Init {
+            global: false,
+            force: false,
+            mcp: Some(McpHost::Codex),
+        };
+        assert_eq!(
+            check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
             None
         );
     }

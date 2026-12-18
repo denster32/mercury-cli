@@ -41,6 +41,7 @@ mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, and shell completions
 mercury init
+mercury init --mcp codex --dry-run   # or claude / cursor (add --global for user-wide config)
 mercury providers
 mercury doctor
 mercury completions zsh
@@ -53,7 +54,7 @@ Useful flags:
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
 - `--config PATH`: use an explicit config file instead of global + project config.
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
-- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
+- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, and `init --mcp`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
@@ -70,6 +71,20 @@ Useful flags:
 `mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, and `--max-cost`, plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken`, the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
 
 ### Client setup
+
+Automated setup (resolves the absolute `mercury` binary path via `current_exe()`, forwards any set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, `MERCURY_LOCAL_URL`, or `MERCURY_LOCAL_MODEL` env vars, writes atomically, and preserves existing servers):
+
+```bash
+mercury init --mcp claude              # .mcp.json (or ~/.claude.json with --global)
+mercury init --mcp codex               # ~/.codex/config.toml
+mercury init --mcp cursor              # .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
+mercury init --mcp cursor --dry-run    # preview changes with redacted secrets
+mercury init --mcp codex --json        # structured JSON report (never echoes secret values)
+```
+
+Re-running is idempotent; pass `--force` to update a differing existing `mercury` entry.
+
+Manual snippets if you prefer editing configs by hand:
 
 **Claude Code**:
 

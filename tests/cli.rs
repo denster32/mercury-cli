@@ -7940,6 +7940,14 @@ fn docs_cli_subcommands_and_flags_match_help() {
         .clone();
     let gen_flags = parse_help_long_flags(&String::from_utf8(gen_help_out.stdout).unwrap());
 
+    let init_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["init", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let init_flags = parse_help_long_flags(&String::from_utf8(init_help_out.stdout).unwrap());
+
     let key_flags = [
         "--lines",
         "--regex",
@@ -7961,13 +7969,15 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--color",
         "--dry-run",
         "--json",
+        "--mcp",
     ];
     for flag in key_flags {
         let flag_str = flag.to_string();
         assert!(
             global_flags.contains(&flag_str)
                 || edit_flags.contains(&flag_str)
-                || gen_flags.contains(&flag_str),
+                || gen_flags.contains(&flag_str)
+                || init_flags.contains(&flag_str),
             "expected key flag `{flag}` to be present in CLI --help output"
         );
         for (rel, body) in &docs {
@@ -8697,4 +8707,273 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
 
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn init_mcp_codex_merges_idempotently_and_honors_dry_run_force_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let codex_cfg = home.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let initial = r#"model = "gpt-5"
+
+[mcp_servers.other]
+command = "/usr/bin/other"
+args = ["serve"]
+"#;
+    std::fs::write(&codex_cfg, initial).unwrap();
+
+    let secret = "sk-super-secret-zenmux-token";
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZENMUX_API_KEY", secret)
+            .env("MERCURY_LOCAL_URL", "http://127.0.0.1:30000/v1")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // 1. --dry-run previews target path and redacted diff without touching disk or leaking secrets.
+    let dry_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_stdout = String::from_utf8(dry_out.stdout).unwrap();
+    assert!(dry_stdout.contains(&codex_cfg.display().to_string()));
+    assert!(dry_stdout.contains("ZENMUX_API_KEY"));
+    assert!(dry_stdout.contains("MERCURY_LOCAL_URL"));
+    assert!(
+        !dry_stdout.contains(secret),
+        "dry-run leaked secret to stdout: {dry_stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), initial);
+
+    // 2. --dry-run --json emits structured report without leaking secrets or touching disk.
+    let dry_json_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_json_text = String::from_utf8(dry_json_out.stdout).unwrap();
+    assert!(!dry_json_text.contains(secret));
+    let dry_json: Value = serde_json::from_str(&dry_json_text).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["host"], "codex");
+    assert_eq!(dry_json["path"], codex_cfg.display().to_string());
+    assert!(Path::new(dry_json["command"].as_str().unwrap()).is_absolute());
+    assert_eq!(
+        dry_json["env_keys"],
+        json!(["MERCURY_LOCAL_URL", "ZENMUX_API_KEY"])
+    );
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["changed"], true);
+    assert_eq!(dry_json["written"], false);
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), initial);
+
+    // 3. Apply for real: preserves unrelated settings & other servers, writes absolute binary path.
+    let apply_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let apply_text = String::from_utf8(apply_out.stdout).unwrap();
+    assert!(!apply_text.contains(secret));
+    let apply_json: Value = serde_json::from_str(&apply_text).unwrap();
+    assert_eq!(apply_json["ok"], true);
+    assert_eq!(apply_json["dry_run"], false);
+    assert_eq!(apply_json["written"], true);
+
+    let parsed: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+    assert_eq!(parsed["model"].as_str(), Some("gpt-5"));
+    assert_eq!(
+        parsed["mcp_servers"]["other"]["command"].as_str(),
+        Some("/usr/bin/other")
+    );
+    let written_cmd = parsed["mcp_servers"]["mercury"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(Path::new(written_cmd).is_absolute());
+    assert_eq!(
+        parsed["mcp_servers"]["mercury"]["args"],
+        toml::Value::Array(vec![toml::Value::String("mcp".into())])
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["mercury"]["env"]["ZENMUX_API_KEY"].as_str(),
+        Some(secret)
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["mercury"]["env"]["MERCURY_LOCAL_URL"].as_str(),
+        Some("http://127.0.0.1:30000/v1")
+    );
+
+    // 4. Re-running identically is idempotent without --force.
+    let rerun_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let rerun_json: Value = serde_json::from_slice(&rerun_out.stdout).unwrap();
+    assert_eq!(rerun_json["ok"], true);
+    assert_eq!(rerun_json["changed"], false);
+    assert_eq!(rerun_json["written"], false);
+
+    // 5. Conflicting mercury entry refuses overwrite without --force.
+    let mut conflict_cmd = make_cmd();
+    conflict_cmd.env("ZENMUX_API_KEY", "sk-different-secret");
+    let conflict_out = conflict_cmd
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let conflict_json: Value = serde_json::from_slice(&conflict_out.stdout).unwrap();
+    assert_eq!(conflict_json["ok"], false);
+    assert!(conflict_json["error"].as_str().unwrap().contains("--force"));
+
+    // 6. With --force, differing mercury entry is updated cleanly.
+    let mut force_cmd = make_cmd();
+    force_cmd.env("ZENMUX_API_KEY", "sk-different-secret");
+    force_cmd
+        .args(["init", "--mcp", "codex", "--force"])
+        .assert()
+        .success();
+    let updated: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+    assert_eq!(
+        updated["mcp_servers"]["mercury"]["env"]["ZENMUX_API_KEY"].as_str(),
+        Some("sk-different-secret")
+    );
+}
+
+#[test]
+fn init_mcp_cursor_and_claude_support_project_and_global_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Seed existing project .cursor/mcp.json with another server.
+    let cursor_local = dir.path().join(".cursor").join("mcp.json");
+    std::fs::create_dir_all(cursor_local.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cursor_local,
+        r#"{"mcpServers":{"existing":{"command":"foo","args":["bar"]}}}"#,
+    )
+    .unwrap();
+
+    // Seed existing global ~/.claude.json with unrelated top-level keys.
+    let claude_global = home.join(".claude.json");
+    std::fs::write(
+        &claude_global,
+        r#"{"numStartups":42,"mcpServers":{"other":{"command":"baz","args":[]}}}"#,
+    )
+    .unwrap();
+
+    let secret = "or-secret-key-999";
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("OPENROUTER_API_KEY", secret)
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // 1. Cursor project-local (.cursor/mcp.json)
+    let cursor_out = make_cmd()
+        .args(["init", "--mcp", "cursor", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cursor_text = String::from_utf8(cursor_out.stdout).unwrap();
+    assert!(!cursor_text.contains(secret));
+    let cursor_json: Value = serde_json::from_str(&cursor_text).unwrap();
+    assert_eq!(cursor_json["ok"], true);
+    assert_eq!(cursor_json["host"], "cursor");
+    assert_eq!(cursor_json["env_keys"], json!(["OPENROUTER_API_KEY"]));
+    assert_eq!(cursor_json["dry_run"], false);
+
+    let cursor_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cursor_local).unwrap()).unwrap();
+    assert_eq!(cursor_file["mcpServers"]["existing"]["command"], "foo");
+    assert!(Path::new(
+        cursor_file["mcpServers"]["mercury"]["command"]
+            .as_str()
+            .unwrap()
+    )
+    .is_absolute());
+    assert_eq!(cursor_file["mcpServers"]["mercury"]["args"], json!(["mcp"]));
+    assert_eq!(
+        cursor_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        secret
+    );
+
+    // 2. Cursor global (~/.cursor/mcp.json)
+    let cursor_global = home.join(".cursor").join("mcp.json");
+    make_cmd()
+        .args(["init", "--mcp", "cursor", "--global"])
+        .assert()
+        .success();
+    assert!(cursor_global.is_file());
+
+    // 3. Claude project-local (.mcp.json) with --dry-run does not create file.
+    let claude_local = dir.path().join(".mcp.json");
+    let claude_dry = make_cmd()
+        .args(["init", "--mcp", "claude", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(!String::from_utf8_lossy(&claude_dry.stdout).contains(secret));
+    assert!(!claude_local.exists());
+
+    // Create .mcp.json for real.
+    make_cmd()
+        .args(["init", "--mcp", "claude"])
+        .assert()
+        .success();
+    let claude_local_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_local).unwrap()).unwrap();
+    assert_eq!(
+        claude_local_file["mcpServers"]["mercury"]["args"],
+        json!(["mcp"])
+    );
+
+    // 4. Claude global (~/.claude.json) preserves unrelated top-level keys and other servers.
+    let claude_global_out = make_cmd()
+        .args(["init", "--mcp", "claude", "--global", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let claude_global_json: Value = serde_json::from_slice(&claude_global_out.stdout).unwrap();
+    assert_eq!(claude_global_json["ok"], true);
+    assert_eq!(claude_global_json["host"], "claude");
+    assert_eq!(
+        claude_global_json["path"],
+        claude_global.display().to_string()
+    );
+
+    let claude_global_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_global).unwrap()).unwrap();
+    assert_eq!(claude_global_file["numStartups"], 42);
+    assert_eq!(claude_global_file["mcpServers"]["other"]["command"], "baz");
+    assert_eq!(
+        claude_global_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        secret
+    );
 }

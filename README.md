@@ -85,7 +85,7 @@ mercury completions zsh                                            # generate sh
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files, for `gen`, `edit`, `fill`, `batch`, and `init --mcp`), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -110,7 +110,18 @@ Global flags work with every command: `--provider`, `--model`, `--profile` (`MER
 
 ## Use it from an agent
 
-**Claude Code** (MCP, recommended):
+Register `mercury mcp` automatically with a single command (resolves the absolute `mercury` binary path, forwards any set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, `MERCURY_LOCAL_URL`, or `MERCURY_LOCAL_MODEL` environment variables, and merges idempotently):
+
+```bash
+mercury init --mcp claude              # writes .mcp.json (or ~/.claude.json with --global)
+mercury init --mcp codex               # writes ~/.codex/config.toml
+mercury init --mcp cursor              # writes .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
+mercury init --mcp cursor --dry-run    # preview target path and redacted diff without writing
+```
+
+Pass `--force` to overwrite a differing existing `mercury` entry, or `--json` for a structured report (`ok`, `host`, `path`, `command`, `env_keys`, `dry_run`, without echoing secret values).
+
+**Claude Code** (or via Claude CLI):
 
 ```bash
 claude mcp add mercury -- mercury mcp
@@ -149,7 +160,7 @@ Use an absolute `mercury` binary path in `command` if your MCP client runs with 
 
 ## Configuration
 
-`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`. Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
+`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --mcp <claude|codex|cursor>` registers `mercury mcp` in the host's MCP config. Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
 
 ```toml
 default = "auto"                          # or a provider name
