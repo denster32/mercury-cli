@@ -679,6 +679,18 @@ impl Client {
         &self.candidates
     }
 
+    fn prompt_bytes(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|m| m.role.len() + m.content.len())
+            .sum()
+    }
+
+    fn estimate_prompt_tokens(messages: &[Message]) -> u64 {
+        let input_bytes = Self::prompt_bytes(messages);
+        ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4
+    }
+
     /// Estimate worst-case USD cost for a request before dispatch.
     /// Returns `None` when the provider has no configured token prices.
     fn estimate_request_cost(
@@ -686,17 +698,35 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
     ) -> Option<f64> {
-        let input_bytes: usize = messages
-            .iter()
-            .map(|m| m.role.len() + m.content.len())
-            .sum();
-        let prompt_tokens = ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4;
+        let input_bytes = Self::prompt_bytes(messages);
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
         let completion_tokens = opts.max_tokens.unwrap_or_else(|| {
             // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
             let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
             est.clamp(1024, 32_000)
         }) as u64;
         provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    /// Estimate USD cost for a completed stream when the server omits `usage`.
+    fn estimate_stream_cost(provider: &Provider, messages: &[Message], text: &str) -> Option<f64> {
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
+        let completion_tokens = (text.len() as f64 / 3.5).ceil() as u64;
+        provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    fn apply_stream_body(body: &mut Value) {
+        let obj = body.as_object_mut().expect("object");
+        obj.insert("stream".into(), json!(true));
+        match obj.get("stream_options") {
+            None => {
+                obj.insert("stream_options".into(), json!({ "include_usage": true }));
+            }
+            Some(Value::Null) | Some(Value::Bool(false)) => {
+                obj.remove("stream_options");
+            }
+            Some(_) => {}
+        }
     }
 
     /// Clone this client with a fresh spend ledger preserving `limit_usd`.
@@ -888,8 +918,7 @@ impl Client {
         };
         let mut body = body;
         if sink.is_some() {
-            body["stream"] = json!(true);
-            body["stream_options"] = json!({ "include_usage": true });
+            Self::apply_stream_body(&mut body);
         }
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
@@ -927,7 +956,15 @@ impl Client {
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
                             return self
-                                .read_stream(name, provider, resp, started, reservation, sink)
+                                .read_stream(
+                                    name,
+                                    provider,
+                                    messages,
+                                    resp,
+                                    started,
+                                    reservation,
+                                    sink,
+                                )
                                 .await;
                         }
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
@@ -1008,6 +1045,7 @@ impl Client {
             text,
             choice.finish_reason,
             wire.usage,
+            None,
             wire.model,
             latency_ms,
             reservation,
@@ -1015,10 +1053,12 @@ impl Client {
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
+    #[allow(clippy::too_many_arguments)]
     async fn read_stream(
         &self,
         name: &str,
         provider: &Provider,
+        messages: &[Message],
         mut resp: reqwest::Response,
         started: Instant,
         reservation: Option<Reservation<'_>>,
@@ -1034,8 +1074,8 @@ impl Client {
         let mut finish_reason = None;
         let mut usage = None;
         let mut model = None;
-        let mut done = false;
-        while !done {
+        let mut saw_done = false;
+        loop {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
@@ -1056,7 +1096,7 @@ impl Client {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
-                    done = true;
+                    saw_done = true;
                     break;
                 }
                 if data.is_empty() {
@@ -1096,8 +1136,20 @@ impl Client {
                     }
                 }
             }
-            done |= at_eof;
+            if saw_done || at_eof {
+                break;
+            }
         }
+        if !saw_done && finish_reason.is_none() {
+            return Err(malformed(
+                "stream ended unexpectedly before [DONE] or finish_reason".into(),
+            ));
+        }
+        let fallback_cost_usd = if usage.is_none() && reservation.is_some() {
+            Self::estimate_stream_cost(provider, messages, &text)
+        } else {
+            None
+        };
         let latency_ms = started.elapsed().as_millis() as u64;
         self.finish(
             name,
@@ -1105,6 +1157,7 @@ impl Client {
             text,
             finish_reason,
             usage,
+            fallback_cost_usd,
             model,
             latency_ms,
             reservation,
@@ -1119,6 +1172,7 @@ impl Client {
         text: String,
         finish_reason: Option<String>,
         usage: Option<WireUsage>,
+        fallback_cost_usd: Option<f64>,
         model: Option<String>,
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
@@ -1131,7 +1185,11 @@ impl Client {
                     .cost
                     .or_else(|| provider.estimate_cost(u.prompt_tokens, u.completion_tokens)),
             },
-            None => Usage::default(),
+            None => Usage {
+                cost_usd: fallback_cost_usd
+                    .or_else(|| (provider.estimate_cost(1, 1) == Some(0.0)).then_some(0.0)),
+                ..Usage::default()
+            },
         };
         match (reservation, usage.cost_usd) {
             (Some(res), Some(c)) => res.commit(c),
@@ -1190,6 +1248,41 @@ mod tests {
         assert_eq!(body["steps"], 64);
         assert_eq!(body["max_tokens"], 10);
         assert_eq!(body["usage"]["include"], true);
+    }
+
+    #[test]
+    fn stream_options_respects_overrides_and_removals() {
+        let msgs = [Message::user("hi")];
+
+        // Default inserts {"include_usage": true}.
+        let mut body = Client::build_body(&provider(), &msgs, &ChatOptions::default());
+        Client::apply_stream_body(&mut body);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+
+        // Null removes stream_options.
+        let mut opts = ChatOptions::default();
+        opts.extra.insert("stream_options".into(), Value::Null);
+        let mut body = Client::build_body(&provider(), &msgs, &opts);
+        Client::apply_stream_body(&mut body);
+        assert_eq!(body["stream"], true);
+        assert!(body.get("stream_options").is_none());
+
+        // False in provider extra removes stream_options.
+        let mut p = provider();
+        p.extra
+            .insert("stream_options".into(), toml::Value::Boolean(false));
+        let mut body = Client::build_body(&p, &msgs, &ChatOptions::default());
+        Client::apply_stream_body(&mut body);
+        assert!(body.get("stream_options").is_none());
+
+        // Custom object override in CLI extra wins over provider false and is preserved.
+        let mut opts = ChatOptions::default();
+        opts.extra
+            .insert("stream_options".into(), json!({ "include_usage": false }));
+        let mut body = Client::build_body(&p, &msgs, &opts);
+        Client::apply_stream_body(&mut body);
+        assert_eq!(body["stream_options"], json!({ "include_usage": false }));
     }
 
     #[test]
@@ -1306,6 +1399,68 @@ mod tests {
         assert!((l.reserved() - 0.0).abs() < 1e-9);
         r.commit(0.0);
         assert!((l.spent() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_priced_finish_commits_zero_without_usage() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(0.0);
+        let ledger = Ledger::new(Some(0.01));
+        let res = ledger.reserve(0.0).unwrap();
+        let client = Client::new(vec![("local".into(), p.clone())], ledger.clone());
+        let c = client
+            .finish(
+                "local",
+                &p,
+                "hi".into(),
+                Some("stop".into()),
+                None,
+                None,
+                None,
+                10,
+                Some(res),
+            )
+            .unwrap();
+        assert_eq!(c.usage.prompt_tokens, 0);
+        assert_eq!(c.usage.completion_tokens, 0);
+        assert_eq!(c.usage.cost_usd, Some(0.0));
+        assert!((ledger.reserved() - 0.0).abs() < 1e-9);
+        assert!((ledger.spent() - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stream_fallback_cost_commits_without_inflating_tokens() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(1.0);
+        p.price_out_per_mtok = Some(2.0);
+        let msgs = [Message::user("1234567")]; // role(4) + content(7) = 11 bytes -> ceil(11/3.5)=4, +4 = 8 tok
+        let text = "1234567"; // 7 bytes -> ceil(7/3.5) = 2 tok
+        let expected = p.estimate_cost(8, 2).unwrap();
+        let fallback = Client::estimate_stream_cost(&p, &msgs, text).unwrap();
+        assert!((fallback - expected).abs() < 1e-12);
+
+        let ledger = Ledger::new(Some(1.0));
+        let res = ledger.reserve(0.01).unwrap();
+        let client = Client::new(vec![("paid".into(), p.clone())], ledger.clone());
+        let c = client
+            .finish(
+                "paid",
+                &p,
+                text.into(),
+                Some("stop".into()),
+                None,
+                Some(fallback),
+                None,
+                10,
+                Some(res),
+            )
+            .unwrap();
+        assert_eq!(c.usage.prompt_tokens, 0);
+        assert_eq!(c.usage.completion_tokens, 0);
+        assert_eq!(c.usage.cost_usd, Some(fallback));
+        assert!((ledger.reserved() - 0.0).abs() < 1e-9);
+        assert!((ledger.spent() - (fallback * 1e6).round() / 1e6).abs() < 1e-9);
     }
 
     #[test]

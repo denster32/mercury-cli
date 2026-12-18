@@ -2209,6 +2209,136 @@ fn gen_stream_survives_missing_done_marker() {
 }
 
 #[test]
+fn gen_stream_premature_eof_after_deltas_exits_error() {
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "__sse": [
+                    { "choices": [{ "delta": { "content": "half" } }] }
+                ],
+                "__no_done": true
+            }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(1)
+        .stdout("half\n")
+        .stderr(predicates::str::contains("stream ended unexpectedly"));
+}
+
+#[test]
+fn gen_stream_premature_eof_before_deltas_falls_back() {
+    let broken = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "__sse": [],
+                "__no_done": true
+            }),
+        )
+    });
+    let spare = Stub::start(|_, _| (200, sse(&["recovered"], "stop")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_config(dir.path(), &broken.url, &spare.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("recovered\n");
+    assert_eq!(spare.count(), 1);
+}
+
+#[test]
+fn gen_stream_extra_stream_options_null_omits_field() {
+    let stub = Stub::start(|req, _| {
+        if req.get("stream_options").is_some() {
+            (400, json!({ "error": "stream_options not supported" }))
+        } else {
+            (200, sse(&["ok"], "stop"))
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["--extra", "stream_options=null", "gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("ok\n");
+    assert!(stub.last().get("stream_options").is_none());
+}
+
+#[test]
+fn gen_stream_max_cost_without_usage_succeeds_on_local_and_paid() {
+    use predicates::prelude::PredicateBooleanExt;
+
+    let no_usage_sse = || {
+        json!({
+            "__sse": [
+                { "model": "stub-dllm", "choices": [{ "delta": { "content": "hello world" } }] },
+                { "choices": [{ "delta": {}, "finish_reason": "stop" }] }
+            ]
+        })
+    };
+
+    // Local ($0.00) provider under --max-cost without usage.
+    let local_stub = Stub::start(move |_, _| (200, no_usage_sse()));
+    let dir = tempfile::tempdir().unwrap();
+    let local_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "local"
+fallback = ["local"]
+[providers.local]
+base_url = "{}"
+model = "local-dllm"
+price_in_per_mtok = 0.0
+price_out_per_mtok = 0.0
+extra = {{ stream_options = false }}
+"#,
+            local_stub.url
+        ),
+    );
+    mercury(dir.path(), &local_cfg)
+        .args(["--max-cost", "1.0", "gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("hello world\n")
+        .stderr(predicates::str::contains("0 out tok"))
+        .stderr(predicates::str::contains("$0.0000"));
+    assert!(local_stub.last().get("stream_options").is_none());
+
+    // Paid provider under --max-cost without usage commits fallback estimate.
+    let paid_stub = Stub::start(move |_, _| (200, no_usage_sse()));
+    let paid_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "paid"
+fallback = ["paid"]
+[providers.paid]
+base_url = "{}"
+model = "paid-dllm"
+price_in_per_mtok = 100.0
+price_out_per_mtok = 200.0
+"#,
+            paid_stub.url
+        ),
+    );
+    mercury(dir.path(), &paid_cfg)
+        .args(["--max-cost", "1.0", "gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("hello world\n")
+        .stderr(predicates::str::contains("0 out tok"))
+        .stderr(predicates::str::contains("$0.0000").not())
+        .stderr(predicates::str::contains("$0.00"));
+}
+
+#[test]
 fn gen_stream_rejects_json_and_code() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = stub_config(dir.path(), "http://127.0.0.1:9/v1");
