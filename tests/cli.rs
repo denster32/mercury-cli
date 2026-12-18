@@ -4549,3 +4549,132 @@ fn doctor_validates_and_forwards_profile_and_extra() {
     assert!(req.get("block_length").is_none());
     assert_eq!(req["probe_flag"], true);
 }
+
+/// Minimal JSON Schema check for the subset `tool_list` uses: `type`, `properties`,
+/// `required` and `items`. It is stricter than the schema in one way: every key in
+/// the instance must be declared, so a new report field can't drift out of the schema.
+fn assert_matches_schema(value: &Value, schema: &Value, at: &str) {
+    if let Some(ty) = schema.get("type") {
+        let types: Vec<&str> = match ty {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().filter_map(|t| t.as_str()).collect(),
+            _ => panic!("{at}: unsupported type {ty}"),
+        };
+        let fits = types.iter().any(|t| match *t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            other => panic!("{at}: unsupported type {other}"),
+        });
+        assert!(fits, "{at}: {value} is not {ty}");
+    }
+    if let Some(obj) = value.as_object() {
+        let props = schema["properties"].as_object();
+        for key in schema["required"].as_array().into_iter().flatten() {
+            let key = key.as_str().unwrap();
+            assert!(
+                obj.contains_key(key),
+                "{at}: missing required `{key}` in {value}"
+            );
+        }
+        if let Some(props) = props {
+            for (key, v) in obj {
+                let sub = props
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{at}: `{key}` is not in the output schema"));
+                assert_matches_schema(v, sub, &format!("{at}.{key}"));
+            }
+        }
+    }
+    if let (Some(items), Some(arr)) = (schema.get("items"), value.as_array()) {
+        for (i, v) in arr.iter().enumerate() {
+            assert_matches_schema(v, items, &format!("{at}[{i}]"));
+        }
+    }
+}
+
+#[test]
+fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    std::fs::write(
+        dir.path().join("f.rs"),
+        "fn f() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("b.txt"), "orig\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"x","write":true,"verify":"exit 0"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"f.rs","verify":"exit 7"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[
+            {"id":"e","op":"edit","file":"b.txt","instruction":"x"},
+            {"id":7,"op":"gen","prompt":"p"},
+            {"id":"missing","op":"edit","file":"nope.txt","instruction":"x"}
+        ],"verify":"exit 0"}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 5);
+
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("tool {name}"))
+    };
+    for name in ["mercury_edit", "mercury_fill", "mercury_batch"] {
+        assert_eq!(tool(name)["annotations"]["readOnlyHint"], false, "{name}");
+        assert_eq!(tool(name)["annotations"]["destructiveHint"], true, "{name}");
+    }
+    assert_eq!(
+        tool("mercury_generate")["annotations"]["readOnlyHint"],
+        true
+    );
+    for t in tools {
+        assert_eq!(t["outputSchema"]["type"], "object", "{}", t["name"]);
+        assert_eq!(t["annotations"]["openWorldHint"], true, "{}", t["name"]);
+    }
+
+    for (reply, name) in replies[1..].iter().zip([
+        "mercury_edit",
+        "mercury_fill",
+        "mercury_generate",
+        "mercury_batch",
+    ]) {
+        let content = &reply["result"]["structuredContent"];
+        assert!(content.is_object(), "{name}: {reply}");
+        assert_matches_schema(content, &tool(name)["outputSchema"], name);
+    }
+    // The fill's failed verify and the batch's missing file still produce
+    // structured results that fit the schema, alongside the successful ones.
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert!(replies[4]["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["ok"] == false && r["error"].is_string()));
+}

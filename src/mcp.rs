@@ -99,6 +99,113 @@ impl WorkspaceLocks {
 }
 
 fn tool_list() -> Value {
+    let usage_schema = json!({
+        "type": "object",
+        "properties": {
+            "prompt_tokens": {"type": "integer"},
+            "completion_tokens": {"type": "integer"},
+            "cost_usd": {"type": "number"}
+        },
+        "required": ["prompt_tokens", "completion_tokens"]
+    });
+    let meta_schema = json!({
+        "type": "object",
+        "properties": {
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"},
+            "latency_ms": {"type": "integer"},
+            "tokens_per_sec": {"type": "number"},
+            "usage": usage_schema,
+            "fell_back_from": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["provider", "model", "diffusion", "latency_ms", "usage"]
+    });
+    let verify_schema = json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"},
+            "passed": {"type": "boolean"},
+            "exit_code": {"type": ["integer", "null"]},
+            "duration_ms": {"type": "integer"},
+            "output_tail": {"type": "string"}
+        },
+        "required": ["command", "passed", "exit_code", "duration_ms", "output_tail"]
+    });
+    let file_report_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "ok": {"type": "boolean"},
+            "changed": {"type": "boolean"},
+            "written": {"type": "boolean"},
+            "reverted": {"type": "boolean"},
+            "diff": {"type": "string"},
+            "error": {"type": "string"},
+            "meta": meta_schema
+        },
+        "required": ["path", "ok", "changed", "written"]
+    });
+    let run_report_schema = json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "files": {"type": "array", "items": file_report_schema},
+            "verify": verify_schema,
+            "usage": usage_schema,
+            "wall_ms": {"type": "integer"}
+        },
+        "required": ["ok", "files", "usage", "wall_ms"]
+    });
+    let gen_schema = json!({
+        "type": "object",
+        "properties": {
+            "output": {"type": "string"},
+            "truncated": {"type": "boolean"},
+            "meta": meta_schema
+        },
+        "required": ["output", "truncated", "meta"]
+    });
+    let batch_schema = json!({
+        "type": "object",
+        "properties": {
+            "results": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {},
+                        "ok": {"type": "boolean"},
+                        "path": {"type": "string"},
+                        "changed": {"type": "boolean"},
+                        "written": {"type": "boolean"},
+                        "reverted": {"type": "boolean"},
+                        "diff": {"type": "string"},
+                        "output": {"type": "string"},
+                        "truncated": {"type": "boolean"},
+                        "error": {"type": "string"},
+                        "meta": meta_schema
+                    },
+                    "required": ["id", "ok"]
+                }
+            },
+            "verify": verify_schema
+        },
+        "required": ["results"]
+    });
+    // Edits, fills and batches may write files; generation only reads context.
+    let write_annotations = json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+    });
+    let read_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+    });
     json!([
         {
             "name": "mercury_edit",
@@ -108,6 +215,7 @@ fn tool_list() -> Value {
     converting styles, adding docs/tests) where you already know what to do and want it done fast \
     and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
     roll back all files automatically if it fails (implies write=true).",
+            "annotations": write_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -124,7 +232,8 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
                 "required": ["files", "instruction"]
-            }
+            },
+            "outputSchema": run_report_schema
         },
         {
             "name": "mercury_fill",
@@ -133,6 +242,7 @@ fn tool_list() -> Value {
     should go; the worker writes the code for that line using the surrounding file as context. \
     Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
     automatically if it fails (implies write=true).",
+            "annotations": write_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -147,12 +257,14 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
                 "required": ["file"]
-            }
+            },
+            "outputSchema": run_report_schema
         },
         {
             "name": "mercury_generate",
             "description": "Generate text or code with a fast, cheap diffusion LLM worker \
     (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning.",
+            "annotations": read_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -165,13 +277,15 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
                 "required": ["prompt"]
-            }
+            },
+            "outputSchema": gen_schema
         },
         {
             "name": "mercury_batch",
             "description": "Run many independent edit/fill/gen jobs concurrently. Each job is an \
     object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
     {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
+            "annotations": write_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -182,7 +296,8 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."}
                 },
                 "required": ["jobs"]
-            }
+            },
+            "outputSchema": batch_schema
         }
     ])
 }
