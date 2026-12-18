@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use similar::TextDiff;
 
-use crate::provider::{ChatOptions, Client, Completion, Message, Usage};
+use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 
 pub const DEFAULT_FILL_MARKER: &str = "MERCURY:FILL";
 
@@ -253,25 +253,42 @@ pub async fn generate_stream(
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<GenResult> {
     let (messages, opts) = gen_messages(req);
-    let mut filter = ThinkFilter::default();
-    let mut output = String::new();
-    let c = {
-        let mut forward = |delta: &str| {
-            let visible = filter.push(delta);
-            if !visible.is_empty() {
-                output.push_str(&visible);
-                sink(&visible);
+    struct ThinkSink<'a> {
+        filter: ThinkFilter,
+        output: String,
+        sink: &'a mut (dyn FnMut(&str) + Send),
+    }
+    impl StreamSink for ThinkSink<'_> {
+        fn push(&mut self, delta: &str) -> bool {
+            let visible = self.filter.push(delta);
+            if visible.is_empty() {
+                false
+            } else {
+                self.output.push_str(&visible);
+                (self.sink)(&visible);
+                true
             }
-        };
-        client.chat_stream(&messages, &opts, &mut forward).await?
+        }
+
+        fn reset(&mut self) {
+            self.filter.reset();
+        }
+    }
+    let mut think_sink = ThinkSink {
+        filter: ThinkFilter::default(),
+        output: String::new(),
+        sink,
     };
-    let rest = filter.finish();
+    let c = client
+        .chat_stream(&messages, &opts, &mut think_sink)
+        .await?;
+    let rest = think_sink.filter.finish();
     if !rest.is_empty() {
-        output.push_str(&rest);
-        sink(&rest);
+        think_sink.output.push_str(&rest);
+        (think_sink.sink)(&rest);
     }
     Ok(GenResult {
-        output,
+        output: think_sink.output,
         truncated: c.truncated(),
         meta: Meta::from(&c),
     })
@@ -322,6 +339,13 @@ impl ThinkFilter {
             break;
         }
         self.visible(out)
+    }
+
+    /// Clear all buffered state before retrying with a fallback provider.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.in_think = false;
+        self.started = false;
     }
 
     /// Flush whatever is held back at the end of the stream.

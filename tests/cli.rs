@@ -2223,6 +2223,121 @@ fn gen_stream_rejects_json_and_code() {
         .code(2);
 }
 
+#[test]
+fn gen_stream_estimates_cost_under_max_cost_when_sse_omits_usage() {
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({ "__sse": [
+                { "model": "stub-dllm", "choices": [{ "delta": { "content": "Hello" } }] },
+                { "choices": [{ "delta": { "content": " world" } }] },
+                { "choices": [{ "delta": {}, "finish_reason": "stop" }] }
+            ] }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "gen", "--stream", "say hi"])
+        .assert()
+        .success()
+        .stdout("Hello world\n")
+        .stderr(predicates::str::contains("$"));
+}
+
+#[test]
+fn gen_stream_retries_http_400_without_stream_options() {
+    let stub = Stub::start(|req, _| {
+        if req.get("stream_options").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "unknown field: stream_options" } }),
+            )
+        } else {
+            (
+                200,
+                json!({ "__sse": [
+                    { "model": "stub-dllm", "choices": [{ "delta": { "content": "retried ok" } }] },
+                    { "choices": [{ "delta": {}, "finish_reason": "stop" }] }
+                ] }),
+            )
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("retried ok\n");
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["stream"], true);
+    assert!(reqs[0].get("stream_options").is_some());
+    assert_eq!(reqs[1]["stream"], true);
+    assert!(reqs[1].get("stream_options").is_none());
+
+    // A genuine HTTP 400 after stripping stream_options still fails without falling back.
+    let bad = Stub::start(|_, _| (400, json!({ "error": { "message": "invalid prompt" } })));
+    let spare = Stub::start(|_, _| (200, sse(&["spare"], "stop")));
+    let cfg = two_provider_config(dir.path(), &bad.url, &spare.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("invalid prompt"));
+    assert_eq!(bad.count(), 2);
+    assert_eq!(spare.count(), 0);
+}
+
+#[test]
+fn gen_stream_fails_on_premature_eof_without_done_or_finish_reason() {
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "__sse": [
+                    { "model": "stub-dllm", "choices": [{ "delta": { "content": "halfway" } }] }
+                ],
+                "__no_done": true
+            }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .code(1)
+        .stdout("halfway\n")
+        .stderr(predicates::str::contains("prematurely"));
+}
+
+#[test]
+fn gen_stream_falls_back_after_failure_inside_think_and_resets_filter() {
+    let broken_think = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "__sse": [
+                    { "choices": [{ "delta": { "content": "<think>still thinking" } }] },
+                    { "error": { "message": "upstream reset mid-think" } }
+                ]
+            }),
+        )
+    });
+    let spare = Stub::start(|_, _| (200, sse(&["clean fallback"], "stop")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = two_provider_config(dir.path(), &broken_think.url, &spare.url);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "q"])
+        .assert()
+        .success()
+        .stdout("clean fallback\n");
+    assert_eq!(broken_think.count(), 1);
+    assert_eq!(spare.count(), 1);
+}
+
 // ---------------------------------------------------------------- --profile
 
 fn profile_config(dir: &Path, first: &str, second: &str) -> PathBuf {
