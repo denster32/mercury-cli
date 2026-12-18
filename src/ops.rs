@@ -847,11 +847,17 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     let started = Instant::now();
-    let mut cmd = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut cmd = {
+        // `arg` would escape inner quotes as `\"`, which cmd.exe doesn't understand,
+        // so any verify command with a quoted path broke. Pass the line verbatim:
+        // `/S /C "<command>"` strips exactly the outer quotes we add.
         let mut c = Command::new("cmd");
-        c.arg("/C").arg(command);
+        c.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
         c
-    } else {
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
         c
