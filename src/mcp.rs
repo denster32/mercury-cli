@@ -6,18 +6,19 @@
 //! claude mcp add mercury -- mercury mcp
 //! ```
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::batch;
-use crate::ops::{self, FileJob, FileTask, RunOptions};
+use crate::ops::{self, CancelHandle, CancelSignal, FileJob, FileTask, ProgressSink, RunOptions};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
@@ -123,12 +124,77 @@ fn paths_arg(args: &Value, key: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+type ActiveMap = Arc<StdMutex<HashMap<String, (u64, CancelHandle)>>>;
+
+fn request_id_key(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
+}
+
+fn extract_progress_token(msg: &Value) -> Option<Value> {
+    let token = msg.get("params")?.get("_meta")?.get("progressToken")?;
+    (token.is_string() || token.is_number()).then(|| token.clone())
+}
+
+fn progress_notification(
+    token: &Value,
+    progress: u64,
+    total: Option<u64>,
+    message: Option<&str>,
+) -> Value {
+    let mut params = json!({ "progressToken": token, "progress": progress });
+    if let Some(t) = total {
+        params["total"] = json!(t);
+    }
+    if let Some(m) = message {
+        params["message"] = json!(m);
+    }
+    json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": params })
+}
+
+#[derive(Default)]
+struct CallContext {
+    out: Option<mpsc::UnboundedSender<Value>>,
+    progress_token: Option<Value>,
+    cancel: Option<CancelSignal>,
+}
+
+impl CallContext {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn progress_sink(&self) -> Option<ProgressSink> {
+        let token = self.progress_token.clone()?;
+        let out = self.out.clone()?;
+        let cancel = self.cancel.clone();
+        Some(ProgressSink::new(move |progress, total, message| {
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return;
+            }
+            let _ = out.send(progress_notification(
+                &token,
+                progress,
+                total,
+                Some(&message),
+            ));
+        }))
+    }
+}
+
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
     name: &str,
     args: &Value,
-) -> Result<(Value, bool)> {
+    ctx: &CallContext,
+) -> Result<Option<(Value, bool)>> {
+    if ctx.is_cancelled() {
+        return Ok(None);
+    }
     let verify = str_arg(args, "verify").map(String::from);
     let write = args.get("write").and_then(Value::as_bool).unwrap_or(false) || verify.is_some();
     match name {
@@ -153,10 +219,15 @@ async fn call_tool(
                 write,
                 verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
+                progress: ctx.progress_sink(),
+                cancel: ctx.cancel.clone(),
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &jobs, &opts).await;
-            Ok((serde_json::to_value(&report)?, report.ok))
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
+            Ok(Some((serde_json::to_value(&report)?, report.ok)))
         }
         "mercury_fill" => {
             let file =
@@ -173,10 +244,15 @@ async fn call_tool(
                 verify,
                 context: ops::read_context(&paths_arg(args, "context_files"))?,
                 max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
+                progress: ctx.progress_sink(),
+                cancel: ctx.cancel.clone(),
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &[job], &opts).await;
-            Ok((serde_json::to_value(&report)?, report.ok))
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
+            Ok(Some((serde_json::to_value(&report)?, report.ok)))
         }
         "mercury_generate" => {
             let prompt =
@@ -192,9 +268,41 @@ async fn call_tool(
                 max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 temperature: base.temperature,
             };
-            let r = tasks::generate(client, &req).await?;
+            let r = if let (Some(token), Some(out)) = (&ctx.progress_token, &ctx.out) {
+                let token = token.clone();
+                let out = out.clone();
+                let cancel_sink = ctx.cancel.clone();
+                let mut step = 0u64;
+                let mut sink = |delta: &str| {
+                    if cancel_sink.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                        return;
+                    }
+                    step += 1;
+                    let _ = out.send(progress_notification(&token, step, None, Some(delta)));
+                };
+                let mut r = tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    res = tasks::generate_stream(client, &req, &mut sink) => res?,
+                };
+                r.output = if req.code_only {
+                    tasks::extract_code(&r.output)
+                } else {
+                    r.output.trim().to_string()
+                };
+                r
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    res = tasks::generate(client, &req) => res?,
+                }
+            };
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let ok = !r.truncated;
-            Ok((serde_json::to_value(&r)?, ok))
+            Ok(Some((serde_json::to_value(&r)?, ok)))
         }
         "mercury_batch" => {
             let jobs = args
@@ -210,9 +318,14 @@ async fn call_tool(
             let opts = RunOptions {
                 write,
                 verify,
+                progress: ctx.progress_sink(),
+                cancel: ctx.cancel.clone(),
                 ..base.clone()
             };
             let report = batch::run_with_report(client, parsed, &opts).await;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
             let ok = verify_ok
                 && report
@@ -223,7 +336,7 @@ async fn call_tool(
             if let Some(v) = report.verify {
                 body["verify"] = serde_json::to_value(v)?;
             }
-            Ok((body, ok))
+            Ok(Some((body, ok)))
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }
@@ -238,6 +351,15 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 }
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
+    handle_with_ctx(client, base, msg, CallContext::default()).await
+}
+
+async fn handle_with_ctx(
+    client: &Client,
+    base: &RunOptions,
+    msg: &Value,
+    ctx: CallContext,
+) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     // Notifications (no id) get no response.
     let id = msg.get("id").cloned()?;
@@ -259,8 +381,9 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
             let call_client = client.with_fresh_ledger();
-            match call_tool(&call_client, base, name, &args).await {
-                Ok((value, ok)) => response(
+            match call_tool(&call_client, base, name, &args, &ctx).await {
+                Ok(None) => return None,
+                Ok(Some((value, ok))) => response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
@@ -268,6 +391,7 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
                         "isError": !ok
                     }),
                 ),
+                Err(_) if ctx.is_cancelled() => return None,
                 Err(e) => response(
                     id,
                     json!({
@@ -281,60 +405,148 @@ pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<V
     })
 }
 
-async fn write_reply(stdout: &Mutex<tokio::io::Stdout>, reply: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(reply)?;
-    bytes.push(b'\n');
-    let mut out = stdout.lock().await;
-    out.write_all(&bytes).await?;
-    out.flush().await?;
-    Ok(())
+struct ActiveGuard {
+    active: ActiveMap,
+    id: String,
+    generation: u64,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .is_some_and(|(g, _)| *g == self.generation)
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+fn handle_join_result(res: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) if e.is_cancelled() => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(msg) = out_rx.recv().await {
+            let mut bytes = serde_json::to_vec(&msg)?;
+            bytes.push(b'\n');
+            stdout.write_all(&bytes).await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
     let client = Arc::new(client);
     let base = Arc::new(base);
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
+    let active: ActiveMap = Arc::new(StdMutex::new(HashMap::new()));
+    let mut next_gen = 0u64;
     let mut tasks = JoinSet::new();
 
-    while let Some(line) = lines.next_line().await? {
-        while let Some(res) = tasks.try_join_next() {
-            res??;
-        }
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => break,
+            },
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                handle_join_result(res)?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
-                let client = Arc::clone(&client);
-                let base = Arc::clone(&base);
-                let stdout = Arc::clone(&stdout);
-                let sem = Arc::clone(&sem);
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled" {
+                    if let Some(key) = msg
+                        .get("params")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(request_id_key)
+                    {
+                        if let Some((_, h)) =
+                            active.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+                        {
+                            h.cancel();
+                        }
+                    }
+                    continue;
+                }
+                let is_tool_call = method == "tools/call" && msg.get("id").is_some();
+                let (cancel, guard) = is_tool_call
+                    .then(|| msg.get("id").and_then(request_id_key))
+                    .flatten()
+                    .map(|id| {
+                        let (handle, signal) = ops::cancel_pair();
+                        next_gen += 1;
+                        active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id.clone(), (next_gen, handle));
+                        (
+                            Some(signal),
+                            Some(ActiveGuard {
+                                active: Arc::clone(&active),
+                                id,
+                                generation: next_gen,
+                            }),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                let progress_token = is_tool_call.then(|| extract_progress_token(&msg)).flatten();
+                let (client, base, out_tx, sem) = (
+                    Arc::clone(&client),
+                    Arc::clone(&base),
+                    out_tx.clone(),
+                    Arc::clone(&sem),
+                );
                 tasks.spawn(async move {
+                    let _guard = guard;
                     let _permit = if is_tool_call {
-                        Some(sem.acquire_owned().await.expect("semaphore open"))
+                        tokio::select! {
+                            biased;
+                            _ = ops::wait_cancelled(cancel.as_ref()) => return Ok(()),
+                            permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
+                        }
                     } else {
                         None
                     };
-                    if let Some(reply) = handle(&client, &base, &msg).await {
-                        write_reply(&stdout, &reply).await?;
+                    let ctx = CallContext {
+                        out: Some(out_tx.clone()),
+                        progress_token,
+                        cancel: cancel.clone(),
+                    };
+                    if let Some(reply) = handle_with_ctx(&client, &base, &msg, ctx).await {
+                        if !cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                            let _ = out_tx.send(reply);
+                        }
                     }
                     Ok::<(), anyhow::Error>(())
                 });
             }
             Err(e) => {
-                let reply = error(Value::Null, -32700, format!("parse error: {e}"));
-                write_reply(&stdout, &reply).await?;
+                let _ = out_tx.send(error(Value::Null, -32700, format!("parse error: {e}")));
             }
         }
     }
 
     while let Some(res) = tasks.join_next().await {
-        res??;
+        handle_join_result(res)?;
     }
+    drop(out_tx);
+    writer_task.await??;
     Ok(())
 }
 

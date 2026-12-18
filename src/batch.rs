@@ -10,12 +10,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::ops::{self, FileJob, FileTask, RunOptions, VerifyReport};
+use crate::ops::{self, CancelSignal, FileJob, FileTask, RunOptions, VerifyReport};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
@@ -136,11 +138,42 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+fn job_label(id: &Value) -> String {
+    id.as_str()
+        .map(String::from)
+        .unwrap_or_else(|| id.to_string())
+}
+
+async fn revert_batch_files(
+    originals: &HashMap<PathBuf, String>,
+    written_indices: &[(usize, PathBuf)],
+    results: &mut [Value],
+) {
+    let mut reverted_paths = HashSet::new();
+    for (path, original) in originals {
+        if ops::write_atomic(path, original).await.is_ok() {
+            reverted_paths.insert(path.clone());
+        }
+    }
+    for (idx, path) in written_indices {
+        if reverted_paths.contains(path) {
+            if let Some(obj) = results[*idx].as_object_mut() {
+                obj.insert("written".into(), json!(false));
+                obj.insert("reverted".into(), json!(true));
+            }
+        }
+    }
+}
+
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
+    let cancel = opts.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
     let base_per_job = RunOptions {
+        write: false,
         verify: None,
         concurrency: 1,
+        progress: None,
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -160,16 +193,24 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::Gen { .. } => None,
         })
         .collect();
-    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> = ops::run_unordered_in_order(
+    let total = jobs.len() as u64 + u64::from(opts.write && opts.verify.is_some());
+    let completed = Arc::new(AtomicU64::new(0));
+    let outcomes_fut = ops::run_unordered_in_order(
         jobs.into_iter().zip(dups),
         opts.concurrency,
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
+            let completed = Arc::clone(&completed);
+            let progress = opts.progress.clone();
+            let cancel_clone = opts.cancel.clone();
+            let should_write = opts.write;
             async move {
-                match job {
+                let (v, pending_write, label, ok) = match job {
                     Job::File { id, .. } if dup.is_some() => (
                         json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
                         None,
+                        job_label(&id),
+                        false,
                     ),
                     Job::File {
                         id,
@@ -178,36 +219,56 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         max_tokens,
                         temperature,
                     } => {
-                        if !context.is_empty() {
-                            match ops::read_context(&context) {
-                                Ok(ctx) => per_job.context.extend(ctx),
-                                Err(e) => {
-                                    return (
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                        if max_tokens.is_some() {
-                            per_job.max_tokens = max_tokens;
-                        }
-                        if temperature.is_some() {
-                            per_job.temperature = temperature;
-                        }
-                        let path = job.path.clone();
-                        let mut report = ops::run_jobs(client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        let written_original = if file.written {
-                            file.original().map(|o| (path, o.to_string()))
-                        } else {
+                        let label = job_label(&id);
+                        let ctx_err = if context.is_empty() {
                             None
+                        } else {
+                            match ops::read_context(&context) {
+                                Ok(ctx) => {
+                                    per_job.context.extend(ctx);
+                                    None
+                                }
+                                Err(e) => Some(format!("{e:#}")),
+                            }
                         };
-                        let mut v = serde_json::to_value(&file).unwrap_or_default();
-                        v["id"] = id;
-                        (v, written_original)
+                        if let Some(err) = ctx_err {
+                            (
+                                json!({ "id": id, "ok": false, "error": err }),
+                                None,
+                                label,
+                                false,
+                            )
+                        } else {
+                            if max_tokens.is_some() {
+                                per_job.max_tokens = max_tokens;
+                            }
+                            if temperature.is_some() {
+                                per_job.temperature = temperature;
+                            }
+                            let path = job.path.clone();
+                            let mut report = ops::run_jobs(client, &[job], &per_job).await;
+                            if report.files.is_empty() {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": "cancelled" }),
+                                    None,
+                                );
+                            }
+                            let file = report.files.remove(0);
+                            let ok = file.ok;
+                            let pending = (should_write && file.ok && file.changed).then(|| {
+                                (
+                                    path,
+                                    file.new_content.clone().unwrap_or_default(),
+                                    file.original().unwrap_or_default().to_string(),
+                                )
+                            });
+                            let mut v = serde_json::to_value(&file).unwrap_or_default();
+                            v["id"] = id;
+                            (v, pending, label, ok)
+                        }
                     }
                     Job::Gen { id, mut req } => {
+                        let label = job_label(&id);
                         if !opts.context.is_empty() {
                             req.context.extend(opts.context.iter().cloned());
                         }
@@ -217,52 +278,85 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         if req.max_tokens.is_none() {
                             req.max_tokens = opts.max_tokens;
                         }
-                        let v = match tasks::generate(client, &req).await {
-                            Ok(r) => json!({
-                                "id": id, "ok": !r.truncated, "output": r.output,
-                                "truncated": r.truncated, "meta": r.meta
-                            }),
-                            Err(e) => json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        let (v, ok) = match tasks::generate(client, &req).await {
+                            Ok(r) => (
+                                json!({
+                                    "id": id, "ok": !r.truncated, "output": r.output,
+                                    "truncated": r.truncated, "meta": r.meta
+                                }),
+                                !r.truncated,
+                            ),
+                            Err(e) => (
+                                json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                false,
+                            ),
                         };
-                        (v, None)
+                        (v, None, label, ok)
+                    }
+                };
+                if let Some(sink) = progress {
+                    if !cancel_clone
+                        .as_ref()
+                        .is_some_and(CancelSignal::is_cancelled)
+                    {
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        let status = if ok { "completed" } else { "failed" };
+                        sink.emit(done, Some(total), format!("{status} job {label}"));
                     }
                 }
+                (v, pending_write)
             }
         },
-    )
-    .await;
+    );
+    let outcomes = tokio::select! {
+        biased;
+        _ = ops::wait_cancelled(cancel) => return BatchReport { results: Vec::new(), verify: None },
+        outcomes = outcomes_fut => outcomes,
+    };
 
     let mut results = Vec::with_capacity(outcomes.len());
-    let mut originals: HashMap<PathBuf, String> = HashMap::new();
-    let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
-    for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
+    let mut pending_writes: Vec<(usize, PathBuf, String, String)> = Vec::new();
+    for (idx, (val, pending)) in outcomes.into_iter().enumerate() {
         results.push(val);
-        if let Some((path, content)) = orig {
-            originals.entry(path.clone()).or_insert(content);
-            written_indices.push((idx, path));
+        if let Some((path, new_content, original)) = pending {
+            pending_writes.push((idx, path, new_content, original));
         }
     }
 
+    let mut originals: HashMap<PathBuf, String> = HashMap::new();
+    let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
     let mut verify = None;
-    if opts.write {
-        if let Some(cmd) = &opts.verify {
+    if opts.write && !is_cancelled() {
+        for (idx, path, new_content, original) in pending_writes {
+            if is_cancelled() {
+                break;
+            }
+            match ops::write_atomic(&path, &new_content).await {
+                Ok(()) => {
+                    if let Some(obj) = results[idx].as_object_mut() {
+                        obj.insert("written".into(), json!(true));
+                    }
+                    originals.entry(path.clone()).or_insert(original);
+                    written_indices.push((idx, path));
+                }
+                Err(e) => {
+                    if let Some(obj) = results[idx].as_object_mut() {
+                        obj.insert("ok".into(), json!(false));
+                        obj.insert("error".into(), json!(format!("{e:#}")));
+                    }
+                }
+            }
+        }
+        if is_cancelled() {
+            revert_batch_files(&originals, &written_indices, &mut results).await;
+        } else if let Some(cmd) = &opts.verify {
             if !written_indices.is_empty() {
-                let report = ops::run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    let mut reverted_paths = HashSet::new();
-                    for (path, original) in &originals {
-                        if ops::write_atomic(path, original).await.is_ok() {
-                            reverted_paths.insert(path.clone());
-                        }
-                    }
-                    for (idx, path) in &written_indices {
-                        if reverted_paths.contains(path) {
-                            if let Some(obj) = results[*idx].as_object_mut() {
-                                obj.insert("written".into(), json!(false));
-                                obj.insert("reverted".into(), json!(true));
-                            }
-                        }
-                    }
+                if let Some(sink) = &opts.progress {
+                    sink.emit(total, Some(total), format!("running verify: {cmd}"));
+                }
+                let report = ops::run_verify_with_cancel(cmd, opts.verify_timeout, cancel).await;
+                if !report.passed || is_cancelled() {
+                    revert_batch_files(&originals, &written_indices, &mut results).await;
                 }
                 verify = Some(report);
             }
