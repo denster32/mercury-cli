@@ -433,6 +433,7 @@ async fn generate_with_progress(
     req: &GenRequest,
     emitter: ProgressEmitter,
 ) -> Result<tasks::GenResult> {
+    let validator = req.schema.as_ref().map(tasks::compile_schema).transpose()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let forwarder = tokio::spawn(async move {
         let mut progress = 0u64;
@@ -454,8 +455,17 @@ async fn generate_with_progress(
     });
 
     let res = {
+        let schema_mode = validator.is_some();
+        let mut buffered_bytes = 0usize;
         let mut sink = |delta: &str| {
-            let _ = tx.send(delta.to_owned());
+            if schema_mode {
+                buffered_bytes += delta.len();
+                let _ = tx.send(format!(
+                    "receiving structured output ({buffered_bytes} bytes)"
+                ));
+            } else {
+                let _ = tx.send(delta.to_owned());
+            }
         };
         tasks::generate_stream(client, req, &mut sink).await
     };
@@ -463,14 +473,12 @@ async fn generate_with_progress(
     let _ = forwarder.await;
 
     let mut r = res?;
-    if req.schema.is_some() {
+    if let Some(validator) = validator {
         // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
         if r.truncated {
-            anyhow::bail!(
-                "model output was cut off (finish_reason=length); refusing truncated JSON"
-            );
+            return Err(tasks::TruncatedError.into());
         }
-        r.output = tasks::extract_json(&r.output)?;
+        r.output = tasks::extract_and_validate_json(&r.output, &validator)?;
     } else if req.code_only {
         r.output = tasks::extract_code(&r.output);
     }
@@ -572,12 +580,20 @@ async fn call_tool(
                 anyhow::bail!("`schema` cannot be combined with `code_only`");
             }
             let client = client.with_optional_profile(parsed.profile.as_deref())?;
+            let schema = match parsed.schema {
+                Some(map) => {
+                    let v = Value::Object(map);
+                    tasks::compile_schema(&v)?;
+                    Some(v)
+                }
+                None => None,
+            };
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
                 context: ops::read_context(&parsed.context_files).await?,
                 code_only: parsed.code_only,
-                schema: parsed.schema.map(Value::Object),
+                schema,
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 temperature: base.temperature,
             };

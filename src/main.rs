@@ -1184,7 +1184,11 @@ fn handle_run_error(
     } else {
         let _ = writeln!(stderr, "mercury: error: {msg}");
     }
-    exit::ERROR
+    if e.chain().any(|cause| cause.is::<tasks::TruncatedError>()) {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    }
 }
 
 #[tokio::main]

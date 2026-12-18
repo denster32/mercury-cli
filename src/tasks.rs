@@ -554,7 +554,20 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
-/// Load a JSON Schema from an inline JSON object string or a file path.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
+pub struct TruncatedError;
+
+/// Compile a JSON Schema value using Draft 2020-12 by default (with external
+/// network/file resolution disabled at the crate level).
+pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+    if !schema.is_object() {
+        bail!("schema must be a JSON object");
+    }
+    jsonschema::validator_for(schema).map_err(|e| anyhow!("invalid JSON schema: {e}"))
+}
+
+/// Load and compile a JSON Schema from an inline JSON object string or a file path.
 pub fn load_schema(input: &str) -> Result<Value> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -575,9 +588,7 @@ pub fn load_schema(input: &str) -> Result<Value> {
             bail!("schema file `{input}` not found (and input is not a JSON object)");
         }
     };
-    if !value.is_object() {
-        bail!("schema must be a JSON object");
-    }
+    compile_schema(&value)?;
     Ok(value)
 }
 
@@ -602,6 +613,19 @@ pub fn extract_json(raw: &str) -> Result<String> {
     bail!("model did not return valid JSON: {err}");
 }
 
+/// Extract JSON from raw model output and validate it against a compiled schema.
+pub fn extract_and_validate_json(raw: &str, validator: &jsonschema::Validator) -> Result<String> {
+    let extracted = extract_json(raw)?;
+    let parsed: Value =
+        serde_json::from_str(&extracted).context("model did not return valid JSON")?;
+    if let Err(err) = validator.validate(&parsed) {
+        let path = err.instance_path().as_str();
+        let loc = if path.is_empty() { "/" } else { path };
+        bail!("model JSON does not match schema at {loc}: {err}");
+    }
+    Ok(extracted)
+}
+
 pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
     for (path, body) in &req.context {
@@ -610,10 +634,12 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     user.push_str(&req.prompt);
     if req.code_only {
         user.push_str("\n\nRespond with code only, in a single fenced code block.");
-    } else if req.schema.is_some() {
-        user.push_str(
-            "\n\nRespond with valid JSON only, matching the requested schema, with no surrounding prose or markdown.",
-        );
+    } else if let Some(schema) = &req.schema {
+        let schema_json =
+            serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+        user.push_str(&format!(
+            "\n\nRespond with valid JSON only, matching this JSON Schema, with no surrounding prose or markdown:\n```json\n{schema_json}\n```"
+        ));
     }
     let mut messages = Vec::new();
     if let Some(s) = &req.system {
@@ -640,13 +666,14 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
+    let validator = req.schema.as_ref().map(compile_schema).transpose()?;
     let (messages, opts) = prepare_gen(req);
     let c = client.chat(&messages, &opts).await?;
-    let output = if req.schema.is_some() {
+    let output = if let Some(validator) = validator {
         if c.truncated() {
-            bail!("model output was cut off (finish_reason=length); refusing truncated JSON");
+            return Err(TruncatedError.into());
         }
-        extract_json(&c.text)?
+        extract_and_validate_json(&c.text, &validator)?
     } else if req.code_only {
         extract_code(&c.text)
     } else {
@@ -1881,6 +1908,50 @@ class Loader:
         assert!(load_schema("{bad json").is_err());
         assert!(load_schema("/nonexistent/does_not_exist.schema.json").is_err());
         assert!(load_schema("   ").is_err());
+        // Semantically invalid JSON Schemas fail fast at compile time.
+        assert!(load_schema(r#"{"type": "bogus"}"#).is_err());
+        assert!(load_schema(r#"{"type": "object", "required": "name"}"#).is_err());
+        // External $ref fails fast without network access.
+        assert!(load_schema(r#"{"$ref": "https://example.com/schema.json"}"#).is_err());
+    }
+
+    #[test]
+    fn extract_and_validate_json_enforces_draft_2020_12_defs_ref_and_reports_path() {
+        let schema = json!({
+            "$defs": {
+                "address": {
+                    "type": "object",
+                    "properties": {
+                        "zip": { "type": "string", "pattern": "^[0-9]{5}$" }
+                    },
+                    "required": ["zip"],
+                    "additionalProperties": false
+                }
+            },
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "address": { "$ref": "#/$defs/address" }
+            },
+            "required": ["name", "address"]
+        });
+        let validator = compile_schema(&schema).unwrap();
+
+        let ok = extract_and_validate_json(
+            "```json\n{\"name\":\"Ada\",\"address\":{\"zip\":\"12345\"}}\n```",
+            &validator,
+        )
+        .unwrap();
+        assert_eq!(ok, r#"{"name":"Ada","address":{"zip":"12345"}}"#);
+
+        let err =
+            extract_and_validate_json(r#"{"name":"Ada","address":{"zip":"abc"}}"#, &validator)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("/address/zip"),
+            "expected instance path /address/zip in error: {err}"
+        );
     }
 
     #[test]
@@ -1897,6 +1968,7 @@ class Loader:
         };
         let (msgs, opts) = prepare_gen(&req);
         assert!(msgs[0].content.contains("valid JSON only"));
+        assert!(msgs[0].content.contains("\"boolean\""));
         assert_eq!(
             opts.response_format,
             Some(json!({
