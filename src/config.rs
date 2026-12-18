@@ -490,6 +490,11 @@ impl Config {
     }
 }
 
+/// Normalize an optional profile name, treating empty strings as absent.
+pub fn normalize_profile(profile: Option<&str>) -> Option<&str> {
+    profile.filter(|p| !p.is_empty())
+}
+
 /// Ensure at least one candidate defines `profile`, failing with a list of
 /// defined profiles otherwise.
 pub fn validate_profile(candidates: &[(String, Provider)], profile: &str) -> Result<()> {
@@ -929,5 +934,12 @@ modle = "typo"
 "#,
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn normalize_profile_filters_empty_strings() {
+        assert_eq!(normalize_profile(None), None);
+        assert_eq!(normalize_profile(Some("")), None);
+        assert_eq!(normalize_profile(Some("fast")), Some("fast"));
     }
 }
