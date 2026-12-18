@@ -2329,3 +2329,203 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+#[test]
+fn init_uncomment_starter_profile_inherits_local_preset() {
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .arg("init")
+        .assert()
+        .success();
+
+    let project_cfg = dir.path().join(".mercury.toml");
+    let starter = std::fs::read_to_string(&project_cfg).unwrap();
+    let updated = starter
+        .replace(
+            "# [providers.local.profiles.fast]",
+            "[providers.local.profiles.fast]",
+        )
+        .replace("# steps = 16", "steps = 16");
+    std::fs::write(&project_cfg, updated).unwrap();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let local = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "local")
+        .unwrap();
+    assert_eq!(local["ready"], true);
+    assert_eq!(local["diffusion"], true);
+    assert_eq!(local["model"], "inclusionAI/LLaDA2.1-mini");
+    assert_eq!(local["profiles"], json!(["fast"]));
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_LOCAL_URL", &stub.url)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success()
+        .stdout("ok\n");
+    let req = stub.last();
+    assert_eq!(req["model"], "inclusionAI/LLaDA2.1-mini");
+    assert_eq!(req["steps"], 16);
+}
+
+#[test]
+fn global_and_project_config_merge_provider_fields_and_profiles() {
+    let stub = Stub::start(|_, _| (200, reply("merged")));
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("mercury")).unwrap();
+
+    std::fs::write(
+        xdg.join("mercury").join("config.toml"),
+        format!(
+            r#"default = "custom"
+[providers.custom]
+base_url = "{}"
+model = "model-a"
+api_key_env = "MERCURY_TEST_CUSTOM_KEY"
+diffusion = true
+extra = {{ steps = 32, threshold = 0.9 }}
+
+[providers.custom.profiles.fast]
+steps = 16
+block_length = 4
+
+[providers.custom.profiles.careful]
+steps = 64
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.path().join(".mercury.toml"),
+        r#"[providers.custom]
+model = "model-b"
+extra = { steps = 24 }
+
+[providers.custom.profiles.fast]
+steps = 8
+"#,
+    )
+    .unwrap();
+
+    // Global api_key_env is preserved across project override.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_TEST_CUSTOM_KEY")
+        .args(["gen", "q"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("MERCURY_TEST_CUSTOM_KEY"));
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_TEST_CUSTOM_KEY", "secret")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let custom = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "custom")
+        .unwrap();
+    assert_eq!(custom["model"], "model-b");
+    assert_eq!(custom["diffusion"], true);
+    assert_eq!(custom["profiles"], json!(["careful", "fast"]));
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_TEST_CUSTOM_KEY", "secret")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .args(["--profile", "fast", "gen", "q"])
+        .assert()
+        .success()
+        .stdout("merged\n");
+    let req = stub.last();
+    assert_eq!(req["model"], "model-b");
+    assert_eq!(req["steps"], 8);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["threshold"], 0.9);
+}
+
+#[test]
+fn custom_provider_missing_required_field_exits_with_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_model = write_config(
+        dir.path(),
+        r#"[providers.fast]
+base_url = "https://openrouter.ai/api/v1"
+"#,
+    );
+    mercury(dir.path(), &missing_model)
+        .args(["providers"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("fast"))
+        .stderr(predicates::str::contains("model"));
+
+    let missing_url = write_config(
+        dir.path(),
+        r#"[providers.fast]
+model = "qwen/qwen3.7-flash"
+"#,
+    );
+    mercury(dir.path(), &missing_url)
+        .args(["providers"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("fast"))
+        .stderr(predicates::str::contains("base_url"));
+}
