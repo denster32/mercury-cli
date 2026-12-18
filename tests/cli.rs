@@ -12041,3 +12041,331 @@ fn mcp_and_batch_support_include_ignored_context_option() {
     assert!(err_str.contains("hidden dotfiles"), "got: {err_str}");
     assert!(err_str.contains("--include-ignored"), "got: {err_str}");
 }
+
+#[test]
+fn missing_instructions_file_exits_nonzero_with_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join(".mercury.toml");
+    std::fs::write(&cfg, "instructions_file = \"MISSING_RULES.md\"\n").unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .args(["--config", cfg.to_str().unwrap(), "edit", "a.rs", "-i", "x"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("MISSING_RULES.md"),
+        "expected missing file path in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn project_instructions_and_system_flag_across_edit_fill_gen_batch_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let sub = dir.path().join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        dir.path().join("CONVENTIONS.md"),
+        "Always use anyhow::Context for IO errors.\n",
+    )
+    .unwrap();
+    std::fs::write(sub.join("a.rs"), "fn old() {}\n").unwrap();
+    std::fs::write(sub.join("b.rs"), "fn f() {\n    // MERCURY:FILL\n}\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("Code BEFORE the hole") {
+            (200, reply("```rs\nlet ok = true;\n```"))
+        } else if prompt.contains("Instruction:") {
+            (200, reply("```rs\nfn new_fn() {}\n```"))
+        } else {
+            (200, reply("generated"))
+        }
+    });
+
+    let cfg_path = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+instructions_file = "CONVENTIONS.md"
+instructions = "Keep changes minimal."
+
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let sys_msg = |req: &Value| -> Option<String> {
+        req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "system")
+            .and_then(|m| m["content"].as_str())
+            .map(str::to_string)
+    };
+
+    // 1. `edit` from nested subdirectory resolves CONVENTIONS.md relative to `.mercury.toml`,
+    //    appends `--system`, and still extracts fenced code cleanly.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename old to new_fn",
+            "--system",
+            "Prefer snake_case.",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"][0]["changed"], true);
+    let edit_sys = sys_msg(&stub.last()).unwrap();
+    assert!(edit_sys.starts_with("You are a precise code-editing engine"));
+    assert!(edit_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(edit_sys.contains("Keep changes minimal."));
+    assert!(edit_sys.contains("Prefer snake_case."));
+
+    // 2. `edit --no-instructions --system "..."` skips config instructions but keeps `--system`.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename old to new_fn",
+            "--no-instructions",
+            "--system",
+            "Only one-off rule.",
+        ])
+        .assert()
+        .success();
+    let edit_no_inst_sys = sys_msg(&stub.last()).unwrap();
+    assert!(edit_no_inst_sys.starts_with("You are a precise code-editing engine"));
+    assert!(!edit_no_inst_sys.contains("anyhow::Context"));
+    assert!(edit_no_inst_sys.contains("Only one-off rule."));
+
+    // 3. `fill` with project instructions + `--system` (and whitespace-only `--system` ignored).
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["fill", "b.rs", "--system", "Use let bindings."])
+        .assert()
+        .success();
+    let fill_sys = sys_msg(&stub.last()).unwrap();
+    assert!(fill_sys.starts_with("You are a code infilling engine"));
+    assert!(fill_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(fill_sys.contains("Use let bindings."));
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["fill", "b.rs", "--no-instructions", "--system", "   "])
+        .assert()
+        .success();
+    let fill_clean_sys = sys_msg(&stub.last()).unwrap();
+    assert!(fill_clean_sys.starts_with("You are a code infilling engine"));
+    assert!(!fill_clean_sys.contains("Project instructions:"));
+    assert!(!fill_clean_sys.contains("Additional instructions:"));
+
+    // 4. `gen` prepends project instructions before `--system`, and `--no-instructions` suppresses them.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["gen", "--system", "Be brief.", "hello"])
+        .assert()
+        .success();
+    let gen_sys = sys_msg(&stub.last()).unwrap();
+    let proj_idx = gen_sys
+        .find("Always use anyhow::Context for IO errors.")
+        .unwrap();
+    let sys_idx = gen_sys.find("Be brief.").unwrap();
+    assert!(proj_idx < sys_idx);
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["gen", "--no-instructions", "hello"])
+        .assert()
+        .success();
+    assert_eq!(sys_msg(&stub.last()), None);
+
+    // 5. `edit --dry-run --json` includes composed system message and reflects its token estimate.
+    let dry_with = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename",
+            "--system",
+            "Extra dry-run system rule for token counting.",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_with_v: Value = serde_json::from_slice(&dry_with.stdout).unwrap();
+    let dry_sys = dry_with_v["files"][0]["dry_run"]["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(dry_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(dry_sys.contains("Extra dry-run system rule for token counting."));
+    let tokens_with = dry_with_v["files"][0]["dry_run"]["prompt_tokens"]
+        .as_u64()
+        .unwrap();
+
+    let dry_without = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "rename",
+            "--no-instructions",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_without_v: Value = serde_json::from_slice(&dry_without.stdout).unwrap();
+    let tokens_without = dry_without_v["files"][0]["dry_run"]["prompt_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        tokens_with > tokens_without,
+        "expected dry-run prompt_tokens with instructions ({tokens_with}) > without ({tokens_without})"
+    );
+
+    // 6. `batch` supports per-job `system` and `no_instructions` on edit, fill, and gen.
+    let jobs_jsonl = format!(
+        "{}\n{}\n{}\n",
+        json!({"id": "e1", "op": "edit", "file": "a.rs", "instruction": "rename", "system": "Batch edit rule."}),
+        json!({"id": "f1", "op": "fill", "file": "b.rs", "no_instructions": true, "system": "Batch fill rule."}),
+        json!({"id": "g1", "op": "gen", "prompt": "hi"}),
+    );
+    let before_batch = stub.count();
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs_jsonl)
+        .assert()
+        .success();
+    let batch_reqs: Vec<Value> = {
+        let reqs = stub.requests.lock().unwrap();
+        reqs[before_batch..].to_vec()
+    };
+    assert_eq!(batch_reqs.len(), 3);
+    let e1_sys = sys_msg(&batch_reqs[0]).unwrap();
+    assert!(e1_sys.contains("Always use anyhow::Context for IO errors."));
+    assert!(e1_sys.contains("Batch edit rule."));
+    let f1_sys = sys_msg(&batch_reqs[1]).unwrap();
+    assert!(!f1_sys.contains("anyhow::Context"));
+    assert!(f1_sys.contains("Batch fill rule."));
+    let g1_sys = sys_msg(&batch_reqs[2]).unwrap();
+    assert!(g1_sys.contains("Always use anyhow::Context for IO errors."));
+
+    // 7. `mcp` passes project instructions by default and honors `system` and `no_instructions`.
+    let before_mcp = stub.count();
+    let mcp_stdin = format!(
+        "{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["a.rs"],
+                    "instruction": "rename",
+                    "system": "MCP edit rule."
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_fill",
+                "arguments": {
+                    "file": "b.rs",
+                    "no_instructions": true,
+                    "system": "MCP fill rule."
+                }
+            }
+        }),
+    );
+    let mcp_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&sub)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
+        .args(["-j", "1", "mcp"])
+        .write_stdin(mcp_stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let mcp_frames: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mcp_frames.len(), 2);
+    assert!(mcp_frames.iter().all(|f| f["result"]["isError"] == false));
+    let mcp_reqs: Vec<Value> = {
+        let reqs = stub.requests.lock().unwrap();
+        reqs[before_mcp..].to_vec()
+    };
+    assert_eq!(mcp_reqs.len(), 2);
+    let mcp_edit_req = mcp_reqs
+        .iter()
+        .find(|r| sys_msg(r).is_some_and(|s| s.contains("MCP edit rule.")))
+        .expect("expected MCP edit request");
+    assert!(sys_msg(mcp_edit_req)
+        .unwrap()
+        .contains("Always use anyhow::Context for IO errors."));
+    let mcp_fill_req = mcp_reqs
+        .iter()
+        .find(|r| sys_msg(r).is_some_and(|s| s.contains("MCP fill rule.")))
+        .expect("expected MCP fill request");
+    assert!(!sys_msg(mcp_fill_req).unwrap().contains("anyhow::Context"));
+}
