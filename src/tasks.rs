@@ -4,11 +4,13 @@
 //! "whole block" tasks: a diffusion LLM denoises a whole span in parallel, so
 //! regenerating a complete file or region is its sweet spot.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
+use serde_json::{json, Value};
 use similar::TextDiff;
 
 use crate::ops;
@@ -135,6 +137,73 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
         .to_string()
 }
 
+/// Count added (`+`) and removed (`-`) lines inside hunks of a unified diff.
+/// File header lines (`--- ` / `+++ `) before the first `@@ ` header are ignored.
+pub fn diff_stats(diff: &str) -> (usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Apply ANSI styling to a unified diff while preserving `\r\n` and `\n` line endings.
+/// File headers are bold, hunk headers are cyan, additions are green, and deletions are red.
+pub fn colorize_diff(diff: &str) -> String {
+    const BOLD: &str = "\x1b[1m";
+    const RED: &str = "\x1b[31m";
+    const GREEN: &str = "\x1b[32m";
+    const CYAN: &str = "\x1b[36m";
+    const RESET: &str = "\x1b[0m";
+
+    let mut out = String::with_capacity(diff.len());
+    let mut in_hunk = false;
+    for raw in diff.split_inclusive('\n') {
+        let (body, eol) = if let Some(b) = raw.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = raw.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (raw, "")
+        };
+        let style = if body.starts_with("@@ ") {
+            in_hunk = true;
+            Some(CYAN)
+        } else if !in_hunk && (body.starts_with("--- ") || body.starts_with("+++ ")) {
+            Some(BOLD)
+        } else if in_hunk && body.starts_with('+') {
+            Some(GREEN)
+        } else if in_hunk && body.starts_with('-') {
+            Some(RED)
+        } else {
+            None
+        };
+        match style {
+            Some(code) => {
+                out.push_str(code);
+                out.push_str(body);
+                out.push_str(RESET);
+                out.push_str(eol);
+            }
+            None => out.push_str(raw),
+        }
+    }
+    out
+}
+
 /// Line range, 1-based and inclusive, parsed from `START:END`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LineRange {
@@ -158,6 +227,20 @@ impl std::str::FromStr for LineRange {
     }
 }
 
+/// Validate that at most one of `lines`, `regex`, or `symbol` is specified.
+pub fn validate_edit_selectors(
+    lines: Option<&str>,
+    regex: Option<&str>,
+    symbol: Option<&str>,
+) -> Result<()> {
+    if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
+        > 1
+    {
+        bail!("specify at most one of `lines`, `regex`, or `symbol`");
+    }
+    Ok(())
+}
+
 /// Resolve an optional `lines`, `regex`, or `symbol` selector into a 1-based
 /// inclusive [`LineRange`]. Rejects conflicting selectors, invalid patterns,
 /// and zero or ambiguous matches before any model call.
@@ -167,11 +250,7 @@ pub fn resolve_edit_range(
     regex: Option<&str>,
     symbol: Option<&str>,
 ) -> Result<Option<LineRange>> {
-    if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
-        > 1
-    {
-        bail!("specify at most one of `lines`, `regex`, or `symbol`");
-    }
+    validate_edit_selectors(lines, regex, symbol)?;
     if let Some(spec) = lines {
         return Ok(Some(
             spec.parse::<LineRange>()
@@ -464,6 +543,7 @@ pub struct GenRequest {
     pub system: Option<String>,
     pub context: Vec<(String, String)>,
     pub code_only: bool,
+    pub schema: Option<Value>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
 }
@@ -508,11 +588,59 @@ fn ordered_context<'a>(
         .collect()
 }
 
-fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
-    gen_messages_with_shared(&[], req)
+/// Load a JSON Schema from an inline JSON object string or a file path.
+pub fn load_schema(input: &str) -> Result<Value> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("schema cannot be empty");
+    }
+    let value: Value = if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).context("invalid JSON schema")?
+    } else {
+        let path = Path::new(input);
+        if path.exists() {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading schema file `{input}`"))?;
+            serde_json::from_str(&text)
+                .with_context(|| format!("invalid JSON in schema file `{input}`"))?
+        } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            v
+        } else {
+            bail!("schema file `{input}` not found (and input is not a JSON object)");
+        }
+    };
+    if !value.is_object() {
+        bail!("schema must be a JSON object");
+    }
+    Ok(value)
 }
 
-fn gen_messages_with_shared(
+pub fn extract_json(raw: &str) -> Result<String> {
+    let stripped = strip_think(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        bail!("model returned empty output when JSON was expected");
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    let fenced = extract_code(raw);
+    let candidate = fenced.trim();
+    if !candidate.is_empty() && candidate != trimmed {
+        match serde_json::from_str::<Value>(candidate) {
+            Ok(_) => return Ok(candidate.to_string()),
+            Err(e) => bail!("model did not return valid JSON: {e}"),
+        }
+    }
+    let err = serde_json::from_str::<Value>(trimmed).unwrap_err();
+    bail!("model did not return valid JSON: {err}");
+}
+
+pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
+    prepare_gen_with_shared(&[], req)
+}
+
+pub(crate) fn prepare_gen_with_shared(
     shared_context: &[(String, String)],
     req: &GenRequest,
 ) -> (Vec<Message>, ChatOptions) {
@@ -523,15 +651,30 @@ fn gen_messages_with_shared(
     user.push_str(&req.prompt);
     if req.code_only {
         user.push_str("\n\nRespond with code only, in a single fenced code block.");
+    } else if req.schema.is_some() {
+        user.push_str(
+            "\n\nRespond with valid JSON only, matching the requested schema, with no surrounding prose or markdown.",
+        );
     }
     let mut messages = Vec::new();
     if let Some(s) = &req.system {
         messages.push(Message::system(s.clone()));
     }
     messages.push(Message::user(user));
+    let response_format = req.schema.as_ref().map(|schema| {
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "output",
+                "strict": true,
+                "schema": schema,
+            }
+        })
+    });
     let opts = ChatOptions {
         max_tokens: Some(req.max_tokens.unwrap_or(4096)),
         temperature: req.temperature,
+        response_format,
         ..Default::default()
     };
     (messages, opts)
@@ -546,9 +689,14 @@ pub(crate) async fn generate_with_shared(
     shared_context: &[(String, String)],
     req: &GenRequest,
 ) -> Result<GenResult> {
-    let (messages, opts) = gen_messages_with_shared(shared_context, req);
+    let (messages, opts) = prepare_gen_with_shared(shared_context, req);
     let c = client.chat(&messages, &opts).await?;
-    let output = if req.code_only {
+    let output = if req.schema.is_some() {
+        if c.truncated() {
+            bail!("model output was cut off (finish_reason=length); refusing truncated JSON");
+        }
+        extract_json(&c.text)?
+    } else if req.code_only {
         extract_code(&c.text)
     } else {
         strip_think(&c.text).trim().to_string()
@@ -568,7 +716,7 @@ pub async fn generate_stream(
     req: &GenRequest,
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<GenResult> {
-    let (messages, opts) = gen_messages(req);
+    let (messages, opts) = prepare_gen(req);
     struct ThinkSink<'a> {
         filter: ThinkFilter,
         output: String,
@@ -697,6 +845,140 @@ pub struct EditRequest<'a> {
     pub temperature: Option<f32>,
     /// Completion cap; defaults to a budget sized from the region being rewritten.
     pub max_tokens: Option<u32>,
+    /// Bypass post-merge safety guards (placeholder markers, truncation, dropped imports).
+    pub skip_safety_guards: bool,
+}
+
+const GUARD_HINT: &str =
+    "file left untouched. Try --lines, --regex, or --symbol, or pass --no-edit-guards \
+     (skip_safety_guards: true) to override.";
+
+fn is_placeholder_comment(line: &str) -> bool {
+    static RE_ELLIPSIS_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_KEYWORD_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re_a = RE_ELLIPSIS_FIRST.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)^\s*(?://|#|/\*|--|<!--)\s*(?:\.{3}|…)\s*[(\[]?\s*(?:existing|rest|remaining|unchanged|omitted|elided|other|more|previous|original|same|keep|snip|truncated|code|file|content|methods|functions|imports|implementation)\b",
+        )
+        .expect("valid placeholder regex")
+    });
+    let re_b = RE_KEYWORD_FIRST.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)^\s*(?://|#|/\*|--|<!--)\s*[(\[]?\s*(?:existing\s+code|rest\s+of\s+(?:the\s+)?(?:file|code)|remaining\s+(?:code|file|lines|methods|functions)|unchanged\s+(?:code|lines)|code\s+(?:omitted|unchanged|elided|truncated))\s*[)\]]?\s*(?:\.{3}|…|\*/|-->|$)",
+        )
+        .expect("valid placeholder regex")
+    });
+    re_a.is_match(line) || re_b.is_match(line)
+}
+
+fn introduced_placeholder_marker(original: &str, new_content: &str) -> Option<String> {
+    let mut orig_counts: HashMap<String, usize> = HashMap::new();
+    for line in original.lines().filter(|l| is_placeholder_comment(l)) {
+        *orig_counts
+            .entry(line.trim().to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    let mut new_counts: HashMap<String, usize> = HashMap::new();
+    for line in new_content.lines().filter(|l| is_placeholder_comment(l)) {
+        let key = line.trim().to_ascii_lowercase();
+        let count = new_counts.entry(key.clone()).or_insert(0);
+        *count += 1;
+        if *count > orig_counts.get(&key).copied().unwrap_or(0) {
+            return Some(line.trim().to_string());
+        }
+    }
+    None
+}
+
+fn top_level_import_count(path: &Path, content: &str) -> Option<usize> {
+    static RE_RS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_JS: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_PY: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_GO: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_JAVA: OnceLock<regex_lite::Regex> = OnceLock::new();
+
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let re = match ext.as_str() {
+        "rs" => RE_RS.get_or_init(|| {
+            regex_lite::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+")
+                .expect("valid rs import regex")
+        }),
+        "ts" | "tsx" | "js" | "jsx" => RE_JS.get_or_init(|| {
+            regex_lite::Regex::new(r"^(?:import\s+|(?:const|let|var)\s+.+=\s*require\s*\()")
+                .expect("valid js import regex")
+        }),
+        "py" => RE_PY.get_or_init(|| {
+            regex_lite::Regex::new(r"^(?:import\s+|from\s+\S+\s+import\s+)")
+                .expect("valid py import regex")
+        }),
+        "go" => RE_GO.get_or_init(|| {
+            regex_lite::Regex::new(r"^import(?:\s+|\()").expect("valid go import regex")
+        }),
+        "java" => RE_JAVA.get_or_init(|| {
+            regex_lite::Regex::new(r"^import\s+").expect("valid java import regex")
+        }),
+        _ => return None,
+    };
+    Some(content.lines().filter(|l| re.is_match(l)).count())
+}
+
+fn instruction_mentions_removing_imports(instruction: &str) -> bool {
+    static RE_IMPORT: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_REMOVE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let re_import = RE_IMPORT.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)\b(?:imports?|use\s+(?:statements?|declarations?|items?|lines?)|unused\s+uses?|extern\s+crate|requires?|dependenc(?:y|ies))\b",
+        )
+        .expect("valid import intent regex")
+    });
+    let re_remove = RE_REMOVE.get_or_init(|| {
+        regex_lite::Regex::new(
+            r"(?i)\b(?:remov\w*|delet\w*|drop\w*|strip\w*|clean\w*|prun\w*|unused|clear\w*|eliminat\w*)\b",
+        )
+        .expect("valid removal intent regex")
+    });
+    re_import.is_match(instruction) && re_remove.is_match(instruction)
+}
+
+fn check_edit_guards(req: &EditRequest<'_>, new_content: &str) -> Result<()> {
+    let display = req.path.display();
+    if let Some(marker) = introduced_placeholder_marker(req.original, new_content) {
+        bail!(
+            "{display}: edit safety guard (placeholder marker) rejected output introducing `{marker}`; {GUARD_HINT}"
+        );
+    }
+    if req.range.is_some() {
+        return Ok(());
+    }
+
+    let orig_lines = req.original.lines().count();
+    let orig_chars = req.original.chars().count();
+    if orig_lines >= 20 && orig_chars >= 400 {
+        let new_lines = new_content.lines().count();
+        let new_chars = new_content.chars().count();
+        let lost_chars = orig_chars.saturating_sub(new_chars);
+        let lost_lines = orig_lines.saturating_sub(new_lines);
+        if lost_chars * 100 > orig_chars * 60 && lost_lines * 100 > orig_lines * 50 {
+            let char_pct = (lost_chars * 100) / orig_chars;
+            let line_pct = (lost_lines * 100) / orig_lines;
+            bail!(
+                "{display}: edit safety guard (truncation) rejected output that lost {char_pct}% of characters and {line_pct}% of lines ({orig_lines} -> {new_lines} lines); {GUARD_HINT}"
+            );
+        }
+    }
+
+    if let Some(orig_imports) = top_level_import_count(req.path, req.original) {
+        if orig_imports > 0 && !instruction_mentions_removing_imports(req.instruction) {
+            let new_imports = top_level_import_count(req.path, new_content).unwrap_or(0);
+            if new_imports == 0 {
+                bail!(
+                    "{display}: edit safety guard (dropped imports) rejected output that removed all {orig_imports} top-level import/use statement(s); {GUARD_HINT}"
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -726,20 +1008,26 @@ fn context_block_with_shared(
 /// Lines before and after an edited region.
 type Splice<'a> = (Vec<&'a str>, Vec<&'a str>);
 
-pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
-    edit_with_shared(client, &[], req).await
+pub struct PreparedEdit<'a> {
+    pub messages: Vec<Message>,
+    pub opts: ChatOptions,
+    pub range: Option<LineRange>,
+    splice: Option<Splice<'a>>,
 }
 
-pub(crate) async fn edit_with_shared(
-    client: &Client,
+pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
+    prepare_edit_with_shared(&[], req)
+}
+
+pub(crate) fn prepare_edit_with_shared<'a>(
     shared_context: &[(String, String)],
-    req: &EditRequest<'_>,
-) -> Result<EditOutcome> {
+    req: &EditRequest<'a>,
+) -> Result<PreparedEdit<'a>> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
     let ctx = context_block_with_shared(shared_context, req.context);
 
-    let (user, splice, budget): (String, Option<Splice>, u32) = match req.range {
+    let (user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
         None => (
             format!(
                 "{ctx}Instruction: {}\n\nReturn the entire updated file.\n\n\
@@ -787,19 +1075,36 @@ pub(crate) async fn edit_with_shared(
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
-    let c = client
-        .chat(&[Message::system(EDIT_SYSTEM), Message::user(user)], &opts)
-        .await?;
+    Ok(PreparedEdit {
+        messages: vec![Message::system(EDIT_SYSTEM), Message::user(user)],
+        opts,
+        range: req.range,
+        splice,
+    })
+}
+
+pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
+    edit_with_shared(client, &[], req).await
+}
+
+pub(crate) async fn edit_with_shared(
+    client: &Client,
+    shared_context: &[(String, String)],
+    req: &EditRequest<'_>,
+) -> Result<EditOutcome> {
+    let display = req.path.display().to_string();
+    let prepared = prepare_edit_with_shared(shared_context, req)?;
+    let c = client.chat(&prepared.messages, &prepared.opts).await?;
     if c.truncated() {
         bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol.");
     }
     let body = extract_code(&c.text);
-    if body.trim().is_empty() && !req.original.trim().is_empty() && splice.is_none() {
+    if body.trim().is_empty() && !req.original.trim().is_empty() && prepared.splice.is_none() {
         bail!("{display}: model returned an empty file; refusing to apply");
     }
     let eol = detect_line_ending(req.original);
     let body = normalize_line_endings(&body, eol);
-    let new_content = match splice {
+    let new_content = match prepared.splice {
         None => match_trailing_newline(req.original, body),
         Some((before, after)) => {
             let mut parts: Vec<String> = before.iter().map(|s| s.to_string()).collect();
@@ -810,6 +1115,9 @@ pub(crate) async fn edit_with_shared(
             match_trailing_newline(req.original, parts.join(eol))
         }
     };
+    if !req.skip_safety_guards {
+        check_edit_guards(req, &new_content)?;
+    }
     Ok(EditOutcome {
         new_content,
         meta: Meta::from(&c),
@@ -836,15 +1144,23 @@ pub struct FillOutcome {
     pub meta: Meta,
 }
 
-pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
-    fill_with_shared(client, &[], req).await
+pub struct PreparedFill<'a> {
+    pub messages: Vec<Message>,
+    pub opts: ChatOptions,
+    pub line: usize,
+    indent: String,
+    lines: Vec<&'a str>,
+    idx: usize,
 }
 
-pub(crate) async fn fill_with_shared(
-    client: &Client,
+pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
+    prepare_fill_with_shared(&[], req)
+}
+
+pub(crate) fn prepare_fill_with_shared<'a>(
     shared_context: &[(String, String)],
-    req: &FillRequest<'_>,
-) -> Result<FillOutcome> {
+    req: &FillRequest<'a>,
+) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
@@ -891,9 +1207,28 @@ pub(crate) async fn fill_with_shared(
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
-    let c = client
-        .chat(&[Message::system(FILL_SYSTEM), Message::user(user)], &opts)
-        .await?;
+    Ok(PreparedFill {
+        messages: vec![Message::system(FILL_SYSTEM), Message::user(user)],
+        opts,
+        line: idx + 1,
+        indent,
+        lines,
+        idx,
+    })
+}
+
+pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
+    fill_with_shared(client, &[], req).await
+}
+
+pub(crate) async fn fill_with_shared(
+    client: &Client,
+    shared_context: &[(String, String)],
+    req: &FillRequest<'_>,
+) -> Result<FillOutcome> {
+    let display = req.path.display().to_string();
+    let prepared = prepare_fill_with_shared(shared_context, req)?;
+    let c = client.chat(&prepared.messages, &prepared.opts).await?;
     if c.truncated() {
         bail!("{display}: fill output was cut off (finish_reason=length); raise --max-tokens");
     }
@@ -902,14 +1237,21 @@ pub(crate) async fn fill_with_shared(
         return Err(anyhow!("{display}: model returned an empty fill"));
     }
     let eol = detect_line_ending(req.original);
-    let filled = normalize_line_endings(&reindent(&filled, &indent), eol);
-    let mut parts: Vec<String> = lines[..idx].iter().map(|s| s.to_string()).collect();
+    let filled = normalize_line_endings(&reindent(&filled, &prepared.indent), eol);
+    let mut parts: Vec<String> = prepared.lines[..prepared.idx]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     parts.push(filled.clone());
-    parts.extend(lines[idx + 1..].iter().map(|s| s.to_string()));
+    parts.extend(
+        prepared.lines[prepared.idx + 1..]
+            .iter()
+            .map(|s| s.to_string()),
+    );
     Ok(FillOutcome {
         new_content: match_trailing_newline(req.original, parts.join(eol)),
         filled,
-        line: idx + 1,
+        line: prepared.line,
         meta: Meta::from(&c),
     })
 }
@@ -1095,6 +1437,7 @@ mod tests {
                 context: &[],
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1120,6 +1463,7 @@ mod tests {
                 context: &[],
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1399,6 +1743,26 @@ class Loader:
     }
 
     #[test]
+    fn validate_edit_selectors_allows_zero_or_one_and_rejects_conflicts() {
+        assert!(validate_edit_selectors(None, None, None).is_ok());
+        assert!(validate_edit_selectors(Some("1:2"), None, None).is_ok());
+        assert!(validate_edit_selectors(None, Some("foo"), None).is_ok());
+        assert!(validate_edit_selectors(None, None, Some("bar")).is_ok());
+
+        for (lines, regex, symbol) in [
+            (Some("1:2"), Some("foo"), None),
+            (Some("1:2"), None, Some("bar")),
+            (None, Some("foo"), Some("bar")),
+            (Some("1:2"), Some("foo"), Some("bar")),
+        ] {
+            let err = validate_edit_selectors(lines, regex, symbol)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "specify at most one of `lines`, `regex`, or `symbol`");
+        }
+    }
+
+    #[test]
     fn resolve_symbol_reports_zero_and_ambiguous_matches() {
         let src = "struct A {}\nimpl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}\n";
         let zero = resolve_edit_range(src, None, None, Some("missing"))
@@ -1443,6 +1807,7 @@ class Loader:
                 context: &ctx_unsorted,
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1457,6 +1822,7 @@ class Loader:
                 context: &ctx_sorted,
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1494,6 +1860,7 @@ class Loader:
                 context: &ctx_unsorted,
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1508,6 +1875,7 @@ class Loader:
                 context: &ctx_sorted,
                 temperature: None,
                 max_tokens: None,
+                skip_safety_guards: false,
             },
         )
         .await
@@ -1534,6 +1902,114 @@ class Loader:
     }
 
     #[test]
+    fn diff_stats_counts_hunk_additions_and_deletions() {
+        assert_eq!(diff_stats(""), (0, 0));
+
+        let d = unified_diff("a.rs", "one\ntwo\nthree\n", "one\ntwo_new\nthree\nfour\n");
+        assert_eq!(diff_stats(&d), (2, 1));
+
+        // Content lines starting with `-- ` / `++ ` become `--- ` / `+++ ` inside hunks
+        // and must be counted rather than mistaken for file headers.
+        let tricky = unified_diff("a.txt", "-- old\n", "++ new\n++ extra\n");
+        assert_eq!(diff_stats(&tricky), (2, 1));
+
+        // CRLF diffs and no-newline markers are handled cleanly.
+        let crlf = unified_diff("a.txt", "a\r\nb", "a\r\nc\r\nd");
+        assert_eq!(diff_stats(&crlf), (2, 1));
+    }
+
+    #[test]
+    fn colorize_diff_styles_headers_hunks_and_preserves_line_endings() {
+        assert_eq!(colorize_diff(""), "");
+
+        let d = unified_diff("x.rs", "keep\nold\n", "keep\nnew\n");
+        let colored = colorize_diff(&d);
+        assert!(colored.contains("\x1b[1m--- a/x.rs\x1b[0m\n"));
+        assert!(colored.contains("\x1b[1m+++ b/x.rs\x1b[0m\n"));
+        assert!(colored.contains("\x1b[36m@@ "));
+        assert!(colored.contains("@@\x1b[0m\n"));
+        assert!(colored.contains("\x1b[31m-old\x1b[0m\n"));
+        assert!(colored.contains("\x1b[32m+new\x1b[0m\n"));
+        // Context lines stay uncolored.
+        assert!(colored.contains("\n keep\n"));
+
+        // CRLF: ANSI reset must appear before `\r\n`.
+        let crlf = "--- a/f\r\n+++ b/f\r\n@@ -1 +1 @@\r\n--- old\r\n+++ new\r\n";
+        let colored_crlf = colorize_diff(crlf);
+        assert_eq!(
+            colored_crlf,
+            "\x1b[1m--- a/f\x1b[0m\r\n\
+             \x1b[1m+++ b/f\x1b[0m\r\n\
+             \x1b[36m@@ -1 +1 @@\x1b[0m\r\n\
+             \x1b[31m--- old\x1b[0m\r\n\
+             \x1b[32m+++ new\x1b[0m\r\n"
+        );
+
+        // Missing trailing newline on the final line is preserved.
+        let no_eof_nl = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new";
+        assert!(colorize_diff(no_eof_nl).ends_with("\x1b[32m+new\x1b[0m"));
+    }
+
+    #[test]
+    fn load_schema_accepts_inline_and_file_and_rejects_invalid() {
+        let inline =
+            load_schema(r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#).unwrap();
+        assert_eq!(inline["type"], "object");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("user.schema.json");
+        std::fs::write(&file, r#"{"type":"object","required":["name"]}"#).unwrap();
+        let loaded = load_schema(file.to_str().unwrap()).unwrap();
+        assert_eq!(loaded["required"], json!(["name"]));
+
+        let arr_file = dir.path().join("arr.json");
+        std::fs::write(&arr_file, "[1, 2]").unwrap();
+        assert!(load_schema(arr_file.to_str().unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+
+        assert!(load_schema("[1, 2, 3]")
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+        assert!(load_schema("123")
+            .unwrap_err()
+            .to_string()
+            .contains("JSON object"));
+        assert!(load_schema("{bad json").is_err());
+        assert!(load_schema("/nonexistent/does_not_exist.schema.json").is_err());
+        assert!(load_schema("   ").is_err());
+    }
+
+    #[test]
+    fn gen_messages_sets_openai_json_schema_response_format() {
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        let req = GenRequest {
+            prompt: "emit status".into(),
+            system: None,
+            context: Vec::new(),
+            code_only: false,
+            schema: Some(schema.clone()),
+            max_tokens: None,
+            temperature: None,
+        };
+        let (msgs, opts) = prepare_gen(&req);
+        assert!(msgs[0].content.contains("valid JSON only"));
+        assert_eq!(
+            opts.response_format,
+            Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "output",
+                    "strict": true,
+                    "schema": schema,
+                }
+            }))
+        );
+    }
+
+    #[test]
     fn context_block_and_gen_messages_canonicalize_and_deduplicate() {
         let unsorted = vec![
             ("z.rs".to_string(), "Z".to_string()),
@@ -1555,19 +2031,21 @@ class Loader:
         assert_eq!(block.matches("Reference file `a.rs`").count(), 1);
         assert_eq!(block.matches("Reference file `z.rs`").count(), 1);
 
-        let (m1, _) = gen_messages(&GenRequest {
+        let (m1, _) = prepare_gen(&GenRequest {
             prompt: "hello".into(),
             system: None,
             context: unsorted,
             code_only: false,
+            schema: None,
             max_tokens: None,
             temperature: None,
         });
-        let (m2, _) = gen_messages(&GenRequest {
+        let (m2, _) = prepare_gen(&GenRequest {
             prompt: "hello".into(),
             system: None,
             context: sorted,
             code_only: false,
+            schema: None,
             max_tokens: None,
             temperature: None,
         });
@@ -1578,5 +2056,264 @@ class Loader:
         );
         assert_eq!(m1[0].content.matches("File `a.rs`:").count(), 1);
         assert_eq!(m1[0].content.matches("File `z.rs`:").count(), 1);
+    }
+
+    #[test]
+    fn extract_json_handles_raw_think_fenced_and_invalid() {
+        assert_eq!(extract_json(r#"  {"a": 1}  "#).unwrap(), r#"{"a": 1}"#);
+        assert_eq!(
+            extract_json("<think>hmm</think>\n{\"a\": 1}").unwrap(),
+            r#"{"a": 1}"#
+        );
+        assert_eq!(
+            extract_json("```json\n{\"a\": 1}\n```").unwrap(),
+            r#"{"a": 1}"#
+        );
+        assert_eq!(
+            extract_json("<think>plan</think>\n```json\n[1, 2]\n```").unwrap(),
+            "[1, 2]"
+        );
+        // Valid JSON containing triple backticks should not be corrupted by fence extraction.
+        let with_ticks = "{\"snippet\": \"```\\nhi\\n```\"}";
+        assert_eq!(extract_json(with_ticks).unwrap(), with_ticks);
+
+        assert!(extract_json("").is_err());
+        assert!(extract_json("<think>only thinking</think>").is_err());
+        assert!(extract_json("Here is some prose").is_err());
+        assert!(extract_json("{\"a\": ").is_err());
+        assert!(extract_json("```json\n{\"a\": }\n```").is_err());
+    }
+
+    fn make_req<'a>(
+        path: &'a Path,
+        original: &'a str,
+        instruction: &'a str,
+        range: Option<LineRange>,
+        skip_safety_guards: bool,
+    ) -> EditRequest<'a> {
+        EditRequest {
+            path,
+            original,
+            instruction,
+            range,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+            skip_safety_guards,
+        }
+    }
+
+    #[test]
+    fn guard_placeholder_rejects_new_markers_and_allows_existing() {
+        let orig = "fn a() {}\nfn b() {}\n";
+        for marker in [
+            "// ... existing code ...",
+            "# ... existing code ...",
+            "/* ... rest of file ... */",
+            "-- ... unchanged code ...",
+            "<!-- ... omitted ... -->",
+            "// existing code ...",
+        ] {
+            let new_body = format!("fn a() {{}}\n{marker}\n");
+            let req = make_req(Path::new("lib.rs"), orig, "update a", None, false);
+            let err = check_edit_guards(&req, &new_body).unwrap_err().to_string();
+            assert!(
+                err.contains("placeholder marker")
+                    && err.contains("--lines")
+                    && err.contains("--regex")
+                    && err.contains("--symbol")
+                    && err.contains("--no-edit-guards"),
+                "marker `{marker}` error: {err}"
+            );
+        }
+
+        // Ranged edit introducing a new placeholder marker is also rejected.
+        let ranged_req = make_req(
+            Path::new("lib.rs"),
+            orig,
+            "update a",
+            Some(LineRange { start: 1, end: 1 }),
+            false,
+        );
+        assert!(check_edit_guards(&ranged_req, "// ... existing code ...\nfn b() {}\n").is_err());
+
+        // Existing marker preserved in output is exempt.
+        let with_existing = "// ... existing code ...\nfn a() {}\n";
+        let req = make_req(Path::new("lib.rs"), with_existing, "update a", None, false);
+        assert!(check_edit_guards(&req, "// ... existing code ...\nfn a() { 1 }\n").is_ok());
+
+        // Introducing a second copy of an existing marker is still rejected.
+        let doubled = "// ... existing code ...\nfn a() {}\n// ... existing code ...\n";
+        assert!(check_edit_guards(&req, doubled).is_err());
+
+        // Legitimate comments are not flagged.
+        let legit = "// TODO: handle errors\n// Keep existing behavior\nfn a() {}\n";
+        let req = make_req(Path::new("lib.rs"), orig, "add comment", None, false);
+        assert!(check_edit_guards(&req, legit).is_ok());
+    }
+
+    #[test]
+    fn guard_truncation_checks_thresholds_small_files_and_ranges() {
+        let big: String = (1..=50)
+            .map(|i| format!("let line_{i:02} = \"value_{i:02}\";\n"))
+            .collect();
+        assert!(big.lines().count() == 50 && big.chars().count() >= 400);
+
+        // Drop >60% chars and >50% lines (keep 15 of 50 lines = 70% loss).
+        let truncated: String = big.lines().take(15).map(|l| format!("{l}\n")).collect();
+        let req = make_req(Path::new("big.rs"), &big, "edit one line", None, false);
+        let err = check_edit_guards(&req, &truncated).unwrap_err().to_string();
+        assert!(
+            err.contains("truncation") && err.contains("--no-edit-guards"),
+            "got: {err}"
+        );
+
+        // Ranged edit is exempt from truncation guard.
+        let ranged = make_req(
+            Path::new("big.rs"),
+            &big,
+            "delete block",
+            Some(LineRange { start: 16, end: 50 }),
+            false,
+        );
+        assert!(check_edit_guards(&ranged, &truncated).is_ok());
+
+        // Small file (< 20 lines) is exempt even with >= 400 chars.
+        let few_lines: String = (1..=10)
+            .map(|i| format!("let v_{i} = \"{}\";\n", "a".repeat(50)))
+            .collect();
+        assert!(few_lines.lines().count() < 20 && few_lines.chars().count() >= 400);
+        let req = make_req(Path::new("small.rs"), &few_lines, "shrink", None, false);
+        assert!(check_edit_guards(&req, "let v_1 = 1;\n").is_ok());
+
+        // Short file (< 400 chars) is exempt even with >= 20 lines.
+        let short_chars: String = (1..=25).map(|i| format!("x{i}\n")).collect();
+        assert!(short_chars.lines().count() >= 20 && short_chars.chars().count() < 400);
+        let req = make_req(Path::new("short.txt"), &short_chars, "shrink", None, false);
+        assert!(check_edit_guards(&req, "x1\n").is_ok());
+
+        // Dropping >50% lines but <=60% chars passes (both thresholds required).
+        let compact: String = (1..=20)
+            .map(|i| format!("let dense_{i:02} = \"{}\";\n", "b".repeat(45)))
+            .collect();
+        let req = make_req(Path::new("big.rs"), &big, "compact", None, false);
+        assert!(check_edit_guards(&req, &compact).is_ok());
+    }
+
+    #[test]
+    fn guard_dropped_imports_covers_languages_and_exemptions() {
+        let cases = [
+            ("a.rs", "use std::fs;\nfn main() {}\n", "fn main() {}\n"),
+            (
+                "a.ts",
+                "import { foo } from './foo';\nexport const x = 1;\n",
+                "export const x = 2;\n",
+            ),
+            (
+                "a.js",
+                "const fs = require('fs');\nconsole.log(1);\n",
+                "console.log(2);\n",
+            ),
+            (
+                "a.py",
+                "from pathlib import Path\ndef run():\n    return 1\n",
+                "def run():\n    return 2\n",
+            ),
+            (
+                "a.go",
+                "package main\nimport \"fmt\"\nfunc main() {}\n",
+                "package main\nfunc main() {}\n",
+            ),
+            (
+                "A.java",
+                "import java.util.List;\nclass A {}\n",
+                "class A {}\n",
+            ),
+        ];
+
+        for (file, orig, dropped) in cases {
+            let req = make_req(Path::new(file), orig, "update body", None, false);
+            let err = check_edit_guards(&req, dropped).unwrap_err().to_string();
+            assert!(
+                err.contains("dropped imports") && err.contains("--no-edit-guards"),
+                "file `{file}` error: {err}"
+            );
+
+            // Instruction mentioning removing imports is exempt.
+            let allowed = make_req(Path::new(file), orig, "remove unused imports", None, false);
+            assert!(
+                check_edit_guards(&allowed, dropped).is_ok(),
+                "file `{file}` should allow explicit import removal"
+            );
+
+            // Ranged edit is exempt.
+            let ranged = make_req(
+                Path::new(file),
+                orig,
+                "update body",
+                Some(LineRange { start: 1, end: 1 }),
+                false,
+            );
+            assert!(check_edit_guards(&ranged, dropped).is_ok());
+        }
+
+        // Unrelated "remove" + English verb "use" does NOT bypass the guard.
+        let rs_req = make_req(
+            Path::new("a.rs"),
+            "use std::fs;\nfn main() {}\n",
+            "remove helper and use a constant",
+            None,
+            false,
+        );
+        assert!(check_edit_guards(&rs_req, "fn main() {}\n").is_err());
+
+        // Non-source extensions are exempt.
+        let txt_req = make_req(
+            Path::new("notes.txt"),
+            "import something\nhello\n",
+            "update",
+            None,
+            false,
+        );
+        assert!(check_edit_guards(&txt_req, "hello\n").is_ok());
+    }
+
+    #[tokio::test]
+    async fn skip_safety_guards_bypasses_post_merge_but_keeps_empty_and_length_checks() {
+        let orig = "use std::fs;\nfn main() {}\n";
+
+        // Guard rejects by default.
+        let (client, _) =
+            crate::test_support::mock_client("```rs\n// ... existing code ...\nfn main() {}\n```");
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, false),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("placeholder marker"), "got: {err}");
+
+        // Opt-out allows it.
+        let (client, _) =
+            crate::test_support::mock_client("```rs\n// ... existing code ...\nfn main() {}\n```");
+        let out = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, true),
+        )
+        .await
+        .unwrap();
+        assert!(out.new_content.contains("// ... existing code ..."));
+
+        // Opt-out still rejects empty whole-file output.
+        let (client, _) = crate::test_support::mock_client("```rs\n\n```");
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, true),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("empty file"), "got: {err}");
     }
 }

@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{
-    Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
+    mpsc, Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
 };
 use tokio::task::JoinSet;
 
@@ -27,6 +27,9 @@ use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
+
+#[cfg(test)]
+type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
 
 /// Coordinates concurrent mutating MCP tool calls within a single `mercury mcp`
 /// server process:
@@ -40,6 +43,8 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 struct WorkspaceLocks {
     workspace: Arc<RwLock<()>>,
     paths: StdMutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+    #[cfg(test)]
+    normalizer: Option<PathNormalizer>,
 }
 
 enum LockGuard {
@@ -52,22 +57,44 @@ enum LockGuard {
 }
 
 impl WorkspaceLocks {
-    async fn acquire(&self, verify: bool, paths: &[PathBuf]) -> Option<LockGuard> {
+    #[cfg(test)]
+    fn with_normalizer(normalizer: PathNormalizer) -> Self {
+        Self {
+            normalizer: Some(normalizer),
+            ..Self::default()
+        }
+    }
+
+    async fn normalize_paths(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        #[cfg(test)]
+        if let Some(normalizer) = &self.normalizer {
+            let normalizer = Arc::clone(normalizer);
+            return ops::normalize_target_paths_with(paths, move |p| normalizer(p)).await;
+        }
+        ops::normalize_target_paths(paths).await
+    }
+
+    async fn acquire(
+        &self,
+        verify: bool,
+        paths: &[PathBuf],
+    ) -> (Option<LockGuard>, Option<Vec<PathBuf>>) {
         if verify {
             let guard = Arc::clone(&self.workspace).write_owned().await;
-            return Some(LockGuard::Verify(guard));
+            return (Some(LockGuard::Verify(guard)), None);
         }
         if paths.is_empty() {
-            return None;
+            return (None, None);
         }
 
-        let workspace = Arc::clone(&self.workspace).read_owned().await;
-        let mut canonical: Vec<PathBuf> = paths
-            .iter()
-            .map(|p| ops::normalize_target_path(p))
-            .collect();
+        // Offload blocking canonicalization before acquiring the workspace read lock so
+        // Tokio workers and waiting verify locks are never stalled by filesystem syscalls.
+        let normalized = self.normalize_paths(paths.to_vec()).await;
+        let mut canonical = normalized.clone();
         canonical.sort();
         canonical.dedup();
+
+        let workspace = Arc::clone(&self.workspace).read_owned().await;
 
         let path_mutexes: Vec<Arc<Mutex<()>>> = {
             let mut map = self.paths.lock().unwrap_or_else(|e| e.into_inner());
@@ -91,10 +118,13 @@ impl WorkspaceLocks {
             guards.push(mutex.lock_owned().await);
         }
 
-        Some(LockGuard::Write {
-            _paths: guards,
-            _workspace: workspace,
-        })
+        (
+            Some(LockGuard::Write {
+                _paths: guards,
+                _workspace: workspace,
+            }),
+            Some(normalized),
+        )
     }
 }
 
@@ -226,11 +256,12 @@ fn tool_list() -> Value {
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."}
                 },
                 "required": ["files", "instruction"]
             },
@@ -251,7 +282,7 @@ fn tool_list() -> Value {
                     "file": {"type": "string"},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files to include."},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens for the fill."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
@@ -272,8 +303,9 @@ fn tool_list() -> Value {
                 "properties": {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
-                    "context_files": {"type": "array", "items": {"type": "string"}},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "code_only": {"type": "boolean", "default": false},
+                    "schema": {"type": "object", "description": "Optional JSON Schema object for structured JSON output (conflicts with code_only)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
                 },
@@ -324,6 +356,8 @@ struct EditArgs {
     verify: Option<String>,
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    skip_safety_guards: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,6 +391,8 @@ struct GenerateArgs {
     #[serde(default, alias = "code")]
     code_only: bool,
     #[serde(default)]
+    schema: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
     max_tokens: Option<u32>,
     #[serde(default)]
     profile: Option<String>,
@@ -374,44 +410,97 @@ struct BatchArgs {
     profile: Option<String>,
 }
 
-/// A client scoped to `profile`, or `None` to keep the caller's client.
-fn scoped_client(client: &Client, profile: Option<&str>) -> Result<Option<Client>> {
-    match profile.filter(|p| !p.is_empty()) {
-        Some(p) => Ok(Some(client.with_profile(p)?)),
-        None => Ok(None),
-    }
-}
-
 fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
+}
+
+struct ProgressEmitter {
+    token: Value,
+    stdout: Arc<Mutex<tokio::io::Stdout>>,
+}
+
+fn extract_progress_token(params: &Value) -> Option<Value> {
+    params
+        .get("_meta")
+        .and_then(|meta| meta.get("progressToken"))
+        .filter(|tok| tok.is_string() || tok.is_number())
+        .cloned()
+}
+
+async fn generate_with_progress(
+    client: &Client,
+    req: &GenRequest,
+    emitter: ProgressEmitter,
+) -> Result<tasks::GenResult> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let forwarder = tokio::spawn(async move {
+        let mut progress = 0u64;
+        while let Some(delta) = rx.recv().await {
+            progress += 1;
+            let note = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": emitter.token,
+                    "progress": progress,
+                    "message": delta,
+                }
+            });
+            if write_reply(&emitter.stdout, &note).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let res = {
+        let mut sink = |delta: &str| {
+            let _ = tx.send(delta.to_owned());
+        };
+        tasks::generate_stream(client, req, &mut sink).await
+    };
+    drop(tx);
+    let _ = forwarder.await;
+
+    let mut r = res?;
+    if req.schema.is_some() {
+        // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
+        if r.truncated {
+            anyhow::bail!(
+                "model output was cut off (finish_reason=length); refusing truncated JSON"
+            );
+        }
+        r.output = tasks::extract_json(&r.output)?;
+    } else if req.code_only {
+        r.output = tasks::extract_code(&r.output);
+    }
+    Ok(r)
 }
 
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
     match name {
         "mercury_edit" => {
             let parsed: EditArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
-            let selectors = usize::from(parsed.lines.is_some())
-                + usize::from(parsed.regex.is_some())
-                + usize::from(parsed.symbol.is_some());
-            if selectors > 1 {
-                anyhow::bail!("specify at most one of `lines`, `regex`, or `symbol`");
-            }
+            tasks::validate_edit_selectors(
+                parsed.lines.as_deref(),
+                parsed.regex.as_deref(),
+                parsed.symbol.as_deref(),
+            )?;
             let write = parsed.write || parsed.verify.is_some();
-            let _guard = if write {
+            let (_guard, normalized_paths) = if write {
                 locks.acquire(parsed.verify.is_some(), &parsed.files).await
             } else {
-                None
+                (None, None)
             };
             let jobs: Vec<FileJob> = parsed
                 .files
@@ -424,6 +513,7 @@ async fn call_tool(
                         lines: parsed.lines.clone(),
                         regex: parsed.regex.clone(),
                         symbol: parsed.symbol.clone(),
+                        skip_safety_guards: parsed.skip_safety_guards,
                     },
                 })
                 .collect();
@@ -434,20 +524,21 @@ async fn call_tool(
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 ..base.clone()
             };
-            let report = ops::run_jobs(client, &jobs, &opts).await;
+            let report =
+                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
+                    .await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             let write = parsed.write || parsed.verify.is_some();
-            let _guard = if write {
+            let (_guard, normalized_paths) = if write {
                 locks
                     .acquire(parsed.verify.is_some(), std::slice::from_ref(&parsed.file))
                     .await
             } else {
-                None
+                (None, None)
             };
             let job = FileJob {
                 path: parsed.file.clone(),
@@ -463,29 +554,36 @@ async fn call_tool(
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 ..base.clone()
             };
-            let report = ops::run_jobs(client, &[job], &opts).await;
+            let report =
+                ops::run_jobs_with_normalized(&client, &[job], &opts, normalized_paths.as_deref())
+                    .await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            if parsed.code_only && parsed.schema.is_some() {
+                anyhow::bail!("`schema` cannot be combined with `code_only`");
+            }
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
                 context: ops::read_context(&parsed.context_files).await?,
                 code_only: parsed.code_only,
+                schema: parsed.schema.map(Value::Object),
                 max_tokens: parsed.max_tokens.or(base.max_tokens),
                 temperature: base.temperature,
             };
-            let r = tasks::generate(client, &req).await?;
+            let r = match progress {
+                Some(emitter) => generate_with_progress(&client, &req, emitter).await?,
+                None => tasks::generate(&client, &req).await?,
+            };
             let ok = !r.truncated;
             Ok((serde_json::to_value(&r)?, ok))
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args)?;
-            let scoped = scoped_client(client, parsed.profile.as_deref())?;
-            let client = scoped.as_ref().unwrap_or(client);
+            let client = client.with_optional_profile(parsed.profile.as_deref())?;
             let write = parsed.write || parsed.verify.is_some();
             let jsonl = parsed
                 .jobs
@@ -494,7 +592,7 @@ async fn call_tool(
                 .collect::<Vec<_>>()
                 .join("\n");
             let jobs = batch::parse(&jsonl).await?;
-            let _guard = if write {
+            let (_guard, normalized_paths) = if write {
                 let target_paths: Vec<PathBuf> = jobs
                     .iter()
                     .filter_map(|j| match j {
@@ -504,14 +602,20 @@ async fn call_tool(
                     .collect();
                 locks.acquire(parsed.verify.is_some(), &target_paths).await
             } else {
-                None
+                (None, None)
             };
             let opts = RunOptions {
                 write,
                 verify: parsed.verify,
                 ..base.clone()
             };
-            let report = batch::run_with_report(client, jobs, &opts).await;
+            let report = batch::run_with_report_and_normalized(
+                &client,
+                jobs,
+                &opts,
+                normalized_paths.as_deref(),
+            )
+            .await;
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
             let ok = verify_ok
                 && report
@@ -538,13 +642,14 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
     let locks = WorkspaceLocks::default();
-    handle_with_locks(client, base, &locks, msg).await
+    handle_with_locks(client, base, &locks, None, msg).await
 }
 
 async fn handle_with_locks(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    stdout: Option<&Arc<Mutex<tokio::io::Stdout>>>,
     msg: &Value,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -571,9 +676,15 @@ async fn handle_with_locks(
                 Some(v) if v.is_object() => Ok(v.clone()),
                 Some(_) => Err(anyhow::anyhow!("`arguments` must be a JSON object")),
             };
+            let progress = stdout.and_then(|out| {
+                extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
+                    token,
+                    stdout: Arc::clone(out),
+                })
+            });
             let call_client = client.with_fresh_ledger();
             let outcome = match args_res {
-                Ok(args) => call_tool(&call_client, base, locks, name, &args).await,
+                Ok(args) => call_tool(&call_client, base, locks, progress, name, &args).await,
                 Err(e) => Err(e),
             };
             match outcome {
@@ -638,7 +749,9 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                     } else {
                         None
                     };
-                    if let Some(reply) = handle_with_locks(&client, &base, &locks, &msg).await {
+                    if let Some(reply) =
+                        handle_with_locks(&client, &base, &locks, Some(&stdout), &msg).await
+                    {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -668,25 +781,12 @@ pub fn default_options(concurrency: usize) -> RunOptions {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::config::Provider;
     use crate::provider::Ledger;
 
     fn test_client() -> Arc<Client> {
-        let provider = Provider {
-            base_url: "http://127.0.0.1:1/v1".into(),
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(1),
-            request_usage_cost: false,
-        };
+        let mut provider = crate::test_support::stub_provider("http://127.0.0.1:1/v1");
+        provider.timeout_secs = Some(1);
         Arc::new(Client::new(
             vec![("stub".into(), provider)],
             Ledger::new(None),
@@ -813,6 +913,143 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_and_workspace_write_lock_do_not_block_during_lock_path_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn f() {}\n").unwrap();
+        let alias = sub.join("..").join("a.rs");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = StdMutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = StdMutex::new(Some(release_rx));
+
+        let locks = Arc::new(WorkspaceLocks::with_normalizer(Arc::new(move |path| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            ops::normalize_target_path(path)
+        })));
+
+        let client = test_client();
+        let base = Arc::new(default_options(4));
+
+        let edit_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": [
+                        file.to_string_lossy(),
+                        alias.to_string_lossy()
+                    ],
+                    "instruction": "noop",
+                    "write": true
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let l = Arc::clone(&locks);
+        let edit_task =
+            tokio::spawn(async move { handle_with_locks(&c, &b, &l, None, &edit_msg).await });
+
+        // Wait until the blocking pool thread has entered path normalization.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("normalizer should start on blocking thread")
+            .expect("entered channel should not close");
+
+        // While normalization is paused on the blocking thread, a concurrent ping on the
+        // current-thread runtime must complete immediately.
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 21, "method": "ping" });
+        let ping_reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with_locks(&client, &base, &locks, None, &ping_msg),
+        )
+        .await
+        .expect("ping must not be blocked by lock path normalization")
+        .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 21, "result": {} })
+        );
+
+        // The workspace read lock must not be held while normalization is still running.
+        let write_guard = locks
+            .workspace
+            .try_write()
+            .expect("workspace write lock must remain available during path normalization");
+        drop(write_guard);
+
+        // Resume normalization and verify duplicate-target alias detection still runs.
+        release_tx.send(()).unwrap();
+        let edit_reply = tokio::time::timeout(Duration::from_secs(5), edit_task)
+            .await
+            .expect("edit_task should finish after normalization resumes")
+            .unwrap()
+            .expect("mercury_edit should return a response");
+        let second_err = edit_reply["result"]["structuredContent"]["files"][1]["error"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            second_err.contains("duplicate target path"),
+            "expected duplicate target error, got: {second_err}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mercury_batch_rejects_duplicate_target_aliases_without_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("target.rs");
+        std::fs::write(&file, "fn f() {}\n").unwrap();
+        let alias = sub.join("..").join("target.rs");
+
+        let client = test_client();
+        let base = Arc::new(default_options(4));
+        let batch_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_batch",
+                "arguments": {
+                    "jobs": [
+                        { "id": "first", "op": "edit", "file": file.to_string_lossy(), "instruction": "noop" },
+                        { "id": "dup", "op": "edit", "file": alias.to_string_lossy(), "instruction": "noop" }
+                    ],
+                    "write": true
+                }
+            }
+        });
+
+        let reply = handle(&client, &base, &batch_msg)
+            .await
+            .expect("mercury_batch should return a response");
+        assert_eq!(reply["result"]["isError"], true);
+        let results = reply["result"]["structuredContent"]["results"]
+            .as_array()
+            .expect("batch results array");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[1]["id"], "dup");
+        assert_eq!(results[1]["ok"], false);
+        let dup_err = results[1]["error"].as_str().unwrap_or("");
+        assert!(
+            dup_err.contains("duplicate target path"),
+            "expected duplicate target error, got: {dup_err}"
+        );
+    }
+
     #[tokio::test]
     async fn workspace_locks_prunes_dropped_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -927,5 +1164,144 @@ mod tests {
         })
         .await
         .expect("sorted path locking must not deadlock");
+    }
+
+    #[test]
+    fn extract_progress_token_accepts_string_and_number_only() {
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": "tok-1" } })),
+            Some(json!("tok-1"))
+        );
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": 42 } })),
+            Some(json!(42))
+        );
+        assert_eq!(extract_progress_token(&json!({})), None);
+        assert_eq!(extract_progress_token(&json!({ "_meta": {} })), None);
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": null } })),
+            None
+        );
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": true } })),
+            None
+        );
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": ["a"] } })),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_schema_conflicts_with_code_only_and_rejects_non_object() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let tools = tool_list();
+        let gen_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mercury_generate")
+            .unwrap();
+        assert_eq!(
+            gen_tool["inputSchema"]["properties"]["schema"]["type"],
+            "object"
+        );
+
+        let conflict = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "hi",
+                        "code_only": true,
+                        "schema": {"type": "object"}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conflict["result"]["isError"], true);
+        assert!(conflict["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("code_only"));
+
+        let bad_type = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "hi",
+                        "schema": [1, 2]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_type["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_conflicting_selectors_before_acquiring_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+
+        // Hold an exclusive lock on the target file to verify conflicting selectors
+        // fail fast without blocking on workspace lock acquisition.
+        let _guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+
+        let reply = tokio::time::timeout(
+            Duration::from_millis(200),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_edit",
+                        "arguments": {
+                            "files": [file.to_string_lossy()],
+                            "instruction": "noop",
+                            "lines": "1:1",
+                            "regex": "main",
+                            "write": true
+                        }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("conflicting selectors must fail fast before acquiring locks")
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("specify at most one of `lines`, `regex`, or `symbol`"),
+            "got: {text}"
+        );
     }
 }
