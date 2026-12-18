@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use mercury::batch;
@@ -91,9 +92,12 @@ enum Command {
         code: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code or --json.
+        /// Print text as it arrives (SSE). Not combinable with --code, --json, or --output.
         #[arg(long, conflicts_with = "code")]
         stream: bool,
+        /// Write generated output atomically to this file (refuses truncated or empty output).
+        #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
+        output: Option<PathBuf>,
     },
     /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
     Edit {
@@ -229,6 +233,16 @@ impl Ctx {
             eprintln!("mercury: {line}");
         }
     }
+}
+
+#[derive(Serialize)]
+struct GenJsonOutput<'a> {
+    #[serde(flatten)]
+    result: &'a tasks::GenResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<bool>,
 }
 
 fn fmt_cost(c: Option<f64>) -> String {
@@ -373,6 +387,7 @@ async fn run(cli: Cli) -> Result<u8> {
             code,
             max_tokens,
             stream,
+            output,
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
@@ -425,8 +440,36 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 tasks::generate(&client, &req).await?
             };
+            let mut output_meta: Option<(String, bool)> = None;
+            if let Some(output_path) = output {
+                let display = output_path.display().to_string();
+                let mut written = false;
+                if !r.truncated {
+                    if r.output.trim().is_empty() {
+                        bail!("{display}: model returned empty output; refusing to write");
+                    }
+                    ops::write_atomic(&output_path, &r.output).await?;
+                    written = true;
+                }
+                output_meta = Some((display, written));
+            }
             if ctx.g.json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                let (output_path, written) = match &output_meta {
+                    Some((path, written)) => (Some(path.clone()), Some(*written)),
+                    None => (None, None),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&GenJsonOutput {
+                        result: &r,
+                        output_path,
+                        written,
+                    })?
+                );
+            } else if let Some((path, written)) = &output_meta {
+                if *written {
+                    ctx.stats(&format!("wrote {path}"));
+                }
             } else if !stream {
                 println!("{}", r.output);
             }
@@ -444,7 +487,13 @@ async fn run(cli: Cli) -> Result<u8> {
                 fmt_cost(r.meta.usage.cost_usd),
             ));
             if r.truncated {
-                ctx.stats("warning: output hit max_tokens and was cut off");
+                if let Some((path, _)) = &output_meta {
+                    ctx.stats(&format!(
+                        "warning: output hit max_tokens and was cut off; {path} not written"
+                    ));
+                } else {
+                    ctx.stats("warning: output hit max_tokens and was cut off");
+                }
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
@@ -943,6 +992,7 @@ mod tests {
                 code: false,
                 max_tokens: None,
                 stream: false,
+                output: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -965,6 +1015,7 @@ mod tests {
                 code: false,
                 max_tokens: None,
                 stream: false,
+                output: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -987,6 +1038,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
@@ -995,6 +1047,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
@@ -1003,6 +1056,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1035,6 +1089,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
