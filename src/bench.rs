@@ -35,6 +35,8 @@ pub struct BenchOptions {
     pub temperature: Option<f32>,
     pub max_cost: Option<f64>,
     pub runs: u32,
+    pub verbose: bool,
+    pub concurrency: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -44,6 +46,7 @@ pub struct BenchRow {
     pub diffusion: bool,
     pub profile: Option<String>,
     pub status: String,
+    pub completed_runs: u32,
     pub latency_ms: Option<u64>,
     pub tokens_per_sec: Option<f64>,
     pub prompt_tokens: Option<u64>,
@@ -119,13 +122,14 @@ async fn probe_provider(
     }
 
     provider.timeout_secs = provider.timeout_secs.or(Some(30));
-    let client = Client::for_probe(
+    let mut client = Client::for_probe(
         name,
         provider,
         ledger,
         &opts.extra,
         applied_profile.as_deref(),
     );
+    client.verbose = opts.verbose;
 
     let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
     let chat_opts = ChatOptions {
@@ -155,15 +159,16 @@ async fn probe_provider(
         }
     }
 
+    row.completed_runs = latencies.len() as u32;
     row.latency_ms = median_u64(&mut latencies);
     row.tokens_per_sec = (!tps_samples.is_empty())
         .then(|| tps_samples.iter().sum::<f64>() / tps_samples.len() as f64);
     row.cost_usd = usage.cost_usd;
-    if !latencies.is_empty() {
+    if row.completed_runs > 0 {
         row.prompt_tokens = Some(usage.prompt_tokens);
         row.completion_tokens = Some(usage.completion_tokens);
         row.truncated = Some(any_truncated);
-        row.quality_ok = Some(row.detail.is_none() && all_quality);
+        row.quality_ok = Some(all_quality);
     }
     if row.detail.is_none() {
         row.status = match (any_truncated, all_quality) {
@@ -184,10 +189,10 @@ pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport>
         config::validate_profile(&targets, pr)?;
     }
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
-    let probes = targets
-        .into_iter()
-        .map(|(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target));
-    let providers = futures::future::join_all(probes).await;
+    let providers = crate::ops::run_unordered_in_order(targets, opts.concurrency, |(n, p)| {
+        probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target)
+    })
+    .await;
     let (probed, passed, _) = summarize(&providers);
     Ok(BenchReport {
         ok: probed > 0 && passed == probed,
@@ -210,16 +215,26 @@ pub fn summarize(rows: &[BenchRow]) -> (usize, usize, usize) {
 
 /// Format a benchmark report as an aligned plain-text table.
 pub fn format_table(report: &BenchReport) -> String {
-    const H: [&str; 7] = [
-        "PROVIDER", "STATUS", "LATENCY", "TOK/S", "COST", "QUALITY", "PROFILE",
+    const H: [&str; 8] = [
+        "PROVIDER", "MODEL", "STATUS", "LATENCY", "TOK/S", "COST", "QUALITY", "PROFILE",
     ];
-    let rows: Vec<[String; 7]> = report
+    let rows: Vec<[String; 8]> = report
         .providers
         .iter()
         .map(|r| {
+            let status = if report.runs > 1
+                && r.status == "error"
+                && r.completed_runs > 0
+                && r.completed_runs < report.runs
+            {
+                format!("{} ({}/{})", r.status, r.completed_runs, report.runs)
+            } else {
+                r.status.clone()
+            };
             [
                 r.name.clone(),
-                r.status.clone(),
+                r.model.clone(),
+                status,
                 r.latency_ms.map_or("-".into(), |ms| format!("{ms}ms")),
                 r.tokens_per_sec.map_or("-".into(), |t| format!("{t:.1}")),
                 r.cost_usd.map_or("-".into(), |c| format!("${c:.4}")),
@@ -298,6 +313,7 @@ mod tests {
             diffusion: true,
             profile: Some("fast".into()),
             status: "ok".into(),
+            completed_runs: 1,
             latency_ms: Some(42),
             tokens_per_sec: Some(500.0),
             prompt_tokens: Some(40),
@@ -325,6 +341,12 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("PROVIDER"));
+        assert!(lines[0].contains("MODEL"));
+        let model_col = lines[0].find("MODEL").unwrap();
+        let status_col = lines[0].find("STATUS").unwrap();
+        assert!(model_col < status_col);
+        assert_eq!(lines[1].find("llada"), Some(model_col));
+        assert_eq!(lines[2].find("llada-2.1"), Some(model_col));
         assert!(lines[1].contains("42ms"));
         assert!(lines[1].contains("500.0"));
         assert!(lines[1].contains("$0.0002"));
@@ -332,5 +354,65 @@ mod tests {
         assert!(lines[1].contains("fast"));
         assert!(lines[2].contains("missing_key"));
         assert!(lines[2].contains("set $ZENMUX_API_KEY"));
+    }
+
+    #[test]
+    fn format_table_shows_model_override_and_partial_run_error_status() {
+        let partial_pass = BenchRow {
+            name: "fast".into(),
+            model: "custom/model-override".into(),
+            diffusion: false,
+            status: "error".into(),
+            completed_runs: 1,
+            latency_ms: Some(25),
+            tokens_per_sec: Some(120.0),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(50),
+            cost_usd: Some(0.0002),
+            quality_ok: Some(true),
+            truncated: Some(false),
+            detail: Some("spend limit exceeded".into()),
+            ..Default::default()
+        };
+        let partial_fail = BenchRow {
+            name: "badq".into(),
+            model: "other-model".into(),
+            diffusion: false,
+            status: "error".into(),
+            completed_runs: 2,
+            latency_ms: Some(30),
+            quality_ok: Some(false),
+            detail: Some("HTTP 500".into()),
+            ..Default::default()
+        };
+        let zero_completed = BenchRow {
+            name: "down".into(),
+            model: "down-model".into(),
+            diffusion: false,
+            status: "error".into(),
+            completed_runs: 0,
+            detail: Some("connection refused".into()),
+            ..Default::default()
+        };
+        let report = BenchReport {
+            ok: false,
+            runs: 3,
+            spent_usd: 0.0002,
+            providers: vec![partial_pass, partial_fail, zero_completed],
+        };
+        let table = format_table(&report);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].contains("custom/model-override"));
+        assert!(lines[1].contains("error (1/3)"));
+        assert!(lines[1].contains("pass"));
+        assert!(lines[1].contains("spend limit exceeded"));
+        assert!(lines[2].contains("other-model"));
+        assert!(lines[2].contains("error (2/3)"));
+        assert!(lines[2].contains("fail"));
+        assert!(lines[2].contains("HTTP 500"));
+        assert!(lines[3].contains("down-model"));
+        assert!(!lines[3].contains("error (0/3)"));
+        assert!(lines[3].contains("connection refused"));
     }
 }
