@@ -1083,6 +1083,9 @@ pub struct PreparedFill<'a> {
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
+    if req.marker.trim().is_empty() {
+        bail!("{display}: marker cannot be empty or whitespace-only");
+    }
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -1093,21 +1096,41 @@ pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let idx = match hits.as_slice() {
         [i] => *i,
         [] => bail!("{display}: marker `{}` not found", req.marker),
-        _ => bail!(
-            "{display}: marker `{}` appears {} times; fill one hole per call",
-            req.marker,
-            hits.len()
-        ),
+        many => {
+            let nums = many
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "{display}: marker `{}` appears {} times (lines {nums}); use a more specific --marker to fill one hole per call",
+                req.marker,
+                many.len()
+            )
+        }
     };
+    let line_num = idx + 1;
     let marker_line = lines[idx];
+    let (before, after) = marker_line
+        .split_once(req.marker)
+        .expect("matched line must contain marker");
+    if !is_valid_marker_prefix(before) {
+        bail!(
+            "{display}:{line_num}: marker `{}` must be on its own comment line (found code before marker); move the marker to a standalone line or use `edit`",
+            req.marker
+        );
+    }
+    if has_code_after_block_closer(before, after) {
+        bail!(
+            "{display}:{line_num}: marker `{}` must be on its own comment line (found code after comment closer); move the marker to a standalone line or use `edit`",
+            req.marker
+        );
+    }
     let indent: String = marker_line
         .chars()
         .take_while(|c| c.is_whitespace())
         .collect();
-    let inline_hint = marker_line
-        .split_once(req.marker)
-        .map(|(_, rest)| rest.trim().trim_end_matches("*/").trim())
-        .filter(|s| !s.is_empty());
+    let inline_hint = extract_inline_hint(after);
     let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
@@ -1169,30 +1192,117 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     })
 }
 
-/// If the model returned the fill flush-left, shift it to the hole's indentation.
+/// Comment openers that may precede the marker, alone or followed by a space
+/// and more comment text (`// TODO: MERCURY:FILL`).
+const MARKER_COMMENT_OPENERS: &[&str] = &[
+    "//", "///", "//!", "#", "##", "--", "---", "/*", "/**", "/*!", "<!--", "{/*", "{#", "(*", ";",
+    ";;", "%", "%%",
+];
+
+fn marker_comment_opener(prefix: &str) -> Option<&'static str> {
+    let trimmed = prefix.trim();
+    MARKER_COMMENT_OPENERS
+        .iter()
+        .copied()
+        .filter(|op| {
+            trimmed == *op
+                || trimmed
+                    .strip_prefix(op)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .max_by_key(|op| op.len())
+}
+
+fn is_valid_marker_prefix(prefix: &str) -> bool {
+    if prefix.trim().is_empty() {
+        return true;
+    }
+    if marker_comment_opener(prefix).is_none() {
+        return false;
+    }
+    // A block comment that already closed before the marker means the marker
+    // sits after code or another comment, not inside a standalone comment.
+    block_comment_closer(prefix).is_none_or(|closer| !prefix.contains(closer))
+}
+
+fn block_comment_closer(prefix: &str) -> Option<&'static str> {
+    match marker_comment_opener(prefix)? {
+        "/*" | "/**" | "/*!" => Some("*/"),
+        "<!--" => Some("-->"),
+        "{/*" => Some("*/}"),
+        "{#" => Some("#}"),
+        "(*" => Some("*)"),
+        _ => None,
+    }
+}
+
+fn has_code_after_block_closer(before: &str, after: &str) -> bool {
+    let Some(closer) = block_comment_closer(before) else {
+        return false;
+    };
+    let Some((_, trailing)) = after.split_once(closer) else {
+        return false;
+    };
+    !trailing.trim().is_empty()
+}
+
+fn extract_inline_hint(after_marker: &str) -> Option<&str> {
+    let mut s = after_marker.trim();
+    for closer in ["*/}", "-->", "#}", "*)", "*/"] {
+        if let Some(stripped) = s.strip_suffix(closer) {
+            s = stripped.trim();
+            break;
+        }
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+/// Shift the model's fill to the hole's indentation unless every non-empty line
+/// already starts with `indent`.
 fn reindent(code: &str, indent: &str) -> String {
     if indent.is_empty() {
         return code.to_string();
     }
-    let min = code
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    if min >= indent.len() {
+    let mut non_empty = code.lines().filter(|l| !l.trim().is_empty()).peekable();
+    if non_empty.peek().is_none() {
         return code.to_string();
     }
+    if non_empty.clone().all(|l| l.starts_with(indent)) {
+        return code.to_string();
+    }
+    let common_ws = non_empty
+        .map(leading_whitespace)
+        .reduce(common_prefix)
+        .unwrap_or("");
     code.lines()
         .map(|l| {
             if l.trim().is_empty() {
                 String::new()
             } else {
-                format!("{indent}{}", &l[min..])
+                let stripped = l.strip_prefix(common_ws).unwrap_or(l);
+                format!("{indent}{stripped}")
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let end = line
+        .char_indices()
+        .find(|&(_, c)| !c.is_whitespace())
+        .map_or(line.len(), |(i, _)| i);
+    &line[..end]
+}
+
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let end = a
+        .char_indices()
+        .zip(b.chars())
+        .take_while(|&((_, ca), cb)| ca == cb)
+        .last()
+        .map_or(0, |((i, ca), _)| i + ca.len_utf8());
+    &a[..end]
 }
 
 #[cfg(test)]
@@ -2057,5 +2167,192 @@ class Loader:
         .unwrap_err()
         .to_string();
         assert!(err.contains("empty file"), "got: {err}");
+    }
+
+    #[test]
+    fn prepare_fill_rejects_empty_and_whitespace_markers() {
+        for marker in ["", " ", "\t  "] {
+            let err = prepare_fill(&FillRequest {
+                path: Path::new("a.rs"),
+                original: "fn main() {\n    // MERCURY:FILL\n}\n",
+                marker,
+                hint: None,
+                context: &[],
+                temperature: None,
+                max_tokens: None,
+            })
+            .err()
+            .expect("empty/whitespace marker should fail")
+            .to_string();
+            assert!(err.contains("empty"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn prepare_fill_reports_duplicate_marker_line_numbers() {
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("a.rs"),
+            original: "fn a() {\n    // MERCURY:FILL\n}\nfn b() {\n    // MERCURY:FILL\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("duplicate markers should fail")
+        .to_string();
+        assert!(err.contains("appears 2 times"), "got: {err}");
+        assert!(err.contains("lines 2, 5"), "got: {err}");
+        assert!(err.contains("--marker"), "got: {err}");
+    }
+
+    #[test]
+    fn prepare_fill_rejects_inline_code_and_accepts_standalone_comment_openers() {
+        // Inline code before marker is rejected with 1-based line number.
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("a.rs"),
+            original: "fn f() {\n    let x = 1; // MERCURY:FILL\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("inline marker should fail")
+        .to_string();
+        assert!(err.contains("a.rs:2"), "got: {err}");
+        assert!(err.contains("standalone"), "got: {err}");
+
+        // Inline code after block-comment closer is also rejected.
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("a.c"),
+            original: "int f() {\n    /* MERCURY:FILL */ return 0;\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("code after block closer should fail")
+        .to_string();
+        assert!(err.contains("a.c:2"), "got: {err}");
+
+        // Comment-looking code, or a block comment closed before the marker,
+        // is not a standalone comment line.
+        for line in [
+            "    #[cfg(test)] MERCURY:FILL",
+            "    /* note */ let x = 1; // MERCURY:FILL",
+            "    x-- MERCURY:FILL",
+        ] {
+            let src = format!("before\n{line}\nafter\n");
+            assert!(
+                prepare_fill(&FillRequest {
+                    path: Path::new("a.txt"),
+                    original: &src,
+                    marker: DEFAULT_FILL_MARKER,
+                    hint: None,
+                    context: &[],
+                    temperature: None,
+                    max_tokens: None,
+                })
+                .is_err(),
+                "expected {line:?} to be rejected"
+            );
+        }
+
+        // Standalone comment openers remain valid.
+        for line in [
+            "    MERCURY:FILL",
+            "    // MERCURY:FILL",
+            "    # MERCURY:FILL",
+            "    -- MERCURY:FILL",
+            "    /* MERCURY:FILL */",
+            "    <!-- MERCURY:FILL -->",
+            "    {/* MERCURY:FILL */}",
+            "    {# MERCURY:FILL #}",
+            "    (* MERCURY:FILL *)",
+            "    // TODO: MERCURY:FILL",
+            "    # note MERCURY:FILL",
+            "    /* see below MERCURY:FILL */",
+        ] {
+            let src = format!("before\n{line}\nafter\n");
+            let prepared = prepare_fill(&FillRequest {
+                path: Path::new("a.txt"),
+                original: &src,
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                context: &[],
+                temperature: None,
+                max_tokens: None,
+            })
+            .unwrap_or_else(|e| panic!("expected valid marker line {line:?}, got: {e}"));
+            assert_eq!(prepared.line, 2);
+            assert_eq!(prepared.indent, "    ");
+        }
+    }
+
+    #[test]
+    fn prepare_fill_strips_common_comment_closers_from_inline_hint() {
+        let cases = [
+            ("    {/* MERCURY:FILL render button */}", "render button"),
+            ("    <!-- MERCURY:FILL add nav -->", "add nav"),
+            ("    {# MERCURY:FILL loop items #}", "loop items"),
+            ("    (* MERCURY:FILL compute x *)", "compute x"),
+            ("    /* MERCURY:FILL return sum */", "return sum"),
+        ];
+        for (line, expected) in cases {
+            let src = format!("before\n{line}\nafter\n");
+            let prepared = prepare_fill(&FillRequest {
+                path: Path::new("a.txt"),
+                original: &src,
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                context: &[],
+                temperature: None,
+                max_tokens: None,
+            })
+            .unwrap();
+            let prompt = &prepared.messages[1].content;
+            assert!(
+                prompt.ends_with(&format!("What belongs in the hole: {expected}")),
+                "for {line:?}, got prompt: {prompt:?}"
+            );
+        }
+
+        // Comment closer with no hint text produces no hint line.
+        let prepared = prepare_fill(&FillRequest {
+            path: Path::new("a.html"),
+            original: "<div>\n  <!-- MERCURY:FILL -->\n</div>\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .unwrap();
+        assert!(
+            !prepared.messages[1]
+                .content
+                .contains("What belongs in the hole:"),
+            "unexpected hint in: {:?}",
+            prepared.messages[1].content
+        );
+    }
+
+    #[test]
+    fn reindent_handles_tabs_utf8_whitespace_and_blank_lines() {
+        // 4-space model output into a 2-tab hole is reindented to tabs while keeping relative indent.
+        assert_eq!(reindent("    a\n      b", "\t\t"), "\t\ta\n\t\t  b");
+        // Output that already starts with the target tab indent is left unchanged.
+        assert_eq!(reindent("\t\ta\n\t\t\tb", "\t\t"), "\t\ta\n\t\t\tb");
+        // Mixed U+3000 (3-byte UTF-8 whitespace) and ASCII spaces never panics.
+        assert_eq!(reindent("\u{3000}a\n  b", "    "), "    \u{3000}a\n      b");
+        // Shared U+3000 leading whitespace is stripped cleanly on char boundaries.
+        assert_eq!(reindent("\u{3000}a\n\u{3000}  b", "    "), "    a\n      b");
+        // Empty and whitespace-only interior lines stay empty without trailing spaces or tabs.
+        assert_eq!(reindent("  a\n   \n\n  b", "\t"), "\ta\n\n\n\tb");
     }
 }

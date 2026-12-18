@@ -151,7 +151,7 @@ enum Command {
         /// What belongs in the hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
-        #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER)]
+        #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER, value_parser = non_empty_marker)]
         marker: String,
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
@@ -1069,6 +1069,14 @@ where
     false
 }
 
+fn non_empty_marker(s: &str) -> Result<String, &'static str> {
+    if s.trim().is_empty() {
+        Err("marker cannot be empty or whitespace-only")
+    } else {
+        Ok(s.to_string())
+    }
+}
+
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
         let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
@@ -1817,5 +1825,18 @@ mod tests {
         assert_eq!(never.global.color, ColorChoice::Never);
 
         assert!(Cli::try_parse_from(["mercury", "--color", "bogus", "providers"]).is_err());
+    }
+
+    #[test]
+    fn cli_fill_rejects_empty_or_whitespace_marker() {
+        assert!(Cli::try_parse_from(["mercury", "fill", "a.rs", "--marker", ""]).is_err());
+        assert!(Cli::try_parse_from(["mercury", "fill", "a.rs", "--marker", "   \t "]).is_err());
+
+        let parsed =
+            Cli::try_parse_from(["mercury", "fill", "a.rs", "--marker", "CUSTOM:HOLE"]).unwrap();
+        match parsed.command {
+            Command::Fill { marker, .. } => assert_eq!(marker, "CUSTOM:HOLE"),
+            _ => panic!("expected Command::Fill"),
+        }
     }
 }
