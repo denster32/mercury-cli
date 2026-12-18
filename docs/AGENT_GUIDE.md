@@ -24,11 +24,12 @@ mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruct
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
 
-# 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
-mercury fill path/file.py -c path/types.py --verify "pytest -q"
+# 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files
+mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
 
-# 4. Many independent jobs at once (supports --verify with rollback)
-mercury batch jobs.jsonl --verify "cargo check -q"
+# 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
+mercury batch jobs.jsonl --verify "cargo check -q" --failed-out failed.jsonl
+mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl
 
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs -c "src/types/*.rs"
@@ -40,8 +41,11 @@ mercury bench --json
 mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, and shell completions
-mercury init
-mercury providers
+mercury init                         # writes ./.mercury.toml (or --global, or --config PATH)
+mercury providers                                 # or `mercury providers --verbose` (-v) to show extra & profile params
+mercury config                                                     # merged settings, effective sources, and redacted providers (default: show)
+mercury config show --json
+mercury config path --json
 mercury doctor
 mercury completions zsh
 ```
@@ -51,23 +55,29 @@ Useful flags:
 - `--profile NAME` (or `MERCURY_PROFILE`): pick a sampler profile defined in config (`mercury providers` lists them)—e.g. `--profile fast` for a cheap first draft and `--profile careful` for a slower, more accurate pass.
 - `--extra KEY=VALUE` (repeatable): merge an extra field into the request body (e.g. `--extra steps=32`; values are parsed as JSON when possible).
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
-- `--config PATH`: use an explicit config file instead of global + project config.
+- `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH`; cannot be combined with `--global`).
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
-- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
+- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, and `mcp`).
+- `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
+- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
+- `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed (skipped in `--dry-run`).
+- `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
-- `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
-- `bench [--runs N]`: probe every ready configured provider concurrently (or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
+- `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`). Supported on all commands except `completions` and `gen --stream`.
+- `providers [-v|--verbose]`: list configured providers with pricing (`$in/$out` or `unpriced`), `usage-cost` billing mode, `timeout <N>s`, missing key env var names (`no $VAR`), and profile names; pass `--verbose` to also print `extra` fields and per-profile parameter values. Under `--json`, each provider object includes `name`, `base_url`, `model`, `diffusion`, `api_key_env`, `profiles`, `ready`, `price_in_per_mtok`, `price_out_per_mtok`, `request_usage_cost`, `timeout_secs`, `extra`, and `profile_params`.
+- `config [show|path]`: inspect merged settings, per-setting source attribution (`preset`, `global`, `project`, `explicit`, `env`), redacted provider config (`show`, default), or resolved global/project/explicit config paths (`path`) completely offline (supports `--json` and `--config`).
+- `bench [--runs N]`: probe every ready configured provider concurrently (bounded by `-j` / `--concurrency` or config `concurrency`, or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `completed_runs`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
 - `completions <SHELL>`: print a shell completion script (`bash`, `zsh`, `fish`, `powershell`, or `elvish`).
 
 ## MCP setup and tools
 
-`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, and `--max-cost`, plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken`, the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
+`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, `--max-cost`, and `--dry-run` (forcing dry-run previews for every tool call), plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120` or `mercury mcp --dry-run`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken` (and dry-run is not active), the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
 
 ### Client setup
 
@@ -120,10 +130,11 @@ Apply one instruction to one or more files in parallel.
 |---|---|---|---|---|
 | `files` | `string[]` | yes | — | Paths to edit (relative to the server's working directory). |
 | `instruction` | `string` | yes | — | Precise description of the change. |
-| `lines` | `string` | no | — | 1-based inclusive `START:END` range; only that region is rewritten (conflicts with `regex`/`symbol`). |
+| `lines` | `string` | no | — | 1-based inclusive `START:END` range for a single file; only that region is rewritten (conflicts with `regex`/`symbol`, rejected when `files` has more than one path). |
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit (CLI: `--max-tokens`). |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
@@ -131,23 +142,27 @@ Apply one instruction to one or more files in parallel.
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_fill`
 
-Infill the line containing the marker (default `MERCURY:FILL`) in a file.
+Infill one or more lines containing the marker (default `MERCURY:FILL`) across one or more files in parallel. Pass either `file` or `files`, not both.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `file` | `string` | yes | — | File path (relative to the server's working directory). |
-| `hint` | `string` | no | — | What belongs in the hole (otherwise uses text after the marker on its line). |
+| `file` | `string` | one of `file`/`files` | — | Single file path (relative to the server's working directory; mutually exclusive with `files`). |
+| `files` | `string[]` | one of `file`/`files` | — | File paths to fill in parallel (relative to the server's working directory; mutually exclusive with `file`). |
+| `hint` | `string` | no | — | What belongs in each hole (otherwise uses text after the marker on its line). |
 | `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
-| `max_tokens` | `integer` | no | — | Maximum completion tokens for the fill. |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
+| `max_tokens` | `integer` | no | — | Maximum completion tokens per hole for the fill. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
-| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns a preview diff only. |
-| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts the file. Implies `write=true`. |
+| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
+| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `dry_run` | `boolean` | no | `false` | Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_generate`
 
@@ -158,11 +173,13 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `prompt` | `string` | yes | — | Generation prompt. |
 | `system` | `string` | no | — | System prompt. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`; alias: `code`). |
 | `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `dry_run` | `boolean` | no | `false` | Preview assembled prompt and estimated worst-case USD cost without calling a model (CLI: `--dry-run`). |
 
 #### `mercury_batch`
 
@@ -170,13 +187,15 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
+| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `include_ignored`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by a per-job `profile`). |
+| `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: `--no-edit-guards`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 ## Writing good instructions
 
