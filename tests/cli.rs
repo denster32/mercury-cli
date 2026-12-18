@@ -12041,3 +12041,269 @@ fn mcp_and_batch_support_include_ignored_context_option() {
     assert!(err_str.contains("hidden dotfiles"), "got: {err_str}");
     assert!(err_str.contains("--include-ignored"), "got: {err_str}");
 }
+
+#[test]
+fn batch_caches_response_format_downgrades_across_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+    let jobs: String = (0..6)
+        .map(|i| {
+            json!({
+                "id": format!("j{i}"),
+                "op": "gen",
+                "prompt": format!("job {i}"),
+                "schema": schema
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    // 1. Provider rejects json_schema with HTTP 400, accepts json_object -> 1 probe + 6 successes = 7 POSTs.
+    let stub_obj = Stub::start(|req, _| {
+        let rf_type = req
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str);
+        if rf_type == Some("json_schema") {
+            (
+                400,
+                json!({ "error": { "message": "json_schema unsupported" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_obj = stub_config(dir.path(), &stub_obj.url);
+    let out_obj = mercury(dir.path(), &cfg_obj)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines_obj: Vec<Value> = String::from_utf8(out_obj.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines_obj.len(), 6);
+    assert!(lines_obj.iter().all(|r| r["ok"] == true));
+    assert_eq!(
+        stub_obj.count(),
+        7,
+        "expected 1 json_schema probe + 6 cached json_object successes"
+    );
+
+    // 2. Provider rejects all response_format with HTTP 400 -> 2 probes + 6 successes = 8 POSTs.
+    let stub_strip = Stub::start(|req, _| {
+        if req.get("response_format").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "response_format unsupported" } }),
+            )
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg_strip = stub_config(dir.path(), &stub_strip.url);
+    let out_strip = mercury(dir.path(), &cfg_strip)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines_strip: Vec<Value> = String::from_utf8(out_strip.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines_strip.len(), 6);
+    assert!(lines_strip.iter().all(|r| r["ok"] == true));
+    assert_eq!(
+        stub_strip.count(),
+        8,
+        "expected 2 response_format probes + 6 cached stripped successes"
+    );
+}
+
+#[test]
+fn batch_structured_400_cooldown_skips_primary_while_keeping_unstructured_on_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("structured") || req.get("response_format").is_some() {
+            (
+                400,
+                json!({ "error": { "message": "structured requests rejected" } }),
+            )
+        } else {
+            (200, reply("plain-ok"))
+        }
+    });
+    let backup = Stub::start(|_, _| (200, reply(r#"{"ok":true}"#)));
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["primary", "backup"]
+
+[providers.primary]
+base_url = "{}"
+model = "p-model"
+
+[providers.backup]
+base_url = "{}"
+model = "b-model"
+"#,
+            primary.url, backup.url
+        ),
+    );
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+    let jobs = [
+        json!({"id": "s1", "op": "gen", "prompt": "structured 1", "schema": schema}),
+        json!({"id": "s2", "op": "gen", "prompt": "structured 2", "schema": schema}),
+        json!({"id": "u1", "op": "gen", "prompt": "plain 1"}),
+        json!({"id": "s3", "op": "gen", "prompt": "structured 3", "schema": schema}),
+        json!({"id": "u2", "op": "gen", "prompt": "plain 2"}),
+        json!({"id": "s4", "op": "gen", "prompt": "structured 4", "schema": schema}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 6);
+    assert!(results.iter().all(|r| r["ok"] == true));
+
+    for id in ["s1", "s2", "s3", "s4"] {
+        let r = results.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(r["meta"]["provider"], "backup");
+        assert_eq!(r["meta"]["fell_back_from"], json!(["primary"]));
+    }
+    for id in ["u1", "u2"] {
+        let r = results.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(r["meta"]["provider"], "primary");
+        assert!(r["meta"].get("fell_back_from").is_none());
+    }
+
+    // Primary sees 3 probes for s1 + 2 unstructured calls (u1, u2) = 5 POSTs (vs 14 without cooldown).
+    assert_eq!(primary.count(), 5);
+    assert_eq!(backup.count(), 4);
+}
+
+#[test]
+fn mcp_caches_stream_options_and_response_format_downgrades_across_calls() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        if req.get("stream_options").is_some() {
+            return (
+                400,
+                json!({ "error": { "message": "stream_options unsupported" } }),
+            );
+        }
+        if req.get("response_format").is_some() {
+            return (
+                400,
+                json!({ "error": { "message": "response_format unsupported" } }),
+            );
+        }
+        (200, sse(&[r#"{"ok":true}"#], "stop"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"]
+    });
+
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        // Keep the inherited environment (Windows sockets need SYSTEMROOT) but
+        // drop anything that could change provider selection.
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_PROFILE")
+        .env_remove("MERCURY_VERBOSE")
+        .env("HOME", dir.path())
+        .env("MERCURY_CONFIG", &cfg)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    for id in 1..=6u64 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": format!("call {id}"), "schema": schema },
+                "_meta": { "progressToken": format!("tok-{id}") }
+            }
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+
+        loop {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF waiting for MCP response id={id}");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame.get("id") == Some(&json!(id)) {
+                assert_eq!(frame["result"]["isError"], false, "frame={frame}");
+                assert_eq!(
+                    frame["result"]["structuredContent"]["output"],
+                    r#"{"ok":true}"#
+                );
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+
+    // Call 1 probes stream_options (400), json_schema (400), json_object (400), stripped (200) = 4 POSTs.
+    // Calls 2..6 reuse cached downgrades = 1 POST each -> 9 POSTs total (vs 24 without cache).
+    assert_eq!(
+        stub.count(),
+        9,
+        "expected 3 initial probes + 6 successes across sequential MCP streaming calls"
+    );
+}
