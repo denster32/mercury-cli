@@ -2329,3 +2329,492 @@ fn providers_lists_profiles() {
         .success()
         .stdout(predicates::str::contains("profiles: fast"));
 }
+
+// ---------------------------------------------------------------- MCP locks & 2025-06-18 polish
+
+#[test]
+fn mcp_concurrent_overlapping_writes_serialize_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("shared.txt"), "STEP_0\n").unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("STEP_0") {
+            thread::sleep(Duration::from_millis(80));
+            (200, reply("```\nSTEP_1\n```"))
+        } else if prompt.contains("STEP_1") {
+            (200, reply("```\nSTEP_2\n```"))
+        } else {
+            (200, reply("```\nunexpected\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["shared.txt"],"instruction":"increment","write":true}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["./shared.txt"],"instruction":"increment","write":true}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().all(|r| r["result"]["isError"] == false));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+        "STEP_2\n"
+    );
+}
+
+#[test]
+fn mcp_concurrent_verify_rollback_preserves_other_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "orig\n").unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("VERIFY_CALL") {
+            (200, reply("```\nfrom-verify\n```"))
+        } else {
+            thread::sleep(Duration::from_millis(50));
+            (200, reply("```\nfrom-write\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let verify_cmd = if cfg!(windows) {
+        "ping -n 2 127.0.0.1 >nul & exit 1"
+    } else {
+        "sleep 0.2; exit 1"
+    };
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["a.txt"],"instruction":"VERIFY_CALL","verify":verify_cmd}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"b1","op":"edit","file":"a.txt","instruction":"WRITE_CALL"}],"write":true}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(by_id(1)["result"]["isError"], true);
+    assert_eq!(
+        by_id(1)["result"]["structuredContent"]["verify"]["passed"],
+        false
+    );
+    assert_eq!(by_id(2)["result"]["isError"], false);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "from-write\n"
+    );
+}
+
+#[test]
+fn mcp_edit_rejects_lines_with_multiple_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "two\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nchanged\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": {
+                "files": ["a.txt", "b.txt"],
+                "instruction": "change",
+                "lines": "1:1"
+            }
+        }
+    })
+    .to_string();
+    let out = mercury(dir.path(), &cfg)
+        .args(["mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let reply_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply_val["id"], 1);
+    assert_eq!(reply_val["result"]["isError"], true);
+    assert!(reply_val["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("single file"));
+    assert_eq!(stub.count(), 0);
+}
+
+fn assert_matches_schema(value: &Value, schema: &Value, path: &str) {
+    if let Some(ty) = schema.get("type") {
+        let types: Vec<&str> = match ty {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
+            _ => vec![],
+        };
+        if !types.is_empty() {
+            let ok = types.iter().any(|t| match *t {
+                "object" => value.is_object(),
+                "array" => value.is_array(),
+                "string" => value.is_string(),
+                "boolean" => value.is_boolean(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "null" => value.is_null(),
+                _ => false,
+            });
+            assert!(
+                ok,
+                "schema type mismatch at {path}: expected {types:?}, got {value}"
+            );
+        }
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(req) = schema.get("required").and_then(Value::as_array) {
+            for key in req.iter().filter_map(Value::as_str) {
+                assert!(
+                    obj.contains_key(key),
+                    "missing required key `{key}` at {path} in {value}"
+                );
+            }
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (k, v) in obj {
+                let prop_schema = props
+                    .get(k)
+                    .unwrap_or_else(|| panic!("undeclared property `{k}` at {path}"));
+                assert_matches_schema(v, prop_schema, &format!("{path}.{k}"));
+            }
+        }
+    }
+    if let Some(arr) = value.as_array() {
+        if let Some(item_schema) = schema.get("items") {
+            for (i, item) in arr.iter().enumerate() {
+                assert_matches_schema(item, item_schema, &format!("{path}[{i}]"));
+            }
+        }
+    }
+}
+
+#[test]
+fn mcp_tools_list_schemas_and_annotations_match_structured_content() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("e.txt"), "old\n").unwrap();
+    std::fs::write(
+        dir.path().join("f.py"),
+        "def f():\n    # MERCURY:FILL body\n",
+    )
+    .unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["e.txt"],"instruction":"x"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"f.py"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"e","op":"edit","file":"e.txt","instruction":"x"},{"id":"g","op":"gen","prompt":"hi"}]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+    let tools = by_id(1)["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 4);
+
+    let tool_by_name = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    for (name, read_only, destructive) in [
+        ("mercury_edit", false, true),
+        ("mercury_fill", false, true),
+        ("mercury_generate", true, false),
+        ("mercury_batch", false, true),
+    ] {
+        let t = tool_by_name(name);
+        let ann = &t["annotations"];
+        assert_eq!(ann["readOnlyHint"], read_only, "{name} readOnlyHint");
+        assert_eq!(
+            ann["destructiveHint"], destructive,
+            "{name} destructiveHint"
+        );
+        assert_eq!(ann["idempotentHint"], false, "{name} idempotentHint");
+        assert_eq!(ann["openWorldHint"], true, "{name} openWorldHint");
+        assert_eq!(t["outputSchema"]["type"], "object", "{name} outputSchema");
+    }
+
+    for (id, name) in [
+        (2, "mercury_edit"),
+        (3, "mercury_fill"),
+        (4, "mercury_generate"),
+        (5, "mercury_batch"),
+    ] {
+        let resp = by_id(id);
+        assert_eq!(resp["result"]["isError"], false, "{name} call failed");
+        let structured = &resp["result"]["structuredContent"];
+        assert_matches_schema(structured, &tool_by_name(name)["outputSchema"], name);
+    }
+}
+
+#[test]
+fn mcp_generate_streams_progress_notifications_with_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        if req.get("stream").and_then(Value::as_bool) == Some(true) {
+            (
+                200,
+                sse(&["<think>secret</think>", "hello ", "world"], "stop"),
+            )
+        } else {
+            (200, reply("<think>secret</think>hello world"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "say hi" },
+                "_meta": { "progressToken": "tok-42" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "say hi" }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let messages: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    let progress_msgs: Vec<&Value> = messages
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("notifications/progress"))
+        .collect();
+    assert!(
+        progress_msgs.len() >= 2,
+        "expected progress notifications, got: {messages:?}"
+    );
+    let mut prev_progress = 0u64;
+    let mut combined = String::new();
+    for msg in &progress_msgs {
+        assert_eq!(msg["params"]["progressToken"], "tok-42");
+        let p = msg["params"]["progress"].as_u64().unwrap();
+        assert!(p > prev_progress);
+        prev_progress = p;
+        combined.push_str(msg["params"]["message"].as_str().unwrap());
+    }
+    assert_eq!(combined, "hello world");
+
+    let r1 = messages
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(1)))
+        .unwrap();
+    let r2 = messages
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(2)))
+        .unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+    assert_eq!(r2["result"]["isError"], false);
+    assert_eq!(
+        r1["result"]["structuredContent"]["output"],
+        r2["result"]["structuredContent"]["output"]
+    );
+    assert_eq!(r1["result"]["structuredContent"]["output"], "hello world");
+}
+
+#[test]
+fn mcp_notifications_cancelled_aborts_in_flight_request_and_verify() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("slow.txt"), "old\n").unwrap();
+    let marker = dir.path().join("verify.started");
+    let verify_cmd = if cfg!(windows) {
+        format!(
+            "echo started > \"{}\" & ping -n 30 127.0.0.1 >nul",
+            marker.display()
+        )
+    } else {
+        format!("sleep 30 & echo $! > '{}'; wait", marker.display())
+    };
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&cfg)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["-j", "4", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let _ = line_tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["slow.txt"],
+                    "instruction": "x",
+                    "verify": verify_cmd
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&marker)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "verify command did not start in time"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 1, "reason": "user cancelled" }
+        })
+    )
+    .unwrap();
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"ping"})).unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let mut replies = Vec::new();
+    while let Ok(msg) = line_rx.recv_timeout(Duration::from_secs(5)) {
+        replies.push(msg);
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    reader_handle.join().unwrap();
+
+    assert_eq!(
+        replies.len(),
+        1,
+        "expected only ping reply, got: {replies:?}"
+    );
+    assert_eq!(replies[0]["id"], 2);
+    assert_eq!(replies[0]["result"], json!({}));
+
+    #[cfg(unix)]
+    {
+        let pid: i32 = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < kill_deadline {
+            // Check if process is gone or zombie.
+            let alive = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(") ")
+                    .map(|(_, rest)| !rest.starts_with('Z'))
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let still_alive = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .map(|(_, rest)| !rest.starts_with('Z'))
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        assert!(!still_alive, "verify child pid {pid} should have exited");
+    }
+}

@@ -5,6 +5,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -45,7 +47,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_target_path(path: &Path) -> PathBuf {
+pub fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -134,6 +136,16 @@ pub struct RunOptions {
     pub context: Vec<(String, String)>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    #[doc(hidden)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl RunOptions {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -588,9 +600,37 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
         }
     });
 
+    struct VerifyDropGuard {
+        #[cfg(unix)]
+        pgid: Option<libc::pid_t>,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+        active: bool,
+    }
+    impl Drop for VerifyDropGuard {
+        fn drop(&mut self) {
+            if self.active {
+                #[cfg(unix)]
+                if let Some(pgid) = self.pgid {
+                    let _ = send_signal_to_group(pgid, libc::SIGKILL);
+                }
+                self.stdout_abort.abort();
+                self.stderr_abort.abort();
+            }
+        }
+    }
+    let mut drop_guard = VerifyDropGuard {
+        #[cfg(unix)]
+        pgid: valid_pgid(child.id()),
+        stdout_abort: stdout_task.abort_handle(),
+        stderr_abort: stderr_task.abort_handle(),
+        active: true,
+    };
+
     match tokio::time::timeout(timeout, child.wait()).await {
         Err(_) => {
             terminate_process_group(&mut child).await;
+            drop_guard.active = false;
             stdout_task.abort();
             stderr_task.abort();
             VerifyReport {
@@ -602,6 +642,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
             }
         }
         Ok(Err(e)) => {
+            drop_guard.active = false;
             stdout_task.abort();
             stderr_task.abort();
             VerifyReport {
@@ -613,6 +654,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
             }
         }
         Ok(Ok(status)) => {
+            drop_guard.active = false;
             let mut lines = stdout_task.await.unwrap_or_default();
             let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -688,8 +730,11 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     }
 
     let mut verify = None;
-    if opts.write {
+    if opts.write && !opts.is_cancelled() {
         for f in files.iter_mut().filter(|f| f.ok && f.changed) {
+            if opts.is_cancelled() {
+                break;
+            }
             let content = f.new_content.as_deref().unwrap_or_default();
             match write_atomic(Path::new(&f.path), content).await {
                 Ok(()) => f.written = true,
@@ -700,7 +745,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
             }
         }
         if let Some(cmd) = &opts.verify {
-            if files.iter().any(|f| f.written) {
+            if !opts.is_cancelled() && files.iter().any(|f| f.written) {
                 let report = run_verify(cmd, opts.verify_timeout).await;
                 if !report.passed {
                     for f in files.iter_mut().filter(|f| f.written) {

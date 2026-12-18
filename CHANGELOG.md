@@ -6,6 +6,17 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- MCP `tools/list` now includes `outputSchema` and tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) for `mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`.
+- MCP `mercury_generate` streams visible deltas as `notifications/progress` messages when `_meta.progressToken` is provided.
+- MCP `notifications/cancelled` aborts in-flight requests and terminates active `verify` subprocesses without emitting stale replies.
+
+### Fixed
+
+- Concurrent MCP write calls serialize on canonical target paths, and `verify` calls take an exclusive verify lock so parallel writes cannot clobber edits or trigger stale rollbacks; read-only dry runs remain lock-free.
+- MCP `mercury_edit` rejects `lines` when more than one file is passed, matching `mercury edit --lines`.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.

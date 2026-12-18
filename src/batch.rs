@@ -244,7 +244,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     }
 
     let mut verify = None;
-    if opts.write {
+    if opts.write && !opts.is_cancelled() {
         if let Some(cmd) = &opts.verify {
             if !written_indices.is_empty() {
                 let report = ops::run_verify(cmd, opts.verify_timeout).await;
