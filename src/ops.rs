@@ -15,6 +15,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, Meta};
@@ -472,7 +473,12 @@ fn dry_run_one(
     }
 }
 
-async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+async fn run_one(
+    client: &Client,
+    job: &FileJob,
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
@@ -511,7 +517,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            tasks::edit(
+            let _permit = permits.acquire().await.expect("semaphore open");
+            let res = tasks::edit(
                 client,
                 &EditRequest {
                     path: &job.path,
@@ -526,8 +533,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
                 },
             )
-            .await
-            .map(|o| (o.new_content, o.meta))
+            .await;
+            drop(_permit);
+            res.map(|o| (o.new_content, o.meta))
         }
         FileTask::Fill {
             marker,
@@ -552,6 +560,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     max_tokens: opts.max_tokens,
                 },
                 opts.concurrency,
+                Some(Arc::clone(permits)),
             )
             .await
             .map(|o| (o.new_content, o.meta))
@@ -1179,7 +1188,7 @@ pub(crate) async fn verify_and_rollback(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_normalized(client, jobs, opts, None).await
+    run_jobs_with_normalized(client, jobs, opts, None, None).await
 }
 
 pub(crate) async fn run_jobs_with_normalized(
@@ -1187,10 +1196,16 @@ pub(crate) async fn run_jobs_with_normalized(
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
+    permits: Option<Arc<Semaphore>>,
 ) -> RunReport {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, normalized_paths, |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
+    run_jobs_with_normalized_and_writer(
+        client,
+        jobs,
+        opts,
+        normalized_paths,
+        permits,
+        |path, content| Box::pin(write_atomic(path, content)),
+    )
     .await
 }
 
@@ -1204,7 +1219,7 @@ async fn run_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, None, writer).await
+    run_jobs_with_normalized_and_writer(client, jobs, opts, None, None, writer).await
 }
 
 async fn run_jobs_with_normalized_and_writer<F>(
@@ -1212,6 +1227,7 @@ async fn run_jobs_with_normalized_and_writer<F>(
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
+    permits: Option<Arc<Semaphore>>,
     writer: F,
 ) -> RunReport
 where
@@ -1231,12 +1247,14 @@ where
         vec![None; jobs.len()]
     };
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
         let dup = dups[i].clone();
+        let sem = Arc::clone(&sem);
         async move {
             match dup {
                 Some(e) => failed(&jobs[i].path, e),
-                None => run_one(client, &jobs[i], opts).await,
+                None => run_one(client, &jobs[i], opts, &sem).await,
             }
         }
     })
@@ -3799,5 +3817,127 @@ mod order_tests {
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
         assert_eq!(merged_timeout.temperature, Some(0.2));
+    }
+
+    #[tokio::test]
+    async fn multi_file_fill_respects_concurrency_cap_and_is_deterministic() {
+        use std::sync::atomic::AtomicUsize;
+
+        for cap in [4usize, 8usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let rate_limited = Arc::new(AtomicUsize::new(0));
+
+            let in_flight_bg = Arc::clone(&in_flight);
+            let peak_bg = Arc::clone(&peak);
+            let rate_limited_bg = Arc::clone(&rate_limited);
+
+            let server = crate::test_support::MockServer::start_concurrent_with_handler(
+                move |_n, body| {
+                    let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_bg.fetch_max(cur, Ordering::SeqCst);
+                    if cur > cap {
+                        rate_limited_bg.fetch_add(1, Ordering::SeqCst);
+                        in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                        return (
+                            429,
+                            serde_json::json!({ "error": { "message": "concurrency limit exceeded" } }),
+                        );
+                    }
+
+                    // Extract the slot tag from the fill prompt and stagger delays in reverse
+                    // order so markers complete out of order.
+                    let tag = body
+                        .split("What belongs in the hole: slot_")
+                        .nth(1)
+                        .and_then(|rest| {
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .next()
+                        })
+                        .unwrap_or("unknown");
+                    let marker_idx: u64 = tag
+                        .rsplit('_')
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let delay_ms = 20 + ((cap as u64).saturating_sub(marker_idx)) * 5;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+
+                    in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                    (
+                        200,
+                        crate::test_support::ok_completion_body(&format!(
+                            "```rust\nlet v_{tag} = {marker_idx};\n```"
+                        )),
+                    )
+                },
+            );
+
+            let client = Client::new(
+                vec![(
+                    "stub".into(),
+                    crate::test_support::stub_provider(&server.url),
+                )],
+                crate::provider::Ledger::new(None),
+            );
+
+            let mut jobs = Vec::with_capacity(cap);
+            let mut expected = Vec::with_capacity(cap);
+            for f in 0..cap {
+                let path = dir.path().join(format!("f{f}.rs"));
+                let mut src = String::from("fn run() {\n");
+                let mut exp = String::from("fn run() {\n");
+                for m in 0..cap {
+                    src.push_str(&format!("    // MERCURY:FILL slot_{f}_{m}\n"));
+                    exp.push_str(&format!("    let v_{f}_{m} = {m};\n"));
+                }
+                src.push_str("}\n");
+                exp.push_str("}\n");
+                std::fs::write(&path, &src).unwrap();
+                expected.push(exp);
+                jobs.push(FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: None,
+                        hint: None,
+                        system: None,
+                        no_instructions: false,
+                    },
+                });
+            }
+
+            let opts = RunOptions {
+                concurrency: cap,
+                ..Default::default()
+            };
+            let report = run_jobs(&client, &jobs, &opts).await;
+
+            assert!(report.ok, "cap={cap}: expected all files ok: {report:?}");
+            assert_eq!(
+                rate_limited.load(Ordering::SeqCst),
+                0,
+                "cap={cap}: expected 0 HTTP 429 errors"
+            );
+            let observed_peak = peak.load(Ordering::SeqCst);
+            assert!(
+                observed_peak <= cap,
+                "cap={cap}: peak in-flight {observed_peak} exceeded cap"
+            );
+            assert!(
+                observed_peak >= 2,
+                "cap={cap}: expected concurrent execution, got peak={observed_peak}"
+            );
+            assert_eq!(server.count(), (cap * cap) as u64);
+
+            for (idx, file) in report.files.iter().enumerate() {
+                assert!(file.ok, "cap={cap} file {idx} failed: {:?}", file.error);
+                assert_eq!(
+                    file.new_content.as_deref(),
+                    Some(expected[idx].as_str()),
+                    "cap={cap} file {idx} output was not deterministic"
+                );
+            }
+        }
     }
 }
