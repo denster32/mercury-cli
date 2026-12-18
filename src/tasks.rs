@@ -426,6 +426,7 @@ enum HashMode {
 struct ScanConfig {
     hash: HashMode,
     escape_backtick: bool,
+    python_blocks: bool,
 }
 
 impl ScanConfig {
@@ -440,13 +441,14 @@ impl ScanConfig {
             ) => HashMode::Always,
             Some(
                 "rs" | "go" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "c" | "h" | "cc"
-                | "cpp" | "cxx" | "hpp" | "java" | "kt" | "swift" | "cs",
+                | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "java" | "kt" | "swift" | "cs",
             ) => HashMode::Never,
             _ => HashMode::Auto,
         };
         Self {
             hash,
             escape_backtick: ext.as_deref() != Some("go"),
+            python_blocks: hash != HashMode::Never,
         }
     }
 
@@ -722,7 +724,7 @@ fn expand_symbol_block(
     if cfg.hash == HashMode::Auto && py_def {
         cfg.hash = HashMode::Always;
     }
-    let py_decl = py_def || starts_with_kw(lines[start_idx], "class");
+    let py_decl = py_def || (cfg.python_blocks && starts_with_kw(lines[start_idx], "class"));
     let (mut state, mut last_continued) = (BlockScanState::default(), false);
 
     for (idx, line) in lines.iter().enumerate().skip(start_idx) {
@@ -783,7 +785,7 @@ fn expand_symbol_block(
             ]
             .iter()
             .any(|p| next.starts_with(p));
-            if state.in_where || state.angle_depth > 0 || ends_cont || next_cont {
+            if state.in_where || state.angle_depth > 0 || ends_cont || ends_colon || next_cont {
                 last_continued = true;
                 continue;
             }
@@ -3206,6 +3208,208 @@ export function target() {
         assert_eq!(
             both_gen[0].content,
             "Project instructions:\nRepo rule.\n\nAdditional instructions:\nOne-off rule."
+        );
+    }
+
+    #[test]
+    fn resolve_symbol_gates_python_blocks_for_brace_language_class_inheritance() {
+        // C++ Allman and K&R multi-line inheritance across .cpp, .hpp, .hh, and .hxx.
+        let cpp_allman = r#"class Widget :
+    public Base,
+    private Mixin
+{
+    int value;
+};
+
+int helper() { return 0; }
+"#;
+        for file in ["widget.cpp", "widget.hpp", "widget.hh", "widget.hxx"] {
+            assert_eq!(
+                resolve_edit_range_for_path(
+                    Some(Path::new(file)),
+                    cpp_allman,
+                    None,
+                    None,
+                    Some("Widget"),
+                )
+                .unwrap(),
+                Some(LineRange { start: 1, end: 6 }),
+                "Allman C++ class failed for {file}"
+            );
+        }
+
+        let cpp_kr = r#"class Widget :
+    public Base,
+    private Mixin {
+    int value;
+};
+
+int helper() { return 0; }
+"#;
+        for file in ["widget.cpp", "widget.hpp", "widget.hh", "widget.hxx"] {
+            assert_eq!(
+                resolve_edit_range_for_path(
+                    Some(Path::new(file)),
+                    cpp_kr,
+                    None,
+                    None,
+                    Some("Widget"),
+                )
+                .unwrap(),
+                Some(LineRange { start: 1, end: 5 }),
+                "K&R C++ class failed for {file}"
+            );
+        }
+
+        // C# Allman and K&R multi-line inheritance.
+        let cs_allman = r#"class Service :
+    IBaseService,
+    IDisposable
+{
+    public void Dispose() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.cs")),
+                cs_allman,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let cs_kr = r#"class Service :
+    IBaseService,
+    IDisposable {
+    public void Dispose() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.cs")),
+                cs_kr,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Kotlin Allman and K&R multi-line inheritance.
+        let kt_allman = r#"class Service :
+    BaseService(),
+    Runnable
+{
+    override fun run() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.kt")),
+                kt_allman,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let kt_kr = r#"class Service :
+    BaseService(),
+    Runnable {
+    override fun run() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.kt")),
+                kt_kr,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Swift Allman and K&R multi-line inheritance.
+        let swift_allman = r#"class ViewModel :
+    ObservableObject,
+    Sendable
+{
+    var count = 0
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ViewModel.swift")),
+                swift_allman,
+                None,
+                None,
+                Some("ViewModel"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let swift_kr = r#"class ViewModel:
+    ObservableObject,
+    Sendable {
+    var count = 0
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ViewModel.swift")),
+                swift_kr,
+                None,
+                None,
+                Some("ViewModel"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Regression: Python class blocks work both with a .py/.pyi path and without a path.
+        let py_src = r#"class Loader(
+    BaseLoader,
+):
+    def run(self):
+        return 1
+
+def after():
+    return 2
+"#;
+        for path in [
+            Some(Path::new("loader.py")),
+            Some(Path::new("loader.pyi")),
+            None,
+        ] {
+            assert_eq!(
+                resolve_edit_range_for_path(path, py_src, None, None, Some("Loader")).unwrap(),
+                Some(LineRange { start: 1, end: 5 }),
+                "Python class failed for path {path:?}"
+            );
+        }
+
+        // Unterminated colon header in a brace-delimited language errors instead of truncating.
+        let err = resolve_edit_range_for_path(
+            Some(Path::new("broken.cpp")),
+            "class Broken :\n",
+            None,
+            None,
+            Some("Broken"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unterminated declaration for symbol `Broken`"),
+            "unexpected error: {err}"
         );
     }
 }
