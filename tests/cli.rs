@@ -10093,7 +10093,11 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.rs");
     let b = dir.path().join("b.rs");
+    // The preview call gets its own file: MCP calls run concurrently, so a
+    // preview of a.rs could otherwise race with the write to a.rs in call 2.
+    let c = dir.path().join("c.rs");
     std::fs::write(&a, "fn a() {\n    // MERCURY:FILL a_body\n}\n").unwrap();
+    std::fs::write(&c, "fn c() {\n    // MERCURY:FILL c_body\n}\n").unwrap();
     std::fs::write(
         &b,
         "fn b1() {\n    // MERCURY:FILL b1_body\n}\nfn b2() {\n    // MERCURY:FILL b2_body\n}\n",
@@ -10104,6 +10108,8 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
         let prompt = user_prompt(body);
         let code = if prompt.contains("What belongs in the hole: a_body") {
             "```rs\n1\n```"
+        } else if prompt.contains("What belongs in the hole: c_body") {
+            "```rs\n0\n```"
         } else if prompt.contains("What belongs in the hole: b1_body") {
             "```rs\n2\n```"
         } else if prompt.contains("What belongs in the hole: b2_body") {
@@ -10117,7 +10123,7 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
 
     let input = [
         // 1. Single `file` still works (preview only)
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.rs"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"c.rs"}}}),
         // 2. Multi-file `files` array with write=true fills all markers across both files
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["a.rs","b.rs"],"write":true}}}),
         // 3. Passing both `file` and `files` returns usage error
@@ -10156,6 +10162,10 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
     assert_eq!(
         r1["result"]["structuredContent"]["files"][0]["written"],
         false
+    );
+    assert_eq!(
+        std::fs::read_to_string(&c).unwrap(),
+        "fn c() {\n    // MERCURY:FILL c_body\n}\n"
     );
 
     let r2 = by_id(2);
