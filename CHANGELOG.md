@@ -16,6 +16,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Changed
 
+- `mercury --json batch` now prints one JSON object, `{"ok", "results", "verify"}` (`verify` only when `--verify` ran), like `edit --json`. Bare `mercury batch` still prints one JSON line per job with verify status on stderr.
 - Empty `gen` prompts and multi-file `edit --lines` now return exit code `2` (usage error) instead of `1`, and emit the JSON error envelope on stdout under `--json`.
 - `mercury batch` and `mercury mcp` now validate job and tool arguments with strict typed `serde` deserialization (`deny_unknown_fields`), rejecting unknown keys, op-mismatched batch keys, mistyped values, and non-object MCP `arguments` before dispatching any provider request.
 - All MCP tool `inputSchema` definitions now declare `"additionalProperties": false`.

@@ -4678,3 +4678,80 @@ fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
         .iter()
         .any(|r| r["ok"] == false && r["error"].is_string()));
 }
+
+#[test]
+fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = [
+        json!({"id": "e1", "op": "edit", "file": "a.txt", "instruction": "update"}),
+        json!({"id": "g1", "op": "gen", "prompt": "hi"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    // 1. `--json --verify` (passing) emits a single JSON object `{ok, results, verify}` on stdout.
+    let pass_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "exit 0"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pass_body: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_body["ok"], true);
+    assert_eq!(pass_body["results"].as_array().unwrap().len(), 2);
+    assert_eq!(pass_body["verify"]["passed"], true);
+    assert_eq!(pass_body["verify"]["command"], "exit 0");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "new\n"
+    );
+
+    // 2. `--json --verify` (failing) rolls back, exits 3, and reports `ok: false` + `verify.passed: false`.
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let fail_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "echo boom && exit 1"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let fail_body: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_body["ok"], false);
+    assert_eq!(fail_body["results"][0]["written"], false);
+    assert_eq!(fail_body["results"][0]["reverted"], true);
+    assert_eq!(fail_body["verify"]["passed"], false);
+    assert!(fail_body["verify"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("boom"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "old\n"
+    );
+
+    // 3. Bare `batch --verify` without `--json` preserves per-job JSONL lines on stdout.
+    let jsonl_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--verify", "exit 0"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(jsonl_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[1]["id"], "g1");
+    assert!(String::from_utf8(jsonl_out.stderr)
+        .unwrap()
+        .contains("verify passed"));
+}
