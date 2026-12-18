@@ -22,7 +22,7 @@ mercury edit path/big.rs --symbol parse_config -i "<precise instruction>"
 mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruction>"
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
-mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q"
+mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
 
 # 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
 mercury fill path/file.py -c path/types.py --verify "pytest -q"
@@ -32,11 +32,116 @@ mercury batch jobs.jsonl --verify "cargo check -q"
 
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs
+mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code or --json
 ```
 
-If the config defines sampler profiles (`mercury providers` lists them), `--profile fast` is a cheap first draft and `--profile careful` a slower, more accurate one.
+Useful flags:
 
-Add `--json` to get a structured report: per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
+- `--profile NAME` (or `MERCURY_PROFILE`): pick a sampler profile defined in config (`mercury providers` lists them)—e.g. `--profile fast` for a cheap first draft and `--profile careful` for a slower, more accurate pass.
+- `--extra KEY=VALUE` (repeatable): merge an extra field into the request body (e.g. `--extra steps=32`; values are parsed as JSON when possible).
+- `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
+- `--config PATH`: use an explicit config file instead of global + project config.
+- `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, and `batch`).
+- `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code` or `--json`.
+- `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
+
+## MCP setup and tools
+
+`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, and `--max-cost` (for example `mercury mcp --profile fast --max-cost 0.50`).
+
+### Client setup
+
+**Claude Code**:
+
+```bash
+claude mcp add mercury -- mercury mcp
+```
+
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.mercury]
+command = "mercury"
+args = ["mcp"]
+
+[mcp_servers.mercury.env]
+ZENMUX_API_KEY = "your-zenmux-key"
+# OPENROUTER_API_KEY = "your-openrouter-key"
+# MERCURY_LOCAL_URL = "http://127.0.0.1:30000/v1"
+```
+
+**Cursor** (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "mercury": {
+      "command": "mercury",
+      "args": ["mcp"],
+      "env": {
+        "ZENMUX_API_KEY": "your-zenmux-key"
+      }
+    }
+  }
+}
+```
+
+> **Environment and paths:** MCP clients often launch servers with a stripped `PATH` and without shell profile exports. Put `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in the client's `env` block, and use an absolute path to the `mercury` binary (for example `/Users/you/.cargo/bin/mercury` or `/usr/local/bin/mercury`) if the client cannot find `mercury`. `mercury_edit` and `mercury_fill` resolve file paths relative to the MCP server's working directory.
+
+### Tool schemas
+
+Note the parameter names that differ from CLI flags: MCP uses `context_files` (CLI: `-c` / `--context`) and `code_only` (CLI: `--code`).
+
+#### `mercury_edit`
+
+Apply one instruction to one or more files in parallel.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `files` | `string[]` | yes | — | Paths to edit (relative to the server's working directory). |
+| `instruction` | `string` | yes | — | Precise description of the change. |
+| `lines` | `string` | no | — | 1-based inclusive `START:END` range; only that region is rewritten (conflicts with `regex`/`symbol`). |
+| `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
+| `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
+| `context_files` | `string[]` | no | `[]` | Read-only reference files to include (CLI: `-c` / `--context`). |
+| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
+| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
+
+#### `mercury_fill`
+
+Infill the line containing the marker (default `MERCURY:FILL`) in a file.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `file` | `string` | yes | — | File path (relative to the server's working directory). |
+| `hint` | `string` | no | — | What belongs in the hole (otherwise uses text after the marker on its line). |
+| `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
+| `context_files` | `string[]` | no | `[]` | Read-only reference files to include (CLI: `-c` / `--context`). |
+| `max_tokens` | `integer` | no | — | Maximum completion tokens for the fill. |
+| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns a preview diff only. |
+| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts the file. Implies `write=true`. |
+
+#### `mercury_generate`
+
+Generate free-form text or code.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `prompt` | `string` | yes | — | Generation prompt. |
+| `system` | `string` | no | — | System prompt. |
+| `context_files` | `string[]` | no | `[]` | Read-only reference files to include (CLI: `-c` / `--context`). |
+| `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`). |
+| `max_tokens` | `integer` | no | — | Maximum completion tokens. |
+
+#### `mercury_batch`
+
+Run many independent `edit`, `fill`, or `gen` jobs concurrently.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. |
+| `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
+| `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 
 ## Writing good instructions
 
