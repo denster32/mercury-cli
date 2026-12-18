@@ -246,6 +246,38 @@ pub fn looks_like_diffusion(model: &str) -> bool {
         .any(|k| m.contains(k))
 }
 
+fn normalize_env_value(val: Option<String>) -> Option<String> {
+    val.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    normalize_env_value(env::var(name).ok())
+}
+
+fn mercury_config_env() -> Option<PathBuf> {
+    non_empty_env("MERCURY_CONFIG").map(PathBuf::from)
+}
+
+fn local_url_env() -> Option<String> {
+    non_empty_env("MERCURY_LOCAL_URL")
+}
+
+fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
+    let base_url = provider.base_url.trim();
+    if base_url.is_empty() {
+        bail!("provider `{name}` has empty `base_url`");
+    }
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        bail!(
+            "provider `{name}` has invalid `base_url` `{base_url}`: must start with `http://` or `https://`"
+        );
+    }
+    if provider.model.trim().is_empty() {
+        bail!("provider `{name}` has empty `model`");
+    }
+    Ok(())
+}
+
 /// Built-in providers. Diffusion backends come first: they are why this tool exists.
 pub fn presets() -> BTreeMap<String, Provider> {
     let mut map = BTreeMap::new();
@@ -260,8 +292,7 @@ pub fn presets() -> BTreeMap<String, Provider> {
     map.insert(
         "local".to_string(),
         Provider {
-            base_url: env::var("MERCURY_LOCAL_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:30000/v1".to_string()),
+            base_url: local_url_env().unwrap_or_else(|| "http://127.0.0.1:30000/v1".to_string()),
             diffusion: looks_like_diffusion(&local_model),
             model: local_model,
             api_key_env: None,
@@ -341,8 +372,8 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
-    if let Ok(p) = env::var("MERCURY_CONFIG") {
-        return Some(PathBuf::from(p));
+    if let Some(p) = mercury_config_env() {
+        return Some(p);
     }
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
@@ -388,7 +419,10 @@ impl Config {
             merged = read_file(path)?;
             sources.push(path.to_path_buf());
         } else {
-            if let Some(global) = global_config_path().filter(|p| p.is_file()) {
+            if let Some(env_path) = mercury_config_env() {
+                merge(&mut merged, read_file(&env_path)?);
+                sources.push(env_path);
+            } else if let Some(global) = global_config_path().filter(|p| p.is_file()) {
                 merge(&mut merged, read_file(&global)?);
                 sources.push(global);
             }
@@ -403,6 +437,12 @@ impl Config {
     }
 
     pub fn from_file(file: ConfigFile, sources: Vec<PathBuf>) -> Result<Self> {
+        if let Some(limit) = file.max_cost_usd {
+            if !limit.is_finite() || limit <= 0.0 {
+                bail!("config field `max_cost_usd` must be a finite number greater than 0");
+            }
+        }
+
         let local_configured = file.providers.contains_key("local");
         let mut providers = presets();
         for (name, override_cfg) in file.providers {
@@ -413,6 +453,9 @@ impl Config {
             };
             providers.insert(name, resolved);
         }
+        for (name, provider) in &providers {
+            validate_provider(name, provider)?;
+        }
 
         let default = env::var("MERCURY_PROVIDER")
             .ok()
@@ -420,6 +463,9 @@ impl Config {
             .or(file.default)
             .unwrap_or_else(|| "auto".to_string());
         let fallback = file.fallback.unwrap_or_else(default_fallback);
+        if default == "auto" && fallback.is_empty() {
+            bail!("config field `fallback` cannot be empty when `default = \"auto\"`");
+        }
         for name in fallback.iter().chain(std::iter::once(&default)) {
             if name != "auto" && !providers.contains_key(name) {
                 bail!("config names unknown provider `{name}`");
@@ -437,7 +483,7 @@ impl Config {
     }
 
     pub fn is_local_configured(&self) -> bool {
-        self.local_configured || env::var("MERCURY_LOCAL_URL").is_ok()
+        self.local_configured || local_url_env().is_some()
     }
 
     pub fn is_provider_ready(&self, name: &str) -> bool {
@@ -941,5 +987,140 @@ modle = "typo"
         assert_eq!(normalize_profile(None), None);
         assert_eq!(normalize_profile(Some("")), None);
         assert_eq!(normalize_profile(Some("fast")), Some("fast"));
+    }
+
+    #[test]
+    fn normalize_env_value_trims_and_ignores_blank() {
+        assert_eq!(normalize_env_value(None), None);
+        assert_eq!(normalize_env_value(Some(String::new())), None);
+        assert_eq!(normalize_env_value(Some("   \t\n ".to_string())), None);
+        assert_eq!(
+            normalize_env_value(Some("  /tmp/mercury.toml  ".to_string())),
+            Some("/tmp/mercury.toml".to_string())
+        );
+    }
+
+    #[test]
+    fn max_cost_usd_rejects_non_positive_and_non_finite() {
+        for raw in [
+            "max_cost_usd = 0",
+            "max_cost_usd = 0.0",
+            "max_cost_usd = -1",
+            "max_cost_usd = nan",
+            "max_cost_usd = inf",
+            "max_cost_usd = -inf",
+        ] {
+            let file: ConfigFile = toml::from_str(raw).unwrap();
+            let err = Config::from_file(file, vec![]).unwrap_err().to_string();
+            assert!(
+                err.contains("max_cost_usd"),
+                "expected max_cost_usd in error for `{raw}`, got: {err}"
+            );
+        }
+
+        let valid: ConfigFile = toml::from_str("max_cost_usd = 0.25").unwrap();
+        let cfg = Config::from_file(valid, vec![]).unwrap();
+        assert_eq!(cfg.max_cost_usd, Some(0.25));
+    }
+
+    #[test]
+    fn provider_rejects_blank_or_non_http_base_url_and_blank_model() {
+        let cases = [
+            (
+                "preset blank base_url",
+                r#"
+[providers.zenmux]
+base_url = "   "
+"#,
+                "zenmux",
+                "base_url",
+            ),
+            (
+                "preset non-http base_url",
+                r#"
+[providers.zenmux]
+base_url = "ftp://zenmux.ai/api/v1"
+"#,
+                "zenmux",
+                "base_url",
+            ),
+            (
+                "preset blank model",
+                r#"
+[providers.zenmux]
+model = "   "
+"#,
+                "zenmux",
+                "model",
+            ),
+            (
+                "custom blank base_url",
+                r#"
+[providers.custom]
+base_url = ""
+model = "m"
+"#,
+                "custom",
+                "base_url",
+            ),
+            (
+                "custom non-http base_url",
+                r#"
+[providers.custom]
+base_url = "example.com/v1"
+model = "m"
+"#,
+                "custom",
+                "base_url",
+            ),
+            (
+                "custom blank model",
+                r#"
+[providers.custom]
+base_url = "https://example.com/v1"
+model = "  "
+"#,
+                "custom",
+                "model",
+            ),
+        ];
+
+        for (label, raw, provider, field) in cases {
+            let file: ConfigFile = toml::from_str(raw).unwrap();
+            let err = Config::from_file(file, vec![]).unwrap_err().to_string();
+            assert!(
+                err.contains(provider) && err.contains(field),
+                "{label}: expected `{provider}` and `{field}` in error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_fallback_rejected_under_auto_and_allowed_for_named_default() {
+        for raw in [
+            r#"fallback = []"#,
+            r#"
+default = "auto"
+fallback = []
+"#,
+        ] {
+            let file: ConfigFile = toml::from_str(raw).unwrap();
+            let err = Config::from_file(file, vec![]).unwrap_err().to_string();
+            assert!(
+                err.contains("fallback"),
+                "expected fallback in error for `{raw}`, got: {err}"
+            );
+        }
+
+        let named: ConfigFile = toml::from_str(
+            r#"
+default = "zenmux"
+fallback = []
+"#,
+        )
+        .unwrap();
+        let cfg = Config::from_file(named, vec![]).unwrap();
+        assert_eq!(cfg.default, "zenmux");
+        assert!(cfg.fallback.is_empty());
     }
 }
