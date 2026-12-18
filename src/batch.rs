@@ -8,8 +8,8 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -71,7 +71,7 @@ pub struct BatchReport {
     pub verify: Option<VerifyReport>,
 }
 
-pub fn parse(input: &str) -> Result<Vec<Job>> {
+pub async fn parse(input: &str) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for (n, line) in input.lines().enumerate() {
         let line = line.trim();
@@ -126,6 +126,7 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                         .with_context(|| format!("batch line {}: gen needs `prompt`", n + 1))?,
                     system: raw.system.clone(),
                     context: ops::read_context(&raw.context)
+                        .await
                         .with_context(|| format!("batch line {}", n + 1))?,
                     code_only: raw.code,
                     max_tokens: raw.max_tokens,
@@ -155,6 +156,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::File { job, .. } => Some(job.path.as_path()),
             Job::Gen { .. } => None,
         }))
+        .await
     } else {
         Vec::new()
     }
@@ -185,7 +187,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         temperature,
                     } => {
                         if !context.is_empty() {
-                            match ops::read_context(&context) {
+                            match ops::read_context(&context).await {
                                 Ok(ctx) => per_job.context.extend(ctx),
                                 Err(e) => {
                                     return (
@@ -239,41 +241,38 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     .await;
 
     let mut results = Vec::with_capacity(outcomes.len());
-    let mut originals: HashMap<PathBuf, String> = HashMap::new();
+    let mut written_originals: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
         results.push(val);
         if let Some((path, content)) = orig {
-            originals.entry(path.clone()).or_insert(content);
+            if seen_paths.insert(path.clone()) {
+                written_originals.push((path.clone(), content));
+            }
             written_indices.push((idx, path));
         }
     }
 
-    let mut verify = None;
-    if opts.write {
-        if let Some(cmd) = &opts.verify {
-            if !written_indices.is_empty() {
-                let report = ops::run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    let mut reverted_paths = HashSet::new();
-                    for (path, original) in &originals {
-                        if ops::write_atomic(path, original).await.is_ok() {
-                            reverted_paths.insert(path.clone());
-                        }
-                    }
-                    for (idx, path) in &written_indices {
-                        if reverted_paths.contains(path) {
-                            if let Some(obj) = results[*idx].as_object_mut() {
-                                obj.insert("written".into(), json!(false));
-                                obj.insert("reverted".into(), json!(true));
-                            }
+    let verify = {
+        let written: Vec<(&Path, &str)> = written_originals
+            .iter()
+            .map(|(p, c)| (p.as_path(), c.as_str()))
+            .collect();
+        ops::verify_and_rollback(opts, &written)
+            .await
+            .map(|(report, reverted)| {
+                for (idx, path) in &written_indices {
+                    if reverted.contains(path) {
+                        if let Some(obj) = results[*idx].as_object_mut() {
+                            obj.insert("written".into(), json!(false));
+                            obj.insert("reverted".into(), json!(true));
                         }
                     }
                 }
-                verify = Some(report);
-            }
-        }
-    }
+                report
+            })
+    };
 
     BatchReport { results, verify }
 }
@@ -289,29 +288,31 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_mixed_jobs() {
+    #[tokio::test]
+    async fn parses_mixed_jobs() {
         let jobs = parse(
             "# comment\n{\"op\":\"edit\",\"file\":\"a\",\"instruction\":\"x\"}\n\n\
              {\"id\":\"g\",\"op\":\"gen\",\"prompt\":\"p\"}\n{\"op\":\"fill\",\"file\":\"b\"}",
         )
+        .await
         .unwrap();
         assert_eq!(jobs.len(), 3);
         assert!(matches!(&jobs[1], Job::Gen { id, .. } if id == "g"));
     }
 
-    #[test]
-    fn rejects_missing_fields() {
-        assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
-        assert!(parse("{\"op\":\"nope\"}").is_err());
+    #[tokio::test]
+    async fn rejects_missing_fields() {
+        assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").await.is_err());
+        assert!(parse("{\"op\":\"nope\"}").await.is_err());
     }
 
-    #[test]
-    fn parses_edit_regex_and_symbol_selectors() {
+    #[tokio::test]
+    async fn parses_edit_regex_and_symbol_selectors() {
         let jobs = parse(
             "{\"id\":\"r\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"regex\":\"foo.*\"}\n\
              {\"id\":\"s\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"symbol\":\"bar\"}",
         )
+        .await
         .unwrap();
         assert_eq!(jobs.len(), 2);
         assert!(matches!(
@@ -346,8 +347,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn parses_gen_options_and_context() {
+    #[tokio::test]
+    async fn parses_gen_options_and_context() {
         let dir = tempfile::tempdir().unwrap();
         let ctx_path = dir.path().join("ctx.txt");
         std::fs::write(&ctx_path, "context body").unwrap();
@@ -360,7 +361,7 @@ mod tests {
             "temperature": 0.25
         })
         .to_string();
-        let jobs = parse(&line).unwrap();
+        let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
             Job::Gen { id, req } => {
@@ -374,10 +375,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_missing_gen_context_with_line_number() {
+    #[tokio::test]
+    async fn rejects_missing_gen_context_with_line_number() {
         let line = "\n{\"id\":\"g1\",\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/path/ctx.txt\"]}";
-        let err = parse(line).err().unwrap();
+        let err = parse(line).await.err().unwrap();
         let msg = format!("{err:#}");
         assert!(msg.contains("batch line 2"), "got: {msg}");
     }
@@ -390,6 +391,7 @@ mod tests {
             "{\"id\":\"fallback\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
              {\"id\":\"override\",\"op\":\"gen\",\"prompt\":\"p2\",\"temperature\":0.9,\"max_tokens\":128}",
         )
+        .await
         .unwrap();
         let opts = RunOptions {
             concurrency: 1,
@@ -409,5 +411,116 @@ mod tests {
         assert_eq!(reqs[0]["max_tokens"], 256);
         assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.9).abs() < 1e-5);
         assert_eq!(reqs[1]["max_tokens"], 128);
+    }
+
+    #[tokio::test]
+    async fn run_with_report_reverts_all_written_files_concurrently_on_failed_verify() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let resp = json!({
+                "model": "stub",
+                "choices": [{ "message": { "role": "assistant", "content": "updated\n" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http = http.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body).await;
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            timeout_secs: Some(30),
+            request_usage_cost: false,
+        };
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut jobs = Vec::new();
+        for i in 0..12 {
+            let p = dir.path().join(format!("batch-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            paths.push(p.clone());
+            jobs.push(Job::File {
+                id: json!(format!("job-{i}")),
+                job: FileJob {
+                    path: p,
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                    },
+                },
+                context: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+            });
+        }
+
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 4,
+            ..Default::default()
+        };
+
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert!(!report.verify.as_ref().unwrap().passed);
+        assert_eq!(report.results.len(), 12);
+        for (i, (p, val)) in paths.iter().zip(report.results.iter()).enumerate() {
+            assert_eq!(val["id"], format!("job-{i}"));
+            assert_eq!(val["ok"], true);
+            assert_eq!(val["written"], false);
+            assert_eq!(val["reverted"], true);
+            assert_eq!(
+                std::fs::read_to_string(p).unwrap(),
+                format!("original-{i}\n")
+            );
+        }
     }
 }

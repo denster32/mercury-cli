@@ -156,7 +156,7 @@ async fn call_tool(
             let opts = RunOptions {
                 write,
                 verify,
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
+                context: ops::read_context(&paths_arg(args, "context_files")).await?,
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &jobs, &opts).await;
@@ -175,7 +175,7 @@ async fn call_tool(
             let opts = RunOptions {
                 write,
                 verify,
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
+                context: ops::read_context(&paths_arg(args, "context_files")).await?,
                 max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
                 ..base.clone()
             };
@@ -188,7 +188,7 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: prompt.to_string(),
                 system: str_arg(args, "system").map(String::from),
-                context: ops::read_context(&paths_arg(args, "context_files"))?,
+                context: ops::read_context(&paths_arg(args, "context_files")).await?,
                 code_only: args
                     .get("code_only")
                     .and_then(Value::as_bool)
@@ -210,7 +210,7 @@ async fn call_tool(
                 .map(|j| j.to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let parsed = batch::parse(&jsonl)?;
+            let parsed = batch::parse(&jsonl).await?;
             let opts = RunOptions {
                 write,
                 verify,
@@ -348,5 +348,153 @@ pub fn default_options(concurrency: usize) -> RunOptions {
         concurrency,
         verify_timeout: Duration::from_secs(600),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::config::Provider;
+    use crate::provider::Ledger;
+
+    fn test_client() -> Arc<Client> {
+        let provider = Provider {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            timeout_secs: Some(1),
+            request_usage_cost: false,
+        };
+        Arc::new(Client::new(
+            vec![("stub".into(), provider)],
+            Ledger::new(None),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_completes_while_context_read_blocks_on_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ctx.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let client = test_client();
+        let base = Arc::new(default_options(4));
+
+        let gen_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "hello",
+                    "context_files": [fifo.to_string_lossy()]
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let gen_task = tokio::spawn(async move { handle(&c, &b, &gen_msg).await });
+
+        // Let gen_task enter ops::read_context and block in the OS open() syscall
+        // on the blocking pool waiting for a FIFO writer.
+        tokio::task::yield_now().await;
+
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        let ping_reply =
+            tokio::time::timeout(Duration::from_secs(2), handle(&client, &base, &ping_msg))
+                .await
+                .expect("ping must not be blocked by context file reading")
+                .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 2, "result": {} })
+        );
+
+        // Unblock the FIFO reader so gen_task finishes cleanly.
+        let writer = tokio::task::spawn_blocking(move || std::fs::write(&fifo, "ctx"));
+        writer.await.unwrap().unwrap();
+        let gen_reply = tokio::time::timeout(Duration::from_secs(2), gen_task)
+            .await
+            .expect("gen_task should finish after FIFO closes")
+            .unwrap()
+            .expect("tools/call should return a response");
+        assert_eq!(gen_reply["id"], 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_runs_concurrently_with_duplicate_target_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut files = Vec::with_capacity(64);
+        for i in 0..63 {
+            let p = dir.path().join(format!("file_{i}.rs"));
+            std::fs::write(&p, "fn f() {}\n").unwrap();
+            files.push(p.to_string_lossy().into_owned());
+        }
+        // Alias the first file through `sub/..` so duplicate_targets rejects it.
+        files.push(
+            sub.join("..")
+                .join("file_0.rs")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        let client = test_client();
+        let base = Arc::new(default_options(4));
+
+        let edit_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": files,
+                    "instruction": "noop",
+                    "write": true
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let edit_task = tokio::spawn(async move { handle(&c, &b, &edit_msg).await });
+
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 11, "method": "ping" });
+        let ping_reply =
+            tokio::time::timeout(Duration::from_secs(2), handle(&client, &base, &ping_msg))
+                .await
+                .expect("ping must complete concurrently")
+                .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 11, "result": {} })
+        );
+
+        let edit_reply = edit_task
+            .await
+            .unwrap()
+            .expect("mercury_edit should return a response");
+        let last_err = edit_reply["result"]["structuredContent"]["files"][63]["error"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            last_err.contains("duplicate target path"),
+            "expected duplicate target error, got: {last_err}"
+        );
     }
 }

@@ -162,14 +162,14 @@ steps = 64
 base_url = "https://openrouter.ai/api/v1"
 model = "qwen/qwen3.7-flash"
 api_key_env = "OPENROUTER_API_KEY"
-request_usage_cost = true                 # ask OpenRouter to report the real cost
+request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
 Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
-`auto` skips providers whose API key isn't set, and only includes `local` once you've configured it or set `MERCURY_LOCAL_URL`. If a provider is unreachable, returns 5xx/429, or rejects the key, the request moves on to the next one, and the JSON output records it in `fell_back_from`.
+Under `max_cost_usd` / `--max-cost`, providers with static `price_in_per_mtok` / `price_out_per_mtok` reserve an estimated worst-case cost pre-flight, while providers with `request_usage_cost = true` enforce the spend cap after each response using the server-reported cost. `auto` skips providers whose API key isn't set, and only includes `local` once you've configured it or set `MERCURY_LOCAL_URL`. If a provider is unreachable, returns 5xx/429, rejects the key, or exceeds the remaining budget pre-flight, the request moves on to the next one, and the JSON output records it in `fell_back_from`.
 
 ## What mercury is not
 
