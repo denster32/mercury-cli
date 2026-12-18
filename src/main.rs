@@ -266,6 +266,10 @@ impl Ctx {
             eprintln!("mercury: {line}");
         }
     }
+
+    fn warn(&self, line: &str) {
+        eprintln!("mercury: {line}");
+    }
 }
 
 #[derive(Serialize)]
@@ -532,6 +536,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 },
                 None => None,
             };
+            if let Some(output_path) = &output {
+                ops::validate_output_path(output_path)?;
+            }
             let client = ctx.client()?;
             let req = GenRequest {
                 prompt,
@@ -627,11 +634,11 @@ async fn run(cli: Cli) -> Result<u8> {
             ));
             if r.truncated {
                 if let Some((path, _)) = &output_meta {
-                    ctx.stats(&format!(
+                    ctx.warn(&format!(
                         "warning: output hit max_tokens and was cut off; {path} not written"
                     ));
                 } else {
-                    ctx.stats("warning: output hit max_tokens and was cut off");
+                    ctx.warn("warning: output hit max_tokens and was cut off");
                 }
                 return Ok(exit::PARTIAL);
             }

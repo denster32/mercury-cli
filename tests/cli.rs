@@ -1892,7 +1892,7 @@ fn json_help_and_version_exit_zero_with_plain_text() {
 }
 
 #[test]
-fn gen_quiet_suppresses_truncation_warning_on_stderr() {
+fn gen_quiet_keeps_truncation_warning_while_suppressing_stats() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, _| {
         let mut r = reply("partial output");
@@ -1911,7 +1911,15 @@ fn gen_quiet_suppresses_truncation_warning_on_stderr() {
         String::from_utf8(quiet_out.stdout).unwrap(),
         "partial output\n"
     );
-    assert!(quiet_out.stderr.is_empty());
+    let quiet_stderr = String::from_utf8(quiet_out.stderr).unwrap();
+    assert!(
+        quiet_stderr.contains("warning: output hit max_tokens and was cut off"),
+        "stderr: {quiet_stderr}"
+    );
+    assert!(
+        !quiet_stderr.contains("out tok"),
+        "stats line should remain suppressed under -q; stderr: {quiet_stderr}"
+    );
 
     let noisy_out = mercury(dir.path(), &cfg)
         .args(["gen", "say hi"])
@@ -1921,6 +1929,7 @@ fn gen_quiet_suppresses_truncation_warning_on_stderr() {
         .clone();
     let noisy_stderr = String::from_utf8(noisy_out.stderr).unwrap();
     assert!(noisy_stderr.contains("warning: output hit max_tokens and was cut off"));
+    assert!(noisy_stderr.contains("out tok"));
 }
 
 #[test]
@@ -5417,21 +5426,150 @@ fn gen_output_json_writes_file_and_emits_extended_report() {
 }
 
 #[test]
-fn gen_output_does_not_create_missing_parent_directories() {
+fn gen_output_creates_missing_parent_directories_only_on_write() {
     let dir = tempfile::tempdir().unwrap();
-    let stub = Stub::start(|_, _| (200, reply("fn hello() {}")));
+    let stub = Stub::start(|_, n| match n {
+        1 => {
+            let mut r = reply("partial");
+            r["choices"][0]["finish_reason"] = json!("length");
+            (200, r)
+        }
+        2 => (200, reply("   ")),
+        _ => (200, reply("fn hello() {}")),
+    });
     let cfg = stub_config(dir.path(), &stub.url);
-    let missing_dir = dir.path().join("no_such_dir");
 
+    // Truncated output must not create missing parent directories.
+    let trunc_dir = dir.path().join("trunc_parent");
+    mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "trunc_parent/deep/out.rs", "Write hello"])
+        .assert()
+        .code(4);
+    assert!(!trunc_dir.exists());
+
+    // Empty output must not create missing parent directories.
+    let empty_dir = dir.path().join("empty_parent");
+    mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "empty_parent/deep/out.rs", "Write hello"])
+        .assert()
+        .code(1);
+    assert!(!empty_dir.exists());
+
+    // Complete output creates missing parent directories and writes atomically.
+    let target = dir.path().join("no_such_dir").join("nested").join("out.rs");
     let out = mercury(dir.path(), &cfg)
-        .args(["gen", "-o", "no_such_dir/out.rs", "Write hello"])
+        .args(["gen", "-o", "no_such_dir/nested/out.rs", "Write hello"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "fn hello() {}");
+}
+
+#[test]
+fn gen_output_preflight_rejects_invalid_targets_before_calling_model() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing_dir = dir.path().join("existing_dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    let regular_file = dir.path().join("blocker.txt");
+    std::fs::write(&regular_file, "file").unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let stub = Stub::start(move |_, _| {
+        hits_clone.fetch_add(1, Ordering::SeqCst);
+        (200, reply("should never be called"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Existing directory target fails pre-flight in plain mode.
+    let dir_out = mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "existing_dir", "Write hello"])
         .assert()
         .code(1)
         .get_output()
         .clone();
-    assert!(!missing_dir.exists());
+    assert!(dir_out.stdout.is_empty());
+    let dir_stderr = String::from_utf8(dir_out.stderr).unwrap();
+    assert!(dir_stderr.contains("directory"), "stderr: {dir_stderr}");
+
+    // Existing directory target fails pre-flight in --json mode with valid JSON error.
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "-o", "existing_dir", "Write hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("directory"));
+
+    // Non-directory parent ancestor fails pre-flight.
+    let parent_out = mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "blocker.txt/nested/out.rs", "Write hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let parent_stderr = String::from_utf8(parent_out.stderr).unwrap();
+    assert!(
+        parent_stderr.contains("not a directory"),
+        "stderr: {parent_stderr}"
+    );
+
+    // Symlink pointing to a directory fails pre-flight via metadata lookup.
+    #[cfg(unix)]
+    {
+        let link_dir = dir.path().join("dir_link");
+        std::os::unix::fs::symlink(&existing_dir, &link_dir).unwrap();
+        let link_out = mercury(dir.path(), &cfg)
+            .args(["gen", "-o", "dir_link", "Write hello"])
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        let link_stderr = String::from_utf8(link_out.stderr).unwrap();
+        assert!(link_stderr.contains("directory"), "stderr: {link_stderr}");
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "pre-flight validation must fail before any HTTP call"
+    );
+}
+
+#[test]
+fn gen_output_quiet_still_prints_truncation_warning_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        let mut r = reply("partial module");
+        r["choices"][0]["finish_reason"] = json!("length");
+        (200, r)
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-q", "gen", "-o", "absent.rs", "Write a large module"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty());
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("mercury: error:"));
+    assert!(
+        stderr.contains("warning: output hit max_tokens and was cut off; absent.rs not written"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("out tok"),
+        "stats line should remain suppressed under -q; stderr: {stderr}"
+    );
+    assert!(!dir.path().join("absent.rs").exists());
 }
 
 #[test]
