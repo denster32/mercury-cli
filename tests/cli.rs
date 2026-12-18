@@ -8566,6 +8566,7 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--regex",
         "--symbol",
         "--context",
+        "--include-ignored",
         "--max-tokens",
         "--no-edit-guards",
         "--failed-out",
@@ -11817,4 +11818,226 @@ fn init_honors_config_path_rejects_global_conflict_and_respects_quiet() {
         .contains("init cannot combine --config with --global"));
     assert!(!conflict.exists());
     assert!(!xdg.join("mercury").join("config.toml").exists());
+}
+
+#[test]
+fn cli_context_filter_diagnostics_and_include_ignored_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(root.join(".gitignore"), "ignored_ctx/**\n").unwrap();
+    std::fs::create_dir_all(root.join("ignored_ctx")).unwrap();
+    std::fs::write(
+        root.join("ignored_ctx/spec.rs"),
+        "pub const SPEC: &str = \"IGNORED_SPEC\";\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(root.join("hidden_ctx")).unwrap();
+    std::fs::write(root.join("hidden_ctx/.env"), "HIDDEN_SECRET=42\n").unwrap();
+
+    std::fs::write(root.join("edit_me.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(
+        root.join("fill_me.rs"),
+        "fn b() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("fn a()") {
+            (200, reply("```rust\nfn a() { let _ = 1; }\n```"))
+        } else if p.contains("fn b()") {
+            (200, reply("```rust\n    let _ = 2;\n```"))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Without --include-ignored, gitignored and hidden context dirs fail fast with diagnostics.
+    let err_ignored = mercury(root, &cfg)
+        .args(["gen", "-c", "ignored_ctx", "use spec"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr_ignored = String::from_utf8_lossy(&err_ignored.stderr);
+    assert!(stderr_ignored.contains(".gitignore"));
+    assert!(stderr_ignored.contains("--include-ignored"));
+
+    let err_hidden = mercury(root, &cfg)
+        .args(["gen", "-c", "hidden_ctx", "use env"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr_hidden = String::from_utf8_lossy(&err_hidden.stderr);
+    assert!(stderr_hidden.contains("hidden dotfiles"));
+    assert!(stderr_hidden.contains("--include-ignored"));
+    assert_eq!(stub.count(), 0);
+
+    // 2. With --include-ignored, gen, edit, and fill all include ignored and hidden context.
+    mercury(root, &cfg)
+        .args([
+            "gen",
+            "-c",
+            "ignored_ctx",
+            "-c",
+            "hidden_ctx",
+            "--include-ignored",
+            "use both",
+        ])
+        .assert()
+        .success();
+    let gen_prompt = user_prompt(&stub.last());
+    assert!(gen_prompt.contains("IGNORED_SPEC"));
+    assert!(gen_prompt.contains("HIDDEN_SECRET=42"));
+
+    mercury(root, &cfg)
+        .args([
+            "edit",
+            "edit_me.rs",
+            "-i",
+            "update a",
+            "-c",
+            "ignored_ctx",
+            "--include-ignored",
+        ])
+        .assert()
+        .success();
+    assert!(user_prompt(&stub.last()).contains("IGNORED_SPEC"));
+
+    mercury(root, &cfg)
+        .args([
+            "fill",
+            "fill_me.rs",
+            "-c",
+            "hidden_ctx/*",
+            "--include-ignored",
+        ])
+        .assert()
+        .success();
+    assert!(user_prompt(&stub.last()).contains("HIDDEN_SECRET=42"));
+}
+
+#[test]
+fn mcp_and_batch_support_include_ignored_context_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::write(root.join(".gitignore"), "ignored_ctx/**\n").unwrap();
+    std::fs::create_dir_all(root.join("ignored_ctx")).unwrap();
+    std::fs::write(root.join("ignored_ctx/ref.txt"), "IGNORED_REF_CONTENT\n").unwrap();
+
+    std::fs::create_dir_all(root.join("hidden_ctx")).unwrap();
+    std::fs::write(root.join("hidden_ctx/.cfg"), "HIDDEN_CFG_CONTENT\n").unwrap();
+
+    std::fs::write(root.join("edit_me.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(
+        root.join("fill_me.rs"),
+        "fn b() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let p = user_prompt(req);
+        if p.contains("fn a()") {
+            (200, reply("```rust\nfn a() { let _ = 1; }\n```"))
+        } else if p.contains("fn b()") {
+            (200, reply("```rust\n    let _ = 2;\n```"))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. MCP: default omits ignored/hidden with diagnostics; include_ignored: true succeeds across all 3 tools.
+    let mcp_input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"fail ignored","context_files":["ignored_ctx"]}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"ok ignored","context_files":["ignored_ctx"],"include_ignored":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["edit_me.rs"],"instruction":"update a","context_files":["ignored_ctx"],"include_ignored":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"fill_me.rs","context_files":["hidden_ctx"],"include_ignored":true}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(root, &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(mcp_input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let r1 = replies.iter().find(|r| r["id"] == 1).unwrap();
+    assert_eq!(r1["result"]["isError"], true);
+    let r1_text = r1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(r1_text.contains(".gitignore"));
+    assert!(r1_text.contains("--include-ignored"));
+
+    for id in [2, 3, 4] {
+        let r = replies.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(
+            r["result"]["isError"], false,
+            "expected MCP call {id} to succeed: {r}"
+        );
+    }
+    {
+        let reqs = stub.requests.lock().unwrap();
+        let prompts: Vec<String> = reqs.iter().map(user_prompt).collect();
+        assert!(prompts
+            .iter()
+            .any(|p| p.contains("ok ignored") && p.contains("IGNORED_REF_CONTENT")));
+        assert!(prompts
+            .iter()
+            .any(|p| p.contains("fn a()") && p.contains("IGNORED_REF_CONTENT")));
+        assert!(prompts
+            .iter()
+            .any(|p| p.contains("fn b()") && p.contains("HIDDEN_CFG_CONTENT")));
+    }
+
+    // 2. Batch: edit, fill, and gen jobs honor include_ignored: true.
+    let batch_jobs = [
+        json!({"id":"g","op":"gen","prompt":"batch gen","context":["ignored_ctx"],"include_ignored":true}),
+        json!({"id":"e","op":"edit","file":"edit_me.rs","instruction":"update a","context":["ignored_ctx"],"include_ignored":true}),
+        json!({"id":"f","op":"fill","file":"fill_me.rs","context":["hidden_ctx"],"include_ignored":true}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let batch_out = mercury(root, &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(batch_jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    let results = parsed["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r["ok"] == true));
+
+    // Batch file job without include_ignored reports filter diagnostic in job error.
+    let batch_fail = json!({"id":"fail_e","op":"edit","file":"edit_me.rs","instruction":"update a","context":["hidden_ctx"]}).to_string();
+    let fail_out = mercury(root, &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(batch_fail)
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let fail_parsed: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    let err_str = fail_parsed["results"][0]["error"].as_str().unwrap_or("");
+    assert!(err_str.contains("hidden dotfiles"), "got: {err_str}");
+    assert!(err_str.contains("--include-ignored"), "got: {err_str}");
 }

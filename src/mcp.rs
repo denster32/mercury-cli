@@ -331,6 +331,7 @@ fn tool_list() -> Value {
                     "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
@@ -362,6 +363,7 @@ fn tool_list() -> Value {
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
@@ -390,6 +392,7 @@ fn tool_list() -> Value {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "code_only": {"type": "boolean", "default": false},
                     "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
@@ -440,6 +443,8 @@ struct EditArgs {
     symbol: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -462,6 +467,8 @@ struct FillArgs {
     marker: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -477,6 +484,8 @@ struct GenerateArgs {
     system: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(default, alias = "code")]
     code_only: bool,
     #[serde(default)]
@@ -520,6 +529,7 @@ impl ToolArgs for EditArgs {
         "symbol",
         "context_files",
         "context",
+        "include_ignored",
         "skip_safety_guards",
         "dry_run",
     ];
@@ -535,6 +545,7 @@ impl ToolArgs for FillArgs {
         "context_files",
         "context",
         "dry_run",
+        "include_ignored",
     ];
     const HAS_VERIFY: bool = true;
 }
@@ -545,6 +556,7 @@ impl ToolArgs for GenerateArgs {
         "system",
         "context_files",
         "context",
+        "include_ignored",
         "code_only",
         "code",
         "schema",
@@ -696,9 +708,14 @@ async fn call_tool(
                 .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
-            opts.context = ops::read_context(&parsed.context_files)
-                .await
-                .map_err(McpError::ToolExecution)?;
+            opts.context = ops::read_context_with_options(
+                &parsed.context_files,
+                ops::ContextOptions {
+                    include_ignored: parsed.include_ignored,
+                },
+            )
+            .await
+            .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
@@ -751,9 +768,14 @@ async fn call_tool(
                 .collect();
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
-            opts.context = ops::read_context(&parsed.context_files)
-                .await
-                .map_err(McpError::ToolExecution)?;
+            opts.context = ops::read_context_with_options(
+                &parsed.context_files,
+                ops::ContextOptions {
+                    include_ignored: parsed.include_ignored,
+                },
+            )
+            .await
+            .map_err(McpError::ToolExecution)?;
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
@@ -784,9 +806,14 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
-                context: ops::read_context(&parsed.context_files)
-                    .await
-                    .map_err(McpError::ToolExecution)?,
+                context: ops::read_context_with_options(
+                    &parsed.context_files,
+                    ops::ContextOptions {
+                        include_ignored: parsed.include_ignored,
+                    },
+                )
+                .await
+                .map_err(McpError::ToolExecution)?,
                 code_only: parsed.code_only,
                 schema,
                 max_tokens: opts.max_tokens,
@@ -1739,6 +1766,7 @@ mod tests {
                 regex: Some("foo".into()),
                 symbol: Some("bar".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
@@ -1756,6 +1784,7 @@ mod tests {
                 hint: Some("implement".into()),
                 marker: Some("MERCURY:FILL".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 dry_run: true,
@@ -1770,6 +1799,7 @@ mod tests {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 code_only: false,
                 schema: Some(SchemaInput::Object(serde_json::Map::new())),
                 overrides: overrides.clone(),
@@ -1785,6 +1815,7 @@ mod tests {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: false,
                 code_only: false,
                 schema: Some(SchemaInput::String("schema.json".into())),
                 overrides: overrides.clone(),
