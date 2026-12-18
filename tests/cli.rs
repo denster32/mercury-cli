@@ -1775,8 +1775,10 @@ finally:
 #[test]
 fn init_json_emits_envelope_and_writes_config() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = write_config(dir.path(), "");
-    let out = mercury(dir.path(), &cfg)
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env_remove("MERCURY_CONFIG")
         .args(["init", "--json"])
         .assert()
         .success()
@@ -1787,11 +1789,32 @@ fn init_json_emits_envelope_and_writes_config() {
     assert_eq!(v["path"], ".mercury.toml");
     assert!(dir.path().join(".mercury.toml").exists());
 
-    // Plain text mode remains unchanged when --json is not passed.
+    // Plain text mode writes the file and prints concise next-steps guidance.
     let plain_dir = tempfile::tempdir().unwrap();
-    let plain_cfg = write_config(plain_dir.path(), "");
-    mercury(plain_dir.path(), &plain_cfg)
+    let plain_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(plain_dir.path())
+        .env("XDG_CONFIG_HOME", plain_dir.path().join("xdg"))
+        .env_remove("MERCURY_CONFIG")
         .args(["init"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain_stdout = String::from_utf8(plain_out.stdout).unwrap();
+    assert!(
+        plain_stdout.starts_with("wrote .mercury.toml\n"),
+        "expected wrote line first, got: {plain_stdout}"
+    );
+    assert!(plain_stdout.contains("ZENMUX_API_KEY"));
+    assert!(plain_stdout.contains("mercury doctor"));
+
+    // --quiet suppresses next-steps guidance in plain-text mode.
+    let quiet_dir = tempfile::tempdir().unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(quiet_dir.path())
+        .env("XDG_CONFIG_HOME", quiet_dir.path().join("xdg"))
+        .env_remove("MERCURY_CONFIG")
+        .args(["init", "--quiet"])
         .assert()
         .success()
         .stdout("wrote .mercury.toml\n");
@@ -1862,7 +1885,7 @@ fn init_recovers_from_malformed_local_and_global_configs() {
         .args(["init", "--force"])
         .assert()
         .success()
-        .stdout("wrote .mercury.toml\n");
+        .stdout(predicates::str::starts_with("wrote .mercury.toml\n"));
     assert_eq!(
         std::fs::read_to_string(&local_cfg).unwrap(),
         mercury::config::STARTER_CONFIG
@@ -1906,7 +1929,10 @@ fn init_recovers_from_malformed_local_and_global_configs() {
         .args(["init", "--global", "--force"])
         .assert()
         .success()
-        .stdout(format!("wrote {}\n", global_cfg.display()));
+        .stdout(predicates::str::starts_with(format!(
+            "wrote {}\n",
+            global_cfg.display()
+        )));
     assert_eq!(
         std::fs::read_to_string(&global_cfg).unwrap(),
         mercury::config::STARTER_CONFIG
@@ -8360,15 +8386,17 @@ fn parse_help_long_flags(help: &str) -> Vec<String> {
     let mut flags = Vec::new();
     let mut in_options = false;
     for line in help.lines() {
-        if line.trim() == "Options:" {
+        let trimmed_line = line.trim();
+        if matches!(trimmed_line, "Options:" | "Global Options:") {
             in_options = true;
             continue;
         }
         if !in_options {
             continue;
         }
-        if line.trim().is_empty() {
-            break;
+        if trimmed_line.is_empty() {
+            in_options = false;
+            continue;
         }
         for tok in line.split_whitespace() {
             let trimmed = tok.trim_end_matches(',');
@@ -11555,4 +11583,238 @@ fn fill_multi_marker_single_file_preserves_indents_and_trailing_newline() {
         std::fs::read_to_string(&f).unwrap(),
         "fn one() -> i32 {\n    let a = 1;\n    a\n}\nfn two() -> i32 {\n\t2\n}\nfn three() -> i32 {\n    if true {\n        3\n    } else {\n        0\n    }\n}\n"
     );
+}
+
+#[test]
+fn help_groups_global_options_and_hides_rejected_flags() {
+    let top_help = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .arg("--help")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let opts_idx = top_help
+        .find("\nOptions:\n")
+        .expect("top-level help missing Options:");
+    let global_idx = top_help
+        .find("\nGlobal Options:\n")
+        .expect("top-level help missing Global Options:");
+    assert!(opts_idx < global_idx);
+    assert!(top_help[global_idx..].contains("--provider"));
+    assert!(top_help[global_idx..].contains("--dry-run"));
+    assert!(top_help[global_idx..].contains("--json"));
+
+    let edit_help = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(["edit", "--help"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let edit_opts_idx = edit_help
+        .find("\nOptions:\n")
+        .expect("edit help missing Options:");
+    let edit_global_idx = edit_help
+        .find("\nGlobal Options:\n")
+        .expect("edit help missing Global Options:");
+    assert!(edit_opts_idx < edit_global_idx);
+    assert!(edit_help[edit_opts_idx..edit_global_idx].contains("--instruction"));
+    assert!(!edit_help[edit_opts_idx..edit_global_idx].contains("--provider"));
+    assert!(edit_help[edit_global_idx..].contains("--provider"));
+    assert!(edit_help[edit_global_idx..].contains("--dry-run"));
+
+    let init_help = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(["init", "--help"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(init_help.contains("\nOptions:\n"));
+    assert!(init_help.contains("\nGlobal Options:\n"));
+    let global_line = init_help
+        .lines()
+        .find(|l| l.contains("--global"))
+        .expect("init --help missing --global");
+    assert!(
+        global_line.trim().len() > "--global".len(),
+        "expected description for --global, got: {global_line}"
+    );
+    let force_line = init_help
+        .lines()
+        .find(|l| l.contains("--force"))
+        .expect("init --help missing --force");
+    assert!(
+        force_line.trim().len() > "--force".len(),
+        "expected description for --force, got: {force_line}"
+    );
+
+    for subcmd in ["init", "providers", "doctor", "mcp", "completions", "bench"] {
+        let help = String::from_utf8(
+            assert_cmd::cargo::cargo_bin_cmd!("mercury")
+                .args([subcmd, "--help"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        let flags = parse_help_long_flags(&help);
+        assert!(
+            !flags.contains(&"--dry-run".to_string()),
+            "`mercury {subcmd} --help` should hide --dry-run, got flags: {flags:?}"
+        );
+        if subcmd == "completions" {
+            assert!(
+                !flags.contains(&"--json".to_string()),
+                "`mercury completions --help` should hide --json, got flags: {flags:?}"
+            );
+        } else {
+            assert!(
+                flags.contains(&"--json".to_string()),
+                "`mercury {subcmd} --help` should show --json, got flags: {flags:?}"
+            );
+        }
+    }
+
+    for subcmd in ["gen", "edit", "fill", "batch"] {
+        let help = String::from_utf8(
+            assert_cmd::cargo::cargo_bin_cmd!("mercury")
+                .args([subcmd, "--help"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        let flags = parse_help_long_flags(&help);
+        assert!(
+            flags.contains(&"--dry-run".to_string()),
+            "`mercury {subcmd} --help` should show --dry-run, got flags: {flags:?}"
+        );
+    }
+
+    // Explicit rejected invocations still exit with code 2.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["bench", "--dry-run"])
+        .assert()
+        .code(2);
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["completions", "bash", "--json"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn init_honors_config_path_rejects_global_conflict_and_respects_quiet() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let custom = dir.path().join("nested").join("dir").join("custom.toml");
+
+    let run = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // --config writes starter config to the specified path, creating missing parent dirs.
+    let out = run()
+        .args(["init", "--config"])
+        .arg(&custom)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with(&format!("wrote {}\n", custom.display())),
+        "expected wrote custom path, got: {stdout}"
+    );
+    assert!(stdout.contains("Next steps:"));
+    assert!(stdout.contains("mercury doctor"));
+    assert_eq!(
+        std::fs::read_to_string(&custom).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+    assert!(
+        !dir.path().join(".mercury.toml").exists(),
+        "init --config should not write ./.mercury.toml"
+    );
+
+    // Without --force, existing --config target fails with exit code 1.
+    run()
+        .args(["init", "--config"])
+        .arg(&custom)
+        .assert()
+        .code(1);
+
+    // --force with --quiet overwrites and suppresses next-steps guidance.
+    run()
+        .args(["init", "--force", "--quiet", "--config"])
+        .arg(&custom)
+        .assert()
+        .success()
+        .stdout(format!("wrote {}\n", custom.display()));
+
+    // --config with --json emits the JSON envelope and writes to the custom path.
+    let json_custom = dir.path().join("more").join("json.toml");
+    let json_out = run()
+        .args(["--config"])
+        .arg(&json_custom)
+        .args(["init", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["path"], json_custom.display().to_string());
+    assert_eq!(
+        std::fs::read_to_string(&json_custom).unwrap(),
+        mercury::config::STARTER_CONFIG
+    );
+
+    // Combining --config and --global fails with exit code 2 in plain and --json modes without writing files.
+    let conflict = dir.path().join("should-not-exist.toml");
+    let plain_err = run()
+        .args(["init", "--global", "--config"])
+        .arg(&conflict)
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(plain_err.stdout.is_empty());
+    let plain_stderr = String::from_utf8(plain_err.stderr).unwrap();
+    assert!(plain_stderr.contains("--config") && plain_stderr.contains("--global"));
+
+    let json_err = run()
+        .args(["init", "--global", "--json", "--config"])
+        .arg(&conflict)
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(json_err.stderr.is_empty());
+    let err_v: Value = serde_json::from_slice(&json_err.stdout).unwrap();
+    assert_eq!(err_v["ok"], false);
+    assert!(err_v["error"]
+        .as_str()
+        .unwrap()
+        .contains("init cannot combine --config with --global"));
+    assert!(!conflict.exists());
+    assert!(!xdg.join("mercury").join("config.toml").exists());
 }

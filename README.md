@@ -90,7 +90,7 @@ mercury mcp
 mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions` and `gen --stream`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, and `mcp` without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -154,7 +154,7 @@ Use an absolute `mercury` binary path in `command` if your MCP client runs with 
 
 ## Configuration
 
-`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`. Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
+`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`). Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
 
 ```toml
 default = "auto"                          # or a provider name
