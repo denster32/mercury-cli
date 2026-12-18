@@ -197,7 +197,7 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         runs: u32,
     },
-    /// List configured providers.
+    /// List configured providers (with -v, also extra request fields and profile values).
     Providers,
     /// Write a starter config (./.mercury.toml, or the global config with --global).
     Init {
@@ -821,6 +821,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Providers => {
+            let verbose = ctx.g.verbose;
             let rows: Vec<Value> = ctx
                 .cfg
                 .providers
@@ -834,6 +835,12 @@ async fn run(cli: Cli) -> Result<u8> {
                         "api_key_env": p.api_key_env,
                         "profiles": p.profiles.keys().collect::<Vec<_>>(),
                         "ready": ctx.cfg.is_provider_ready(name),
+                        "price_in_per_mtok": p.price_in_per_mtok,
+                        "price_out_per_mtok": p.price_out_per_mtok,
+                        "request_usage_cost": p.request_usage_cost,
+                        "timeout_secs": p.timeout_secs,
+                        "extra": p.extra,
+                        "profile_params": p.profiles,
                     })
                 })
                 .collect();
@@ -853,44 +860,64 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                let statuses: Vec<String> = rows
+                let entries: Vec<(&String, &config::Provider, String)> = ctx
+                    .cfg
+                    .providers
                     .iter()
-                    .map(|r| {
-                        let name = r["name"].as_str().unwrap_or("");
-                        if r["ready"].as_bool() == Some(true) {
+                    .map(|(name, p)| {
+                        let status = if ctx.cfg.is_provider_ready(name) {
                             "ready".to_string()
                         } else if name == "local" && !ctx.cfg.is_local_configured() {
                             "not configured".to_string()
-                        } else if let Some(env_var) =
-                            r["api_key_env"].as_str().filter(|s| !s.is_empty())
+                        } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty())
                         {
-                            format!("no ${env_var}")
+                            format!("no ${var}")
                         } else {
                             "no key".to_string()
-                        }
+                        };
+                        (name, p, status)
                     })
                     .collect();
-                let status_width = statuses.iter().map(String::len).max().unwrap_or(14).max(14);
-                for (r, status) in rows.into_iter().zip(statuses) {
-                    let name = r["name"].as_str().unwrap_or("");
+                let status_width = entries
+                    .iter()
+                    .map(|(_, _, status)| status.len())
+                    .max()
+                    .unwrap_or(14)
+                    .max(14);
+                for (name, p, status) in entries {
+                    let mut meta = vec![format_provider_pricing(p)];
+                    if p.request_usage_cost {
+                        meta.push("usage-cost".to_string());
+                    }
+                    if let Some(secs) = p.timeout_secs {
+                        meta.push(format!("timeout {secs}s"));
+                    }
                     println!(
-                        "{:<12} {:<status_width$} {:<10} {}  ({})",
+                        "{:<12} {:<status_width$} {:<10} {}  ({})  {}",
                         name,
                         status,
-                        if r["diffusion"].as_bool() == Some(true) {
-                            "diffusion"
-                        } else {
-                            "autoreg"
-                        },
-                        r["model"].as_str().unwrap_or(""),
-                        r["base_url"].as_str().unwrap_or(""),
+                        if p.diffusion { "diffusion" } else { "autoreg" },
+                        p.model,
+                        p.base_url,
+                        meta.join("  "),
                     );
-                    let profiles: Vec<&str> = r["profiles"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(Value::as_str).collect())
-                        .unwrap_or_default();
-                    if !profiles.is_empty() {
+                    if !p.profiles.is_empty() {
+                        let profiles: Vec<&str> = p.profiles.keys().map(String::as_str).collect();
                         println!("{:<12} profiles: {}", "", profiles.join(", "));
+                    }
+                    if verbose {
+                        if !p.extra.is_empty() {
+                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
+                        }
+                        for (prof_name, fields) in &p.profiles {
+                            if !fields.is_empty() {
+                                println!(
+                                    "{:<12} profile {prof_name}: {}",
+                                    "",
+                                    format_toml_map(fields)
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -902,6 +929,22 @@ async fn run(cli: Cli) -> Result<u8> {
             unreachable!("handled before config load")
         }
     }
+}
+
+fn format_provider_pricing(p: &config::Provider) -> String {
+    match (p.price_in_per_mtok, p.price_out_per_mtok) {
+        (Some(pin), Some(pout)) => format!("${pin:.2}/${pout:.2}"),
+        (Some(pin), None) => format!("${pin:.2}/?"),
+        (None, Some(pout)) => format!("?/${pout:.2}"),
+        (None, None) => "unpriced".to_string(),
+    }
+}
+
+fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn run_file_jobs(
