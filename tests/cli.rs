@@ -4755,3 +4755,211 @@ fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
         .unwrap()
         .contains("verify passed"));
 }
+
+#[test]
+fn multi_file_edit_shares_stable_prefix_and_reports_cached_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ctx_b.rs"), "pub const B: usize = 2;\n").unwrap();
+    std::fs::write(dir.path().join("ctx_a.rs"), "pub const A: usize = 1;\n").unwrap();
+    std::fs::write(dir.path().join("one.rs"), "fn one() {}\n").unwrap();
+    std::fs::write(dir.path().join("two.rs"), "fn two() {}\n").unwrap();
+
+    // 1. Provider returns prompt_tokens_details.cached_tokens.
+    let stub = Stub::start(|_, n| {
+        let cached = if n == 1 { 40 } else { 80 };
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{ "message": { "role": "assistant", "content": "```rs\nfn ok() {}\n```" }, "finish_reason": "stop" }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "prompt_tokens_details": { "cached_tokens": cached }
+                }
+            }),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "-j",
+            "1",
+            "edit",
+            "-i",
+            "rename function to ok",
+            "-c",
+            "ctx_b.rs",
+            "-c",
+            "./ctx_a.rs",
+            "-c",
+            "ctx_a.rs",
+            "one.rs",
+            "two.rs",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["usage"]["cached_tokens"], 120);
+    assert_eq!(body["files"][0]["meta"]["usage"]["cached_tokens"], 40);
+    assert_eq!(body["files"][1]["meta"]["usage"]["cached_tokens"], 80);
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("200 in (120 cached) + 100 out tok"),
+        "stderr was: {stderr}"
+    );
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let p1 = user_prompt(&reqs[0]);
+    let p2 = user_prompt(&reqs[1]);
+    let (prefix1, _) = p1.split_once("File `one.rs`:").unwrap();
+    let (prefix2, _) = p2.split_once("File `two.rs`:").unwrap();
+    assert_eq!(prefix1, prefix2);
+    assert!(
+        prefix1.find("Reference file `ctx_a.rs`").unwrap()
+            < prefix1.find("Reference file `ctx_b.rs`").unwrap()
+    );
+    assert!(
+        prefix1.find("Reference file `ctx_b.rs`").unwrap()
+            < prefix1.find("Instruction: rename function to ok").unwrap()
+    );
+    assert_eq!(prefix1.matches("Reference file `ctx_a.rs`").count(), 1);
+
+    // 2. Provider omits prompt_tokens_details -> cached_tokens is omitted from JSON and stderr.
+    let uncached_stub = Stub::start(|_, _| (200, reply("```rs\nfn ok() {}\n```")));
+    let uncached_cfg = stub_config(dir.path(), &uncached_stub.url);
+    let out = mercury(dir.path(), &uncached_cfg)
+        .args(["--json", "edit", "-i", "rename", "one.rs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(body["usage"].get("cached_tokens").is_none());
+    assert!(body["files"][0]["meta"]["usage"]
+        .get("cached_tokens")
+        .is_none());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("cached"), "stderr was: {stderr}");
+}
+
+#[test]
+fn batch_and_gen_canonicalize_context_and_report_cached_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dir.path().join("z_ctx.rs"), "// z\n").unwrap();
+    std::fs::write(dir.path().join("a_ctx.rs"), "// a\n").unwrap();
+
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{ "message": { "role": "assistant", "content": "```rs\nfn b() {}\n```" }, "finish_reason": "stop" }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 40,
+                    "prompt_tokens_details": { "cached_tokens": 75 }
+                }
+            }),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Mixed batch with unsorted/duplicate context paths.
+    let jobs = [
+        json!({
+            "id": "e1",
+            "op": "edit",
+            "file": "a.rs",
+            "instruction": "rename to b",
+            "context": ["z_ctx.rs", "./a_ctx.rs", "a_ctx.rs"]
+        }),
+        json!({
+            "id": "g1",
+            "op": "gen",
+            "prompt": "explain",
+            "context": ["z_ctx.rs", "./a_ctx.rs", "a_ctx.rs"]
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "-j", "1", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["results"][0]["meta"]["usage"]["cached_tokens"], 75);
+    assert_eq!(body["results"][1]["meta"]["usage"]["cached_tokens"], 75);
+
+    let reqs = stub.requests.lock().unwrap();
+    let edit_prompt = user_prompt(&reqs[0]);
+    let gen_prompt = user_prompt(&reqs[1]);
+    assert!(edit_prompt.find("a_ctx.rs").unwrap() < edit_prompt.find("z_ctx.rs").unwrap());
+    assert!(
+        edit_prompt.find("z_ctx.rs").unwrap()
+            < edit_prompt.find("Instruction: rename to b").unwrap()
+    );
+    assert!(
+        edit_prompt.find("Instruction: rename to b").unwrap()
+            < edit_prompt.find("File `a.rs`:").unwrap()
+    );
+    assert_eq!(edit_prompt.matches("a_ctx.rs").count(), 1);
+    assert!(gen_prompt.find("a_ctx.rs").unwrap() < gen_prompt.find("z_ctx.rs").unwrap());
+    assert_eq!(gen_prompt.matches("a_ctx.rs").count(), 1);
+    drop(reqs);
+
+    // `gen --json` reports cached_tokens in meta.usage and stderr stats.
+    let gen_out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let gen_body: Value = serde_json::from_slice(&gen_out.stdout).unwrap();
+    assert_eq!(gen_body["meta"]["usage"]["cached_tokens"], 75);
+    let gen_stderr = String::from_utf8(gen_out.stderr).unwrap();
+    assert!(gen_stderr.contains("75 cached"), "stderr was: {gen_stderr}");
+
+    // `cached_tokens: 0` is kept in JSON (reported by provider) but suppressed in stderr stats.
+    let zero_stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 10,
+                    "prompt_tokens_details": { "cached_tokens": 0 }
+                }
+            }),
+        )
+    });
+    let zero_cfg = stub_config(dir.path(), &zero_stub.url);
+    let zero_out = mercury(dir.path(), &zero_cfg)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let zero_body: Value = serde_json::from_slice(&zero_out.stdout).unwrap();
+    assert_eq!(zero_body["meta"]["usage"]["cached_tokens"], 0);
+    let zero_stderr = String::from_utf8(zero_out.stderr).unwrap();
+    assert!(!zero_stderr.contains("cached"), "stderr was: {zero_stderr}");
+}

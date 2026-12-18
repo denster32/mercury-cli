@@ -4,12 +4,14 @@
 //! "whole block" tasks: a diffusion LLM denoises a whole span in parallel, so
 //! regenerating a complete file or region is its sweet spot.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use similar::TextDiff;
 
+use crate::ops;
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 
 pub const DEFAULT_FILL_MARKER: &str = "MERCURY:FILL";
@@ -465,9 +467,49 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
+fn canonicalize_context<'a>(
+    context: &'a [(String, String)],
+    exclude: &HashSet<PathBuf>,
+) -> Vec<(PathBuf, &'a (String, String))> {
+    let mut entries: Vec<(PathBuf, &'a (String, String))> = context
+        .iter()
+        .map(|entry| (ops::normalize_target_path(Path::new(&entry.0)), entry))
+        .filter(|(canon, _)| !exclude.contains(canon))
+        .collect();
+    entries.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1 .0.len().cmp(&b.1 .0.len()))
+            .then_with(|| a.1 .0.cmp(&b.1 .0))
+    });
+    entries.dedup_by(|a, b| a.0 == b.0);
+    entries
+}
+
+fn ordered_context<'a>(
+    shared: &'a [(String, String)],
+    extra: &'a [(String, String)],
+) -> Vec<&'a (String, String)> {
+    let empty = HashSet::new();
+    let shared_entries = canonicalize_context(shared, &empty);
+    let seen: HashSet<PathBuf> = shared_entries.iter().map(|(c, _)| c.clone()).collect();
+    let extra_entries = canonicalize_context(extra, &seen);
+    shared_entries
+        .into_iter()
+        .chain(extra_entries)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
 fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
+    gen_messages_with_shared(&[], req)
+}
+
+fn gen_messages_with_shared(
+    shared_context: &[(String, String)],
+    req: &GenRequest,
+) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
-    for (path, body) in &req.context {
+    for (path, body) in ordered_context(shared_context, &req.context) {
         user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
     }
     user.push_str(&req.prompt);
@@ -488,7 +530,15 @@ fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
-    let (messages, opts) = gen_messages(req);
+    generate_with_shared(client, &[], req).await
+}
+
+pub(crate) async fn generate_with_shared(
+    client: &Client,
+    shared_context: &[(String, String)],
+    req: &GenRequest,
+) -> Result<GenResult> {
+    let (messages, opts) = gen_messages_with_shared(shared_context, req);
     let c = client.chat(&messages, &opts).await?;
     let output = if req.code_only {
         extract_code(&c.text)
@@ -647,9 +697,17 @@ pub struct EditOutcome {
     pub meta: Meta,
 }
 
+#[cfg(test)]
 fn context_block(context: &[(String, String)]) -> String {
+    context_block_with_shared(&[], context)
+}
+
+fn context_block_with_shared(
+    shared_context: &[(String, String)],
+    context: &[(String, String)],
+) -> String {
     let mut s = String::new();
-    for (path, body) in context {
+    for (path, body) in ordered_context(shared_context, context) {
         s.push_str(&format!(
             "Reference file `{path}` (read-only):\n```\n{body}\n```\n\n"
         ));
@@ -661,17 +719,25 @@ fn context_block(context: &[(String, String)]) -> String {
 type Splice<'a> = (Vec<&'a str>, Vec<&'a str>);
 
 pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
+    edit_with_shared(client, &[], req).await
+}
+
+pub(crate) async fn edit_with_shared(
+    client: &Client,
+    shared_context: &[(String, String)],
+    req: &EditRequest<'_>,
+) -> Result<EditOutcome> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
-    let ctx = context_block(req.context);
+    let ctx = context_block_with_shared(shared_context, req.context);
 
     let (user, splice, budget): (String, Option<Splice>, u32) = match req.range {
         None => (
             format!(
-                "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
-                 Return the entire updated file.",
+                "{ctx}Instruction: {}\n\nReturn the entire updated file.\n\n\
+                 File `{display}`:\n```{lang}\n{}\n```",
+                req.instruction,
                 req.original.trim_end_matches(['\r', '\n']),
-                req.instruction
             ),
             None,
             completion_budget(req.original, 1024),
@@ -692,15 +758,15 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
             let budget = completion_budget(&region, 1024);
             (
                 format!(
-                    "{ctx}File `{display}`, code before the region:\n```{lang}\n{}\n```\n\n\
+                    "{ctx}Instruction: {}\n\nReturn only the rewritten REGION.\n\n\
+                     File `{display}`, code before the region:\n```{lang}\n{}\n```\n\n\
                      REGION to rewrite (lines {}-{}):\n```{lang}\n{region}\n```\n\n\
-                     Code after the region:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
-                     Return only the rewritten REGION.",
+                     Code after the region:\n```{lang}\n{}\n```",
+                    req.instruction,
                     before.join("\n"),
                     r.start,
                     r.end,
                     after.join("\n"),
-                    req.instruction
                 ),
                 Some((before, after)),
                 budget,
@@ -763,6 +829,14 @@ pub struct FillOutcome {
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
+    fill_with_shared(client, &[], req).await
+}
+
+pub(crate) async fn fill_with_shared(
+    client: &Client,
+    shared_context: &[(String, String)],
+    req: &FillRequest<'_>,
+) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
@@ -792,7 +866,7 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
-    let ctx = context_block(req.context);
+    let ctx = context_block_with_shared(shared_context, req.context);
     let prefix = lines[..idx].join("\n");
     let suffix = lines[idx + 1..].join("\n");
     let mut user = format!(
@@ -1231,5 +1305,170 @@ class Loader:
             many.contains("matched 2 declarations") && many.contains("3, 6"),
             "got: {many}"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_prompts_place_context_and_instruction_before_file_code() {
+        let ctx_unsorted = vec![
+            ("b.rs".to_string(), "pub const B: u8 = 2;".to_string()),
+            ("./a.rs".to_string(), "pub const A: u8 = 1;".to_string()),
+            ("a.rs".to_string(), "pub const A: u8 = 1;".to_string()),
+            (
+                "sub/../b.rs".to_string(),
+                "pub const B: u8 = 2;".to_string(),
+            ),
+        ];
+        let ctx_sorted = vec![
+            ("a.rs".to_string(), "pub const A: u8 = 1;".to_string()),
+            ("b.rs".to_string(), "pub const B: u8 = 2;".to_string()),
+        ];
+
+        // Whole-file mode across two different files with unsorted/duplicate vs sorted context.
+        let (client, recorded) = crate::test_support::mock_client("```rs\nfn updated() {}\n```");
+        edit(
+            &client,
+            &EditRequest {
+                path: Path::new("first.rs"),
+                original: "fn one() {}\n",
+                instruction: "rename to updated",
+                range: None,
+                context: &ctx_unsorted,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        edit(
+            &client,
+            &EditRequest {
+                path: Path::new("second.rs"),
+                original: "fn two() {}\n",
+                instruction: "rename to updated",
+                range: None,
+                context: &ctx_sorted,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        {
+            let reqs = recorded.lock().unwrap();
+            let p1 = reqs[0]["messages"][1]["content"].as_str().unwrap();
+            let p2 = reqs[1]["messages"][1]["content"].as_str().unwrap();
+
+            let (prefix1, _) = p1.split_once("File `first.rs`:").unwrap();
+            let (prefix2, _) = p2.split_once("File `second.rs`:").unwrap();
+            assert_eq!(prefix1, prefix2);
+            assert!(
+                prefix1.find("Reference file `a.rs`").unwrap()
+                    < prefix1.find("Reference file `b.rs`").unwrap()
+            );
+            assert!(
+                prefix1.find("Reference file `b.rs`").unwrap()
+                    < prefix1.find("Instruction: rename to updated").unwrap()
+            );
+            assert_eq!(prefix1.matches("Reference file `a.rs`").count(), 1);
+            assert_eq!(prefix1.matches("Reference file `b.rs`").count(), 1);
+        }
+
+        // Region mode also places context and Instruction: before per-file code.
+        let (client, recorded) = crate::test_support::mock_client("```rs\nline2_new\n```");
+        edit(
+            &client,
+            &EditRequest {
+                path: Path::new("region_a.rs"),
+                original: "line1\nline2\nline3\n",
+                instruction: "rewrite middle",
+                range: Some(LineRange { start: 2, end: 2 }),
+                context: &ctx_unsorted,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        edit(
+            &client,
+            &EditRequest {
+                path: Path::new("region_b.rs"),
+                original: "x1\nx2\nx3\n",
+                instruction: "rewrite middle",
+                range: Some(LineRange { start: 2, end: 2 }),
+                context: &ctx_sorted,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        let r1 = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        let r2 = reqs[1]["messages"][1]["content"].as_str().unwrap();
+        let (rprefix1, _) = r1
+            .split_once("File `region_a.rs`, code before the region:")
+            .unwrap();
+        let (rprefix2, _) = r2
+            .split_once("File `region_b.rs`, code before the region:")
+            .unwrap();
+        assert_eq!(rprefix1, rprefix2);
+        assert!(
+            rprefix1.find("Reference file `a.rs`").unwrap()
+                < rprefix1.find("Reference file `b.rs`").unwrap()
+        );
+        assert!(
+            rprefix1.find("Reference file `b.rs`").unwrap()
+                < rprefix1.find("Instruction: rewrite middle").unwrap()
+        );
+    }
+
+    #[test]
+    fn context_block_and_gen_messages_canonicalize_and_deduplicate() {
+        let unsorted = vec![
+            ("z.rs".to_string(), "Z".to_string()),
+            ("./a.rs".to_string(), "A".to_string()),
+            ("a.rs".to_string(), "A".to_string()),
+            ("dir/../z.rs".to_string(), "Z".to_string()),
+        ];
+        let sorted = vec![
+            ("a.rs".to_string(), "A".to_string()),
+            ("z.rs".to_string(), "Z".to_string()),
+        ];
+
+        assert_eq!(context_block(&unsorted), context_block(&sorted));
+        let block = context_block(&unsorted);
+        assert!(
+            block.find("Reference file `a.rs`").unwrap()
+                < block.find("Reference file `z.rs`").unwrap()
+        );
+        assert_eq!(block.matches("Reference file `a.rs`").count(), 1);
+        assert_eq!(block.matches("Reference file `z.rs`").count(), 1);
+
+        let (m1, _) = gen_messages(&GenRequest {
+            prompt: "hello".into(),
+            system: None,
+            context: unsorted,
+            code_only: false,
+            max_tokens: None,
+            temperature: None,
+        });
+        let (m2, _) = gen_messages(&GenRequest {
+            prompt: "hello".into(),
+            system: None,
+            context: sorted,
+            code_only: false,
+            max_tokens: None,
+            temperature: None,
+        });
+        assert_eq!(m1[0].content, m2[0].content);
+        assert!(
+            m1[0].content.find("File `a.rs`:").unwrap()
+                < m1[0].content.find("File `z.rs`:").unwrap()
+        );
+        assert_eq!(m1[0].content.matches("File `a.rs`:").count(), 1);
+        assert_eq!(m1[0].content.matches("File `z.rs`:").count(), 1);
     }
 }

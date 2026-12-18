@@ -220,7 +220,12 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
     }
 }
 
-async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+async fn run_one(
+    client: &Client,
+    job: &FileJob,
+    shared_context: &[(String, String)],
+    opts: &RunOptions,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
@@ -241,8 +246,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 Ok(r) => r,
                 Err(e) => return failed(&job.path, format!("{e:#}")),
             };
-            tasks::edit(
+            tasks::edit_with_shared(
                 client,
+                shared_context,
                 &EditRequest {
                     path: &job.path,
                     original: &original,
@@ -256,8 +262,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             .await
             .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill { marker, hint } => tasks::fill(
+        FileTask::Fill { marker, hint } => tasks::fill_with_shared(
             client,
+            shared_context,
             &FillRequest {
                 path: &job.path,
                 original: &original,
@@ -739,6 +746,15 @@ pub(crate) async fn verify_and_rollback(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
+    run_jobs_with_shared(client, jobs, &[], opts).await
+}
+
+pub(crate) async fn run_jobs_with_shared(
+    client: &Client,
+    jobs: &[FileJob],
+    shared_context: &[(String, String)],
+    opts: &RunOptions,
+) -> RunReport {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
@@ -751,7 +767,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
         async move {
             match dup {
                 Some(e) => failed(&jobs[i].path, e),
-                None => run_one(client, &jobs[i], opts).await,
+                None => run_one(client, &jobs[i], shared_context, opts).await,
             }
         }
     })
@@ -810,14 +826,26 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     }
 }
 
-/// Read `--context` files as (path, body) pairs.
+/// Read `--context` files as (path, body) pairs in canonical normalized path order,
+/// dropping duplicate entries.
 pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
+    let mut ordered: Vec<(PathBuf, &PathBuf, String)> = paths
+        .iter()
+        .map(|p| (normalize_target_path(p), p, p.display().to_string()))
+        .collect();
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.len().cmp(&b.2.len()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ordered.dedup_by(|a, b| a.0 == b.0);
+
+    let mut out = Vec::with_capacity(ordered.len());
+    for (_, p, display) in ordered {
         let body = tokio::fs::read_to_string(p)
             .await
-            .with_context(|| format!("reading context file {}", p.display()))?;
-        out.push((p.display().to_string(), body));
+            .with_context(|| format!("reading context file {display}"))?;
+        out.push((display, body));
     }
     Ok(out)
 }
@@ -1023,6 +1051,30 @@ mod tests {
         assert!(
             msg.contains(&format!("reading context file {}", missing.display())),
             "got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_context_sorts_canonically_and_deduplicates_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "alpha").unwrap();
+        std::fs::write(&b, "beta").unwrap();
+
+        let b_alias = sub.join("../b.txt");
+        let a_alias = dir.path().join(".").join("a.txt");
+        let got = read_context(&[b_alias, a_alias, a.clone(), b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (a.display().to_string(), "alpha".to_string()),
+                (b.display().to_string(), "beta".to_string()),
+            ]
         );
     }
 
