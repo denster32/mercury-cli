@@ -4755,3 +4755,175 @@ fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
         .unwrap()
         .contains("verify passed"));
 }
+
+#[test]
+fn cli_gen_edit_fill_and_batch_expand_directory_and_glob_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let types_dir = dir.path().join("types");
+    std::fs::create_dir_all(types_dir.join("sub")).unwrap();
+    std::fs::create_dir_all(types_dir.join(".git")).unwrap();
+    std::fs::write(types_dir.join("a.rs"), "pub struct Alpha;\n").unwrap();
+    std::fs::write(types_dir.join("sub/b.rs"), "pub struct Beta;\n").unwrap();
+    std::fs::write(types_dir.join("notes.md"), "ignored by *.rs glob\n").unwrap();
+    std::fs::write(types_dir.join("bin.dat"), b"bin\0data").unwrap();
+    std::fs::write(types_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    std::fs::write(dir.path().join("target.rs"), "fn old() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("hole.rs"),
+        "fn f() {\n    // MERCURY:FILL use Alpha and Beta\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("MERCURY:FILL") || prompt.contains("infill") {
+            (200, reply("```rust\n    let _ = (Alpha, Beta);\n```"))
+        } else {
+            (200, reply("```rust\nfn updated() {}\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. `mercury gen -c types` expands directory recursively, skips .git and binary, sorts paths.
+    mercury(dir.path(), &cfg)
+        .args(["gen", "-c", "types", "summarize"])
+        .assert()
+        .success();
+    let gen_prompt = user_prompt(&stub.last());
+    let pos_a = gen_prompt
+        .find("pub struct Alpha;")
+        .expect("Alpha in gen prompt");
+    let pos_b = gen_prompt
+        .find("pub struct Beta;")
+        .expect("Beta in gen prompt");
+    assert!(
+        pos_a < pos_b,
+        "context blocks should be sorted: {gen_prompt}"
+    );
+    assert!(!gen_prompt.contains("refs/heads/main"));
+    assert!(!gen_prompt.contains("bin\0data"));
+
+    // 2. `mercury edit -c "types/**/*.rs"` expands glob and skips non-matching files.
+    mercury(dir.path(), &cfg)
+        .args(["edit", "target.rs", "-i", "rename", "-c", "types/**/*.rs"])
+        .assert()
+        .success();
+    let edit_prompt = user_prompt(&stub.last());
+    assert!(edit_prompt.contains("pub struct Alpha;"));
+    assert!(edit_prompt.contains("pub struct Beta;"));
+    assert!(!edit_prompt.contains("ignored by *.rs glob"));
+
+    // 3. `mercury fill -c "types/**/*.rs"` expands glob.
+    mercury(dir.path(), &cfg)
+        .args(["fill", "hole.rs", "-c", "types/**/*.rs"])
+        .assert()
+        .success();
+    let fill_prompt = user_prompt(&stub.last());
+    assert!(fill_prompt.contains("pub struct Alpha;"));
+    assert!(fill_prompt.contains("pub struct Beta;"));
+
+    // 4. `mercury batch` expands directory and glob context entries.
+    let jobs = [
+        json!({"id":"g1","op":"gen","prompt":"hi","context":["types"]}),
+        json!({"id":"e1","op":"edit","file":"target.rs","instruction":"rename","context":["types/**/*.rs"]}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let batch_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let batch_body: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(batch_body["ok"], true);
+    let batch_edit_prompt = user_prompt(&stub.last());
+    assert!(batch_edit_prompt.contains("pub struct Alpha;"));
+    assert!(batch_edit_prompt.contains("pub struct Beta;"));
+
+    // 5. Empty glob fails before any provider request.
+    let before = stub.count();
+    let err_out = mercury(dir.path(), &cfg)
+        .args(["gen", "-c", "types/*.py", "hi"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), before);
+    assert!(String::from_utf8_lossy(&err_out.stderr).contains("matched no readable text files"));
+}
+
+#[test]
+fn mcp_tools_expand_directory_and_glob_context_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx_dir = dir.path().join("ctx");
+    std::fs::create_dir_all(ctx_dir.join("nested")).unwrap();
+    std::fs::write(ctx_dir.join("a.rs"), "const A: i32 = 1;\n").unwrap();
+    std::fs::write(ctx_dir.join("nested/b.rs"), "const B: i32 = 2;\n").unwrap();
+    std::fs::write(ctx_dir.join("skip.txt"), "skip me\n").unwrap();
+    std::fs::write(dir.path().join("edit_me.rs"), "fn x() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("fill_me.rs"),
+        "fn y() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn ok() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["edit_me.rs"],"instruction":"update","context_files":["ctx/**/*.rs"]}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"fill_me.rs","context_files":["ctx"]}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"use ctx","context_files":["ctx/**/*.rs"]}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"empty","context_files":["ctx/*.py"]}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    for id in [1, 2, 3] {
+        let r = replies.iter().find(|v| v["id"] == id).unwrap();
+        assert_eq!(r["result"]["isError"], false, "reply {id}: {r}");
+    }
+    let r4 = replies.iter().find(|v| v["id"] == 4).unwrap();
+    assert_eq!(r4["result"]["isError"], true);
+    assert!(r4["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("matched no readable text files"));
+
+    // Only the 3 valid calls should have hit the stub provider.
+    assert_eq!(stub.count(), 3);
+    let reqs = stub.requests.lock().unwrap();
+    let edit_prompt = user_prompt(&reqs[0]);
+    assert!(edit_prompt.contains("const A: i32 = 1;"));
+    assert!(edit_prompt.contains("const B: i32 = 2;"));
+    assert!(!edit_prompt.contains("skip me"));
+
+    let fill_prompt = user_prompt(&reqs[1]);
+    assert!(fill_prompt.contains("const A: i32 = 1;"));
+    assert!(fill_prompt.contains("const B: i32 = 2;"));
+    assert!(fill_prompt.contains("skip me"));
+
+    let gen_prompt = user_prompt(&reqs[2]);
+    assert!(gen_prompt.contains("const A: i32 = 1;"));
+    assert!(gen_prompt.contains("const B: i32 = 2;"));
+    assert!(!gen_prompt.contains("skip me"));
+}
