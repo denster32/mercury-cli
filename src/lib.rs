@@ -8,6 +8,7 @@
 
 pub mod batch;
 pub mod config;
+pub mod dotenv;
 pub mod mcp;
 pub mod ops;
 pub mod provider;

@@ -50,6 +50,11 @@ struct Global {
     /// Use this config file instead of the global + project config.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Load environment variables from this .env file (highest file precedence;
+    /// existing process environment variables still win).
+    #[arg(long = "env-file", global = true, value_name = "PATH")]
+    #[allow(dead_code)] // Handled before Cli::try_parse() via extract_env_file_arg.
+    env_file: Option<PathBuf>,
     /// Emit machine-readable JSON on stdout.
     #[arg(long, global = true)]
     json: bool,
@@ -822,6 +827,43 @@ where
     false
 }
 
+fn extract_env_file_arg<I, S>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter().skip(1).peekable();
+    let mut env_file = None;
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--env-file" {
+            if let Some(next) = iter.peek() {
+                let next_os = next.as_ref();
+                if next_os == "--" || next_os.to_str().is_some_and(|s| s.starts_with('-')) {
+                    continue;
+                }
+                env_file = Some(PathBuf::from(next_os));
+                iter.next();
+            }
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--env-file=")) {
+            env_file = Some(PathBuf::from(val));
+        }
+    }
+    env_file
+}
+
+fn emit_runtime_error(msg: &str, json: bool) -> ExitCode {
+    if json {
+        println!("{}", json!({ "ok": false, "error": msg }));
+    } else {
+        eprintln!("mercury: error: {msg}");
+    }
+    ExitCode::from(exit::ERROR)
+}
+
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
         let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
@@ -868,15 +910,21 @@ fn check_usage(
     Some(emit_usage_error(msg, json, stdout, stderr))
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let raw_args: Vec<_> = std::env::args_os().collect();
+    let pre_json = has_json_flag(&raw_args);
+    let env_file = extract_env_file_arg(&raw_args);
+    if let Err(e) = mercury::dotenv::load_and_apply(env_file.as_deref()) {
+        return emit_runtime_error(&format!("{e:#}"), pre_json);
+    }
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
                 err.exit();
             }
-            if has_json_flag(std::env::args_os()) {
+            if pre_json {
                 return ExitCode::from(emit_usage_error(
                     err.to_string().trim(),
                     true,
@@ -897,16 +945,16 @@ async fn main() -> ExitCode {
         return ExitCode::from(code);
     }
     let json = cli.global.json;
-    match run(cli).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return emit_runtime_error(&format!("failed to start async runtime: {e}"), json),
+    };
+    match rt.block_on(run(cli)) {
         Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            if json {
-                println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
-            } else {
-                eprintln!("mercury: error: {e:#}");
-            }
-            ExitCode::from(exit::ERROR)
-        }
+        Err(e) => emit_runtime_error(&format!("{e:#}"), json),
     }
 }
 
@@ -923,6 +971,42 @@ mod tests {
         assert!(!has_json_flag(["mercury", "--bogus", "--", "--json"]));
         assert!(!has_json_flag(["--json", "gen"]));
         assert!(!has_json_flag(["mercury", "gen", "hi"]));
+    }
+
+    #[test]
+    fn extract_env_file_arg_handles_forms_and_double_dash() {
+        assert_eq!(
+            extract_env_file_arg(["mercury", "--env-file", "custom.env", "gen"]),
+            Some(PathBuf::from("custom.env"))
+        );
+        assert_eq!(
+            extract_env_file_arg(["mercury", "gen", "--env-file=custom.env"]),
+            Some(PathBuf::from("custom.env"))
+        );
+        assert_eq!(
+            extract_env_file_arg([
+                "mercury",
+                "--env-file",
+                "a.env",
+                "--",
+                "--env-file",
+                "b.env"
+            ]),
+            Some(PathBuf::from("a.env"))
+        );
+        assert_eq!(
+            extract_env_file_arg(["mercury", "gen", "--", "--env-file", "b.env"]),
+            None
+        );
+        assert_eq!(extract_env_file_arg(["mercury", "--env-file"]), None);
+        assert_eq!(
+            extract_env_file_arg(["mercury", "--env-file", "--json"]),
+            None
+        );
+        assert_eq!(
+            extract_env_file_arg(["mercury", "--env-file", "--", "a.env"]),
+            None
+        );
     }
 
     fn dummy_apply() -> ApplyArgs {
