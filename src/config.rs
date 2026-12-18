@@ -72,6 +72,52 @@ impl Provider {
             ),
         }
     }
+
+    /// Apply a CLI `--model` override. No-op when `model` is absent or matches
+    /// the configured model. When switching models, preserves explicit zero
+    /// pricing (e.g. local servers), clears non-zero pricing so stale rates are
+    /// not applied to another model, and recomputes `diffusion`.
+    pub fn apply_model_override(&mut self, model: Option<&str>) {
+        let Some(m) = model.filter(|m| self.model != *m) else {
+            return;
+        };
+        if !(self.price_in_per_mtok == Some(0.0) && self.price_out_per_mtok == Some(0.0)) {
+            self.price_in_per_mtok = None;
+            self.price_out_per_mtok = None;
+        }
+        self.model = m.to_string();
+        self.diffusion = looks_like_diffusion(m);
+    }
+}
+
+/// Readiness state of a configured provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderReadiness {
+    Ready,
+    NotConfigured,
+    MissingKey,
+}
+
+impl ProviderReadiness {
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Machine-readable status code and setup hint for unready providers.
+    /// Returns `None` when the provider is ready.
+    pub fn unready_status(self, provider: &Provider) -> Option<(&'static str, String)> {
+        match self {
+            Self::Ready => None,
+            Self::NotConfigured => Some((
+                "not_configured",
+                "set MERCURY_LOCAL_URL or add [providers.local] in config".to_string(),
+            )),
+            Self::MissingKey => Some((
+                "missing_key",
+                format!("set ${}", provider.api_key_env.as_deref().unwrap_or("")),
+            )),
+        }
+    }
 }
 
 /// Partial provider definition from a config file. Every field is optional so
@@ -440,14 +486,40 @@ impl Config {
         self.local_configured || env::var("MERCURY_LOCAL_URL").is_ok()
     }
 
-    pub fn is_provider_ready(&self, name: &str) -> bool {
+    pub fn provider_readiness(&self, name: &str) -> ProviderReadiness {
         let Some(p) = self.providers.get(name) else {
-            return false;
+            return ProviderReadiness::NotConfigured;
         };
         if name == "local" && !self.is_local_configured() {
-            return false;
+            return ProviderReadiness::NotConfigured;
         }
-        p.is_ready()
+        if p.is_ready() {
+            ProviderReadiness::Ready
+        } else {
+            ProviderReadiness::MissingKey
+        }
+    }
+
+    pub fn is_provider_ready(&self, name: &str) -> bool {
+        self.provider_readiness(name).is_ready()
+    }
+
+    /// Resolve a single named provider (when `requested` is `Some(name)` and
+    /// not `"auto"`), or all configured providers otherwise.
+    pub fn select_providers(&self, requested: Option<&str>) -> Result<Vec<(String, Provider)>> {
+        match requested {
+            Some(name) if name != "auto" => {
+                let (k, p) = self.providers.get_key_value(name).with_context(|| {
+                    format!("unknown provider `{name}` (see `mercury providers`)")
+                })?;
+                Ok(vec![(k.clone(), p.clone())])
+            }
+            _ => Ok(self
+                .providers
+                .iter()
+                .map(|(k, p)| (k.clone(), p.clone()))
+                .collect()),
+        }
     }
 
     /// Providers to try, in order, for a request. A named provider is tried alone;
@@ -941,5 +1013,133 @@ modle = "typo"
         assert_eq!(normalize_profile(None), None);
         assert_eq!(normalize_profile(Some("")), None);
         assert_eq!(normalize_profile(Some("fast")), Some("fast"));
+    }
+
+    #[test]
+    fn apply_model_override_skips_unchanged_and_handles_pricing_and_diffusion() {
+        // None or identical model is a no-op, preserving explicit diffusion flag and prices.
+        let mut p = presets()["zenmux"].clone();
+        p.diffusion = false;
+        p.apply_model_override(None);
+        assert_eq!(p.model, "inclusionai/llada2.1-flash");
+        assert!(!p.diffusion);
+        assert_eq!(p.price_in_per_mtok, Some(0.28));
+        assert_eq!(p.price_out_per_mtok, Some(2.85));
+
+        p.apply_model_override(Some("inclusionai/llada2.1-flash"));
+        assert!(!p.diffusion);
+        assert_eq!(p.price_in_per_mtok, Some(0.28));
+        assert_eq!(p.price_out_per_mtok, Some(2.85));
+
+        // Different non-diffusion model clears non-zero prices and updates diffusion.
+        let mut paid = presets()["zenmux"].clone();
+        paid.apply_model_override(Some("qwen/qwen3-coder"));
+        assert_eq!(paid.model, "qwen/qwen3-coder");
+        assert!(!paid.diffusion);
+        assert_eq!(paid.price_in_per_mtok, None);
+        assert_eq!(paid.price_out_per_mtok, None);
+
+        // Different diffusion model clears non-zero prices and enables diffusion.
+        let mut autoreg = presets()["openrouter"].clone();
+        autoreg.apply_model_override(Some("inclusionai/llada2.1-flash"));
+        assert_eq!(autoreg.model, "inclusionai/llada2.1-flash");
+        assert!(autoreg.diffusion);
+        assert_eq!(autoreg.price_in_per_mtok, None);
+        assert_eq!(autoreg.price_out_per_mtok, None);
+
+        // Zero-priced provider (e.g. local) preserves zero pricing across model override.
+        let mut local = presets()["local"].clone();
+        local.apply_model_override(Some("qwen3-coder"));
+        assert_eq!(local.model, "qwen3-coder");
+        assert!(!local.diffusion);
+        assert_eq!(local.price_in_per_mtok, Some(0.0));
+        assert_eq!(local.price_out_per_mtok, Some(0.0));
+    }
+
+    #[test]
+    fn provider_readiness_classifies_states_and_unready_status() {
+        let mut file = ConfigFile::default();
+        file.providers.insert(
+            "no_auth".into(),
+            ProviderOverride {
+                base_url: Some("http://127.0.0.1:4000/v1".into()),
+                model: Some("m".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        file.providers.insert(
+            "needs_key".into(),
+            ProviderOverride {
+                base_url: Some("https://example.com/v1".into()),
+                model: Some("m".into()),
+                api_key_env: Some("MERCURY_TEST_SURELY_UNSET_READINESS_KEY".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        let cfg = Config::from_file(file, vec![]).unwrap();
+
+        assert_eq!(cfg.provider_readiness("no_auth"), ProviderReadiness::Ready);
+        assert!(cfg.provider_readiness("no_auth").is_ready());
+        assert_eq!(
+            cfg.provider_readiness("no_auth")
+                .unready_status(&cfg.providers["no_auth"]),
+            None
+        );
+
+        assert_eq!(
+            cfg.provider_readiness("needs_key"),
+            ProviderReadiness::MissingKey
+        );
+        assert!(!cfg.provider_readiness("needs_key").is_ready());
+        assert_eq!(
+            cfg.provider_readiness("needs_key")
+                .unready_status(&cfg.providers["needs_key"]),
+            Some((
+                "missing_key",
+                "set $MERCURY_TEST_SURELY_UNSET_READINESS_KEY".to_string()
+            ))
+        );
+
+        if env::var("MERCURY_LOCAL_URL").is_err() {
+            assert_eq!(
+                cfg.provider_readiness("local"),
+                ProviderReadiness::NotConfigured
+            );
+            assert_eq!(
+                cfg.provider_readiness("local")
+                    .unready_status(&cfg.providers["local"]),
+                Some((
+                    "not_configured",
+                    "set MERCURY_LOCAL_URL or add [providers.local] in config".to_string()
+                ))
+            );
+        }
+
+        assert_eq!(
+            cfg.provider_readiness("unknown"),
+            ProviderReadiness::NotConfigured
+        );
+    }
+
+    #[test]
+    fn select_providers_resolves_named_all_and_unknown() {
+        let cfg = Config::from_file(ConfigFile::default(), vec![]).unwrap();
+
+        let all_none = cfg.select_providers(None).unwrap();
+        let all_auto = cfg.select_providers(Some("auto")).unwrap();
+        let expected_names: Vec<String> = cfg.providers.keys().cloned().collect();
+        assert_eq!(
+            all_none.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+            expected_names
+        );
+        assert_eq!(all_none, all_auto);
+
+        let single = cfg.select_providers(Some("zenmux")).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, "zenmux");
+        assert_eq!(single[0].1, cfg.providers["zenmux"]);
+
+        let err = cfg.select_providers(Some("nope")).unwrap_err().to_string();
+        assert_eq!(err, "unknown provider `nope` (see `mercury providers`)");
     }
 }
