@@ -568,12 +568,18 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             (a + fa, r + fr)
         });
         ctx.stats(&format!(
-            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {} · +{added}/-{removed}",
+            "{} file(s) · {}/{}{} · {} in{} + {} out tok · {:.1}s · {} · +{added}/-{removed}",
             report.files.len(),
             m.provider,
             m.model,
             if m.diffusion { " (diffusion)" } else { "" },
             report.usage.prompt_tokens,
+            report
+                .usage
+                .cached_tokens
+                .filter(|&n| n > 0)
+                .map(|n| format!(" ({n} cached)"))
+                .unwrap_or_default(),
             report.usage.completion_tokens,
             report.wall_ms as f64 / 1000.0,
             fmt_cost(report.usage.cost_usd),
@@ -856,11 +862,17 @@ async fn run(cli: Cli) -> Result<u8> {
                 println!("{}", r.output);
             }
             ctx.stats(&format!(
-                "{}/{}{} · {} out tok · {:.1}s{} · {}",
+                "{}/{}{} · {} out tok{} · {:.1}s{} · {}",
                 r.meta.provider,
                 r.meta.model,
                 if r.meta.diffusion { " (diffusion)" } else { "" },
                 r.meta.usage.completion_tokens,
+                r.meta
+                    .usage
+                    .cached_tokens
+                    .filter(|&n| n > 0)
+                    .map(|n| format!(" · {n} cached"))
+                    .unwrap_or_default(),
                 r.meta.latency_ms as f64 / 1000.0,
                 r.meta
                     .tokens_per_sec

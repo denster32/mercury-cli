@@ -408,6 +408,7 @@ pub(crate) async fn run_with_report_and_normalized(
         write: false,
         verify: None,
         concurrency: 1,
+        context: Vec::new(),
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -479,7 +480,7 @@ pub(crate) async fn run_with_report_and_normalized(
                             )
                             .await
                             {
-                                Ok(ctx) => per_job.context.extend(ctx),
+                                Ok(ctx) => per_job.context = ctx,
                                 Err(e) => {
                                     if fail_fast {
                                         stop.store(true, Ordering::Release);
@@ -497,7 +498,9 @@ pub(crate) async fn run_with_report_and_normalized(
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs(&job_client, &[job], &per_job).await;
+                        let mut report =
+                            ops::run_jobs_with_shared(&job_client, &[job], &opts.context, &per_job)
+                                .await;
                         let file = report.files.remove(0);
                         JobOutcome::File {
                             id,
@@ -526,9 +529,6 @@ pub(crate) async fn run_with_report_and_normalized(
                         if !no_instructions && req.instructions.is_none() {
                             req.instructions = opts.instructions.clone();
                         }
-                        if !opts.context.is_empty() {
-                            req.context.extend(opts.context.iter().cloned());
-                        }
                         let merged = opts.with_overrides(
                             &ExecOverrides {
                                 max_tokens: req.max_tokens,
@@ -540,7 +540,8 @@ pub(crate) async fn run_with_report_and_normalized(
                         req.temperature = merged.temperature;
                         req.max_tokens = merged.max_tokens;
                         let v = if opts.dry_run {
-                            let (messages, chat_opts) = tasks::prepare_gen(&req);
+                            let (messages, chat_opts) =
+                                tasks::prepare_gen_with_shared(&opts.context, &req);
                             match job_client.dry_run_charge(&messages, &chat_opts) {
                                 Ok(estimate) => json!({
                                     "id": id,
@@ -557,7 +558,9 @@ pub(crate) async fn run_with_report_and_normalized(
                                 }
                             }
                         } else {
-                            match tasks::generate(&job_client, &req).await {
+                            match tasks::generate_with_shared(&job_client, &opts.context, &req)
+                                .await
+                            {
                                 Ok(r) => json!({
                                     "id": id, "ok": !r.truncated, "output": r.output,
                                     "truncated": r.truncated, "meta": r.meta
@@ -1070,6 +1073,76 @@ mod tests {
             err.contains("batch line 1") && err.contains("at most one"),
             "got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_emits_shared_context_before_per_job_context_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.rs");
+        let z_shared = dir.path().join("z_shared.rs");
+        let m_shared = dir.path().join("m_shared.rs");
+        let a_local = dir.path().join("a_local.rs");
+        let b_local = dir.path().join("b_local.rs");
+        std::fs::write(&target, "fn old() {}\n").unwrap();
+        std::fs::write(&z_shared, "// z shared\n").unwrap();
+        std::fs::write(&m_shared, "// m shared\n").unwrap();
+        std::fs::write(&a_local, "// a local\n").unwrap();
+        std::fs::write(&b_local, "// b local\n").unwrap();
+
+        let z_shared_alias = dir.path().join(".").join("z_shared.rs");
+        let (client, recorded) = crate::test_support::mock_client("```rs\nfn new() {}\n```");
+
+        let jsonl = format!(
+            "{}\n{}",
+            json!({
+                "id": "e1",
+                "op": "edit",
+                "file": target,
+                "instruction": "update",
+                "context": [&b_local, &z_shared_alias, &a_local]
+            }),
+            json!({
+                "id": "g1",
+                "op": "gen",
+                "prompt": "summarize",
+                "context": [&b_local, &z_shared_alias, &a_local]
+            })
+        );
+        let jobs = parse(&jsonl).await.unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            context: vec![
+                (z_shared.display().to_string(), "// z shared\n".into()),
+                (m_shared.display().to_string(), "// m shared\n".into()),
+            ],
+            ..Default::default()
+        };
+
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0]["ok"], true);
+        assert_eq!(report.results[1]["ok"], true);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let edit_prompt = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        let gen_prompt = reqs[1]["messages"][0]["content"].as_str().unwrap();
+
+        for (label, prompt) in [("edit", edit_prompt), ("gen", gen_prompt)] {
+            let p_m = prompt.find("m_shared.rs").expect(label);
+            let p_z = prompt.find("z_shared.rs").expect(label);
+            let p_a = prompt.find("a_local.rs").expect(label);
+            let p_b = prompt.find("b_local.rs").expect(label);
+            assert!(
+                p_m < p_z && p_z < p_a && p_a < p_b,
+                "{label}: expected m_shared < z_shared < a_local < b_local, got:\n{prompt}"
+            );
+            assert_eq!(
+                prompt.matches("z_shared.rs").count(),
+                1,
+                "{label}: duplicate shared context was not removed:\n{prompt}"
+            );
+        }
     }
 
     #[tokio::test]

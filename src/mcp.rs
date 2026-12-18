@@ -151,6 +151,7 @@ fn tool_list() -> Value {
         "properties": {
             "prompt_tokens": {"type": "integer"},
             "completion_tokens": {"type": "integer"},
+            "cached_tokens": {"type": "integer"},
             "cost_usd": {"type": "number"}
         },
         "required": ["prompt_tokens", "completion_tokens"]

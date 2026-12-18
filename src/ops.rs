@@ -365,6 +365,7 @@ fn dry_run_one(
     client: &Client,
     job: &FileJob,
     original: &str,
+    shared_context: &[(String, String)],
     opts: &RunOptions,
 ) -> Result<DryRunPreview> {
     match &job.task {
@@ -387,18 +388,21 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_edit(&EditRequest {
-                path: &job.path,
-                original,
-                instruction,
-                range,
-                context: &opts.context,
-                instructions,
-                system: system.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-                skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-            })?;
+            let prepared = tasks::prepare_edit_with_shared(
+                shared_context,
+                &EditRequest {
+                    path: &job.path,
+                    original,
+                    instruction,
+                    range,
+                    context: &opts.context,
+                    instructions,
+                    system: system.as_deref(),
+                    temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
+                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+                },
+            )?;
             let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
             Ok(DryRunPreview {
                 estimate,
@@ -416,17 +420,20 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_fill(&FillRequest {
-                path: &job.path,
-                original,
-                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                hint: hint.as_deref(),
-                context: &opts.context,
-                instructions,
-                system: system.as_deref(),
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-            })?;
+            let prepared = tasks::prepare_fill_with_shared(
+                shared_context,
+                &FillRequest {
+                    path: &job.path,
+                    original,
+                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                    hint: hint.as_deref(),
+                    context: &opts.context,
+                    instructions,
+                    system: system.as_deref(),
+                    temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
+                },
+            )?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -472,13 +479,18 @@ fn dry_run_one(
     }
 }
 
-async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+async fn run_one(
+    client: &Client,
+    job: &FileJob,
+    shared_context: &[(String, String)],
+    opts: &RunOptions,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
     if opts.dry_run {
-        return match dry_run_one(client, job, &original, opts) {
+        return match dry_run_one(client, job, &original, shared_context, opts) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
@@ -511,8 +523,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            tasks::edit(
+            tasks::edit_with_shared(
                 client,
+                shared_context,
                 &EditRequest {
                     path: &job.path,
                     original: &original,
@@ -538,8 +551,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            tasks::fill_with_concurrency(
+            tasks::fill_with_shared(
                 client,
+                shared_context,
                 &FillRequest {
                     path: &job.path,
                     original: &original,
@@ -1179,7 +1193,16 @@ pub(crate) async fn verify_and_rollback(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_normalized(client, jobs, opts, None).await
+    run_jobs_with_shared_and_normalized(client, jobs, &[], opts, None).await
+}
+
+pub(crate) async fn run_jobs_with_shared(
+    client: &Client,
+    jobs: &[FileJob],
+    shared_context: &[(String, String)],
+    opts: &RunOptions,
+) -> RunReport {
+    run_jobs_with_shared_and_normalized(client, jobs, shared_context, opts, None).await
 }
 
 pub(crate) async fn run_jobs_with_normalized(
@@ -1188,9 +1211,24 @@ pub(crate) async fn run_jobs_with_normalized(
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
 ) -> RunReport {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, normalized_paths, |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
+    run_jobs_with_shared_and_normalized(client, jobs, &[], opts, normalized_paths).await
+}
+
+async fn run_jobs_with_shared_and_normalized(
+    client: &Client,
+    jobs: &[FileJob],
+    shared_context: &[(String, String)],
+    opts: &RunOptions,
+    normalized_paths: Option<&[PathBuf]>,
+) -> RunReport {
+    run_jobs_with_shared_and_normalized_and_writer(
+        client,
+        jobs,
+        shared_context,
+        opts,
+        normalized_paths,
+        |path, content| Box::pin(write_atomic(path, content)),
+    )
     .await
 }
 
@@ -1204,12 +1242,13 @@ async fn run_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, None, writer).await
+    run_jobs_with_shared_and_normalized_and_writer(client, jobs, &[], opts, None, writer).await
 }
 
-async fn run_jobs_with_normalized_and_writer<F>(
+async fn run_jobs_with_shared_and_normalized_and_writer<F>(
     client: &Client,
     jobs: &[FileJob],
+    shared_context: &[(String, String)],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
     writer: F,
@@ -1236,7 +1275,7 @@ where
         async move {
             match dup {
                 Some(e) => failed(&jobs[i].path, e),
-                None => run_one(client, &jobs[i], opts).await,
+                None => run_one(client, &jobs[i], shared_context, opts).await,
             }
         }
     })
@@ -1250,6 +1289,7 @@ where
             usage.add(&Usage {
                 prompt_tokens: p.estimate.prompt_tokens,
                 completion_tokens: p.estimate.max_completion_tokens,
+                cached_tokens: None,
                 cost_usd: p.estimate.cost_usd,
             });
         }
@@ -1817,7 +1857,7 @@ fn format_zero_match_error(
 
 #[derive(Default)]
 struct ContextCollector {
-    seen: HashSet<PathBuf>,
+    seen: std::collections::HashMap<PathBuf, usize>,
     entries: Vec<(String, String)>,
     /// Files and bytes pulled in by directory/glob expansion. Explicitly listed
     /// files are not counted, so the caps only bound what a walk can pull in.
@@ -1847,10 +1887,17 @@ impl ContextCollector {
         let body = std::fs::read_to_string(path)
             .with_context(|| format!("reading context file {}", path.display()))?;
         let canon = normalize_target_path(path);
-        if !self.seen.insert(canon) {
+        let display = path.display().to_string();
+        if let Some(&idx) = self.seen.get(&canon) {
+            let existing = &self.entries[idx].0;
+            if (display.len(), &display) < (existing.len(), existing) {
+                self.entries[idx].0 = display;
+            }
             return Ok(());
         }
-        self.entries.push((path.display().to_string(), body));
+        let idx = self.entries.len();
+        self.seen.insert(canon, idx);
+        self.entries.push((display, body));
         Ok(())
     }
 
@@ -1858,7 +1905,7 @@ impl ContextCollector {
     /// matched (or was already seen), was skipped as binary/non-UTF-8, or was unreadable.
     fn push_expanded(&mut self, path: &Path, display: String) -> Result<ExpandedOutcome> {
         let canon = normalize_target_path(path);
-        if self.seen.contains(&canon) {
+        if self.seen.contains_key(&canon) {
             return Ok(ExpandedOutcome::Matched);
         }
         let Ok(mut file) = std::fs::File::open(path) else {
@@ -1896,7 +1943,8 @@ impl ContextCollector {
         let Ok(body) = String::from_utf8(buf) else {
             return Ok(ExpandedOutcome::SkippedNonText);
         };
-        self.seen.insert(canon);
+        let idx = self.entries.len();
+        self.seen.insert(canon, idx);
         self.expanded_files += 1;
         self.total_bytes += body.len();
         self.entries.push((display, body));
@@ -2315,6 +2363,30 @@ mod tests {
         assert!(
             msg.contains(&format!("reading context file {}", missing.display())),
             "got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_context_deduplicates_aliases_and_prefers_shorter_display_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "alpha").unwrap();
+        std::fs::write(&b, "beta").unwrap();
+
+        let b_alias = sub.join("../b.txt");
+        let a_alias = dir.path().join(".").join("a.txt");
+        let got = read_context(&[b_alias, a_alias, a.clone(), b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (b.display().to_string(), "beta".to_string()),
+                (a.display().to_string(), "alpha".to_string()),
+            ]
         );
     }
 

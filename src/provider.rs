@@ -357,6 +357,8 @@ pub struct ChatOptions {
 pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
     /// USD; reported by the server when possible, otherwise estimated from config prices.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
@@ -366,6 +368,10 @@ impl Usage {
     pub fn add(&mut self, other: &Usage) {
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
+        self.cached_tokens = match (self.cached_tokens, other.cached_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
         self.cost_usd = match (self.cost_usd, other.cost_usd) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
@@ -659,6 +665,12 @@ struct StreamChoice {
 }
 
 #[derive(Deserialize)]
+struct WirePromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct WireUsage {
     #[serde(default)]
     prompt_tokens: u64,
@@ -666,6 +678,8 @@ struct WireUsage {
     completion_tokens: u64,
     #[serde(default)]
     cost: Option<f64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<WirePromptTokensDetails>,
 }
 
 #[derive(Default)]
@@ -1876,6 +1890,7 @@ impl Client {
             Some(u) => Usage {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
+                cached_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
                 cost_usd: u
                     .cost
                     .or_else(|| provider.estimate_cost(u.prompt_tokens, u.completion_tokens)),
@@ -3151,6 +3166,95 @@ mod tests {
         assert_eq!(deltas, vec!["first ", "last"]);
         assert_eq!(completion.text, "first last");
         assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn wire_usage_parses_cached_tokens_and_usage_aggregates_and_serializes() {
+        let with_cached: WireUsage = serde_json::from_value(json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "prompt_tokens_details": { "cached_tokens": 90, "audio_tokens": 0 }
+        }))
+        .unwrap();
+        assert_eq!(
+            with_cached
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens),
+            Some(90)
+        );
+
+        let without_details: WireUsage = serde_json::from_value(json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30
+        }))
+        .unwrap();
+        assert_eq!(
+            without_details
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens),
+            None
+        );
+
+        let null_details: WireUsage = serde_json::from_value(json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "prompt_tokens_details": null
+        }))
+        .unwrap();
+        assert_eq!(
+            null_details
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens),
+            None
+        );
+
+        let empty_details: WireUsage = serde_json::from_value(json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "prompt_tokens_details": {}
+        }))
+        .unwrap();
+        assert_eq!(
+            empty_details
+                .prompt_tokens_details
+                .and_then(|d| d.cached_tokens),
+            None
+        );
+
+        // Usage::add keeps None when neither side has cached_tokens, and sums otherwise.
+        let mut total = Usage::default();
+        let uncached = Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cached_tokens: None,
+            cost_usd: None,
+        };
+        total.add(&uncached);
+        assert_eq!(total.cached_tokens, None);
+        let json_none = serde_json::to_value(&total).unwrap();
+        assert!(json_none.get("cached_tokens").is_none());
+
+        let cached_a = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            cached_tokens: Some(60),
+            cost_usd: None,
+        };
+        let cached_b = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 25,
+            cached_tokens: Some(80),
+            cost_usd: None,
+        };
+        total.add(&cached_a);
+        assert_eq!(total.cached_tokens, Some(60));
+        total.add(&uncached);
+        assert_eq!(total.cached_tokens, Some(60));
+        total.add(&cached_b);
+        assert_eq!(total.cached_tokens, Some(140));
+
+        let json_some = serde_json::to_value(&total).unwrap();
+        assert_eq!(json_some["cached_tokens"], 140);
     }
 
     #[test]
