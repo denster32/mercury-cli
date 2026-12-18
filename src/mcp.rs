@@ -190,15 +190,17 @@ fn tool_list() -> Value {
     let gen_schema = json!({
         "type": "object",
         "properties": {
+            "ok": {"type": "boolean"},
             "output": {"type": "string"},
             "truncated": {"type": "boolean"},
             "meta": meta_schema
         },
-        "required": ["output", "truncated", "meta"]
+        "required": ["ok", "output", "truncated", "meta"]
     });
     let batch_schema = json!({
         "type": "object",
         "properties": {
+            "ok": {"type": "boolean"},
             "results": {
                 "type": "array",
                 "items": {
@@ -221,7 +223,7 @@ fn tool_list() -> Value {
             },
             "verify": verify_schema
         },
-        "required": ["results"]
+        "required": ["ok", "results"]
     });
     // Edits, fills and batches may write files; generation only reads context.
     let write_annotations = json!({
@@ -538,6 +540,9 @@ async fn call_tool(
             if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
+            if parsed.instruction.trim().is_empty() {
+                anyhow::bail!("empty instruction");
+            }
             tasks::validate_edit_selectors(
                 parsed.lines.as_deref(),
                 parsed.regex.as_deref(),
@@ -603,6 +608,9 @@ async fn call_tool(
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args)?;
+            if parsed.prompt.trim().is_empty() {
+                anyhow::bail!("empty prompt");
+            }
             if parsed.code_only && parsed.schema.is_some() {
                 anyhow::bail!("`schema` cannot be combined with `code_only`");
             }
@@ -623,7 +631,11 @@ async fn call_tool(
                 None => tasks::generate(&client, &req).await?,
             };
             let ok = !r.truncated;
-            Ok((serde_json::to_value(&r)?, ok))
+            let mut val = serde_json::to_value(&r)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), json!(ok));
+            }
+            Ok((val, ok))
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args)?;
@@ -664,7 +676,7 @@ async fn call_tool(
                     .results
                     .iter()
                     .all(|r| r["ok"].as_bool().unwrap_or(false));
-            let mut body = json!({ "results": report.results });
+            let mut body = json!({ "ok": ok, "results": report.results });
             if let Some(v) = report.verify {
                 body["verify"] = serde_json::to_value(v)?;
             }
@@ -1696,5 +1708,119 @@ mod tests {
             "got: {verify}"
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    }
+
+    #[tokio::test]
+    async fn schemas_require_ok_and_generate_and_batch_emit_top_level_ok() {
+        let tools = tool_list();
+        for name in ["mercury_generate", "mercury_batch"] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            let schema = &tool["outputSchema"];
+            assert_eq!(schema["properties"]["ok"]["type"], "boolean", "{name}");
+            let required: Vec<&str> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                required.contains(&"ok"),
+                "{name} outputSchema.required missing `ok`: {required:?}"
+            );
+        }
+
+        let (client, _) = crate::test_support::mock_client("hello");
+        let base = default_options(1);
+
+        let gen_reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": { "prompt": "say hi" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gen_reply["result"]["isError"], false);
+        assert_eq!(gen_reply["result"]["structuredContent"]["ok"], true);
+        assert_eq!(gen_reply["result"]["structuredContent"]["output"], "hello");
+
+        let batch_reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "jobs": [{ "id": "g1", "op": "gen", "prompt": "say hi" }]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_reply["result"]["isError"], false);
+        assert_eq!(batch_reply["result"]["structuredContent"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_empty_instructions_and_prompts() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let cases = [
+            (
+                "mercury_edit",
+                json!({ "files": ["a.rs"], "instruction": "   " }),
+                "empty instruction",
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": " \n\t " }),
+                "empty prompt",
+            ),
+            (
+                "mercury_batch",
+                json!({ "jobs": [{ "op": "edit", "file": "a.rs", "instruction": "" }] }),
+                "empty instruction",
+            ),
+            (
+                "mercury_batch",
+                json!({ "jobs": [{ "op": "gen", "prompt": "   " }] }),
+                "empty prompt",
+            ),
+        ];
+
+        for (i, (name, arguments, expected)) in cases.into_iter().enumerate() {
+            let reply = handle(
+                &client,
+                &base,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["result"]["isError"], true, "{name}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains(expected), "{name}: got {text}");
+        }
     }
 }

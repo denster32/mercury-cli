@@ -31,12 +31,19 @@ mercury fill path/file.py -c path/types.py --verify "pytest -q"
 mercury batch jobs.jsonl --verify "cargo check -q"
 
 # Free-form generation (stdin works)
-mercury gen --code "..." -c path/for/context.rs
-mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code or --json
+mercury gen --code "..." -c path/for/context.rs -c "src/types/*.rs"
+mercury gen --schema schema.json -o fixtures.json "20 realistic user fixtures"  # structured JSON written atomically
+mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code, --schema, --json, --output, or --dry-run
 
 # 5. Benchmark configured providers before a batch (table or --json)
 mercury bench --json
 mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
+
+# 6. Setup, inspection, and shell completions
+mercury init
+mercury providers
+mercury doctor
+mercury completions zsh
 ```
 
 Useful flags:
@@ -45,14 +52,22 @@ Useful flags:
 - `--extra KEY=VALUE` (repeatable): merge an extra field into the request body (e.g. `--extra steps=32`; values are parsed as JSON when possible).
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
 - `--config PATH`: use an explicit config file instead of global + project config.
+- `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
+- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
+- `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
+- `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
+- `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
-- `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code` or `--json`.
+- `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
+- `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
+- `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
 - `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
 - `bench [--runs N]`: probe every ready configured provider concurrently (or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
+- `completions <SHELL>`: print a shell completion script (`bash`, `zsh`, `fish`, `powershell`, or `elvish`).
 
 ## MCP setup and tools
 
-`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, and `--max-cost`, plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120`).
+`mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, and `--max-cost`, plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken`, the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
 
 ### Client setup
 
@@ -109,13 +124,13 @@ Apply one instruction to one or more files in parallel.
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
-| `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit. |
+| `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit (CLI: `--max-tokens`). |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
-| `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions. |
+| `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
 
 #### `mercury_fill`
 
@@ -136,7 +151,7 @@ Infill the line containing the marker (default `MERCURY:FILL`) in a file.
 
 #### `mercury_generate`
 
-Generate free-form text or code.
+Generate free-form text or code. When the `tools/call` request includes `_meta.progressToken`, deltas are streamed via `notifications/progress`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -144,7 +159,7 @@ Generate free-form text or code.
 | `system` | `string` | no | — | System prompt. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
 | `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`; alias: `code`). |
-| `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`). |
+| `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
@@ -155,19 +170,19 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. |
+| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
-| `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by per-job `profile`). |
+| `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by a per-job `profile`). |
 
 ## Writing good instructions
 
 - Be explicit about names, signatures and the exact transformation. "Rename `fetch_user` to `get_user`, including call sites and doc comments" beats "clean up naming".
 - Say what must not change. "Do not change public signatures."
-- Pass type definitions or interfaces as read-only context with `-c file`.
+- Pass type definitions or interfaces as read-only context with `-c` (files, directories, or glob patterns).
 - For large files, target a region with `--lines`, `--regex`, or `--symbol` instead of rewriting the whole file. It's faster, cheaper, and nothing outside the region can be clobbered. `--regex` and `--symbol` also work across multiple files and fail before calling the model if a target is missing or ambiguous.
 - One instruction per call. Split unrelated changes into a batch.
 
