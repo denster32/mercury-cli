@@ -183,6 +183,43 @@ pub struct FileJob {
     pub task: FileTask,
 }
 
+/// Default timeout in seconds for `--verify` / MCP `verify` commands.
+pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
+
+/// Per-call sampling, token, and profile overrides shared across batch and MCP.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ExecOverrides {
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+impl ExecOverrides {
+    pub const KEYS: &'static [&'static str] = &["max_tokens", "temperature", "profile"];
+}
+
+/// Per-call write and verification settings shared across CLI and MCP.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct VerifyOptions {
+    #[serde(default)]
+    pub write: bool,
+    #[serde(default)]
+    pub verify: Option<String>,
+    #[serde(default)]
+    pub verify_timeout: Option<u64>,
+}
+
+impl VerifyOptions {
+    pub const KEYS: &'static [&'static str] = &["write", "verify", "verify_timeout"];
+
+    pub fn effective_write(&self) -> bool {
+        self.write || self.verify.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
@@ -194,6 +231,31 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
+}
+
+impl RunOptions {
+    /// Merge call-level overrides and optional write/verify settings onto a base `RunOptions`.
+    pub fn with_overrides(
+        &self,
+        overrides: &ExecOverrides,
+        verify: Option<&VerifyOptions>,
+    ) -> Self {
+        let mut out = self.clone();
+        if let Some(max_tokens) = overrides.max_tokens {
+            out.max_tokens = Some(max_tokens);
+        }
+        if let Some(temperature) = overrides.temperature {
+            out.temperature = Some(temperature);
+        }
+        if let Some(v) = verify {
+            out.write = v.effective_write();
+            out.verify = v.verify.clone();
+            if let Some(timeout) = v.verify_timeout {
+                out.verify_timeout = Duration::from_secs(timeout);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,7 +355,8 @@ fn dry_run_one(
             symbol,
             skip_safety_guards,
         } => {
-            let range = tasks::resolve_edit_range(
+            let range = tasks::resolve_edit_range_for_path(
+                Some(&job.path),
                 original,
                 lines.as_deref(),
                 regex.as_deref(),
@@ -362,7 +425,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             symbol,
             skip_safety_guards,
         } => {
-            let range = match tasks::resolve_edit_range(
+            let range = match tasks::resolve_edit_range_for_path(
+                Some(&job.path),
                 &original,
                 lines.as_deref(),
                 regex.as_deref(),
@@ -478,14 +542,90 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
     )
 }
 
-/// Write atomically: resolve symlinks, write to a unique exclusive temp file
-/// in the resolved target directory, sync, preserve permissions, then rename.
+/// Validate that `path` can be used as a file write target without modifying
+/// the filesystem. Rejects empty paths, paths without a file name, existing
+/// directory targets (including symlinks to directories), and paths whose
+/// nearest existing ancestor is not a directory.
+pub fn validate_output_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("output path is empty");
+    }
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\")) {
+        bail!("{}: output path is a directory", path.display());
+    }
+    if path.file_name().is_none() {
+        bail!("{}: output path has no file name", path.display());
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!("{}: output path is a directory", path.display());
+            }
+            return Ok(());
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting output path {}", path.display()));
+        }
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::metadata(ancestor) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    bail!(
+                        "{}: parent path {} is not a directory",
+                        path.display(),
+                        ancestor.display()
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(ancestor).is_ok() {
+                    bail!(
+                        "{}: parent path {} is not a directory",
+                        path.display(),
+                        ancestor.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "inspecting parent path {} for {}",
+                        ancestor.display(),
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write atomically: resolve symlinks, create missing parent directories,
+/// write to a unique exclusive temp file in the resolved target directory,
+/// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
         Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
     };
+    if let Ok(meta) = tokio::fs::metadata(&target).await {
+        if meta.is_dir() {
+            bail!("{}: target is a directory", target.display());
+        }
+    }
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -494,6 +634,10 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
+
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("creating parent directory {}", dir.display()))?;
 
     let (tmp_path, file) = create_unique_temp(dir, &name).await?;
     let mut guard = TempFileGuard::new(tmp_path);
@@ -1099,12 +1243,16 @@ fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
-fn is_skipped_dir(name: &std::ffi::OsStr, allow_hidden: bool) -> bool {
-    let Some(s) = name.to_str() else {
-        return false;
-    };
-    matches!(s, ".git" | ".hg" | ".svn" | "target" | "node_modules")
-        || (!allow_hidden && s.starts_with('.'))
+fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| matches!(s, ".git" | ".hg" | ".svn" | "target" | "node_modules"))
+}
+
+fn is_valid_utf8_prefix(buf: &[u8], may_be_truncated: bool) -> bool {
+    match std::str::from_utf8(buf) {
+        Ok(_) => true,
+        Err(e) => may_be_truncated && e.error_len().is_none(),
+    }
 }
 
 /// Split a glob path into `(walk_root, synthesized_dot, relative_glob)`.
@@ -1131,23 +1279,43 @@ fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
     (root, synthesized_dot, parts.join("/"))
 }
 
-/// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
-fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex> {
-    let chars: Vec<char> = rel_glob.chars().collect();
-    let mut re = String::with_capacity(rel_glob.len() * 2 + 2);
-    re.push('^');
+fn compile_bracket_class(chars: &[char], i: usize, disallow_dot: bool, re: &mut String) -> usize {
+    let negated = matches!(chars.get(i + 1), Some('!' | '^'));
+    let start = i + 1 + usize::from(negated);
+    let mut j = start + usize::from(chars.get(start) == Some(&']'));
+    while j < chars.len() && chars[j] != ']' {
+        j += 1;
+    }
+    if j < chars.len() {
+        re.push('[');
+        if negated {
+            re.push('^');
+        }
+        for &ch in &chars[start..j] {
+            if ch == '\\' {
+                re.push_str("\\\\");
+            } else {
+                re.push(ch);
+            }
+        }
+        if negated {
+            re.push('/');
+            if disallow_dot {
+                re.push('.');
+            }
+        }
+        re.push(']');
+        j + 1
+    } else {
+        re.push_str("\\[");
+        i + 1
+    }
+}
+
+fn compile_glob_chars(chars: &[char], re: &mut String) {
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                if chars.get(i + 2) == Some(&'/') {
-                    re.push_str("(?:.*/)?");
-                    i += 3;
-                } else {
-                    re.push_str(".*");
-                    i += 2;
-                }
-            }
             '*' => {
                 re.push_str("[^/]*");
                 i += 1;
@@ -1157,33 +1325,7 @@ fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex
                 i += 1;
             }
             '[' => {
-                let negated = matches!(chars.get(i + 1), Some('!' | '^'));
-                let start = i + 1 + usize::from(negated);
-                let mut j = start + usize::from(chars.get(start) == Some(&']'));
-                while j < chars.len() && chars[j] != ']' {
-                    j += 1;
-                }
-                if j < chars.len() {
-                    re.push('[');
-                    if negated {
-                        re.push('^');
-                    }
-                    for &ch in &chars[start..j] {
-                        if ch == '\\' {
-                            re.push_str("\\\\");
-                        } else {
-                            re.push(ch);
-                        }
-                    }
-                    if negated {
-                        re.push('/');
-                    }
-                    re.push(']');
-                    i = j + 1;
-                } else {
-                    re.push_str("\\[");
-                    i += 1;
-                }
+                i = compile_bracket_class(chars, i, false, re);
             }
             c if ".+(){}|^$\\]".contains(c) => {
                 re.push('\\');
@@ -1196,9 +1338,146 @@ fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex
             }
         }
     }
+}
+
+/// Compile a single glob path segment that does not start with `.`, ensuring
+/// wildcards at the start of the segment do not match a leading `.`.
+fn compile_non_dot_segment(chars: &[char], re: &mut String) {
+    let Some(&first) = chars.first() else {
+        return;
+    };
+    match first {
+        '*' => {
+            let mut rest_idx = 1;
+            while rest_idx < chars.len() && chars[rest_idx] == '*' {
+                rest_idx += 1;
+            }
+            let rest = &chars[rest_idx..];
+            if rest.is_empty() {
+                re.push_str("[^./][^/]*");
+            } else if rest[0] == '.' {
+                re.push_str("[^./][^/]*");
+                compile_glob_chars(rest, re);
+            } else if matches!(rest[0], '?' | '[') {
+                re.push_str("(?:[^./][^/]*");
+                compile_glob_chars(rest, re);
+                re.push('|');
+                compile_non_dot_segment(rest, re);
+                re.push(')');
+            } else {
+                re.push_str("(?:[^./][^/]*)?");
+                compile_glob_chars(rest, re);
+            }
+        }
+        '?' => {
+            re.push_str("[^./]");
+            compile_glob_chars(&chars[1..], re);
+        }
+        '[' => {
+            let next = compile_bracket_class(chars, 0, true, re);
+            compile_glob_chars(&chars[next..], re);
+        }
+        _ => compile_glob_chars(chars, re),
+    }
+}
+
+/// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
+/// Wildcard segments do not match leading `.` unless the glob segment explicitly
+/// starts with `.`.
+fn glob_to_regex(rel_glob: &str, raw_pattern: &Path) -> Result<regex_lite::Regex> {
+    let segments: Vec<&str> = rel_glob.split('/').collect();
+    let mut re = String::with_capacity(rel_glob.len() * 2 + 2);
+    re.push('^');
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        if *seg == "**" {
+            if is_last {
+                re.push_str("[^./][^/]*(?:/[^./][^/]*)*");
+            } else {
+                re.push_str("(?:[^./][^/]*/)*");
+            }
+            continue;
+        }
+        let chars: Vec<char> = seg.chars().collect();
+        if seg.starts_with('.') {
+            compile_glob_chars(&chars, &mut re);
+        } else {
+            compile_non_dot_segment(&chars, &mut re);
+        }
+        if !is_last {
+            re.push('/');
+        }
+    }
     re.push('$');
     regex_lite::Regex::new(&re)
         .with_context(|| format!("invalid context glob pattern `{}`", raw_pattern.display()))
+}
+
+fn is_dot_segment(seg: &str) -> bool {
+    seg.starts_with('.') && seg != "." && seg != ".."
+}
+
+fn compile_segment_regex(seg: &str, raw_pattern: &Path) -> Result<regex_lite::Regex> {
+    let mut re = String::with_capacity(seg.len() * 2 + 2);
+    re.push('^');
+    let chars: Vec<char> = seg.chars().collect();
+    if seg.starts_with('.') {
+        compile_glob_chars(&chars, &mut re);
+    } else {
+        compile_non_dot_segment(&chars, &mut re);
+    }
+    re.push('$');
+    regex_lite::Regex::new(&re)
+        .with_context(|| format!("invalid context glob pattern `{}`", raw_pattern.display()))
+}
+
+struct GlobPlan {
+    regex: regex_lite::Regex,
+    allow_hidden: bool,
+    min_depth: usize,
+    max_depth: Option<usize>,
+    prefix_dir_matchers: Vec<regex_lite::Regex>,
+    hidden_dir_matchers: Vec<regex_lite::Regex>,
+}
+
+impl GlobPlan {
+    fn compile(rel_glob: &str, raw_pattern: &Path) -> Result<Self> {
+        let regex = glob_to_regex(rel_glob, raw_pattern)?;
+        let segments: Vec<&str> = rel_glob.split('/').collect();
+        let first_double_star = segments.iter().position(|&seg| seg == "**");
+        let max_depth = first_double_star.is_none().then_some(segments.len());
+        let min_depth = segments
+            .iter()
+            .enumerate()
+            .filter(|&(idx, seg)| *seg != "**" || idx + 1 == segments.len())
+            .count();
+        let allow_hidden = segments.iter().any(|seg| is_dot_segment(seg));
+
+        let prefix_end = first_double_star.unwrap_or_else(|| segments.len().saturating_sub(1));
+        let mut prefix_dir_matchers = Vec::with_capacity(prefix_end);
+        for &seg in &segments[..prefix_end] {
+            prefix_dir_matchers.push(compile_segment_regex(seg, raw_pattern)?);
+        }
+
+        let mut hidden_dir_matchers = Vec::new();
+        if let Some(ds_idx) = first_double_star {
+            let last_dir_end = segments.len().saturating_sub(1);
+            for &seg in segments[..last_dir_end].iter().skip(ds_idx + 1) {
+                if is_dot_segment(seg) {
+                    hidden_dir_matchers.push(compile_segment_regex(seg, raw_pattern)?);
+                }
+            }
+        }
+
+        Ok(Self {
+            regex,
+            allow_hidden,
+            min_depth,
+            max_depth,
+            prefix_dir_matchers,
+            hidden_dir_matchers,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -1209,6 +1488,8 @@ struct ContextCollector {
     /// files are not counted, so the caps only bound what a walk can pull in.
     expanded_files: usize,
     total_bytes: usize,
+    #[cfg(test)]
+    visited_paths: Vec<PathBuf>,
 }
 
 impl ContextCollector {
@@ -1248,12 +1529,17 @@ impl ContextCollector {
         let Ok(mut file) = std::fs::File::open(path) else {
             return Ok(false);
         };
-        let mut buf = vec![0u8; BINARY_SNIFF_BYTES];
-        let Ok(n) = std::io::Read::read(&mut file, &mut buf) else {
+        let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut file, BINARY_SNIFF_BYTES as u64),
+            &mut buf,
+        )
+        .is_err()
+        {
             return Ok(false);
-        };
-        buf.truncate(n);
-        if buf.contains(&0) {
+        }
+        let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
+        if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
             return Ok(false);
         }
         self.check_caps(0)?;
@@ -1285,48 +1571,98 @@ impl ContextCollector {
         &mut self,
         root: &Path,
         strip_dot_prefix: bool,
-        matcher: Option<&regex_lite::Regex>,
-        allow_hidden: bool,
+        plan: Option<&GlobPlan>,
     ) -> Result<usize> {
         let mut matched = 0usize;
-        let mut stack = vec![(root.to_path_buf(), String::new())];
-        while let Some((dir, rel_dir)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
+        let allow_hidden = plan.is_some_and(|p| p.allow_hidden);
+        let max_depth = plan.and_then(|p| p.max_depth);
+        let has_plan = plan.is_some();
+        let prefix_dir_matchers = plan
+            .map(|p| p.prefix_dir_matchers.clone())
+            .unwrap_or_default();
+        let hidden_dir_matchers = plan
+            .map(|p| p.hidden_dir_matchers.clone())
+            .unwrap_or_default();
+
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(!allow_hidden)
+            .follow_links(false)
+            .parents(true)
+            .ignore(false)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .require_git(false)
+            .sort_by_file_name(|a, b| a.cmp(b));
+        if let Some(max) = max_depth {
+            builder.max_depth(Some(max));
+        }
+        builder.filter_entry(move |entry| {
+            let depth = entry.depth();
+            if depth == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if !is_dir {
+                return true;
+            }
+            if is_skipped_dir(entry.file_name()) {
+                return false;
+            }
+            if !has_plan {
+                return true;
+            }
+            if max_depth.is_some_and(|max| depth >= max) {
+                return false;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if depth <= prefix_dir_matchers.len() {
+                return prefix_dir_matchers[depth - 1].is_match(&name);
+            }
+            if name.starts_with('.') {
+                return hidden_dir_matchers.iter().any(|re| re.is_match(&name));
+            }
+            true
+        });
+        for entry in builder.build().filter_map(Result::ok) {
+            let depth = entry.depth();
+            if depth == 0 {
+                continue;
+            }
+            #[cfg(test)]
+            self.visited_paths.push(entry.path().to_path_buf());
+            let Some(ft) = entry.file_type() else {
                 continue;
             };
-            let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-            entries.sort_by_key(|e| e.file_name());
-            let mut subdirs = Vec::new();
-            for entry in entries {
-                let Ok(ft) = entry.file_type() else { continue };
-                let name = entry.file_name();
-                let child = entry.path();
-                let rel = if rel_dir.is_empty() {
-                    name.to_string_lossy().into_owned()
-                } else {
-                    format!("{rel_dir}/{}", name.to_string_lossy())
-                };
-                if ft.is_dir() {
-                    if !is_skipped_dir(&name, allow_hidden) {
-                        subdirs.push((child, rel));
-                    }
-                } else if ft.is_file()
-                    || (ft.is_symlink() && std::fs::metadata(&child).is_ok_and(|m| m.is_file()))
-                {
-                    if matcher.is_some_and(|re| !re.is_match(&rel)) {
-                        continue;
-                    }
-                    let display = if strip_dot_prefix {
-                        rel
-                    } else {
-                        child.display().to_string()
-                    };
-                    if self.push_expanded(&child, display)? {
-                        matched += 1;
-                    }
-                }
+            let path = entry.path();
+            if !(ft.is_file()
+                || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
+            {
+                continue;
             }
-            stack.extend(subdirs.into_iter().rev());
+            if plan.is_some_and(|p| depth < p.min_depth) {
+                continue;
+            }
+            let Ok(stripped) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = stripped
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
+                continue;
+            }
+            let display = if strip_dot_prefix {
+                rel
+            } else {
+                path.display().to_string()
+            };
+            if self.push_expanded(path, display)? {
+                matched += 1;
+            }
         }
         Ok(matched)
     }
@@ -1342,15 +1678,18 @@ fn read_context_sync(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
             // contains glob characters (e.g. `app/[id]/page.tsx`).
             collector.push_explicit(p)?;
         } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            collector.walk_dir(p, false, None, false)?;
+            let matched = collector.walk_dir(p, false, None)?;
+            if matched == 0 {
+                bail!(
+                    "context directory `{}` contained no readable text files",
+                    p.display()
+                );
+            }
         } else if has_glob_meta(&p.to_string_lossy()) {
             let (root, synthesized_dot, rel_glob) = split_glob_path(p);
-            let re = glob_to_regex(&rel_glob, p)?;
-            let allow_hidden = rel_glob
-                .split('/')
-                .any(|seg| seg.starts_with('.') && seg != "." && seg != "..");
+            let plan = GlobPlan::compile(&rel_glob, p)?;
             let matched = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                collector.walk_dir(&root, synthesized_dot, Some(&re), allow_hidden)?
+                collector.walk_dir(&root, synthesized_dot, Some(&plan))?
             } else {
                 0
             };
@@ -1402,6 +1741,70 @@ mod tests {
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn atomic_write_creates_missing_parents_and_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b").join("out.txt");
+        write_atomic(&nested, "hello").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "hello");
+
+        let existing_dir = dir.path().join("existing_dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let err = write_atomic(&existing_dir, "nope").await.unwrap_err();
+        assert!(format!("{err:#}").contains("directory"), "err: {err:#}");
+        // Must not leave temporary files in parent dir.
+        let temp_count = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("mercury-tmp"))
+            .count();
+        assert_eq!(temp_count, 0);
+    }
+
+    #[test]
+    fn validate_output_path_checks_targets_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Empty and nameless paths fail.
+        assert!(validate_output_path(Path::new("")).is_err());
+        assert!(validate_output_path(Path::new(".")).is_err());
+        assert!(validate_output_path(Path::new("..")).is_err());
+        assert!(validate_output_path(Path::new("sub/")).is_err());
+
+        // Existing directory fails.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(validate_output_path(&sub).is_err());
+
+        // Non-directory ancestor fails.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a dir").unwrap();
+        assert!(validate_output_path(&blocker.join("child.rs")).is_err());
+        assert!(validate_output_path(&blocker.join("deep/child.rs")).is_err());
+
+        // Missing parent directories are allowed and not created by validation.
+        let missing_parent = dir.path().join("will_not_be_created");
+        let nested = missing_parent.join("deep").join("file.rs");
+        assert!(validate_output_path(&nested).is_ok());
+        assert!(!missing_parent.exists());
+
+        // Existing regular file is allowed.
+        assert!(validate_output_path(&blocker).is_ok());
+
+        // Symlink pointing to a directory fails via metadata lookup.
+        #[cfg(unix)]
+        {
+            let link_to_dir = dir.path().join("link_to_dir");
+            std::os::unix::fs::symlink(&sub, &link_to_dir).unwrap();
+            assert!(validate_output_path(&link_to_dir).is_err());
+
+            let link_to_file = dir.path().join("link_to_file");
+            std::os::unix::fs::symlink(&blocker, &link_to_file).unwrap();
+            assert!(validate_output_path(&link_to_file).is_ok());
+            assert!(validate_output_path(&link_to_file.join("nested.rs")).is_err());
+        }
     }
 
     #[cfg(unix)]
@@ -1727,7 +2130,9 @@ mod tests {
     async fn verify_and_rollback_partial_revert_failure_reports_only_restored() {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("good.txt");
-        let missing = dir.path().join("no_such_dir").join("bad.txt");
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, "file blocking directory").unwrap();
+        let missing = blocker.join("bad.txt");
         std::fs::write(&good, "new-good").unwrap();
         let opts = RunOptions {
             write: true,
@@ -2443,6 +2848,374 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, "pub fn a() {}");
     }
+
+    #[tokio::test]
+    async fn read_context_excludes_dotfiles_by_default_and_allows_explicit_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden/.github")).unwrap();
+
+        std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("sub/lib.rs"), "pub fn lib() {}").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(root.join(".env.local"), "SECRET=2").unwrap();
+        std::fs::write(root.join(".env.example"), "EXAMPLE=1").unwrap();
+        std::fs::write(root.join(".npmrc"), "//registry/:_authToken=tok").unwrap();
+        std::fs::write(root.join("sub/.env"), "SUB_SECRET=1").unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), "name: CI").unwrap();
+        std::fs::write(root.join(".github/workflows/.secret.yml"), "secret: 1").unwrap();
+        std::fs::write(root.join(".github/.env"), "GH_SECRET=1").unwrap();
+        std::fs::write(root.join(".hidden/.github/skip.yml"), "skip: 1").unwrap();
+
+        // Directory walk excludes all hidden files and hidden directories.
+        let got = read_context(&[root.to_path_buf()]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["fn main() {}", "pub fn lib() {}"]);
+
+        // Single-level `*` excludes dotfiles.
+        let got = read_context(&[root.join("*")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["fn main() {}"]);
+
+        // Recursive `**/*` excludes dotfiles and hidden directories.
+        let got = read_context(&[root.join("**/*")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["fn main() {}", "pub fn lib() {}"]);
+
+        // Explicit hidden file is read literally.
+        let got = read_context(&[root.join(".env.example")]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "EXAMPLE=1");
+
+        // Explicit dot-directory glob reads matching non-hidden files inside it
+        // while still excluding unrelated hidden files.
+        let got = read_context(&[root.join(".github/**/*.yml")])
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "name: CI");
+
+        // Glob with an explicit dot segment mid-path matches only that segment.
+        let got = read_context(&[root.join("**/.github/**/*.yml")])
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "name: CI");
+
+        // Explicit dotfile glob matches only matching dotfiles.
+        let got = read_context(&[root.join(".env.*")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["EXAMPLE=1", "SECRET=2"]);
+    }
+
+    #[tokio::test]
+    async fn read_context_respects_gitignore_nested_negated_and_git_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::create_dir_all(root.join("venv")).unwrap();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+
+        std::fs::write(
+            root.join(".gitignore"),
+            "dist/\nbuild/\nvenv/\n*.log\n!keep.log\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "local_only.txt\n").unwrap();
+        std::fs::write(root.join("pkg/.gitignore"), "generated.rs\n").unwrap();
+
+        std::fs::write(root.join("src.rs"), "pub fn ok() {}").unwrap();
+        std::fs::write(root.join("dist/bundle.js"), "ignored dist").unwrap();
+        std::fs::write(root.join("build/out.txt"), "ignored build").unwrap();
+        std::fs::write(root.join("venv/site.py"), "ignored venv").unwrap();
+        std::fs::write(root.join("debug.log"), "ignored log").unwrap();
+        std::fs::write(root.join("keep.log"), "kept log").unwrap();
+        std::fs::write(root.join("local_only.txt"), "excluded").unwrap();
+        std::fs::write(root.join("pkg/mod.rs"), "pub mod pkg;").unwrap();
+        std::fs::write(root.join("pkg/generated.rs"), "ignored nested").unwrap();
+
+        // Directory expansion respects all gitignore sources.
+        let got = read_context(&[root.to_path_buf()]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["kept log", "pub mod pkg;", "pub fn ok() {}"]);
+
+        // Glob expansion respects the same gitignore rules.
+        let got = read_context(&[root.join("**/*")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["kept log", "pub mod pkg;", "pub fn ok() {}"]);
+
+        // Explicit file path still bypasses .gitignore.
+        let got = read_context(&[root.join("dist/bundle.js")]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "ignored dist");
+    }
+
+    #[tokio::test]
+    async fn read_context_skips_large_binary_and_invalid_utf8_and_handles_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1 MiB binary file (with NUL byte) should be skipped without tripping 512 KiB cap.
+        let mut large_bin = vec![b'x'; 1024 * 1024];
+        large_bin[100] = 0;
+        std::fs::write(root.join("asset.bin"), &large_bin).unwrap();
+
+        // 1 MiB invalid UTF-8 file (no NUL bytes) should also be skipped before the cap.
+        let large_bad_utf8 = vec![0xffu8; 1024 * 1024];
+        std::fs::write(root.join("invalid.dat"), &large_bad_utf8).unwrap();
+
+        // Small file with trailing incomplete UTF-8 sequence should be skipped.
+        std::fs::write(root.join("truncated.txt"), [b'a', b'b', 0xe2, 0x82]).unwrap();
+
+        // Valid UTF-8 file with a 4-byte character straddling the 8 KiB sniff boundary.
+        let mut boundary_utf8 = "a".repeat(BINARY_SNIFF_BYTES - 2);
+        boundary_utf8.push('🦀');
+        boundary_utf8.push_str("tail");
+        std::fs::write(root.join("boundary.txt"), &boundary_utf8).unwrap();
+
+        std::fs::write(root.join("good.rs"), "pub fn good() {}").unwrap();
+
+        let got = read_context(&[root.to_path_buf()]).await.unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1, boundary_utf8);
+        assert_eq!(got[1].1, "pub fn good() {}");
+    }
+
+    #[tokio::test]
+    async fn read_context_empty_or_all_filtered_directory_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let err = read_context(&[empty]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("contained no readable text files"));
+
+        let filtered = dir.path().join("filtered");
+        std::fs::create_dir(&filtered).unwrap();
+        std::fs::write(filtered.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(filtered.join("ignored.txt"), "skip").unwrap();
+        std::fs::write(filtered.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(filtered.join("bin.dat"), b"bad\0data").unwrap();
+        let err = read_context(&[filtered]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("contained no readable text files"));
+    }
+
+    #[test]
+    fn glob_plan_computes_depths_and_directory_matchers() {
+        let p = GlobPlan::compile("*.toml", Path::new("*.toml")).unwrap();
+        assert_eq!(p.min_depth, 1);
+        assert_eq!(p.max_depth, Some(1));
+        assert!(!p.allow_hidden);
+        assert!(p.prefix_dir_matchers.is_empty());
+        assert!(p.hidden_dir_matchers.is_empty());
+
+        let p = GlobPlan::compile("*/Cargo.toml", Path::new("packages/*/Cargo.toml")).unwrap();
+        assert_eq!(p.min_depth, 2);
+        assert_eq!(p.max_depth, Some(2));
+        assert!(!p.allow_hidden);
+        assert_eq!(p.prefix_dir_matchers.len(), 1);
+        assert!(p.prefix_dir_matchers[0].is_match("pkg-a"));
+        assert!(!p.prefix_dir_matchers[0].is_match(".hidden"));
+
+        let p = GlobPlan::compile("*/src/**/*.rs", Path::new("packages/*/src/**/*.rs")).unwrap();
+        assert_eq!(p.min_depth, 3);
+        assert_eq!(p.max_depth, None);
+        assert!(!p.allow_hidden);
+        assert_eq!(p.prefix_dir_matchers.len(), 2);
+        assert!(p.prefix_dir_matchers[1].is_match("src"));
+        assert!(!p.prefix_dir_matchers[1].is_match("docs"));
+
+        let p = GlobPlan::compile("**/.github/**/*.yml", Path::new("**/.github/**/*.yml")).unwrap();
+        assert_eq!(p.min_depth, 2);
+        assert_eq!(p.max_depth, None);
+        assert!(p.allow_hidden);
+        assert!(p.prefix_dir_matchers.is_empty());
+        assert_eq!(p.hidden_dir_matchers.len(), 1);
+        assert!(p.hidden_dir_matchers[0].is_match(".github"));
+        assert!(!p.hidden_dir_matchers[0].is_match(".venv"));
+
+        let p = GlobPlan::compile("**/.env.*", Path::new("**/.env.*")).unwrap();
+        assert_eq!(p.min_depth, 1);
+        assert_eq!(p.max_depth, None);
+        assert!(p.allow_hidden);
+        assert!(p.prefix_dir_matchers.is_empty());
+        assert!(p.hidden_dir_matchers.is_empty());
+
+        // Trailing `**` requires at least one segment and must not panic when slicing.
+        let p = GlobPlan::compile("**", Path::new("**")).unwrap();
+        assert_eq!(p.min_depth, 1);
+        assert_eq!(p.max_depth, None);
+        assert!(p.prefix_dir_matchers.is_empty());
+        assert!(p.hidden_dir_matchers.is_empty());
+
+        let p = GlobPlan::compile("*/**", Path::new("packages/*/**")).unwrap();
+        assert_eq!(p.min_depth, 2);
+        assert_eq!(p.max_depth, None);
+        assert_eq!(p.prefix_dir_matchers.len(), 1);
+        assert!(p.hidden_dir_matchers.is_empty());
+    }
+
+    #[test]
+    fn glob_plan_prunes_unmatched_and_hidden_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/deep/sub")).unwrap();
+        std::fs::create_dir_all(root.join("packages/pkg_a/src/inner")).unwrap();
+        std::fs::create_dir_all(root.join("packages/pkg_a/docs")).unwrap();
+        std::fs::create_dir_all(root.join("packages/pkg_b/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/pkg_b/docs")).unwrap();
+        std::fs::create_dir_all(root.join(".venv/lib/site")).unwrap();
+        std::fs::create_dir_all(root.join(".cache/items")).unwrap();
+        std::fs::create_dir_all(root.join(".mypy_cache/3.12")).unwrap();
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(root.join("sub/.github/workflows")).unwrap();
+
+        std::fs::write(root.join("Cargo.toml"), "root-toml").unwrap();
+        std::fs::write(root.join(".env.example"), "ENV=1").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "src-lib").unwrap();
+        std::fs::write(root.join("src/deep/sub/nested.rs"), "deep-rs").unwrap();
+        std::fs::write(root.join("packages/pkg_a/Cargo.toml"), "pkg-a-toml").unwrap();
+        std::fs::write(root.join("packages/pkg_a/src/inner/a.rs"), "pkg-a-rs").unwrap();
+        std::fs::write(root.join("packages/pkg_a/docs/readme.md"), "pkg-a-doc").unwrap();
+        std::fs::write(root.join("packages/pkg_b/Cargo.toml"), "pkg-b-toml").unwrap();
+        std::fs::write(root.join("packages/pkg_b/src/b.rs"), "pkg-b-rs").unwrap();
+        std::fs::write(root.join("packages/pkg_b/docs/guide.md"), "pkg-b-doc").unwrap();
+        std::fs::write(root.join(".venv/lib/site/mod.py"), "venv").unwrap();
+        std::fs::write(root.join(".cache/items/a.toml"), "cache").unwrap();
+        std::fs::write(root.join(".mypy_cache/3.12/.env.cached"), "mypy").unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), "root-ci").unwrap();
+        std::fs::write(root.join("sub/.github/workflows/sub.yml"), "sub-ci").unwrap();
+        std::fs::write(root.join("sub/.env.sub"), "ENV=sub").unwrap();
+
+        let run_walk = |pattern: PathBuf| -> (Vec<String>, Vec<PathBuf>) {
+            let (walk_root, strip_dot, rel_glob) = split_glob_path(&pattern);
+            let plan = GlobPlan::compile(&rel_glob, &pattern).unwrap();
+            let mut collector = ContextCollector::default();
+            let matched = collector
+                .walk_dir(&walk_root, strip_dot, Some(&plan))
+                .unwrap();
+            assert_eq!(matched, collector.entries.len());
+            collector.entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let bodies = collector.entries.into_iter().map(|(_, b)| b).collect();
+            (bodies, collector.visited_paths)
+        };
+
+        // Shallow root glob `*.toml` must not descend into any subdirectory.
+        let (bodies, visited) = run_walk(root.join("*.toml"));
+        assert_eq!(bodies, vec!["root-toml"]);
+        assert!(visited.iter().all(|p| p.parent() == Some(root)));
+        assert!(!visited.iter().any(|p| p.starts_with(root.join("src"))));
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".venv"))));
+
+        // Shallow dotfile glob `.env.*` must not descend into `.venv`, `.cache`, `.mypy_cache`, or `src`.
+        let (bodies, visited) = run_walk(root.join(".env.*"));
+        assert_eq!(bodies, vec!["ENV=1"]);
+        assert!(visited.iter().all(|p| p.parent() == Some(root)));
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".venv"))));
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".cache"))));
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join(".mypy_cache"))));
+
+        // Fixed-prefix shallow glob `src/*.rs` must not descend into `src/deep`.
+        let (bodies, visited) = run_walk(root.join("src/*.rs"));
+        assert_eq!(bodies, vec!["src-lib"]);
+        assert!(!visited.iter().any(|p| p.starts_with(root.join("src/deep"))));
+
+        // Fixed-prefix glob `packages/*/Cargo.toml` must not descend into `src` or `docs`.
+        let (bodies, visited) = run_walk(root.join("packages/*/Cargo.toml"));
+        assert_eq!(bodies, vec!["pkg-a-toml", "pkg-b-toml"]);
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join("packages/pkg_a/src"))));
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join("packages/pkg_a/docs"))));
+
+        // Prefixed recursive glob `packages/*/src/**/*.rs` prunes sibling `docs` dirs.
+        let (bodies, visited) = run_walk(root.join("packages/*/src/**/*.rs"));
+        assert_eq!(bodies, vec!["pkg-a-rs", "pkg-b-rs"]);
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join("packages/pkg_a/docs"))));
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join("packages/pkg_b/docs"))));
+
+        // Mid-path dot-directory glob `**/.github/**/*.yml` skips unrelated hidden caches.
+        let (bodies, visited) = run_walk(root.join("**/.github/**/*.yml"));
+        assert_eq!(bodies, vec!["root-ci", "sub-ci"]);
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".venv"))));
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".cache"))));
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join(".mypy_cache"))));
+
+        // Recursive dotfile glob `**/.env.*` matches dotfiles in non-hidden dirs while pruning hidden caches.
+        let (bodies, visited) = run_walk(root.join("**/.env.*"));
+        assert_eq!(bodies, vec!["ENV=1", "ENV=sub"]);
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".venv"))));
+        assert!(!visited.iter().any(|p| p.starts_with(root.join(".cache"))));
+        assert!(!visited
+            .iter()
+            .any(|p| p.starts_with(root.join(".mypy_cache"))));
+    }
+
+    #[tokio::test]
+    async fn read_context_glob_edge_cases_character_classes_and_nested_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("d1/sub")).unwrap();
+        std::fs::create_dir_all(root.join("d2/sub")).unwrap();
+        std::fs::create_dir_all(root.join("dx/sub")).unwrap();
+        std::fs::write(root.join("d1/.gitignore"), "ignored.rs\n").unwrap();
+
+        std::fs::write(root.join("d1/a.rs"), "d1-a").unwrap();
+        std::fs::write(root.join("d1/ignored.rs"), "d1-ignored").unwrap();
+        std::fs::write(root.join("d2/b.rs"), "d2-b").unwrap();
+        std::fs::write(root.join("dx/c.rs"), "dx-c").unwrap();
+
+        // `?`, `[ab]`, and `[!a]` in directory and file segments with nested `.gitignore`.
+        let got = read_context(&[root.join("d[12]/*.rs")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["d1-a", "d2-b"]);
+
+        let got = read_context(&[root.join("d[!1]/[bc].rs")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["d2-b", "dx-c"]);
+
+        let got = read_context(&[root.join("d?/[!a].rs")]).await.unwrap();
+        let bodies: Vec<&str> = got.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(bodies, vec!["d2-b", "dx-c"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_context_glob_follows_file_symlinks_and_skips_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let target_file = root.join("real/target.toml");
+        std::fs::write(&target_file, "linked-toml").unwrap();
+        symlink(&target_file, root.join("link.toml")).unwrap();
+        symlink(root.join("real"), root.join("dir_link")).unwrap();
+
+        // Shallow glob matches file symlink at depth 1.
+        let got = read_context(&[root.join("*.toml")]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "linked-toml");
+
+        // Recursive glob does not follow directory symlink into duplicate matches.
+        let got = read_context(&[root.join("**/*.toml")]).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "linked-toml");
+    }
 }
 
 #[cfg(test)]
@@ -2473,5 +3246,61 @@ mod order_tests {
         .await;
         assert_eq!(out, (0..9).collect::<Vec<_>>());
         assert!(started.elapsed() < Duration::from_millis(330));
+    }
+
+    #[test]
+    fn run_options_with_overrides_merges_exec_and_verify_settings() {
+        let base = RunOptions {
+            write: false,
+            verify: None,
+            verify_timeout: Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
+            concurrency: 4,
+            temperature: Some(0.2),
+            max_tokens: Some(512),
+            ..Default::default()
+        };
+
+        // Empty overrides inherit base values.
+        let inherited = base.with_overrides(&ExecOverrides::default(), None);
+        assert_eq!(inherited.temperature, Some(0.2));
+        assert_eq!(inherited.max_tokens, Some(512));
+        assert_eq!(
+            inherited.verify_timeout,
+            Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS)
+        );
+        assert!(!inherited.write);
+
+        // Overrides replace base values; verify implies write=true and preserves base timeout if unset.
+        let overrides = ExecOverrides {
+            max_tokens: Some(128),
+            temperature: Some(0.8),
+            profile: Some("fast".into()),
+        };
+        let verify_default_timeout = VerifyOptions {
+            write: false,
+            verify: Some("cargo check".into()),
+            verify_timeout: None,
+        };
+        assert!(verify_default_timeout.effective_write());
+        let merged = base.with_overrides(&overrides, Some(&verify_default_timeout));
+        assert!(merged.write);
+        assert_eq!(merged.verify.as_deref(), Some("cargo check"));
+        assert_eq!(
+            merged.verify_timeout,
+            Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS)
+        );
+        assert_eq!(merged.max_tokens, Some(128));
+        assert_eq!(merged.temperature, Some(0.8));
+
+        // Explicit verify_timeout overrides base timeout.
+        let verify_custom_timeout = VerifyOptions {
+            write: false,
+            verify: Some("cargo test".into()),
+            verify_timeout: Some(45),
+        };
+        let merged_timeout =
+            base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
+        assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
+        assert_eq!(merged_timeout.temperature, Some(0.2));
     }
 }
