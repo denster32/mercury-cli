@@ -8,19 +8,22 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, VerifyReport};
+use crate::ops::{
+    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
+};
 use crate::provider::Client;
-use crate::tasks::{self, GenRequest};
+use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
+use crate::UsageError;
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
 enum RawJob {
     Edit {
         #[serde(default)]
@@ -35,12 +38,8 @@ enum RawJob {
         symbol: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
-        #[serde(default)]
-        max_tokens: Option<u32>,
-        #[serde(default)]
-        temperature: Option<f32>,
-        #[serde(default)]
-        profile: Option<String>,
+        #[serde(flatten)]
+        overrides: ExecOverrides,
         #[serde(default)]
         skip_safety_guards: bool,
     },
@@ -54,12 +53,8 @@ enum RawJob {
         hint: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
-        #[serde(default)]
-        max_tokens: Option<u32>,
-        #[serde(default)]
-        temperature: Option<f32>,
-        #[serde(default)]
-        profile: Option<String>,
+        #[serde(flatten)]
+        overrides: ExecOverrides,
     },
     Gen {
         #[serde(default)]
@@ -70,16 +65,67 @@ enum RawJob {
         #[serde(default, alias = "code_only")]
         code: bool,
         #[serde(default)]
-        schema: Option<Value>,
+        schema: Option<SchemaInput>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
-        #[serde(default)]
-        max_tokens: Option<u32>,
-        #[serde(default)]
-        temperature: Option<f32>,
-        #[serde(default)]
-        profile: Option<String>,
+        #[serde(flatten)]
+        overrides: ExecOverrides,
     },
+}
+
+const EDIT_JOB_KEYS: &[&str] = &[
+    "op",
+    "id",
+    "file",
+    "instruction",
+    "lines",
+    "regex",
+    "symbol",
+    "context",
+    "context_files",
+    "skip_safety_guards",
+];
+
+const FILL_JOB_KEYS: &[&str] = &[
+    "op",
+    "id",
+    "file",
+    "marker",
+    "hint",
+    "context",
+    "context_files",
+];
+
+const GEN_JOB_KEYS: &[&str] = &[
+    "op",
+    "id",
+    "prompt",
+    "system",
+    "code",
+    "code_only",
+    "schema",
+    "context",
+    "context_files",
+];
+
+fn validate_raw_job_keys(line_no: usize, value: &Value) -> Result<()> {
+    let Some(obj) = value.as_object() else {
+        return Ok(());
+    };
+    let allowed = match obj.get("op").and_then(Value::as_str) {
+        Some("edit") => EDIT_JOB_KEYS,
+        Some("fill") => FILL_JOB_KEYS,
+        Some("gen") => GEN_JOB_KEYS,
+        _ => return Ok(()),
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) && !ExecOverrides::KEYS.contains(&key.as_str()) {
+            return Err(
+                UsageError::new(format!("batch line {line_no}: unknown field `{key}`")).into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub enum Job {
@@ -103,15 +149,41 @@ pub struct BatchReport {
     pub verify: Option<VerifyReport>,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum SchemaCacheKey {
+    String(String),
+    Object(String),
+}
+
+fn resolve_cached_schema(
+    input: SchemaInput,
+    cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
+) -> Result<CompiledSchema> {
+    let key = match &input {
+        SchemaInput::String(s) => SchemaCacheKey::String(s.clone()),
+        SchemaInput::Object(map) => SchemaCacheKey::Object(serde_json::to_string(map)?),
+    };
+    if let Some(compiled) = cache.get(&key) {
+        return Ok(compiled.clone());
+    }
+    let compiled = input.resolve_compiled()?;
+    cache.insert(key, compiled.clone());
+    Ok(compiled)
+}
+
 pub async fn parse(input: &str) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
+    let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
     for (n, line) in input.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let raw: RawJob =
-            serde_json::from_str(line).with_context(|| format!("batch line {}", n + 1))?;
+        let value: Value = serde_json::from_str(line)
+            .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
+        validate_raw_job_keys(n + 1, &value)?;
+        let raw: RawJob = serde_json::from_value(value)
+            .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
         let default_id = || json!(jobs.len());
         let job = match raw {
             RawJob::Edit {
@@ -122,17 +194,22 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 regex,
                 symbol,
                 context,
-                max_tokens,
-                temperature,
-                profile,
+                overrides,
                 skip_safety_guards,
             } => {
+                if instruction.trim().is_empty() {
+                    return Err(UsageError::new(format!(
+                        "batch line {}: empty instruction",
+                        n + 1
+                    ))
+                    .into());
+                }
                 tasks::validate_edit_selectors(
                     lines.as_deref(),
                     regex.as_deref(),
                     symbol.as_deref(),
                 )
-                .map_err(|e| anyhow!("batch line {}: {e}", n + 1))?;
+                .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
                 Job::File {
                     id: id.unwrap_or_else(default_id),
                     job: FileJob {
@@ -146,9 +223,9 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                         },
                     },
                     context,
-                    max_tokens,
-                    temperature,
-                    profile,
+                    max_tokens: overrides.max_tokens,
+                    temperature: overrides.temperature,
+                    profile: overrides.profile,
                 }
             }
             RawJob::Fill {
@@ -157,9 +234,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 marker,
                 hint,
                 context,
-                max_tokens,
-                temperature,
-                profile,
+                overrides,
             } => Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -167,9 +242,9 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     task: FileTask::Fill { marker, hint },
                 },
                 context,
-                max_tokens,
-                temperature,
-                profile,
+                max_tokens: overrides.max_tokens,
+                temperature: overrides.temperature,
+                profile: overrides.profile,
             },
             RawJob::Gen {
                 id,
@@ -178,27 +253,24 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 code,
                 schema,
                 context,
-                max_tokens,
-                temperature,
-                profile,
+                overrides,
             } => {
-                if code && schema.is_some() {
-                    bail!(
-                        "batch line {}: `schema` cannot be combined with `code`",
-                        n + 1
+                if prompt.trim().is_empty() {
+                    return Err(
+                        UsageError::new(format!("batch line {}: empty prompt", n + 1)).into(),
                     );
                 }
-                let schema = match schema {
-                    None => None,
-                    Some(Value::Object(map)) => Some(Value::Object(map)),
-                    Some(Value::String(s)) => Some(
-                        tasks::load_schema(&s).with_context(|| format!("batch line {}", n + 1))?,
-                    ),
-                    Some(_) => bail!(
-                        "batch line {}: `schema` must be a JSON object or path to a JSON schema file",
+                if code && schema.is_some() {
+                    return Err(UsageError::new(format!(
+                        "batch line {}: `schema` cannot be combined with `code`",
                         n + 1
-                    ),
-                };
+                    ))
+                    .into());
+                }
+                let schema = schema
+                    .map(|s| resolve_cached_schema(s, &mut schema_cache))
+                    .transpose()
+                    .map_err(|e| UsageError::new(format!("batch line {}: {e:#}", n + 1)))?;
                 Job::Gen {
                     id: id.unwrap_or_else(default_id),
                     req: GenRequest {
@@ -209,10 +281,10 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                             .with_context(|| format!("batch line {}", n + 1))?,
                         code_only: code,
                         schema,
-                        max_tokens,
-                        temperature,
+                        max_tokens: overrides.max_tokens,
+                        temperature: overrides.temperature,
                     },
-                    profile,
+                    profile: overrides.profile,
                 }
             }
         };
@@ -226,6 +298,15 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     run_with_report_and_normalized(client, jobs, opts, None).await
 }
 
+enum JobOutcome {
+    File {
+        id: Value,
+        path: PathBuf,
+        report: Box<FileReport>,
+    },
+    Json(Value),
+}
+
 pub(crate) async fn run_with_report_and_normalized(
     client: &Client,
     jobs: Vec<Job>,
@@ -233,6 +314,7 @@ pub(crate) async fn run_with_report_and_normalized(
     normalized_file_paths: Option<&[PathBuf]>,
 ) -> BatchReport {
     let base_per_job = RunOptions {
+        write: false,
         verify: None,
         concurrency: 1,
         context: Vec::new(),
@@ -265,14 +347,13 @@ pub(crate) async fn run_with_report_and_normalized(
         })
         .collect();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
-    let outcomes: Vec<(Value, Option<(PathBuf, String)>)> =
+    let mut outcomes: Vec<JobOutcome> =
         ops::run_unordered_in_order(jobs.into_iter().zip(dups), concurrency, |(job, dup)| {
             let mut per_job = base_per_job.clone();
             async move {
                 match job {
-                    Job::File { id, .. } if dup.is_some() => (
+                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
                         json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
-                        None,
                     ),
                     Job::File {
                         id,
@@ -285,9 +366,8 @@ pub(crate) async fn run_with_report_and_normalized(
                         let job_client = match client.with_optional_profile(profile.as_deref()) {
                             Ok(c) => c,
                             Err(e) => {
-                                return (
+                                return JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                    None,
                                 );
                             }
                         };
@@ -295,32 +375,28 @@ pub(crate) async fn run_with_report_and_normalized(
                             match ops::read_context(&context).await {
                                 Ok(ctx) => per_job.context = ctx,
                                 Err(e) => {
-                                    return (
+                                    return JobOutcome::Json(
                                         json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                        None,
                                     );
                                 }
                             }
                         }
-                        if max_tokens.is_some() {
-                            per_job.max_tokens = max_tokens;
-                        }
-                        if temperature.is_some() {
-                            per_job.temperature = temperature;
-                        }
+                        let overrides = ExecOverrides {
+                            max_tokens,
+                            temperature,
+                            profile: None,
+                        };
+                        per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
                         let mut report =
                             ops::run_jobs_with_shared(&job_client, &[job], &opts.context, &per_job)
                                 .await;
                         let file = report.files.remove(0);
-                        let written_original = if file.written {
-                            file.original().map(|o| (path, o.to_string()))
-                        } else {
-                            None
-                        };
-                        let mut v = serde_json::to_value(&file).unwrap_or_default();
-                        v["id"] = id;
-                        (v, written_original)
+                        JobOutcome::File {
+                            id,
+                            path,
+                            report: Box::new(file),
+                        }
                     }
                     Job::Gen {
                         id,
@@ -330,18 +406,21 @@ pub(crate) async fn run_with_report_and_normalized(
                         let job_client = match client.with_optional_profile(profile.as_deref()) {
                             Ok(c) => c,
                             Err(e) => {
-                                return (
+                                return JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                    None,
                                 );
                             }
                         };
-                        if req.temperature.is_none() {
-                            req.temperature = opts.temperature;
-                        }
-                        if req.max_tokens.is_none() {
-                            req.max_tokens = opts.max_tokens;
-                        }
+                        let merged = opts.with_overrides(
+                            &ExecOverrides {
+                                max_tokens: req.max_tokens,
+                                temperature: req.temperature,
+                                profile: None,
+                            },
+                            None,
+                        );
+                        req.temperature = merged.temperature;
+                        req.max_tokens = merged.max_tokens;
                         let v = if opts.dry_run {
                             let (messages, chat_opts) =
                                 tasks::prepare_gen_with_shared(&opts.context, &req);
@@ -373,48 +452,90 @@ pub(crate) async fn run_with_report_and_normalized(
                                 }
                             }
                         };
-                        (v, None)
+                        JobOutcome::Json(v)
                     }
                 }
             }
         })
         .await;
 
-    let mut results = Vec::with_capacity(outcomes.len());
-    let mut written_originals: Vec<(PathBuf, String)> = Vec::new();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
-    for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
-        results.push(val);
-        if let Some((path, content)) = orig {
-            if seen_paths.insert(path.clone()) {
-                written_originals.push((path.clone(), content));
+    let mut verify = None;
+    if opts.write && !opts.dry_run {
+        let to_write: Vec<usize> = outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, outcome)| match outcome {
+                JobOutcome::File { report, .. } if report.ok && report.changed => Some(i),
+                _ => None,
+            })
+            .collect();
+        let write_results = {
+            let items: Vec<(&Path, &str)> = to_write
+                .iter()
+                .map(|&i| match &outcomes[i] {
+                    JobOutcome::File { path, report, .. } => (
+                        path.as_path(),
+                        report.new_content.as_deref().unwrap_or_default(),
+                    ),
+                    JobOutcome::Json(_) => unreachable!("to_write only indexes File outcomes"),
+                })
+                .collect();
+            ops::write_atomic_many(&items, opts.concurrency).await
+        };
+        for (i, res) in to_write.into_iter().zip(write_results) {
+            if let JobOutcome::File { report, .. } = &mut outcomes[i] {
+                match res {
+                    Ok(()) => report.written = true,
+                    Err(e) => {
+                        report.ok = false;
+                        report.error = Some(format!("{e:#}"));
+                    }
+                }
             }
-            written_indices.push((idx, path));
+        }
+
+        let verify_outcome = {
+            let mut seen_paths: HashSet<&Path> = HashSet::new();
+            let written: Vec<(&Path, &str)> = outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    JobOutcome::File { path, report, .. } if report.written => {
+                        let orig = report.original()?;
+                        if seen_paths.insert(path.as_path()) {
+                            Some((path.as_path(), orig))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            ops::verify_and_rollback(opts, &written).await
+        };
+        if let Some((report, reverted)) = verify_outcome {
+            for outcome in &mut outcomes {
+                if let JobOutcome::File { path, report, .. } = outcome {
+                    if report.written && reverted.contains(path) {
+                        report.written = false;
+                        report.reverted = true;
+                    }
+                }
+            }
+            verify = Some(report);
         }
     }
 
-    let verify = if opts.dry_run {
-        None
-    } else {
-        let written: Vec<(&Path, &str)> = written_originals
-            .iter()
-            .map(|(p, c)| (p.as_path(), c.as_str()))
-            .collect();
-        ops::verify_and_rollback(opts, &written)
-            .await
-            .map(|(report, reverted)| {
-                for (idx, path) in &written_indices {
-                    if reverted.contains(path) {
-                        if let Some(obj) = results[*idx].as_object_mut() {
-                            obj.insert("written".into(), json!(false));
-                            obj.insert("reverted".into(), json!(true));
-                        }
-                    }
-                }
-                report
-            })
-    };
+    let results = outcomes
+        .into_iter()
+        .map(|outcome| match outcome {
+            JobOutcome::File { id, report, .. } => {
+                let mut v = serde_json::to_value(&*report).unwrap_or_default();
+                v["id"] = id;
+                v
+            }
+            JobOutcome::Json(v) => v,
+        })
+        .collect();
 
     BatchReport { results, verify }
 }
@@ -901,13 +1022,16 @@ mod tests {
         let jobs = parse(&input).await.unwrap();
         assert_eq!(jobs.len(), 2);
         match &jobs[0] {
-            Job::Gen { req, .. } => assert_eq!(req.schema, Some(json!({"type": "object"}))),
+            Job::Gen { req, .. } => assert_eq!(
+                req.schema.as_ref().map(CompiledSchema::value),
+                Some(&json!({"type": "object"}))
+            ),
             _ => panic!("expected Job::Gen"),
         }
         match &jobs[1] {
             Job::Gen { req, .. } => {
                 assert_eq!(
-                    req.schema.as_ref().unwrap()["properties"]["name"]["type"],
+                    req.schema.as_ref().unwrap().value()["properties"]["name"]["type"],
                     "string"
                 );
             }
@@ -981,6 +1105,311 @@ mod tests {
             parse("{\"op\":\"gen\",\"prompt\":\"p\",\"skip_safety_guards\":true}")
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_job_fields_match_allowed_key_lists() {
+        let overrides = ExecOverrides {
+            max_tokens: Some(64),
+            temperature: Some(0.3),
+            profile: Some("fast".into()),
+        };
+        let samples: [(&str, RawJob, &[&str]); 3] = [
+            (
+                "edit",
+                RawJob::Edit {
+                    id: Some(json!("e1")),
+                    file: PathBuf::from("a.rs"),
+                    instruction: "noop".into(),
+                    lines: Some("1:2".into()),
+                    regex: Some("fn".into()),
+                    symbol: Some("main".into()),
+                    context: vec![PathBuf::from("ctx.rs")],
+                    overrides: overrides.clone(),
+                    skip_safety_guards: true,
+                },
+                EDIT_JOB_KEYS,
+            ),
+            (
+                "fill",
+                RawJob::Fill {
+                    id: Some(json!("f1")),
+                    file: PathBuf::from("b.rs"),
+                    marker: Some("MERCURY:FILL".into()),
+                    hint: Some("hint".into()),
+                    context: vec![PathBuf::from("ctx.rs")],
+                    overrides: overrides.clone(),
+                },
+                FILL_JOB_KEYS,
+            ),
+            (
+                "gen",
+                RawJob::Gen {
+                    id: Some(json!("g1")),
+                    prompt: "hi".into(),
+                    system: Some("sys".into()),
+                    code: false,
+                    schema: Some(SchemaInput::Object(serde_json::Map::new())),
+                    context: vec![PathBuf::from("ctx.rs")],
+                    overrides,
+                },
+                GEN_JOB_KEYS,
+            ),
+        ];
+
+        for (op, sample, allowed) in samples {
+            let obj = serde_json::to_value(&sample)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone();
+            for key in obj.keys() {
+                assert!(
+                    allowed.contains(&key.as_str()) || ExecOverrides::KEYS.contains(&key.as_str()),
+                    "op `{op}` field `{key}` missing from allowed keys"
+                );
+            }
+            for &key in ExecOverrides::KEYS {
+                assert!(
+                    obj.contains_key(key),
+                    "op `{op}` missing flattened ExecOverrides key `{key}`"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_returns_usage_error_for_malformed_input_and_runtime_error_for_missing_context() {
+        let usage_cases = [
+            "not json at all",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"\"}",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"   \"}",
+            "{\"op\":\"gen\",\"prompt\":\"\"}",
+            "{\"op\":\"gen\",\"prompt\":\" \\t \"}",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":\"1:2\",\"regex\":\"foo\"}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"code\":true,\"schema\":{\"type\":\"object\"}}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"schema\":[1,2]}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"schema\":\"/nonexistent/schema.json\"}",
+        ];
+        for input in usage_cases {
+            let err = parse(input).await.err().unwrap();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for `{input}`, got: {err:#}"
+            );
+        }
+
+        // Missing context file is a runtime I/O error (exit code 1), not UsageError.
+        let io_err = parse(
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/mercury_ctx_file.txt\"]}",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            !io_err.chain().any(|c| c.is::<UsageError>()),
+            "missing context file should not be a UsageError, got: {io_err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_deduplicates_shared_schema_files_and_inline_objects() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema_file = dir.path().join("shared.schema.json");
+        std::fs::write(
+            &schema_file,
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#,
+        )
+        .unwrap();
+        let schema_path = schema_file.to_string_lossy();
+
+        let input = [
+            json!({"id": "file-1", "op": "gen", "prompt": "p1", "schema": schema_path}).to_string(),
+            json!({"id": "file-2", "op": "gen", "prompt": "p2", "schema": schema_path}).to_string(),
+            r#"{"id":"inline-1","op":"gen","prompt":"p3","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}"#.to_string(),
+            r#"{"id":"inline-2","op":"gen","prompt":"p4","schema":{"required":["a"],"properties":{"a":{"type":"integer"}},"type":"object"}}"#.to_string(),
+            r#"{"id":"other","op":"gen","prompt":"p5","schema":{"type":"object","properties":{"b":{"type":"string"}}}}"#.to_string(),
+        ]
+        .join("\n");
+
+        tasks::reset_schema_compile_count();
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 5);
+        assert_eq!(
+            tasks::schema_compile_count(),
+            3,
+            "expected 1 compile per unique schema (file, shared inline, distinct inline)"
+        );
+
+        let schemas: Vec<&CompiledSchema> = jobs
+            .iter()
+            .map(|j| match j {
+                Job::Gen { req, .. } => req.schema.as_ref().unwrap(),
+                Job::File { .. } => panic!("expected gen job"),
+            })
+            .collect();
+
+        assert!(Arc::ptr_eq(
+            schemas[0].validator_arc(),
+            schemas[1].validator_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            schemas[0].pretty_arc(),
+            schemas[1].pretty_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            schemas[2].validator_arc(),
+            schemas[3].validator_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            schemas[2].pretty_arc(),
+            schemas[3].pretty_arc()
+        ));
+        assert!(!Arc::ptr_eq(
+            schemas[0].validator_arc(),
+            schemas[2].validator_arc()
+        ));
+        assert!(!Arc::ptr_eq(
+            schemas[2].validator_arc(),
+            schemas[4].validator_arc()
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "manual release benchmark"]
+    async fn bench_shared_schema_batch_and_large_json_validation() {
+        use std::time::Instant;
+
+        fn build_schema(prop_count: usize) -> Value {
+            let mut props = serde_json::Map::new();
+            let mut required = Vec::with_capacity(prop_count);
+            for i in 0..prop_count {
+                let key = format!("field_{i:03}");
+                props.insert(
+                    key.clone(),
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                    }),
+                );
+                required.push(Value::String(key));
+            }
+            json!({
+                "type": "object",
+                "properties": props,
+                "required": required,
+                "additionalProperties": false
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (label, prop_count) in [("medium_50", 50), ("complex_200", 200)] {
+            let schema_val = build_schema(prop_count);
+            let schema_file = dir.path().join(format!("{label}.schema.json"));
+            std::fs::write(&schema_file, serde_json::to_string(&schema_val).unwrap()).unwrap();
+            let schema_path = schema_file.to_string_lossy().into_owned();
+
+            let mut lines = Vec::with_capacity(100);
+            for i in 0..100 {
+                lines.push(
+                    json!({
+                        "id": format!("job-{i}"),
+                        "op": "gen",
+                        "prompt": format!("Generate record {i}"),
+                        "schema": schema_path,
+                    })
+                    .to_string(),
+                );
+            }
+            let input = lines.join("\n");
+
+            // Baseline (simulating old behavior: 100 file loads + 100 recompiles + 100 pretty-prints).
+            let t0 = Instant::now();
+            for _ in 0..100 {
+                let loaded = tasks::load_schema(&schema_path).unwrap();
+                let _validator = tasks::compile_schema(&loaded).unwrap();
+                let _pretty = serde_json::to_string_pretty(&loaded).unwrap();
+            }
+            let before = t0.elapsed();
+
+            // New behavior: batch::parse + 100 prepare_gen calls reusing CompiledSchema.
+            tasks::reset_schema_compile_count();
+            let t1 = Instant::now();
+            let jobs = parse(&input).await.unwrap();
+            let parse_elapsed = t1.elapsed();
+            for job in &jobs {
+                if let Job::Gen { req, .. } = job {
+                    let _ = tasks::prepare_gen(req);
+                }
+            }
+            let after = t1.elapsed();
+            let compiles = tasks::schema_compile_count();
+            eprintln!(
+                "BENCH {label}: before={:.2}ms parse={:.2}ms total_with_prepare_gen={:.2}ms speedup={:.1}x compiles={compiles}",
+                before.as_secs_f64() * 1000.0,
+                parse_elapsed.as_secs_f64() * 1000.0,
+                after.as_secs_f64() * 1000.0,
+                before.as_secs_f64() / after.as_secs_f64(),
+            );
+            assert_eq!(compiles, 1);
+            assert!(
+                after.as_millis() < 50,
+                "expected shared-schema batch setup well under 50ms, got {after:?}"
+            );
+        }
+
+        // 100 x ~60KB JSON payload validation benchmark.
+        let payload_schema = json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "integer" },
+                            "text": { "type": "string" }
+                        },
+                        "required": ["id", "text"]
+                    }
+                }
+            },
+            "required": ["items"]
+        });
+        let compiled = CompiledSchema::from_value(payload_schema).unwrap();
+        let mut items = Vec::with_capacity(600);
+        for i in 0..600 {
+            items.push(json!({
+                "id": i,
+                "text": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            }));
+        }
+        let raw = serde_json::to_string(&json!({ "items": items })).unwrap();
+        assert!(raw.len() > 55_000, "payload len = {}", raw.len());
+
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let extracted = tasks::extract_json(&raw).unwrap();
+            let parsed: Value = serde_json::from_str(&extracted).unwrap();
+            compiled.validator().validate(&parsed).unwrap();
+        }
+        let before_val = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            let _ = tasks::extract_and_validate_json(&raw, compiled.validator()).unwrap();
+        }
+        let after_val = t1.elapsed();
+        eprintln!(
+            "BENCH validate_60kb_x100 (len={}B): before_double_parse={:.2}ms after_single_parse={:.2}ms saved={:.2}ms",
+            raw.len(),
+            before_val.as_secs_f64() * 1000.0,
+            after_val.as_secs_f64() * 1000.0,
+            (before_val.as_secs_f64() - after_val.as_secs_f64()) * 1000.0,
         );
     }
 }

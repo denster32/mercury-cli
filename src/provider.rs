@@ -86,6 +86,7 @@ pub enum ProviderError {
         base_url: String,
         model: String,
         api_key_env: Option<String>,
+        structured_output_rejection: bool,
     },
     #[error("{provider}: {}", fmt_malformed(base_url, detail))]
     Malformed {
@@ -194,7 +195,7 @@ fn fmt_http(
             "upstream service failed (HTTP {status}){suffix}. Retry or check {provider} health."
         ),
         400 => format!(
-            "rejected the request (HTTP 400){suffix}. Check prompt size or `extra` fields."
+            "rejected the request (HTTP 400){suffix}. Check prompt size, `--schema` / `response_format` support, or `extra` fields."
         ),
         _ => format!(
             "returned HTTP {status}{suffix}. Check provider config or run `mercury doctor`."
@@ -251,6 +252,18 @@ impl ProviderError {
         }
     }
 
+    /// Whether this error is an HTTP 400 rejecting `response_format` or structured outputs.
+    pub fn is_structured_output_rejection(&self) -> bool {
+        matches!(
+            self,
+            ProviderError::Http {
+                status: 400,
+                structured_output_rejection: true,
+                ..
+            }
+        )
+    }
+
     /// Cause and recovery hint without a leading `{provider}: ` prefix.
     fn detail_message(&self) -> String {
         match self {
@@ -267,6 +280,7 @@ impl ProviderError {
                 base_url,
                 model,
                 api_key_env,
+                ..
             } => fmt_http(
                 provider,
                 *status,
@@ -725,6 +739,74 @@ fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
     truncate(&redact_secret(summary, secret), 160)
 }
 
+const STRUCTURED_OUTPUT_SIGNALS: &[&str] = &[
+    "response_format",
+    "json_schema",
+    "json_object",
+    "structured output",
+    "structured_output",
+    "structured request",
+    "guided_json",
+    "grammar",
+];
+
+fn contains_structured_output_signal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    STRUCTURED_OUTPUT_SIGNALS
+        .iter()
+        .any(|signal| lower.contains(signal))
+}
+
+/// Classify whether a redacted HTTP 400 error body indicates a `response_format`
+/// or structured-output incompatibility (as opposed to an unrelated client error).
+fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
+    if contains_structured_output_signal(summary) {
+        return true;
+    }
+    let trimmed = redacted_raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let mut fields: Vec<&str> = Vec::new();
+        if let Some(err) = v.get("error") {
+            if let Some(s) = err.as_str() {
+                fields.push(s);
+            } else {
+                for key in ["param", "code", "type", "message"] {
+                    if let Some(s) = err.get(key).and_then(Value::as_str) {
+                        fields.push(s);
+                    }
+                }
+            }
+        }
+        for key in ["param", "code", "type", "message", "detail"] {
+            if let Some(s) = v.get(key).and_then(Value::as_str) {
+                fields.push(s);
+            }
+        }
+        if let Some(details) = v.get("detail").and_then(Value::as_array) {
+            for item in details {
+                if let Some(msg) = item.get("msg").and_then(Value::as_str) {
+                    fields.push(msg);
+                }
+                if let Some(loc) = item.get("loc").and_then(Value::as_array) {
+                    for part in loc {
+                        if let Some(s) = part.as_str() {
+                            fields.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        return fields.into_iter().any(contains_structured_output_signal);
+    }
+    if !looks_like_html(trimmed) {
+        return contains_structured_output_signal(trimmed);
+    }
+    false
+}
+
 impl Client {
     pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
         let http = reqwest::Client::builder()
@@ -1038,11 +1120,18 @@ impl Client {
                     c.fell_back_from = passed_over;
                     return Ok(c);
                 }
-                Err(e) if e.is_transport() && !emitted => {
+                Err(e)
+                    if (e.is_transport()
+                        || (opts.response_format.is_some()
+                            && e.is_structured_output_rejection()))
+                        && !emitted =>
+                {
                     if let Some(outer) = sink.as_deref_mut() {
                         outer.reset();
                     }
-                    self.record_cooldown(idx);
+                    if e.is_transport() {
+                        self.record_cooldown(idx);
+                    }
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
                 }
@@ -1123,6 +1212,25 @@ impl Client {
         if sink.is_some() {
             injected_stream_options = Self::apply_stream_body(&mut body);
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RfStage {
+            None,
+            JsonSchema,
+            JsonObject,
+        }
+        let mut rf_stage = if opts.response_format.is_some() {
+            match body
+                .get("response_format")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("json_schema") => RfStage::JsonSchema,
+                Some(_) => RfStage::JsonObject,
+                None => RfStage::None,
+            }
+        } else {
+            RfStage::None
+        };
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
@@ -1193,13 +1301,37 @@ impl Client {
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
+                    let redacted_raw = redact_secret(text, api_key.as_deref());
+                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+                    let structured_output_rejection =
+                        status == 400 && is_structured_output_http_400(&redacted_raw, &error_body);
+                    if structured_output_rejection && rf_stage != RfStage::None {
+                        if let Some(obj) = body.as_object_mut() {
+                            match rf_stage {
+                                RfStage::JsonSchema => {
+                                    obj.insert(
+                                        "response_format".into(),
+                                        json!({ "type": "json_object" }),
+                                    );
+                                    rf_stage = RfStage::JsonObject;
+                                }
+                                RfStage::JsonObject => {
+                                    obj.remove("response_format");
+                                    rf_stage = RfStage::None;
+                                }
+                                RfStage::None => {}
+                            }
+                        }
+                        continue;
+                    }
                     let err = ProviderError::Http {
                         provider: name.into(),
                         status,
-                        body: summarize_http_body(&text, api_key.as_deref()),
+                        body: error_body,
                         base_url: provider.base_url.clone(),
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
+                        structured_output_rejection,
                     };
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
@@ -1774,8 +1906,21 @@ mod tests {
             base_url: "http://x/v1".into(),
             model: "m".into(),
             api_key_env: None,
+            structured_output_rejection: false,
         };
         assert!(!e.is_transport());
+        assert!(!e.is_structured_output_rejection());
+        let e = ProviderError::Http {
+            provider: "p".into(),
+            status: 400,
+            body: "response_format unsupported".into(),
+            base_url: "http://x/v1".into(),
+            model: "m".into(),
+            api_key_env: None,
+            structured_output_rejection: true,
+        };
+        assert!(!e.is_transport());
+        assert!(e.is_structured_output_rejection());
         let e = ProviderError::Http {
             provider: "p".into(),
             status: 503,
@@ -1783,6 +1928,7 @@ mod tests {
             base_url: "http://x/v1".into(),
             model: "m".into(),
             api_key_env: None,
+            structured_output_rejection: false,
         };
         assert!(e.is_transport());
         let e = ProviderError::UnpricedBudget {
@@ -1959,6 +2105,115 @@ mod tests {
     }
 
     #[test]
+    fn http_400_classifier_matches_structured_output_rejections_and_ignores_unrelated_errors() {
+        let classify = |raw: &str, secret: Option<&str>| {
+            let redacted = redact_secret(raw.to_string(), secret);
+            let summary = summarize_http_body(&redacted, secret);
+            is_structured_output_http_400(&redacted, &summary)
+        };
+
+        // Positive cases: JSON error messages, param/code fields, FastAPI detail arrays, plain text.
+        for raw in [
+            r#"{"error":{"message":"json_schema not supported"}}"#,
+            r#"{"error":{"message":"response_format unsupported"}}"#,
+            r#"{"error":{"message":"JSON_OBJECT mode is unavailable for this model"}}"#,
+            r#"{"error":{"message":"Structured outputs are not supported"}}"#,
+            r#"{"error":{"message":"structured_output disabled"}}"#,
+            r#"{"error":{"message":"structured request rejected"}}"#,
+            r#"{"error":{"message":"guided_json compilation failed"}}"#,
+            r#"{"error":{"message":"Failed to build grammar for schema"}}"#,
+            r#"{"error":{"message":"Invalid value","param":"response_format"}}"#,
+            r#"{"error":{"message":"Unsupported parameter","code":"invalid_json_schema"}}"#,
+            r#"{"param":"response_format","message":"bad request"}"#,
+            r#"{"detail":[{"loc":["body","response_format"],"msg":"Extra inputs are not permitted"}]}"#,
+            "Bad Request: response_format is not allowed",
+        ] {
+            assert!(
+                classify(raw, None),
+                "expected structured-output match: {raw}"
+            );
+        }
+
+        // Signal appearing past summarize_http_body's 160-char truncation still matches raw JSON.
+        let long_json = format!(
+            r#"{{"error":{{"message":"{} response_format is unsupported"}}}}"#,
+            "x".repeat(200)
+        );
+        assert!(classify(&long_json, None));
+
+        // Negative cases: unrelated 400 errors, empty bodies, HTML pages, redacted secret false-positive.
+        for raw in [
+            r#"{"error":{"message":"prompt too long"}}"#,
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#,
+            r#"{"error":{"message":"Unknown parameter: steps","param":"steps","code":"unknown_parameter"}}"#,
+            r#"{"detail":[{"loc":["body","temperature"],"msg":"Input should be less than or equal to 2"}]}"#,
+            "context length exceeded",
+            "<!DOCTYPE html><html><head><title>400 Bad Request</title></head><body>grammar</body></html>",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !classify(raw, None),
+                "expected unrelated 400 not to match: {raw}"
+            );
+        }
+
+        // Secret containing a signal word is redacted before classification.
+        assert!(!classify(
+            r#"{"error":{"message":"Invalid key sk-grammar-secret","param":"api_key"}}"#,
+            Some("sk-grammar-secret")
+        ));
+    }
+
+    #[tokio::test]
+    async fn structured_output_400_failover_does_not_trigger_cooldown() {
+        let primary = MockServer::start(|n| {
+            if n <= 3 {
+                (
+                    400,
+                    json!({"error": {"message": "response_format unsupported"}}),
+                )
+            } else {
+                (200, ok_completion_body("plain ok from primary"))
+            }
+        });
+        let secondary = MockServer::start_ok(r#"{"ok":true}"#);
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hi")];
+        let schema_opts = ChatOptions {
+            response_format: Some(json!({
+                "type": "json_schema",
+                "json_schema": { "name": "test", "schema": { "type": "object" } }
+            })),
+            ..Default::default()
+        };
+
+        // Schema request exhausts 3 stages on primary and fails over to secondary.
+        let c1 = client.chat(&msgs, &schema_opts).await.unwrap();
+        assert_eq!(c1.provider, "secondary");
+        assert_eq!(c1.fell_back_from, vec!["primary"]);
+        assert_eq!(primary.count(), 3);
+        assert_eq!(secondary.count(), 1);
+
+        // Next non-schema request still hits primary because structured-output 400 did not cool it down.
+        let c2 = client.chat(&msgs, &ChatOptions::default()).await.unwrap();
+        assert_eq!(c2.provider, "primary");
+        assert!(c2.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 4);
+        assert_eq!(secondary.count(), 1);
+    }
+
+    #[test]
     fn http_status_display_includes_plain_cause_and_hint() {
         let mk = |status: u16, body: &str| {
             ProviderError::Http {
@@ -1968,6 +2223,7 @@ mod tests {
                 base_url: "https://zenmux.ai/api/v1".into(),
                 model: "inclusionai/llada2.1-flash".into(),
                 api_key_env: Some("ZENMUX_API_KEY".into()),
+                structured_output_rejection: false,
             }
             .to_string()
         };
@@ -2007,6 +2263,8 @@ mod tests {
         let s400 = mk(400, "context too long");
         assert!(s400.contains("HTTP 400"));
         assert!(s400.contains("prompt size"));
+        assert!(s400.contains("--schema"));
+        assert!(s400.contains("response_format"));
         assert!(s400.contains("extra"));
     }
 
@@ -2113,6 +2371,7 @@ mod tests {
                         base_url: "https://zenmux.ai/api/v1".into(),
                         model: "m".into(),
                         api_key_env: Some("ZENMUX_API_KEY".into()),
+                        structured_output_rejection: false,
                     },
                 ),
             ],
