@@ -169,6 +169,10 @@ pub enum FileTask {
         #[serde(default)]
         symbol: Option<String>,
         #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
+        #[serde(default)]
         skip_safety_guards: bool,
     },
     Fill {
@@ -176,6 +180,10 @@ pub enum FileTask {
         marker: Option<String>,
         #[serde(default)]
         hint: Option<String>,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
     },
 }
 
@@ -230,6 +238,7 @@ pub struct RunOptions {
     pub verify_timeout: Duration,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
+    pub instructions: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
@@ -364,6 +373,8 @@ fn dry_run_one(
             lines,
             regex,
             symbol,
+            system,
+            no_instructions,
             skip_safety_guards,
         } => {
             let range = tasks::resolve_edit_range_for_path(
@@ -373,12 +384,17 @@ fn dry_run_one(
                 regex.as_deref(),
                 symbol.as_deref(),
             )?;
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
             let prepared = tasks::prepare_edit(&EditRequest {
                 path: &job.path,
                 original,
                 instruction,
                 range,
                 context: &opts.context,
+                instructions,
+                system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
@@ -391,13 +407,23 @@ fn dry_run_one(
                 messages: prepared.messages,
             })
         }
-        FileTask::Fill { marker, hint } => {
+        FileTask::Fill {
+            marker,
+            hint,
+            system,
+            no_instructions,
+        } => {
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
             let prepared = tasks::prepare_fill(&FillRequest {
                 path: &job.path,
                 original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
                 context: &opts.context,
+                instructions,
+                system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             })?;
@@ -468,6 +494,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             lines,
             regex,
             symbol,
+            system,
+            no_instructions,
             skip_safety_guards,
         } => {
             let range = match tasks::resolve_edit_range_for_path(
@@ -480,6 +508,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 Ok(r) => r,
                 Err(e) => return failed(&job.path, format!("{e:#}")),
             };
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
             tasks::edit(
                 client,
                 &EditRequest {
@@ -488,6 +519,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     instruction,
                     range,
                     context: &opts.context,
+                    instructions,
+                    system: system.as_deref(),
                     temperature: opts.temperature,
                     max_tokens: opts.max_tokens,
                     skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
@@ -496,21 +529,33 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             .await
             .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill { marker, hint } => tasks::fill_with_concurrency(
-            client,
-            &FillRequest {
-                path: &job.path,
-                original: &original,
-                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                hint: hint.as_deref(),
-                context: &opts.context,
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-            },
-            opts.concurrency,
-        )
-        .await
-        .map(|o| (o.new_content, o.meta)),
+        FileTask::Fill {
+            marker,
+            hint,
+            system,
+            no_instructions,
+        } => {
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
+            tasks::fill_with_concurrency(
+                client,
+                &FillRequest {
+                    path: &job.path,
+                    original: &original,
+                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                    hint: hint.as_deref(),
+                    context: &opts.context,
+                    instructions,
+                    system: system.as_deref(),
+                    temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
+                },
+                opts.concurrency,
+            )
+            .await
+            .map(|o| (o.new_content, o.meta))
+        }
     };
     match result {
         Err(e) => failed(&job.path, format!("{e:#}")),
@@ -2503,6 +2548,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             },
@@ -2513,6 +2560,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             },
@@ -2655,6 +2704,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             });
@@ -2693,6 +2744,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             });
@@ -2789,6 +2842,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             });
@@ -2832,6 +2887,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 });
@@ -2892,6 +2949,8 @@ mod tests {
                 lines: None,
                 regex: None,
                 symbol: None,
+                system: None,
+                no_instructions: false,
                 skip_safety_guards: false,
             },
         };
