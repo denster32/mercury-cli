@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::provider::{Client, Usage};
+use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, Meta};
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -186,6 +186,7 @@ pub struct FileJob {
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
+    pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
     pub concurrency: usize,
@@ -193,6 +194,17 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DryRunPreview {
+    #[serde(flatten)]
+    pub estimate: RequestEstimate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub messages: Vec<Message>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -209,6 +221,8 @@ pub struct FileReport {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<DryRunPreview>,
     #[serde(skip)]
     pub new_content: Option<String>,
     #[serde(skip)]
@@ -234,6 +248,8 @@ pub struct VerifyReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReport {
     pub ok: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     pub files: Vec<FileReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyReport>,
@@ -257,8 +273,68 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         diff: String::new(),
         error: Some(err.to_string()),
         meta: None,
+        dry_run: None,
         new_content: None,
         original: None,
+    }
+}
+
+fn dry_run_one(
+    client: &Client,
+    job: &FileJob,
+    original: &str,
+    opts: &RunOptions,
+) -> Result<DryRunPreview> {
+    match &job.task {
+        FileTask::Edit {
+            instruction,
+            lines,
+            regex,
+            symbol,
+            skip_safety_guards,
+        } => {
+            let range = tasks::resolve_edit_range(
+                original,
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+            )?;
+            let prepared = tasks::prepare_edit(&EditRequest {
+                path: &job.path,
+                original,
+                instruction,
+                range,
+                context: &opts.context,
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+                skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+            })?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
+                line: None,
+                messages: prepared.messages,
+            })
+        }
+        FileTask::Fill { marker, hint } => {
+            let prepared = tasks::prepare_fill(&FillRequest {
+                path: &job.path,
+                original,
+                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                hint: hint.as_deref(),
+                context: &opts.context,
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+            })?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: None,
+                line: Some(prepared.line),
+                messages: prepared.messages,
+            })
+        }
     }
 }
 
@@ -267,6 +343,17 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
+    if opts.dry_run {
+        return match dry_run_one(client, job, &original, opts) {
+            Ok(preview) => FileReport {
+                ok: true,
+                error: None,
+                dry_run: Some(preview),
+                ..failed(&job.path, "")
+            },
+            Err(e) => failed(&job.path, format!("{e:#}")),
+        };
+    }
     let result = match &job.task {
         FileTask::Edit {
             instruction,
@@ -333,6 +420,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 reverted: false,
                 error: None,
                 meta: Some(meta),
+                dry_run: None,
                 new_content: Some(new_content),
                 original: Some(original),
             }
@@ -834,7 +922,8 @@ where
     } else {
         vec![None; jobs.len()]
     };
-    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), opts.concurrency, |i| {
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
         let dup = dups[i].clone();
         async move {
             match dup {
@@ -849,11 +938,17 @@ where
     for f in &files {
         if let Some(m) = &f.meta {
             usage.add(&m.usage);
+        } else if let Some(p) = &f.dry_run {
+            usage.add(&Usage {
+                prompt_tokens: p.estimate.prompt_tokens,
+                completion_tokens: p.estimate.max_completion_tokens,
+                cost_usd: p.estimate.cost_usd,
+            });
         }
     }
 
     let mut verify = None;
-    if opts.write {
+    if opts.write && !opts.dry_run {
         let to_write: Vec<usize> = files
             .iter()
             .enumerate()
@@ -908,6 +1003,7 @@ where
     let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
+        dry_run: opts.dry_run,
         files,
         verify,
         usage,
