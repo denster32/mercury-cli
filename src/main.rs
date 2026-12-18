@@ -13,7 +13,7 @@ use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::mcp;
-use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
+use mercury::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 
@@ -86,6 +86,9 @@ struct Global {
     /// When to colorize diff output (auto, always, never). Respects NO_COLOR in auto mode.
     #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
     color: ColorChoice,
+    /// Preview resolved targets, prompts, and estimated cost without calling a model or modifying files.
+    #[arg(long, global = true)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -338,6 +341,26 @@ fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
     }
 }
 
+fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
+    let target = if let Some(r) = &p.lines {
+        format!(" (lines {r})")
+    } else if let Some(l) = p.line {
+        format!(" (line {l})")
+    } else {
+        String::new()
+    };
+    let e = &p.estimate;
+    format!(
+        "dry-run {label}{target} · {}/{}{} · ~{} in + <={} out tok · {}",
+        e.provider,
+        e.model,
+        if e.diffusion { " (diffusion)" } else { "" },
+        e.prompt_tokens,
+        e.max_completion_tokens,
+        fmt_cost(e.cost_usd),
+    )
+}
+
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
@@ -349,6 +372,8 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         for f in &report.files {
             if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
+            } else if let Some(p) = &f.dry_run {
+                println!("{}", fmt_dry_run_summary(&f.path, p));
             } else if !write {
                 if f.changed {
                     if color {
@@ -370,8 +395,24 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         }
         print_verify_status(report.verify.as_ref());
     }
-    let first = report.files.iter().find_map(|f| f.meta.as_ref());
-    if let Some(m) = first {
+    if report.dry_run {
+        if let Some(p) = report.files.iter().find_map(|f| f.dry_run.as_ref()) {
+            ctx.stats(&format!(
+                "dry-run: {} file(s) · {}/{}{} · ~{} in + <={} out tok · {}",
+                report.files.len(),
+                p.estimate.provider,
+                p.estimate.model,
+                if p.estimate.diffusion {
+                    " (diffusion)"
+                } else {
+                    ""
+                },
+                report.usage.prompt_tokens,
+                report.usage.completion_tokens,
+                fmt_cost(report.usage.cost_usd),
+            ));
+        }
+    } else if let Some(m) = report.files.iter().find_map(|f| f.meta.as_ref()) {
         let (added, removed) = report.files.iter().fold((0usize, 0usize), |(a, r), f| {
             let (fa, fr) = tasks::diff_stats(&f.diff);
             (a + fa, r + fr)
@@ -504,6 +545,26 @@ async fn run(cli: Cli) -> Result<u8> {
                 max_tokens,
                 temperature: ctx.g.temperature,
             };
+            if ctx.g.dry_run {
+                let (messages, chat_opts) = tasks::prepare_gen(&req);
+                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+                let preview = DryRunPreview {
+                    estimate,
+                    lines: None,
+                    line: None,
+                    messages,
+                };
+                if ctx.g.json {
+                    let mut val = serde_json::to_value(&preview)?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("dry_run".into(), json!(true));
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                } else {
+                    println!("{}", fmt_dry_run_summary("gen", &preview));
+                }
+                return Ok(exit::OK);
+            }
             let r = if stream {
                 let mut ends_with_newline = true;
                 let mut print = |delta: &str| {
@@ -657,6 +718,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let write = apply.write || apply.verify.is_some();
             let opts = RunOptions {
                 write,
+                dry_run: ctx.g.dry_run,
                 verify: apply.verify,
                 verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
@@ -675,6 +737,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 // One object, like `edit --json`: verify lands in the payload, not on stderr.
                 let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
                 let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
+                if ctx.g.dry_run {
+                    body["dry_run"] = json!(true);
+                }
                 if let Some(v) = &report.verify {
                     body["verify"] = serde_json::to_value(v)?;
                 }
@@ -685,11 +750,23 @@ async fn run(cli: Cli) -> Result<u8> {
                 }
                 print_verify_status(report.verify.as_ref());
             }
-            ctx.stats(&format!(
-                "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
-                started.elapsed().as_secs_f64(),
-                client.ledger.spent()
-            ));
+            if ctx.g.dry_run {
+                let est_cost = report
+                    .results
+                    .iter()
+                    .filter_map(|r| r["dry_run"]["cost_usd"].as_f64())
+                    .reduce(|a, b| a + b);
+                ctx.stats(&format!(
+                    "dry-run batch: {n} job(s), {failed} failed · {}",
+                    fmt_cost(est_cost)
+                ));
+            } else {
+                ctx.stats(&format!(
+                    "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
+                    started.elapsed().as_secs_f64(),
+                    client.ledger.spent()
+                ));
+            }
             let any_ok = report
                 .results
                 .iter()
@@ -788,6 +865,7 @@ async fn run_file_jobs(
     let client = ctx.client()?;
     let opts = RunOptions {
         write,
+        dry_run: ctx.g.dry_run,
         verify: apply.verify,
         verify_timeout: Duration::from_secs(apply.verify_timeout),
         concurrency: ctx.concurrency(),
@@ -1002,6 +1080,29 @@ fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut
     exit::USAGE
 }
 
+fn check_dry_run(
+    command: &Command,
+    dry_run: bool,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Option<u8> {
+    if !dry_run {
+        return None;
+    }
+    let msg = match command {
+        Command::Init { .. }
+        | Command::Providers
+        | Command::Doctor
+        | Command::Mcp
+        | Command::Completions { .. }
+        | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
+        Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
+        _ => return None,
+    };
+    Some(emit_usage_error(msg, json, stdout, stderr))
+}
+
 fn check_usage(
     command: &Command,
     stdin_is_terminal: bool,
@@ -1062,6 +1163,15 @@ async fn main() -> ExitCode {
             err.exit();
         }
     };
+    if let Some(code) = check_dry_run(
+        &cli.command,
+        cli.global.dry_run,
+        cli.global.json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ) {
+        return ExitCode::from(code);
+    }
     if let Some(code) = check_usage(
         &cli.command,
         std::io::stdin().is_terminal(),
@@ -1558,6 +1668,89 @@ mod tests {
                 &mut stdout,
                 &mut stderr
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn check_dry_run_rejects_non_model_commands_and_stream() {
+        let disallowed = [
+            Command::Init {
+                global: false,
+                force: false,
+            },
+            Command::Providers,
+            Command::Doctor,
+            Command::Mcp,
+            Command::Completions {
+                shell: clap_complete::Shell::Bash,
+            },
+            Command::Bench { runs: 1 },
+        ];
+        for cmd in &disallowed {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_dry_run(cmd, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert!(std::str::from_utf8(&stderr)
+                .unwrap()
+                .contains("--dry-run is only supported"));
+
+            stdout.clear();
+            stderr.clear();
+            assert_eq!(
+                check_dry_run(cmd, true, true, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert!(v["error"]
+                .as_str()
+                .unwrap()
+                .contains("--dry-run is only supported"));
+
+            assert_eq!(
+                check_dry_run(cmd, false, true, &mut stdout, &mut stderr),
+                None
+            );
+        }
+
+        let stream_gen = Command::Gen {
+            prompt: Some("hi".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+            stream: true,
+            output: None,
+            schema: None,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_dry_run(&stream_gen, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(std::str::from_utf8(&stderr)
+            .unwrap()
+            .contains("--dry-run cannot be combined with --stream"));
+
+        let normal_gen = Command::Gen {
+            prompt: Some("hi".into()),
+            context: Vec::new(),
+            system: None,
+            code: false,
+            max_tokens: None,
+            stream: false,
+            output: None,
+            schema: None,
+        };
+        assert_eq!(
+            check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
             None
         );
     }
