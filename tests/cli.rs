@@ -2366,14 +2366,12 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
     });
     let cfg = stub_config(dir.path(), &stub.url);
 
-    let mut calls = vec![
+    let calls = [
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["target.txt"],"instruction":"APPEND_ONE","write":true}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["sub/../target.txt"],"instruction":"APPEND_TWO","write":true}}}),
-    ];
-    #[cfg(unix)]
-    calls.push(
+        #[cfg(unix)]
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["link.txt"],"instruction":"APPEND_THREE","write":true}}}),
-    );
+    ];
 
     let input = calls
         .iter()
