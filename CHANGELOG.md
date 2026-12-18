@@ -21,6 +21,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Fixed
 
+- Streaming requests drop `stream_options` when it is set to `null` or `false` instead of sending the literal, and a provider priced at zero no longer fails a `--max-cost` run when it omits `usage`.
 - TTY stdin usage errors for `edit -i -`, `batch`, and `gen -` now emit the JSON error envelope on stdout under `--json` instead of plain text on stderr.
 
 ## [2.0.0-alpha.2] - 2026-12-16
