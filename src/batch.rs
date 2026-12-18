@@ -67,7 +67,7 @@ pub struct BatchReport {
     pub verify: Option<VerifyReport>,
 }
 
-pub fn parse(input: &str) -> Result<Vec<Job>> {
+pub async fn parse(input: &str) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for (n, line) in input.lines().enumerate() {
         let line = line.trim();
@@ -120,6 +120,7 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
                         .with_context(|| format!("batch line {}: gen needs `prompt`", n + 1))?,
                     system: raw.system.clone(),
                     context: ops::read_context(&raw.context)
+                        .await
                         .with_context(|| format!("batch line {}", n + 1))?,
                     code_only: raw.code,
                     max_tokens: raw.max_tokens,
@@ -149,6 +150,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::File { job, .. } => Some(job.path.as_path()),
             Job::Gen { .. } => None,
         }))
+        .await
     } else {
         Vec::new()
     }
@@ -179,7 +181,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                         temperature,
                     } => {
                         if !context.is_empty() {
-                            match ops::read_context(&context) {
+                            match ops::read_context(&context).await {
                                 Ok(ctx) => per_job.context.extend(ctx),
                                 Err(e) => {
                                     return (
@@ -283,25 +285,26 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_mixed_jobs() {
+    #[tokio::test]
+    async fn parses_mixed_jobs() {
         let jobs = parse(
             "# comment\n{\"op\":\"edit\",\"file\":\"a\",\"instruction\":\"x\"}\n\n\
              {\"id\":\"g\",\"op\":\"gen\",\"prompt\":\"p\"}\n{\"op\":\"fill\",\"file\":\"b\"}",
         )
+        .await
         .unwrap();
         assert_eq!(jobs.len(), 3);
         assert!(matches!(&jobs[1], Job::Gen { id, .. } if id == "g"));
     }
 
-    #[test]
-    fn rejects_missing_fields() {
-        assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
-        assert!(parse("{\"op\":\"nope\"}").is_err());
+    #[tokio::test]
+    async fn rejects_missing_fields() {
+        assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").await.is_err());
+        assert!(parse("{\"op\":\"nope\"}").await.is_err());
     }
 
-    #[test]
-    fn parses_gen_options_and_context() {
+    #[tokio::test]
+    async fn parses_gen_options_and_context() {
         let dir = tempfile::tempdir().unwrap();
         let ctx_path = dir.path().join("ctx.txt");
         std::fs::write(&ctx_path, "context body").unwrap();
@@ -314,7 +317,7 @@ mod tests {
             "temperature": 0.25
         })
         .to_string();
-        let jobs = parse(&line).unwrap();
+        let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
             Job::Gen { id, req } => {
@@ -328,10 +331,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejects_missing_gen_context_with_line_number() {
+    #[tokio::test]
+    async fn rejects_missing_gen_context_with_line_number() {
         let line = "\n{\"id\":\"g1\",\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/path/ctx.txt\"]}";
-        let err = parse(line).err().unwrap();
+        let err = parse(line).await.err().unwrap();
         let msg = format!("{err:#}");
         assert!(msg.contains("batch line 2"), "got: {msg}");
     }
@@ -404,6 +407,7 @@ mod tests {
             "{\"id\":\"fallback\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
              {\"id\":\"override\",\"op\":\"gen\",\"prompt\":\"p2\",\"temperature\":0.9,\"max_tokens\":128}",
         )
+        .await
         .unwrap();
         let opts = RunOptions {
             concurrency: 1,
