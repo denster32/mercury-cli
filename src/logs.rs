@@ -1,5 +1,6 @@
 //! Append-only JSONL request log and query/statistics helpers for `mercury logs`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -13,7 +14,6 @@ use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LogContentMode;
-use crate::provider::redact_secret;
 use crate::UsageError;
 
 /// Default number of entries shown by `mercury logs` when `-n/--limit` is omitted.
@@ -118,14 +118,44 @@ impl RequestLogger {
         self.source
     }
 
+    pub fn content_mode(&self) -> LogContentMode {
+        self.content_mode
+    }
+
+    /// Number of leading characters needed to safely redact secrets and regex
+    /// tokens that start before `self.max_chars` in `LogContentMode::Preview`.
+    pub fn preview_window_chars(&self, secrets: &[String]) -> usize {
+        if self.max_chars == 0 {
+            return 0;
+        }
+        let max_secret_chars = secrets
+            .iter()
+            .filter(|s| s.len() >= 4)
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(0);
+        self.max_chars
+            .saturating_add(max_secret_chars)
+            .saturating_add(256)
+    }
+
     /// Format optional prompt or response text according to `content_mode`,
     /// redacting secrets before any truncation or persistence.
     pub fn capture_text(&self, raw: &str, secrets: &[String]) -> Option<String> {
         match self.content_mode {
             LogContentMode::None => None,
             LogContentMode::Preview => {
-                let redacted = redact_text(raw, secrets);
-                Some(truncate_chars(&redacted, self.max_chars))
+                if self.max_chars == 0 {
+                    return Some(String::new());
+                }
+                let window = self.preview_window_chars(secrets);
+                let (prefix, input_truncated) = slice_prefix_chars(raw, window);
+                let redacted = redact_text(prefix, secrets);
+                Some(truncate_chars_with_ellipsis(
+                    &redacted,
+                    self.max_chars,
+                    input_truncated,
+                ))
             }
             LogContentMode::Full => Some(redact_text(raw, secrets)),
         }
@@ -171,38 +201,58 @@ impl RequestLogger {
 
 /// Redact configured provider API keys and common secret token patterns.
 pub fn redact_text(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
+    let mut out = Cow::Borrowed(text);
     for secret in secrets {
-        out = redact_secret(out, Some(secret.as_str()));
+        if secret.len() >= 4 && out.contains(secret.as_str()) {
+            out = Cow::Owned(out.replace(secret.as_str(), "[REDACTED]"));
+        }
     }
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
     let bearer = BEARER_RE.get_or_init(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
     });
-    out = bearer.replace_all(&out, "${1}[REDACTED]").into_owned();
+    if let Cow::Owned(replaced) = bearer.replace_all(&out, "${1}[REDACTED]") {
+        out = Cow::Owned(replaced);
+    }
 
     static KEY_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     let key_prefix = KEY_PREFIX_RE.get_or_init(|| {
         Regex::new(r"\b(?:sk|rk|pk)-(?:or-v1-|proj-|ant-)?[A-Za-z0-9_-]{12,}\b")
             .expect("valid key prefix regex")
     });
-    out = key_prefix.replace_all(&out, "[REDACTED]").into_owned();
+    if let Cow::Owned(replaced) = key_prefix.replace_all(&out, "[REDACTED]") {
+        out = Cow::Owned(replaced);
+    }
 
     static HEADER_KEY_RE: OnceLock<Regex> = OnceLock::new();
     let header_key = HEADER_KEY_RE.get_or_init(|| {
         Regex::new(r"(?i)((?:x-api-key|api[_-]?key)\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}")
             .expect("valid header key regex")
     });
-    header_key.replace_all(&out, "${1}[REDACTED]").into_owned()
+    if let Cow::Owned(replaced) = header_key.replace_all(&out, "${1}[REDACTED]") {
+        out = Cow::Owned(replaced);
+    }
+
+    out.into_owned()
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+fn slice_prefix_chars(s: &str, max_chars: usize) -> (&str, bool) {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        (&s[..idx], true)
+    } else {
+        (s, false)
+    }
+}
+
+fn truncate_chars_with_ellipsis(s: &str, max_chars: usize, force_ellipsis: bool) -> String {
     if max_chars == 0 {
         return String::new();
     }
     let mut iter = s.char_indices();
     if let Some((idx, _)) = iter.nth(max_chars) {
         format!("{}…", &s[..idx])
+    } else if force_ellipsis {
+        format!("{s}…")
     } else {
         s.to_string()
     }
@@ -762,5 +812,121 @@ mod tests {
         // Must not panic or return error.
         logger.record(&entry);
         logger.record(&entry);
+    }
+
+    #[test]
+    fn capture_text_handles_none_zero_and_full_modes() {
+        let secrets = vec!["my-secret-value-1234".to_string()];
+        let none_logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::None,
+            64,
+            true,
+        );
+        assert_eq!(none_logger.content_mode(), LogContentMode::None);
+        assert_eq!(none_logger.capture_text("hello world", &secrets), None);
+
+        let zero_preview = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            0,
+            true,
+        );
+        assert_eq!(zero_preview.preview_window_chars(&secrets), 0);
+        assert_eq!(
+            zero_preview.capture_text("my-secret-value-1234", &secrets),
+            Some(String::new())
+        );
+
+        let full_logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Full,
+            8,
+            true,
+        );
+        let long = format!("prefix {} suffix {}", secrets[0], "x".repeat(1024));
+        let full = full_logger.capture_text(&long, &secrets).unwrap();
+        assert!(!full.contains(&secrets[0]));
+        assert!(full.contains("[REDACTED]"));
+        assert_eq!(
+            full.len(),
+            long.len() - secrets[0].len() + "[REDACTED]".len()
+        );
+    }
+
+    #[test]
+    fn capture_text_preview_redacts_secrets_and_tokens_spanning_cutoff() {
+        let secret = "configured-super-secret-token-9876543210".to_string();
+        let secrets = vec![secret.clone()];
+        let logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            24,
+            true,
+        );
+
+        // Configured secret starts before max_chars (24) and ends after it.
+        let raw_secret = format!("key={} tail {}", secret, "z".repeat(1024));
+        let out_secret = logger.capture_text(&raw_secret, &secrets).unwrap();
+        assert!(out_secret.starts_with("key=[REDACTED] tail "));
+        assert!(!out_secret.contains("configured-super"));
+        assert!(out_secret.ends_with('…'));
+
+        // Bearer token spans the max_chars boundary.
+        let raw_bearer = format!("auth: Bearer tok_0123456789abcdef {}", "a".repeat(1024));
+        let out_bearer = logger.capture_text(&raw_bearer, &[]).unwrap();
+        assert!(out_bearer.starts_with("auth: Bearer [REDACTED]"));
+        assert!(!out_bearer.contains("tok_0123"));
+        assert!(out_bearer.ends_with('…'));
+
+        // sk-or-v1- key prefix spans the max_chars boundary.
+        let raw_sk = format!("use sk-or-v1-abcdef1234567890xyz {}", "b".repeat(1024));
+        let out_sk = logger.capture_text(&raw_sk, &[]).unwrap();
+        assert!(out_sk.starts_with("use [REDACTED] "));
+        assert!(!out_sk.contains("sk-or-v1"));
+        assert!(out_sk.ends_with('…'));
+
+        // x-api-key header token spans the max_chars boundary.
+        let raw_hdr = format!("x-api-key: secret_header_token_9999 {}", "c".repeat(1024));
+        let out_hdr = logger.capture_text(&raw_hdr, &[]).unwrap();
+        assert!(out_hdr.starts_with("x-api-key: [REDACTED] "));
+        assert!(!out_hdr.contains("secret_header"));
+        assert!(out_hdr.ends_with('…'));
+    }
+
+    #[test]
+    fn capture_text_preview_preserves_ellipsis_on_secret_shortening_and_utf8() {
+        let long_secret = "S".repeat(120);
+        let secrets = vec![long_secret.clone()];
+        let logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            40,
+            true,
+        );
+        // Window is 40 + 120 + 256 = 416 chars. Four 120-char secrets exceed the
+        // window while redacting the prefix down to <= 40 chars.
+        let raw = format!("{long_secret}{long_secret}{long_secret}{long_secret}");
+        let out = logger.capture_text(&raw, &secrets).unwrap();
+        assert!(!out.contains(&long_secret));
+        assert!(out.ends_with('…'));
+
+        // Multi-byte UTF-8 characters crossing both max_chars and window boundaries.
+        let utf8_logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            10,
+            true,
+        );
+        let utf8_raw = "🚀é漢".repeat(200);
+        let utf8_out = utf8_logger.capture_text(&utf8_raw, &[]).unwrap();
+        assert_eq!(utf8_out.chars().count(), 11); // 10 chars + trailing ellipsis
+        assert!(utf8_out.ends_with('…'));
     }
 }
