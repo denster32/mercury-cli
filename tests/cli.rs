@@ -3440,11 +3440,13 @@ fn mcp_accepts_context_and_code_aliases() {
         .success()
         .get_output()
         .clone();
-    let replies: Vec<Value> = String::from_utf8(out.stdout)
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    // Concurrent dispatch may reply out of order.
+    replies.sort_by_key(|r| r["id"].as_i64());
     assert_eq!(replies.len(), 3);
     for r in &replies {
         assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
