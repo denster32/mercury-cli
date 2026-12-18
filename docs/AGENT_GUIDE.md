@@ -55,6 +55,8 @@ Useful flags:
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
+- `--system TEXT` (on `edit`, `fill`, and `gen`): pass a per-call system rule (appended after the built-in edit/fill system prompt and any project instructions from `.mercury.toml`).
+- `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
@@ -130,6 +132,8 @@ Apply one instruction to one or more files in parallel.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `system` | `string` | no | — | Optional extra instructions appended to the edit system prompt (CLI: `--system`). |
+| `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
 
 #### `mercury_fill`
@@ -148,6 +152,8 @@ Infill the line containing the marker (default `MERCURY:FILL`) in a file.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts the file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
+| `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 
 #### `mercury_generate`
 
@@ -157,6 +163,7 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 |---|---|---|---|---|
 | `prompt` | `string` | yes | — | Generation prompt. |
 | `system` | `string` | no | — | System prompt. |
+| `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
 | `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`; alias: `code`). |
 | `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
@@ -170,7 +177,7 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
+| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `system`, `no_instructions`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |

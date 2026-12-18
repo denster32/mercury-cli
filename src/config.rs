@@ -215,6 +215,12 @@ pub struct ConfigFile {
     /// Hard ceiling on spend for a single invocation (USD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    /// Persistent project or user instructions appended to system prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Path to a file containing persistent instructions (resolved relative to this config file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<String>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -226,6 +232,10 @@ pub struct Config {
     pub fallback: Vec<String>,
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<String>,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -330,6 +340,10 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     if over.max_cost_usd.is_some() {
         base.max_cost_usd = over.max_cost_usd;
     }
+    if over.instructions.is_some() || over.instructions_file.is_some() {
+        base.instructions = over.instructions;
+        base.instructions_file = over.instructions_file;
+    }
     for (name, override_cfg) in over.providers {
         match base.providers.entry(name) {
             Entry::Occupied(mut e) => e.get_mut().merge(override_cfg),
@@ -372,10 +386,30 @@ pub fn find_project_config(start: &Path) -> Option<PathBuf> {
     None
 }
 
+fn resolve_relative_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match base_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
 fn read_file(path: &Path) -> Result<ConfigFile> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
+    let mut cfg: ConfigFile =
+        toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
+    if let Some(raw) = cfg.instructions_file.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let resolved = resolve_relative_path(trimmed, path.parent());
+            cfg.instructions_file = Some(resolved.to_string_lossy().into_owned());
+        }
+    }
+    Ok(cfg)
 }
 
 impl Config {
@@ -425,11 +459,44 @@ impl Config {
                 bail!("config names unknown provider `{name}`");
             }
         }
+        let instructions_file = file
+            .instructions_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| resolve_relative_path(raw, sources.last().and_then(|p| p.parent())));
+        let file_instructions = match &instructions_file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading instructions_file {}", path.display()))?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        let inline_instructions = file
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let instructions = match (file_instructions, inline_instructions) {
+            (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         Ok(Self {
             default,
             fallback,
             concurrency: file.concurrency.unwrap_or(8).max(1),
             max_cost_usd: file.max_cost_usd,
+            instructions,
+            instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             providers,
             sources,
             local_configured,
@@ -552,6 +619,12 @@ concurrency = 8
 # Static price_in_per_mtok / price_out_per_mtok enable pre-flight reservation;
 # request_usage_cost = true enforces the cap after each response using server-reported cost.
 # max_cost_usd = 0.50
+
+# Persistent project instructions appended to every edit/fill/gen system prompt
+# (skip per call with --no-instructions). Relative instructions_file paths
+# resolve against this config file's directory.
+# instructions = "Follow repository conventions and avoid unnecessary refactors."
+# instructions_file = "CONVENTIONS.md"
 
 # Local diffusion LLM served by SGLang:
 #   python -m sglang.launch_server --model-path inclusionAI/LLaDA2.1-mini \
@@ -941,5 +1014,83 @@ modle = "typo"
         assert_eq!(normalize_profile(None), None);
         assert_eq!(normalize_profile(Some("")), None);
         assert_eq!(normalize_profile(Some("fast")), Some("fast"));
+    }
+
+    #[test]
+    fn instructions_and_instructions_file_resolve_and_combine() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("rules");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("CONVENTIONS.md"), "  Use anyhow::Context.  \n").unwrap();
+        let cfg_path = dir.path().join(".mercury.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+instructions_file = "rules/CONVENTIONS.md"
+instructions = "  Keep functions small. "
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(Some(&cfg_path)).unwrap();
+        assert_eq!(
+            cfg.instructions.as_deref(),
+            Some("Use anyhow::Context.\n\nKeep functions small.")
+        );
+        assert_eq!(
+            cfg.instructions_file.as_deref(),
+            Some(sub.join("CONVENTIONS.md").to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn instructions_merge_overrides_global_with_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_dir = dir.path().join("global");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(global_dir.join("global.md"), "Global rule").unwrap();
+        std::fs::write(project_dir.join("project.md"), "Project rule").unwrap();
+
+        let global_path = global_dir.join("config.toml");
+        std::fs::write(&global_path, r#"instructions_file = "global.md""#).unwrap();
+
+        // Inherited when project defines no instructions.
+        let mut merged = read_file(&global_path).unwrap();
+        let empty_project: ConfigFile = toml::from_str("concurrency = 4").unwrap();
+        merge(&mut merged, empty_project);
+        let cfg = Config::from_file(merged, vec![global_path.clone()]).unwrap();
+        assert_eq!(cfg.instructions.as_deref(), Some("Global rule"));
+
+        // Overridden cleanly when project sets inline instructions (drops global file).
+        let mut merged = read_file(&global_path).unwrap();
+        let inline_project: ConfigFile =
+            toml::from_str(r#"instructions = "Project inline only""#).unwrap();
+        merge(&mut merged, inline_project);
+        let cfg = Config::from_file(merged, vec![global_path.clone()]).unwrap();
+        assert_eq!(cfg.instructions.as_deref(), Some("Project inline only"));
+        assert_eq!(cfg.instructions_file, None);
+
+        // Overridden cleanly when project sets instructions_file.
+        let project_path = project_dir.join(".mercury.toml");
+        std::fs::write(&project_path, r#"instructions_file = "project.md""#).unwrap();
+        let mut merged = read_file(&global_path).unwrap();
+        merge(&mut merged, read_file(&project_path).unwrap());
+        let cfg = Config::from_file(merged, vec![global_path, project_path]).unwrap();
+        assert_eq!(cfg.instructions.as_deref(), Some("Project rule"));
+    }
+
+    #[test]
+    fn missing_instructions_file_fails_with_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join(".mercury.toml");
+        std::fs::write(&cfg_path, r#"instructions_file = "NO_SUCH_RULES.md""#).unwrap();
+
+        let err = Config::load(Some(&cfg_path)).unwrap_err().to_string();
+        assert!(
+            err.contains("NO_SUCH_RULES.md"),
+            "expected missing path in error, got: {err}"
+        );
     }
 }

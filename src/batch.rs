@@ -36,6 +36,10 @@ enum RawJob {
         symbol: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
         #[serde(default)]
@@ -51,6 +55,10 @@ enum RawJob {
         hint: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
@@ -60,6 +68,8 @@ enum RawJob {
         prompt: String,
         #[serde(default)]
         system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
         #[serde(default, alias = "code_only")]
         code: bool,
         #[serde(default)]
@@ -81,6 +91,8 @@ const EDIT_JOB_KEYS: &[&str] = &[
     "symbol",
     "context",
     "context_files",
+    "system",
+    "no_instructions",
     "skip_safety_guards",
 ];
 
@@ -92,6 +104,8 @@ const FILL_JOB_KEYS: &[&str] = &[
     "hint",
     "context",
     "context_files",
+    "system",
+    "no_instructions",
 ];
 
 const GEN_JOB_KEYS: &[&str] = &[
@@ -99,6 +113,7 @@ const GEN_JOB_KEYS: &[&str] = &[
     "id",
     "prompt",
     "system",
+    "no_instructions",
     "code",
     "code_only",
     "schema",
@@ -138,6 +153,7 @@ pub enum Job {
     Gen {
         id: Value,
         req: GenRequest,
+        no_instructions: bool,
         profile: Option<String>,
     },
 }
@@ -169,6 +185,8 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 regex,
                 symbol,
                 context,
+                system,
+                no_instructions,
                 overrides,
                 skip_safety_guards,
             } => {
@@ -194,6 +212,8 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                             lines,
                             regex,
                             symbol,
+                            system,
+                            no_instructions,
                             skip_safety_guards,
                         },
                     },
@@ -209,12 +229,19 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 marker,
                 hint,
                 context,
+                system,
+                no_instructions,
                 overrides,
             } => Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
                     path: file,
-                    task: FileTask::Fill { marker, hint },
+                    task: FileTask::Fill {
+                        marker,
+                        hint,
+                        system,
+                        no_instructions,
+                    },
                 },
                 context,
                 max_tokens: overrides.max_tokens,
@@ -225,6 +252,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 id,
                 prompt,
                 system,
+                no_instructions,
                 code,
                 schema,
                 context,
@@ -251,6 +279,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     req: GenRequest {
                         prompt,
                         system,
+                        instructions: None,
                         context: ops::read_context(&context)
                             .await
                             .with_context(|| format!("batch line {}", n + 1))?,
@@ -259,6 +288,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                         max_tokens: overrides.max_tokens,
                         temperature: overrides.temperature,
                     },
+                    no_instructions,
                     profile: overrides.profile,
                 }
             }
@@ -369,6 +399,7 @@ pub(crate) async fn run_with_report_and_normalized(
                     Job::Gen {
                         id,
                         mut req,
+                        no_instructions,
                         profile,
                     } => {
                         let job_client = match client.with_optional_profile(profile.as_deref()) {
@@ -380,6 +411,9 @@ pub(crate) async fn run_with_report_and_normalized(
                                 );
                             }
                         };
+                        if !no_instructions && req.instructions.is_none() {
+                            req.instructions = opts.instructions.clone();
+                        }
                         if !opts.context.is_empty() {
                             req.context.extend(opts.context.iter().cloned());
                         }
@@ -513,7 +547,9 @@ mod tests {
         let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
-            Job::Gen { id, req, profile } => {
+            Job::Gen {
+                id, req, profile, ..
+            } => {
                 assert_eq!(id, "g1");
                 assert_eq!(req.context.len(), 1);
                 assert_eq!(req.context[0].1, "context body");
@@ -693,6 +729,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 },
@@ -980,6 +1018,8 @@ mod tests {
                     regex: Some("fn".into()),
                     symbol: Some("main".into()),
                     context: vec![PathBuf::from("ctx.rs")],
+                    system: Some("sys".into()),
+                    no_instructions: false,
                     overrides: overrides.clone(),
                     skip_safety_guards: true,
                 },
@@ -993,6 +1033,8 @@ mod tests {
                     marker: Some("MERCURY:FILL".into()),
                     hint: Some("hint".into()),
                     context: vec![PathBuf::from("ctx.rs")],
+                    system: Some("sys".into()),
+                    no_instructions: false,
                     overrides: overrides.clone(),
                 },
                 FILL_JOB_KEYS,
@@ -1003,6 +1045,7 @@ mod tests {
                     id: Some(json!("g1")),
                     prompt: "hi".into(),
                     system: Some("sys".into()),
+                    no_instructions: false,
                     code: false,
                     schema: Some(SchemaInput::Object(serde_json::Map::new())),
                     context: vec![PathBuf::from("ctx.rs")],

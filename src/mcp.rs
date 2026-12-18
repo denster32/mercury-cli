@@ -264,6 +264,8 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."}
                 },
                 "required": ["files", "instruction"]
@@ -291,7 +293,9 @@ fn tool_list() -> Value {
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts the file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."}
+                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."}
                 },
                 "required": ["file"]
             },
@@ -308,6 +312,7 @@ fn tool_list() -> Value {
                 "properties": {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "code_only": {"type": "boolean", "default": false},
                     "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only)."},
@@ -356,6 +361,10 @@ struct EditArgs {
     symbol: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -373,6 +382,10 @@ struct FillArgs {
     marker: Option<String>,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -384,6 +397,8 @@ struct GenerateArgs {
     prompt: String,
     #[serde(default)]
     system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
     #[serde(default, alias = "code")]
@@ -423,14 +438,23 @@ impl ToolArgs for EditArgs {
         "symbol",
         "context_files",
         "context",
+        "system",
+        "no_instructions",
         "skip_safety_guards",
     ];
     const HAS_VERIFY: bool = true;
 }
 
 impl ToolArgs for FillArgs {
-    const OWN_KEYS: &'static [&'static str] =
-        &["file", "hint", "marker", "context_files", "context"];
+    const OWN_KEYS: &'static [&'static str] = &[
+        "file",
+        "hint",
+        "marker",
+        "context_files",
+        "context",
+        "system",
+        "no_instructions",
+    ];
     const HAS_VERIFY: bool = true;
 }
 
@@ -438,6 +462,7 @@ impl ToolArgs for GenerateArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "prompt",
         "system",
+        "no_instructions",
         "context_files",
         "context",
         "code_only",
@@ -575,6 +600,8 @@ async fn call_tool(
                         lines: parsed.lines.clone(),
                         regex: parsed.regex.clone(),
                         symbol: parsed.symbol.clone(),
+                        system: parsed.system.clone(),
+                        no_instructions: parsed.no_instructions,
                         skip_safety_guards: parsed.skip_safety_guards,
                     },
                 })
@@ -605,6 +632,8 @@ async fn call_tool(
                 task: FileTask::Fill {
                     marker: parsed.marker,
                     hint: parsed.hint,
+                    system: parsed.system,
+                    no_instructions: parsed.no_instructions,
                 },
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
@@ -628,6 +657,9 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
+                instructions: (!parsed.no_instructions)
+                    .then(|| base.instructions.clone())
+                    .flatten(),
                 context: ops::read_context(&parsed.context_files).await?,
                 code_only: parsed.code_only,
                 schema,
@@ -1525,6 +1557,8 @@ mod tests {
                 regex: Some("foo".into()),
                 symbol: Some("bar".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                system: Some("sys".into()),
+                no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
@@ -1540,6 +1574,8 @@ mod tests {
                 hint: Some("implement".into()),
                 marker: Some("MERCURY:FILL".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
+                system: Some("sys".into()),
+                no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
             },
@@ -1552,6 +1588,7 @@ mod tests {
             &GenerateArgs {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
+                no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
                 code_only: false,
                 schema: Some(SchemaInput::Object(serde_json::Map::new())),
@@ -1566,6 +1603,7 @@ mod tests {
             &GenerateArgs {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
+                no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
                 code_only: false,
                 schema: Some(SchemaInput::String("schema.json".into())),

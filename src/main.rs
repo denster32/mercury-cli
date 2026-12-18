@@ -106,6 +106,9 @@ enum Command {
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         /// Return only the code from the first fenced block.
         #[arg(long)]
         code: bool,
@@ -140,6 +143,12 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Additional instructions appended to the edit system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -160,6 +169,12 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Additional instructions appended to the fill system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -168,6 +183,9 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Skip project and global config instructions for all jobs in this batch.
+        #[arg(long)]
+        no_instructions: bool,
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
         #[arg(long)]
         no_edit_guards: bool,
@@ -515,6 +533,7 @@ async fn run(cli: Cli) -> Result<u8> {
             prompt,
             context,
             system,
+            no_instructions,
             code,
             schema,
             max_tokens,
@@ -567,6 +586,9 @@ async fn run(cli: Cli) -> Result<u8> {
             let req = GenRequest {
                 prompt,
                 system,
+                instructions: (!no_instructions)
+                    .then(|| ctx.cfg.instructions.clone())
+                    .flatten(),
                 context: ops::read_context(&context).await?,
                 code_only: code,
                 schema,
@@ -677,6 +699,8 @@ async fn run(cli: Cli) -> Result<u8> {
             regex,
             symbol,
             context,
+            system,
+            no_instructions,
             max_tokens,
             no_edit_guards,
             apply,
@@ -703,6 +727,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         lines: lines.clone(),
                         regex: regex.clone(),
                         symbol: symbol.clone(),
+                        system: system.clone(),
+                        no_instructions,
                         skip_safety_guards: no_edit_guards,
                     },
                 })
@@ -721,6 +747,8 @@ async fn run(cli: Cli) -> Result<u8> {
             hint,
             marker,
             context,
+            system,
+            no_instructions,
             max_tokens,
             apply,
         } => {
@@ -729,6 +757,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 task: FileTask::Fill {
                     marker: Some(marker),
                     hint,
+                    system,
+                    no_instructions,
                 },
             }];
             run_file_jobs(
@@ -742,6 +772,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Batch {
             file,
+            no_instructions,
             no_edit_guards,
             apply,
         } => {
@@ -757,6 +788,9 @@ async fn run(cli: Cli) -> Result<u8> {
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
+                instructions: (!no_instructions)
+                    .then(|| ctx.cfg.instructions.clone())
+                    .flatten(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 ..Default::default()
@@ -814,6 +848,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Mcp { timeout } => {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
+            base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
             mcp::serve(client, base).await?;
@@ -906,6 +941,7 @@ async fn run_file_jobs(
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
+        instructions: ctx.cfg.instructions.clone(),
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
@@ -1293,6 +1329,7 @@ mod tests {
                 prompt,
                 context: Vec::new(),
                 system: None,
+                no_instructions: false,
                 code: false,
                 schema: None,
                 max_tokens: None,
@@ -1317,6 +1354,7 @@ mod tests {
                 prompt,
                 context: Vec::new(),
                 system: None,
+                no_instructions: false,
                 code: false,
                 schema: None,
                 max_tokens: None,
@@ -1341,6 +1379,7 @@ mod tests {
             prompt: None,
             context: Vec::new(),
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1351,6 +1390,7 @@ mod tests {
             prompt: Some("-".into()),
             context: Vec::new(),
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1361,6 +1401,7 @@ mod tests {
             prompt: Some("hi".into()),
             context: Vec::new(),
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1395,6 +1436,7 @@ mod tests {
             prompt: Some("   ".into()),
             context: Vec::new(),
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1442,6 +1484,8 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1487,6 +1531,8 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1520,6 +1566,8 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1539,6 +1587,7 @@ mod tests {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
                 file,
+                no_instructions: false,
                 no_edit_guards: false,
                 apply: dummy_apply(),
             };
@@ -1576,6 +1625,7 @@ mod tests {
 
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
+            no_instructions: false,
             no_edit_guards: false,
             apply: dummy_apply(),
         };
@@ -1795,6 +1845,7 @@ mod tests {
             prompt: Some("hi".into()),
             context: Vec::new(),
             system: None,
+            no_instructions: false,
             code: false,
             max_tokens: None,
             stream: true,
@@ -1815,6 +1866,7 @@ mod tests {
             prompt: Some("hi".into()),
             context: Vec::new(),
             system: None,
+            no_instructions: false,
             code: false,
             max_tokens: None,
             stream: false,
@@ -1978,6 +2030,8 @@ mod tests {
                 regex: None,
                 symbol: None,
                 context: Vec::new(),
+                system: None,
+                no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
                 apply: dummy_apply(),
