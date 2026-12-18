@@ -54,6 +54,7 @@ Useful flags:
 - `--config PATH`: use an explicit config file instead of global + project config.
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, and `batch`).
+- `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.

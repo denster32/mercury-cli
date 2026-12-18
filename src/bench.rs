@@ -35,6 +35,7 @@ pub struct BenchOptions {
     pub temperature: Option<f32>,
     pub max_cost: Option<f64>,
     pub runs: u32,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -142,6 +143,7 @@ async fn probe_provider(
     let mut client = Client::new(vec![(name.into(), provider)], ledger);
     client.max_retries = 0;
     client.extra = opts.extra.clone();
+    client.verbose = opts.verbose;
     let client = client
         .with_optional_profile(applied_profile.as_deref())
         .unwrap_or(client);

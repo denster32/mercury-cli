@@ -19,7 +19,7 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 - Inspect and setup: `mercury providers` (list providers/profiles), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury init` (write starter config), `mercury completions <SHELL>`
 - MCP stdio server: `mercury mcp` (accepts global flags; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`; `mercury_generate` streams `notifications/progress` when `_meta.progressToken` is set)
 
-Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--color auto|always|never`, `--dry-run` (pre-flight preview without calling a model or modifying files), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--color auto|always|never`, `--dry-run` (pre-flight preview without calling a model or modifying files), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

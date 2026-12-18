@@ -556,6 +556,7 @@ pub struct Client {
     profile: Option<String>,
     pub cooldown: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
+    pub verbose: bool,
 }
 
 #[derive(Deserialize)]
@@ -694,6 +695,21 @@ fn redact_secret(text: String, secret: Option<&str>) -> String {
     }
 }
 
+/// Maximum byte length for redacted upstream HTTP error bodies emitted in
+/// `--verbose` mode on stderr.
+const VERBOSE_BODY_MAX_BYTES: usize = 4096;
+
+/// Redact any echoed API key from a raw upstream HTTP error body and cap its
+/// byte length for `--verbose` stderr diagnostics.
+fn verbose_http_body(raw: &str, secret: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let redacted = redact_secret(trimmed.to_string(), secret);
+    truncate(&redacted, VERBOSE_BODY_MAX_BYTES)
+}
+
 /// Extract a concise, single-line summary from an upstream HTTP error body,
 /// stripping JSON envelopes and HTML pages and redacting any echoed API key.
 fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
@@ -729,6 +745,13 @@ impl Client {
             profile: None,
             cooldown: DEFAULT_COOLDOWN,
             cooldowns,
+            verbose: false,
+        }
+    }
+
+    fn trace(&self, args: std::fmt::Arguments<'_>) {
+        if self.verbose {
+            eprintln!("mercury: verbose: {args}");
         }
     }
 
@@ -887,6 +910,7 @@ impl Client {
             profile: self.profile.clone(),
             cooldown: self.cooldown,
             cooldowns: self.cooldowns.clone(),
+            verbose: self.verbose,
         }
     }
 
@@ -957,6 +981,7 @@ impl Client {
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
             if skip[idx] {
+                self.trace(format_args!("skipping provider `{name}` (cooling down)"));
                 passed_over.push(name.clone());
                 continue;
             }
@@ -1035,6 +1060,22 @@ impl Client {
                     }
                     if e.is_transport() {
                         self.record_cooldown(idx);
+                    }
+                    if self.verbose {
+                        let next = self.candidates[idx + 1..]
+                            .iter()
+                            .enumerate()
+                            .find(|(offset, _)| !skip[idx + 1 + offset])
+                            .map(|(_, (n, _))| n.as_str());
+                        let reason = redact_secret(e.to_string(), provider.api_key().as_deref());
+                        match next {
+                            Some(next_name) => self.trace(format_args!(
+                                "provider `{name}` failed ({reason}); falling back to `{next_name}`"
+                            )),
+                            None => self.trace(format_args!(
+                                "provider `{name}` failed ({reason}); no more fallback providers"
+                            )),
+                        }
                     }
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
@@ -1139,8 +1180,16 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             let started = Instant::now();
-            let mut req = self.http.post(&url).timeout(timeout).json(&body);
             let api_key = provider.api_key();
+            if self.verbose {
+                let safe_url = redact_secret(url.clone(), api_key.as_deref());
+                self.trace(format_args!(
+                    "POST {safe_url} provider={name} model={} attempt={}",
+                    provider.model,
+                    attempt + 1
+                ));
+            }
+            let mut req = self.http.post(&url).timeout(timeout).json(&body);
             if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
@@ -1155,6 +1204,10 @@ impl Client {
                         api_key_env: provider.api_key_env.clone(),
                         kind: ConnectKind::from_reqwest(&e),
                     };
+                    if self.verbose {
+                        let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                        self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+                    }
                     // A refused connection will not heal in a few hundred ms; fail over fast.
                     if fast_fail {
                         return Err(err);
@@ -1163,6 +1216,8 @@ impl Client {
                 }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    let elapsed_ms = started.elapsed().as_millis();
+                    self.trace(format_args!("HTTP {status} from `{name}` ({elapsed_ms}ms)"));
                     if resp.status().is_success() {
                         let is_sse = resp
                             .headers()
@@ -1197,6 +1252,9 @@ impl Client {
                         return Ok(c);
                     }
                     if status == 400 && injected_stream_options {
+                        self.trace(format_args!(
+                            "provider `{name}` returned HTTP 400; stripping `stream_options` and retrying"
+                        ));
                         if let Some(obj) = body.as_object_mut() {
                             obj.remove("stream_options");
                         }
@@ -1207,6 +1265,9 @@ impl Client {
                         if let Some(obj) = body.as_object_mut() {
                             match rf_stage {
                                 RfStage::JsonSchema => {
+                                    self.trace(format_args!(
+                                        "provider `{name}` returned HTTP 400; downgrading `response_format` from `json_schema` to `json_object` and retrying"
+                                    ));
                                     obj.insert(
                                         "response_format".into(),
                                         json!({ "type": "json_object" }),
@@ -1214,6 +1275,9 @@ impl Client {
                                     rf_stage = RfStage::JsonObject;
                                 }
                                 RfStage::JsonObject => {
+                                    self.trace(format_args!(
+                                        "provider `{name}` returned HTTP 400; removing `response_format` and retrying"
+                                    ));
                                     obj.remove("response_format");
                                     rf_stage = RfStage::None;
                                 }
@@ -1224,6 +1288,12 @@ impl Client {
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
+                    if self.verbose {
+                        let detail = verbose_http_body(&text, api_key.as_deref());
+                        if !detail.is_empty() {
+                            self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+                        }
+                    }
                     let err = ProviderError::Http {
                         provider: name.into(),
                         status,
@@ -1245,6 +1315,12 @@ impl Client {
             let backoff = self.base_backoff_ms * 2u64.pow(attempt - 1);
             let jitter = rand::random_range(0..=backoff / 2 + 1);
             let delay = wait.unwrap_or(Duration::from_millis(backoff + jitter));
+            self.trace(format_args!(
+                "retrying `{name}` (attempt {attempt}/{}) after {}ms{}",
+                self.max_retries,
+                delay.as_millis(),
+                if wait.is_some() { " (Retry-After)" } else { "" }
+            ));
             tokio::time::sleep(delay).await;
         }
     }
@@ -1986,6 +2062,53 @@ mod tests {
             "plain text body"
         );
         assert_eq!(summarize_http_body("   ", None), "");
+    }
+
+    #[test]
+    fn verbose_http_body_redacts_secrets_and_caps_at_4096_bytes() {
+        assert_eq!(verbose_http_body("   \n\t  ", None), "");
+
+        let secret = "sk-verbose-secret-12345";
+        let raw = format!(
+            "{{\"error\":{{\"message\":\"bad key {secret}\",\"detail\":\"{}\"}}}}",
+            "x".repeat(5000)
+        );
+        let out = verbose_http_body(&raw, Some(secret));
+        assert!(!out.contains(secret), "secret leaked: {out}");
+        assert!(out.contains("[REDACTED]"));
+        assert!(out.ends_with('…'));
+        // Truncated to at most 4096 bytes + 3-byte UTF-8 ellipsis.
+        assert!(out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
+        assert!(
+            out.len() > 200,
+            "verbose body should exceed 160-char summary"
+        );
+
+        // Multi-byte UTF-8 boundary safety around 4096 bytes.
+        let utf8_body = "é".repeat(3000);
+        let utf8_out = verbose_http_body(&utf8_body, None);
+        assert!(utf8_out.ends_with('…'));
+        assert!(utf8_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn with_fresh_ledger_preserves_verbose_flag() {
+        let p = Provider {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "test-model".into(),
+            api_key_env: None,
+            diffusion: false,
+            timeout_secs: Some(1),
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            request_usage_cost: false,
+            extra: Default::default(),
+            profiles: Default::default(),
+        };
+        let mut client = Client::new(vec![("p".into(), p)], Ledger::new(None));
+        assert!(!client.verbose);
+        client.verbose = true;
+        assert!(client.with_fresh_ledger().verbose);
     }
 
     #[test]
