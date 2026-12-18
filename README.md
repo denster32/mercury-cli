@@ -55,38 +55,47 @@ mercury doctor
 # Edit: one instruction, any number of files, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
-mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a region
-mercury edit src/*.rs -i "..." --verify "cargo test -q"             # auto-rollback on failure (--verify-timeout SECS, default 600)
-mercury edit handler.go -i "..." -c types.go -c errors.go           # read-only context files
+mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
+mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
+mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
+mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions)
+mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context)
 
 # Fill: put `MERCURY:FILL <hint>` on a line and let the model write it.
 mercury fill src/parse.rs --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
 
 # Gen: free-form generation (prompt from the argument or stdin).
-mercury gen "20 realistic JSON user fixtures with name, email, signup_date" > fixtures.json
+mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs
-mercury gen --stream "explain this stack trace" < trace.txt       # print tokens as they arrive
+mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line
 # (with --json: one object with ok, results and verify).
 mercury batch jobs.jsonl --write
 mercury batch jobs.jsonl --verify "cargo check"
 
+# Inspect, benchmark, and shell completions.
+mercury providers
+mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
+mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
+
 # Agents: run as an MCP tool server.
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--env-file`, `--json`, `-q/--quiet`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview without calling a model or modifying files), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
 ```jsonl
-{"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "context": ["src/types.rs"]}
-{"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "lines": "10:40"}
-{"id": "c", "op": "fill", "file": "src/c.rs", "hint": "implement Display", "max_tokens": 512}
-{"id": "d", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
+{"id": "a", "op": "edit", "file": "src/a.rs", "instruction": "rename Foo to Bar", "context": ["src/types/"], "profile": "fast"}
+{"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "symbol": "parse_config", "max_tokens": 1024}
+{"id": "c", "op": "edit", "file": "src/c.rs", "instruction": "update config defaults", "regex": "struct Config\\s*\\{[^}]*\\}", "skip_safety_guards": false}
+{"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512}
+{"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
+{"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
 ```
 
 ### Exit codes
@@ -166,7 +175,7 @@ api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`. At startup, `mercury` also loads `.env` files in ascending priority order (`~/.env` → `<git-root>/.env` → `./.env` → `--env-file PATH`); pre-existing process environment variables always take precedence.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
