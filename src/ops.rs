@@ -659,9 +659,33 @@ where
     indexed.into_iter().map(|(_, value)| value).collect()
 }
 
+/// Write multiple `(path, content)` pairs atomically with bounded concurrency,
+/// returning results in exact input order.
+pub(crate) async fn write_atomic_many(
+    items: &[(&Path, &str)],
+    concurrency: usize,
+) -> Vec<Result<()>> {
+    write_atomic_many_with(items, concurrency, write_atomic).await
+}
+
+async fn write_atomic_many_with<'a, F, Fut>(
+    items: &[(&'a Path, &'a str)],
+    concurrency: usize,
+    mut writer: F,
+) -> Vec<Result<()>>
+where
+    F: FnMut(&'a Path, &'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    run_unordered_in_order(0..items.len(), concurrency, |i| {
+        writer(items[i].0, items[i].1)
+    })
+    .await
+}
+
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
-/// written file atomically in input order and return the set of successfully
+/// written file atomically (bounded by `opts.concurrency`) and return the set of successfully
 /// reverted paths.
 pub(crate) async fn verify_and_rollback(
     opts: &RunOptions,
@@ -674,8 +698,9 @@ pub(crate) async fn verify_and_rollback(
     let report = run_verify(cmd, opts.verify_timeout).await;
     let mut reverted = HashSet::new();
     if !report.passed {
-        for (path, original) in written {
-            if write_atomic(path, original).await.is_ok() {
+        let results = write_atomic_many(written, opts.concurrency).await;
+        for ((path, _), res) in written.iter().zip(results) {
+            if res.is_ok() {
                 reverted.insert(path.to_path_buf());
             }
         }
@@ -1057,6 +1082,285 @@ mod tests {
         assert!(reverted.contains(&good));
         assert!(!reverted.contains(&missing));
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
+    }
+
+    type RequestHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+    async fn spawn_edit_stub(replacement: &'static str, on_request: Option<RequestHook>) -> Client {
+        use std::collections::BTreeMap;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let resp = serde_json::json!({
+                "model": "stub",
+                "choices": [{
+                    "message": { "role": "assistant", "content": replacement },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http = http.clone();
+                let on_request = on_request.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    if reader.read_exact(&mut body).await.is_ok() {
+                        if let Some(hook) = on_request {
+                            hook(&String::from_utf8_lossy(&body));
+                        }
+                    }
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            timeout_secs: Some(30),
+            request_usage_cost: false,
+        };
+        Client::new(vec![("stub".into(), provider)], Ledger::new(None))
+    }
+
+    #[tokio::test]
+    async fn write_atomic_many_overlaps_and_respects_concurrency_bounds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..8)
+            .map(|i| {
+                let p = dir.path().join(format!("file-{i}.txt"));
+                std::fs::write(&p, format!("old-{i}")).unwrap();
+                p
+            })
+            .collect();
+        let contents: Vec<String> = (0..8).map(|i| format!("new-{i}")).collect();
+        let items: Vec<(&Path, &str)> = paths
+            .iter()
+            .zip(contents.iter())
+            .map(|(p, c)| (p.as_path(), c.as_str()))
+            .collect();
+
+        // With concurrency = 4, four real write_atomic operations must overlap
+        // (barrier of 4 would time out otherwise) and never exceed 4 in flight.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let results = write_atomic_many_with(&items, 4, |path, content| {
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let barrier = barrier.clone();
+            async move {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                    .await
+                    .expect("expected 4 concurrent writes to overlap");
+                let res = write_atomic(path, content).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                res
+            }
+        })
+        .await;
+
+        assert_eq!(results.len(), 8);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 4);
+        for (i, p) in paths.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), format!("new-{i}"));
+        }
+
+        // With concurrency = 0 or 1, writes must stay strictly serial (max_in_flight == 1).
+        for bound in [0usize, 1] {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let max_in_flight = Arc::new(AtomicUsize::new(0));
+            let results = write_atomic_many_with(&items[..4], bound, |path, content| {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let res = write_atomic(path, content).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }
+            })
+            .await;
+            assert_eq!(results.len(), 4);
+            assert!(results.iter().all(Result::is_ok));
+            assert_eq!(
+                max_in_flight.load(Ordering::SeqCst),
+                1,
+                "concurrency={bound} must stay bounded at 1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_writes_multiple_files_concurrently_in_input_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs = Vec::new();
+        for i in 0..12 {
+            let p = dir.path().join(format!("f-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            jobs.push(FileJob {
+                path: p,
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                },
+            });
+        }
+        let client = spawn_edit_stub("updated\n", None).await;
+        let opts = RunOptions {
+            write: true,
+            concurrency: 4,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &jobs, &opts).await;
+        assert!(report.ok);
+        assert_eq!(report.files.len(), 12);
+        for (i, (job, f)) in jobs.iter().zip(report.files.iter()).enumerate() {
+            assert_eq!(f.path, job.path.display().to_string(), "index {i}");
+            assert!(f.ok && f.changed && f.written && !f.reverted);
+            assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_rolls_back_all_files_on_failed_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs = Vec::new();
+        for i in 0..12 {
+            let p = dir.path().join(format!("f-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            jobs.push(FileJob {
+                path: p,
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                },
+            });
+        }
+        let client = spawn_edit_stub("updated\n", None).await;
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 4,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &jobs, &opts).await;
+        assert!(!report.ok);
+        assert!(!report.verify.as_ref().unwrap().passed);
+        assert_eq!(report.files.len(), 12);
+        for (i, (job, f)) in jobs.iter().zip(report.files.iter()).enumerate() {
+            assert_eq!(f.path, job.path.display().to_string());
+            assert!(f.ok && f.changed && !f.written && f.reverted);
+            assert_eq!(
+                std::fs::read_to_string(&job.path).unwrap(),
+                format!("original-{i}\n")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_handles_partial_write_failure_and_reverts_written_files() {
+        use std::sync::Arc;
+
+        for verify in [None, Some("exit 1".to_string())] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut jobs = Vec::new();
+            for i in 0..6 {
+                let p = dir.path().join(format!("f-{i:02}.txt"));
+                std::fs::write(&p, format!("original-{i}\n")).unwrap();
+                jobs.push(FileJob {
+                    path: p,
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                    },
+                });
+            }
+            let bad_path = jobs[2].path.clone();
+            let hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |body: &str| {
+                if body.contains("original-2") && bad_path.is_file() {
+                    let _ = std::fs::remove_file(&bad_path);
+                    let _ = std::fs::create_dir(&bad_path);
+                }
+            });
+            let client = spawn_edit_stub("updated\n", Some(hook)).await;
+            let opts = RunOptions {
+                write: true,
+                verify: verify.clone(),
+                verify_timeout: Duration::from_secs(10),
+                concurrency: 4,
+                ..Default::default()
+            };
+            let report = run_jobs(&client, &jobs, &opts).await;
+            assert!(!report.ok);
+            assert_eq!(report.files.len(), 6);
+            for (i, (job, f)) in jobs.iter().zip(report.files.iter()).enumerate() {
+                assert_eq!(f.path, job.path.display().to_string());
+                if i == 2 {
+                    assert!(!f.ok);
+                    assert!(!f.written);
+                    assert!(!f.reverted);
+                    assert!(f.error.is_some());
+                } else if verify.is_some() {
+                    assert!(f.ok);
+                    assert!(!f.written);
+                    assert!(f.reverted);
+                    assert_eq!(
+                        std::fs::read_to_string(&job.path).unwrap(),
+                        format!("original-{i}\n")
+                    );
+                } else {
+                    assert!(f.ok);
+                    assert!(f.written);
+                    assert!(!f.reverted);
+                    assert_eq!(std::fs::read_to_string(&job.path).unwrap(), "updated\n");
+                }
+            }
+        }
     }
 }
 
