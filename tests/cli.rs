@@ -8698,3 +8698,243 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
 }
+
+#[test]
+fn providers_exposes_pricing_timeouts_billing_and_missing_key_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    let json_out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let list = v["providers"].as_array().unwrap();
+    let find = |name: &str| list.iter().find(|p| p["name"] == name).unwrap();
+
+    let local = find("local");
+    assert_eq!(local["price_in_per_mtok"], json!(0.0));
+    assert_eq!(local["price_out_per_mtok"], json!(0.0));
+    assert_eq!(local["request_usage_cost"], json!(false));
+    assert_eq!(local["timeout_secs"], json!(300));
+    assert_eq!(local["extra"], json!({}));
+    assert_eq!(local["profiles"], json!([]));
+    assert_eq!(local["profile_params"], json!({}));
+
+    let zenmux = find("zenmux");
+    assert_eq!(zenmux["price_in_per_mtok"], json!(0.28));
+    assert_eq!(zenmux["price_out_per_mtok"], json!(2.85));
+    assert_eq!(zenmux["request_usage_cost"], json!(false));
+    assert_eq!(zenmux["timeout_secs"], Value::Null);
+    assert_eq!(zenmux["api_key_env"], json!("ZENMUX_API_KEY"));
+    assert_eq!(zenmux["extra"], json!({}));
+    assert_eq!(zenmux["profile_params"], json!({}));
+
+    let openrouter = find("openrouter");
+    assert_eq!(openrouter["price_in_per_mtok"], json!(0.09));
+    assert_eq!(openrouter["price_out_per_mtok"], json!(0.18));
+    assert_eq!(openrouter["request_usage_cost"], json!(true));
+    assert_eq!(openrouter["timeout_secs"], Value::Null);
+    assert_eq!(openrouter["api_key_env"], json!("OPENROUTER_API_KEY"));
+
+    let text_out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(text_out.stdout).unwrap();
+
+    let local_line = text.lines().find(|l| l.starts_with("local")).unwrap();
+    assert!(local_line.contains("not configured"), "{local_line}");
+    assert!(local_line.contains("$0.00/$0.00"), "{local_line}");
+    assert!(local_line.contains("timeout 300s"), "{local_line}");
+    assert!(!local_line.contains("usage-cost"), "{local_line}");
+
+    let zenmux_line = text.lines().find(|l| l.starts_with("zenmux")).unwrap();
+    assert!(
+        zenmux_line.contains("no key ($ZENMUX_API_KEY)"),
+        "{zenmux_line}"
+    );
+    assert!(zenmux_line.contains("$0.28/$2.85"), "{zenmux_line}");
+    assert!(!zenmux_line.contains("usage-cost"), "{zenmux_line}");
+    assert!(!zenmux_line.contains("timeout "), "{zenmux_line}");
+
+    let or_line = text.lines().find(|l| l.starts_with("openrouter")).unwrap();
+    assert!(
+        or_line.contains("no key ($OPENROUTER_API_KEY)"),
+        "{or_line}"
+    );
+    assert!(or_line.contains("$0.09/$0.18"), "{or_line}");
+    assert!(or_line.contains("usage-cost"), "{or_line}");
+
+    // Setting an API key marks the provider ready and never leaks the secret value.
+    let secret = "super-secret-zenmux-token-999";
+    let ready_text_out = mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", secret)
+        .env_remove("OPENROUTER_API_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ready_text = String::from_utf8(ready_text_out.stdout).unwrap();
+    let ready_zenmux_line = ready_text
+        .lines()
+        .find(|l| l.starts_with("zenmux"))
+        .unwrap();
+    assert!(ready_zenmux_line.contains("ready"), "{ready_zenmux_line}");
+    assert!(!ready_text.contains(secret));
+
+    let ready_json_out = mercury(dir.path(), &cfg)
+        .env("ZENMUX_API_KEY", secret)
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ready_json = String::from_utf8(ready_json_out.stdout).unwrap();
+    assert!(!ready_json.contains(secret));
+}
+
+#[test]
+fn providers_handles_unpriced_partial_pricing_and_verbose_params() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"
+[providers.unpriced_custom]
+base_url = "http://127.0.0.1:9001/v1"
+model = "custom-model"
+api_key_env = "CUSTOM_UNPRICED_KEY"
+timeout_secs = 45
+
+[providers.partial_in]
+base_url = "http://127.0.0.1:9002/v1"
+model = "partial-in-model"
+price_in_per_mtok = 0.5
+
+[providers.partial_out]
+base_url = "http://127.0.0.1:9003/v1"
+model = "partial-out-model"
+price_out_per_mtok = 1.25
+
+[providers.configured_diff]
+base_url = "http://127.0.0.1:9004/v1"
+model = "diff-model"
+diffusion = true
+price_in_per_mtok = 0.1
+price_out_per_mtok = 0.2
+extra = { steps = 32, threshold = 0.9 }
+
+[providers.configured_diff.profiles.fast]
+steps = 16
+
+[providers.configured_diff.profiles.careful]
+steps = 64
+block_length = 8
+"#,
+    );
+
+    let json_out = mercury(dir.path(), &cfg)
+        .env_remove("CUSTOM_UNPRICED_KEY")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let list = v["providers"].as_array().unwrap();
+    let find = |name: &str| list.iter().find(|p| p["name"] == name).unwrap();
+
+    let unpriced = find("unpriced_custom");
+    assert_eq!(unpriced["price_in_per_mtok"], Value::Null);
+    assert_eq!(unpriced["price_out_per_mtok"], Value::Null);
+    assert_eq!(unpriced["timeout_secs"], json!(45));
+    assert_eq!(unpriced["extra"], json!({}));
+    assert_eq!(unpriced["profiles"], json!([]));
+    assert_eq!(unpriced["profile_params"], json!({}));
+
+    let partial_in = find("partial_in");
+    assert_eq!(partial_in["price_in_per_mtok"], json!(0.5));
+    assert_eq!(partial_in["price_out_per_mtok"], Value::Null);
+
+    let partial_out = find("partial_out");
+    assert_eq!(partial_out["price_in_per_mtok"], Value::Null);
+    assert_eq!(partial_out["price_out_per_mtok"], json!(1.25));
+
+    let diff = find("configured_diff");
+    assert_eq!(diff["profiles"], json!(["careful", "fast"]));
+    assert_eq!(diff["extra"], json!({"steps": 32, "threshold": 0.9}));
+    assert_eq!(
+        diff["profile_params"],
+        json!({
+            "careful": {"block_length": 8, "steps": 64},
+            "fast": {"steps": 16}
+        })
+    );
+
+    // Non-verbose text output hides extra and per-profile parameter values.
+    let plain_out = mercury(dir.path(), &cfg)
+        .env_remove("CUSTOM_UNPRICED_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain = String::from_utf8(plain_out.stdout).unwrap();
+    let unpriced_line = plain
+        .lines()
+        .find(|l| l.starts_with("unpriced_custom"))
+        .unwrap();
+    assert!(
+        unpriced_line.contains("no key ($CUSTOM_UNPRICED_KEY)"),
+        "{unpriced_line}"
+    );
+    assert!(unpriced_line.contains("unpriced"), "{unpriced_line}");
+    assert!(unpriced_line.contains("timeout 45s"), "{unpriced_line}");
+
+    let partial_in_line = plain.lines().find(|l| l.starts_with("partial_in")).unwrap();
+    assert!(partial_in_line.contains("$0.50/?"), "{partial_in_line}");
+
+    let partial_out_line = plain
+        .lines()
+        .find(|l| l.starts_with("partial_out"))
+        .unwrap();
+    assert!(partial_out_line.contains("?/$1.25"), "{partial_out_line}");
+
+    assert!(plain.contains("profiles: careful, fast"), "{plain}");
+    assert!(!plain.contains("extra:"), "{plain}");
+    assert!(!plain.contains("profile fast:"), "{plain}");
+
+    // Verbose text output prints extra and per-profile parameter maps and skips empty ones.
+    for flag in ["--verbose", "-v"] {
+        let verbose_out = mercury(dir.path(), &cfg)
+            .env_remove("CUSTOM_UNPRICED_KEY")
+            .args(["providers", flag])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let verbose = String::from_utf8(verbose_out.stdout).unwrap();
+        assert!(verbose.contains("profiles: careful, fast"), "{verbose}");
+        assert!(
+            verbose.contains("extra: steps=32, threshold=0.9"),
+            "{verbose}"
+        );
+        assert!(
+            verbose.contains("profile careful: block_length=8, steps=64"),
+            "{verbose}"
+        );
+        assert!(verbose.contains("profile fast: steps=16"), "{verbose}");
+        // Only configured_diff has extra fields, so empty providers skip verbose lines cleanly.
+        assert_eq!(verbose.matches("extra:").count(), 1, "{verbose}");
+    }
+}

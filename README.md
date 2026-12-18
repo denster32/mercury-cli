@@ -77,7 +77,8 @@ mercury batch jobs.jsonl --write
 mercury batch jobs.jsonl --verify "cargo check"
 
 # Inspect, benchmark, and shell completions.
-mercury providers
+mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)
+mercury providers --verbose
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
