@@ -42,6 +42,7 @@ mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, and shell completions
 mercury init                         # writes ./.mercury.toml (or --global, or --config PATH)
+mercury init --mcp codex --dry-run   # or claude / cursor (add --global for user-wide config)
 mercury providers                                 # or `mercury providers --verbose` (-v) to show extra & profile params
 mercury config                                                     # merged settings, effective sources, and redacted providers (default: show)
 mercury config show --json
@@ -57,7 +58,7 @@ Useful flags:
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
 - `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH`; cannot be combined with `--global`).
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
-- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, and `mcp`).
+- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, and `init --mcp`).
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
 - `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
@@ -80,6 +81,22 @@ Useful flags:
 `mercury mcp` serves newline-delimited JSON-RPC 2.0 over stdio. It accepts global flags such as `--profile`, `--provider`, `--config`, `--temperature`, `--max-cost`, and `--dry-run` (forcing dry-run previews for every tool call), plus `--verify-timeout` (for example `mercury mcp --profile fast --max-cost 0.50 --verify-timeout 120` or `mercury mcp --dry-run`). When a `tools/call` request for `mercury_generate` includes `_meta.progressToken` (and dry-run is not active), the server streams text deltas as MCP `notifications/progress` messages (`progressToken`, `progress`, `message`).
 
 ### Client setup
+
+Automated setup (resolves the absolute `mercury` binary path via `current_exe()`, forwards any set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, `MERCURY_LOCAL_URL`, or `MERCURY_LOCAL_MODEL` env vars, writes atomically, and preserves existing servers):
+
+In project-scoped files (`.mcp.json`, `.cursor/mcp.json`), API keys are written as references the host expands at launch (`${OPENROUTER_API_KEY}` for Claude Code, `${env:OPENROUTER_API_KEY}` for Cursor), never as literal values; `--global` and Codex configs store the values.
+
+```bash
+mercury init --mcp claude              # .mcp.json (or ~/.claude.json with --global)
+mercury init --mcp codex               # ~/.codex/config.toml
+mercury init --mcp cursor              # .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
+mercury init --mcp cursor --dry-run    # preview changes with redacted secrets
+mercury init --mcp codex --json        # structured JSON report (never echoes secret values)
+```
+
+Re-running is idempotent; pass `--force` to update a differing existing `mercury` entry.
+
+Manual snippets if you prefer editing configs by hand:
 
 **Claude Code**:
 
