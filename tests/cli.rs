@@ -6399,6 +6399,111 @@ fn mcp_tools_expand_directory_and_glob_context_files() {
 }
 
 #[test]
+fn cli_batch_and_mcp_context_respect_gitignore_dotfiles_large_binary_and_empty_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    std::fs::create_dir_all(root.join("dist")).unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::create_dir_all(root.join("empty_dir")).unwrap();
+
+    std::fs::write(root.join(".gitignore"), "dist/\n*.log\n!keep.log\n").unwrap();
+    std::fs::write(root.join("pkg/.gitignore"), "gen.rs\n").unwrap();
+
+    std::fs::write(root.join("pkg/lib.rs"), "pub fn visible() {}\n").unwrap();
+    std::fs::write(root.join("pkg/gen.rs"), "pub fn nested_ignored() {}\n").unwrap();
+    std::fs::write(root.join("dist/out.js"), "ignored_dist_content\n").unwrap();
+    std::fs::write(root.join("debug.log"), "ignored_log_content\n").unwrap();
+    std::fs::write(root.join("keep.log"), "kept_negated_log\n").unwrap();
+    std::fs::write(root.join(".env"), "TOP_SECRET_ENV=1\n").unwrap();
+    std::fs::write(root.join(".env.example"), "EXAMPLE_ENV=1\n").unwrap();
+    std::fs::write(root.join(".npmrc"), "NPM_TOKEN=secret\n").unwrap();
+    std::fs::write(root.join(".github/workflows/ci.yml"), "name: CI\n").unwrap();
+    std::fs::write(root.join(".github/workflows/.secret.yml"), "secret: true\n").unwrap();
+    std::fs::write(root.join("large_bad.dat"), vec![0xffu8; 1024 * 1024]).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Directory expansion excludes .env, .npmrc, .gitignore'd files, and 1 MiB invalid UTF-8,
+    //    while keeping tracked source and negated !keep.log.
+    mercury(root, &cfg)
+        .args(["gen", "-c", ".", "summarize"])
+        .assert()
+        .success();
+    let prompt = user_prompt(&stub.last());
+    assert!(prompt.contains("pub fn visible()"));
+    assert!(prompt.contains("kept_negated_log"));
+    assert!(!prompt.contains("TOP_SECRET_ENV"));
+    assert!(!prompt.contains("NPM_TOKEN"));
+    assert!(!prompt.contains("ignored_dist_content"));
+    assert!(!prompt.contains("ignored_log_content"));
+    assert!(!prompt.contains("nested_ignored"));
+
+    // 2. Explicit hidden file and explicit dot-glob succeed without leaking unrelated dotfiles.
+    mercury(root, &cfg)
+        .args([
+            "gen",
+            "-c",
+            ".env.example",
+            "-c",
+            ".github/**/*.yml",
+            "summarize",
+        ])
+        .assert()
+        .success();
+    let prompt = user_prompt(&stub.last());
+    assert!(prompt.contains("EXAMPLE_ENV=1"));
+    assert!(prompt.contains("name: CI"));
+    assert!(!prompt.contains("TOP_SECRET_ENV"));
+    assert!(!prompt.contains("secret: true"));
+
+    // 3. Empty directory fails before hitting the provider stub.
+    let before = stub.count();
+    let err_out = mercury(root, &cfg)
+        .args(["gen", "-c", "empty_dir", "summarize"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), before);
+    assert!(String::from_utf8_lossy(&err_out.stderr).contains("contained no readable text files"));
+
+    // 4. MCP inherits identical filtering and empty-directory error handling.
+    let mcp_input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"check","context_files":["**/*"]}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"empty","context_files":["empty_dir"]}}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let out = mercury(root, &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(mcp_input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert!(replies[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("contained no readable text files"));
+    let mcp_prompt = user_prompt(&stub.last());
+    assert!(mcp_prompt.contains("pub fn visible()"));
+    assert!(mcp_prompt.contains("kept_negated_log"));
+    assert!(!mcp_prompt.contains("TOP_SECRET_ENV"));
+    assert!(!mcp_prompt.contains("ignored_dist_content"));
+}
+
+#[test]
 fn gen_schema_file_and_inline_send_response_format_and_output_clean_json() {
     let dir = tempfile::tempdir().unwrap();
     let schema = json!({
