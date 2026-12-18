@@ -22,7 +22,10 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 
 use crate::batch;
-use crate::ops::{self, ExecOverrides, FileJob, FileTask, RunOptions, VerifyOptions};
+use crate::ops::{
+    self, CancelHandle, CancelSignal, ExecOverrides, FileJob, FileTask, ProgressSink, RunOptions,
+    VerifyOptions,
+};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest, SchemaInput};
 
@@ -599,9 +602,14 @@ fn parse_args<T: ToolArgs>(tool: &str, args: &Value) -> Result<T> {
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
 
-struct ProgressEmitter {
-    token: Value,
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
+type ActiveMap = Arc<StdMutex<HashMap<String, (u64, CancelHandle)>>>;
+
+fn request_id_key(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
 }
 
 fn extract_progress_token(params: &Value) -> Option<Value> {
@@ -612,50 +620,83 @@ fn extract_progress_token(params: &Value) -> Option<Value> {
         .cloned()
 }
 
+fn progress_notification(
+    token: &Value,
+    progress: u64,
+    total: Option<u64>,
+    message: Option<&str>,
+) -> Value {
+    let mut params = json!({ "progressToken": token, "progress": progress });
+    if let Some(t) = total {
+        params["total"] = json!(t);
+    }
+    if let Some(m) = message {
+        params["message"] = json!(m);
+    }
+    json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": params })
+}
+
+#[derive(Default)]
+struct CallContext {
+    out: Option<mpsc::UnboundedSender<Value>>,
+    progress_token: Option<Value>,
+    cancel: Option<CancelSignal>,
+}
+
+impl CallContext {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn progress_sink(&self) -> Option<ProgressSink> {
+        let token = self.progress_token.clone()?;
+        let out = self.out.clone()?;
+        let cancel = self.cancel.clone();
+        Some(ProgressSink::new(move |progress, total, message| {
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return;
+            }
+            let _ = out.send(progress_notification(
+                &token,
+                progress,
+                total,
+                Some(&message),
+            ));
+        }))
+    }
+}
+
 async fn generate_with_progress(
     client: &Client,
     req: &GenRequest,
-    emitter: ProgressEmitter,
-) -> Result<tasks::GenResult> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let forwarder = tokio::spawn(async move {
-        let mut progress = 0u64;
-        while let Some(delta) = rx.recv().await {
-            progress += 1;
-            let note = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": {
-                    "progressToken": emitter.token,
-                    "progress": progress,
-                    "message": delta,
-                }
-            });
-            if write_reply(&emitter.stdout, &note).await.is_err() {
-                break;
-            }
+    token: &Value,
+    out: &mpsc::UnboundedSender<Value>,
+    cancel: Option<&CancelSignal>,
+) -> Result<Option<tasks::GenResult>> {
+    let schema_mode = req.schema.is_some();
+    let mut buffered_bytes = 0usize;
+    let token = token.clone();
+    let out = out.clone();
+    let cancel_sink = cancel.cloned();
+    let mut step = 0u64;
+    let mut sink = |delta: &str| {
+        if cancel_sink.as_ref().is_some_and(CancelSignal::is_cancelled) {
+            return;
         }
-    });
-
-    let res = {
-        let schema_mode = req.schema.is_some();
-        let mut buffered_bytes = 0usize;
-        let mut sink = |delta: &str| {
-            if schema_mode {
-                buffered_bytes += delta.len();
-                let _ = tx.send(format!(
-                    "receiving structured output ({buffered_bytes} bytes)"
-                ));
-            } else {
-                let _ = tx.send(delta.to_owned());
-            }
-        };
-        tasks::generate_stream(client, req, &mut sink).await
+        step += 1;
+        if schema_mode {
+            buffered_bytes += delta.len();
+            let msg = format!("receiving structured output ({buffered_bytes} bytes)");
+            let _ = out.send(progress_notification(&token, step, None, Some(&msg)));
+        } else {
+            let _ = out.send(progress_notification(&token, step, None, Some(delta)));
+        }
     };
-    drop(tx);
-    let _ = forwarder.await;
-
-    let mut r = res?;
+    let mut r = tokio::select! {
+        biased;
+        _ = ops::wait_cancelled(cancel) => return Ok(None),
+        res = tasks::generate_stream(client, req, &mut sink) => res?,
+    };
     if let Some(schema) = &req.schema {
         // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
         if r.truncated {
@@ -664,18 +705,23 @@ async fn generate_with_progress(
         r.output = tasks::extract_and_validate_json(&r.output, schema.validator())?;
     } else if req.code_only {
         r.output = tasks::extract_code(&r.output);
+    } else {
+        r.output = r.output.trim().to_string();
     }
-    Ok(r)
+    Ok(Some(r))
 }
 
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
-    progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
-) -> std::result::Result<(Value, bool), McpError> {
+    ctx: &CallContext,
+) -> std::result::Result<Option<(Value, bool)>, McpError> {
+    if ctx.is_cancelled() {
+        return Ok(None);
+    }
     match name {
         "mercury_edit" => {
             let parsed: EditArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -703,9 +749,11 @@ async fn call_tool(
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
             let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(parsed.verify.verify.is_some(), &parsed.files)
-                    .await
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    g = locks.acquire(parsed.verify.verify.is_some(), &parsed.files) => g,
+                }
             } else {
                 (None, None)
             };
@@ -736,12 +784,17 @@ async fn call_tool(
             )
             .await
             .map_err(McpError::ToolExecution)?;
+            opts.progress = ctx.progress_sink();
+            opts.cancel = ctx.cancel.clone();
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let value =
                 serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            Ok(Some((value, report.ok)))
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -772,7 +825,11 @@ async fn call_tool(
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
             let (_guard, normalized_paths) = if write && !dry_run {
-                locks.acquire(parsed.verify.verify.is_some(), &files).await
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    g = locks.acquire(parsed.verify.verify.is_some(), &files) => g,
+                }
             } else {
                 (None, None)
             };
@@ -798,12 +855,17 @@ async fn call_tool(
             )
             .await
             .map_err(McpError::ToolExecution)?;
+            opts.progress = ctx.progress_sink();
+            opts.cancel = ctx.cancel.clone();
             let report =
                 ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
                     .await;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let value =
                 serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            Ok(Some((value, report.ok)))
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -861,23 +923,33 @@ async fn call_tool(
                     obj.insert("ok".into(), json!(true));
                     obj.insert("dry_run".into(), json!(true));
                 }
-                return Ok((val, true));
+                return Ok(Some((val, true)));
             }
-            let r = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter)
+            let r = if let (Some(token), Some(out)) = (&ctx.progress_token, &ctx.out) {
+                match generate_with_progress(&client, &req, token, out, ctx.cancel.as_ref())
                     .await
-                    .map_err(McpError::ToolExecution)?,
-                None => tasks::generate(&client, &req)
-                    .await
-                    .map_err(McpError::ToolExecution)?,
+                    .map_err(McpError::ToolExecution)?
+                {
+                    Some(r) => r,
+                    None => return Ok(None),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    res = tasks::generate(&client, &req) => res.map_err(McpError::ToolExecution)?,
+                }
             };
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let ok = !r.truncated;
             let mut val =
                 serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".into(), json!(ok));
             }
-            Ok((val, ok))
+            Ok(Some((val, ok)))
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -907,15 +979,19 @@ async fn call_tool(
                         batch::Job::Gen { .. } => None,
                     })
                     .collect();
-                locks
-                    .acquire(parsed.verify.verify.is_some(), &target_paths)
-                    .await
+                tokio::select! {
+                    biased;
+                    _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
+                    g = locks.acquire(parsed.verify.verify.is_some(), &target_paths) => g,
+                }
             } else {
                 (None, None)
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
             opts.skip_safety_guards = parsed.skip_safety_guards;
+            opts.progress = ctx.progress_sink();
+            opts.cancel = ctx.cancel.clone();
             let report = batch::run_with_report_and_normalized(
                 &client,
                 jobs,
@@ -923,6 +999,9 @@ async fn call_tool(
                 normalized_paths.as_deref(),
             )
             .await;
+            if ctx.is_cancelled() {
+                return Ok(None);
+            }
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
             let ok = verify_ok
                 && report
@@ -937,7 +1016,7 @@ async fn call_tool(
                 body["verify"] =
                     serde_json::to_value(v).map_err(|e| McpError::ToolExecution(e.into()))?;
             }
-            Ok((body, ok))
+            Ok(Some((body, ok)))
         }
         other => Err(McpError::InvalidParams(anyhow::anyhow!(
             "unknown tool `{other}`"
@@ -955,15 +1034,15 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
     let locks = WorkspaceLocks::default();
-    handle_with_locks(client, base, &locks, None, msg).await
+    handle_with_ctx(client, base, &locks, msg, CallContext::default()).await
 }
 
-async fn handle_with_locks(
+async fn handle_with_ctx(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
-    stdout: Option<&Arc<Mutex<tokio::io::Stdout>>>,
     msg: &Value,
+    ctx: CallContext,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     // Notifications (no id) get no response.
@@ -998,21 +1077,16 @@ async fn handle_with_locks(
                     "`arguments` must be a JSON object"
                 ))),
             };
-            let progress = stdout.and_then(|out| {
-                extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
-                    token,
-                    stdout: Arc::clone(out),
-                })
-            });
             let call_client = client.with_fresh_ledger();
             let outcome = match (name_res, args_res) {
                 (Ok(name), Ok(args)) => {
-                    call_tool(&call_client, base, locks, progress, name, &args).await
+                    call_tool(&call_client, base, locks, name, &args, &ctx).await
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
             match outcome {
-                Ok((value, ok)) => response(
+                Ok(None) => return None,
+                Ok(Some((value, ok))) => response(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
@@ -1020,6 +1094,7 @@ async fn handle_with_locks(
                         "isError": !ok
                     }),
                 ),
+                Err(_) if ctx.is_cancelled() => return None,
                 Err(McpError::InvalidParams(e)) => error(id, -32602, format!("{e:#}")),
                 Err(McpError::ToolExecution(e)) => response(
                     id,
@@ -1034,64 +1109,152 @@ async fn handle_with_locks(
     })
 }
 
-async fn write_reply(stdout: &Mutex<tokio::io::Stdout>, reply: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(reply)?;
-    bytes.push(b'\n');
-    let mut out = stdout.lock().await;
-    out.write_all(&bytes).await?;
-    out.flush().await?;
-    Ok(())
+struct ActiveGuard {
+    active: ActiveMap,
+    id: String,
+    generation: u64,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .is_some_and(|(g, _)| *g == self.generation)
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+fn handle_join_result(res: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) if e.is_cancelled() => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(msg) = out_rx.recv().await {
+            let mut bytes = serde_json::to_vec(&msg)?;
+            bytes.push(b'\n');
+            stdout.write_all(&bytes).await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
     let client = Arc::new(client);
     let base = Arc::new(base);
     let locks = Arc::new(WorkspaceLocks::default());
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
+    let active: ActiveMap = Arc::new(StdMutex::new(HashMap::new()));
+    let mut next_gen = 0u64;
     let mut tasks = JoinSet::new();
 
-    while let Some(line) = lines.next_line().await? {
-        while let Some(res) = tasks.try_join_next() {
-            res??;
-        }
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => break,
+            },
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                handle_join_result(res)?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
-                let client = Arc::clone(&client);
-                let base = Arc::clone(&base);
-                let locks = Arc::clone(&locks);
-                let stdout = Arc::clone(&stdout);
-                let sem = Arc::clone(&sem);
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled" {
+                    if let Some(key) = msg
+                        .get("params")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(request_id_key)
+                    {
+                        if let Some((_, h)) =
+                            active.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+                        {
+                            h.cancel();
+                        }
+                    }
+                    continue;
+                }
+                let is_tool_call = method == "tools/call" && msg.get("id").is_some();
+                let (cancel, guard) = is_tool_call
+                    .then(|| msg.get("id").and_then(request_id_key))
+                    .flatten()
+                    .map(|id| {
+                        let (handle, signal) = ops::cancel_pair();
+                        next_gen += 1;
+                        active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id.clone(), (next_gen, handle));
+                        (
+                            Some(signal),
+                            Some(ActiveGuard {
+                                active: Arc::clone(&active),
+                                id,
+                                generation: next_gen,
+                            }),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                let progress_token = is_tool_call
+                    .then(|| msg.get("params").and_then(extract_progress_token))
+                    .flatten();
+                let (client, base, locks, out_tx, sem) = (
+                    Arc::clone(&client),
+                    Arc::clone(&base),
+                    Arc::clone(&locks),
+                    out_tx.clone(),
+                    Arc::clone(&sem),
+                );
                 tasks.spawn(async move {
+                    let _guard = guard;
                     let _permit = if is_tool_call {
-                        Some(sem.acquire_owned().await.expect("semaphore open"))
+                        tokio::select! {
+                            biased;
+                            _ = ops::wait_cancelled(cancel.as_ref()) => return Ok(()),
+                            permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
+                        }
                     } else {
                         None
                     };
-                    if let Some(reply) =
-                        handle_with_locks(&client, &base, &locks, Some(&stdout), &msg).await
-                    {
-                        write_reply(&stdout, &reply).await?;
+                    let ctx = CallContext {
+                        out: Some(out_tx.clone()),
+                        progress_token,
+                        cancel: cancel.clone(),
+                    };
+                    if let Some(reply) = handle_with_ctx(&client, &base, &locks, &msg, ctx).await {
+                        if !cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                            let _ = out_tx.send(reply);
+                        }
                     }
                     Ok::<(), anyhow::Error>(())
                 });
             }
             Err(e) => {
-                let reply = error(Value::Null, -32700, format!("parse error: {e}"));
-                write_reply(&stdout, &reply).await?;
+                let _ = out_tx.send(error(Value::Null, -32700, format!("parse error: {e}")));
             }
         }
     }
 
     while let Some(res) = tasks.join_next().await {
-        res??;
+        handle_join_result(res)?;
     }
+    drop(out_tx);
+    writer_task.await??;
     Ok(())
 }
 
@@ -1284,8 +1447,9 @@ mod tests {
         let c = Arc::clone(&client);
         let b = Arc::clone(&base);
         let l = Arc::clone(&locks);
-        let edit_task =
-            tokio::spawn(async move { handle_with_locks(&c, &b, &l, None, &edit_msg).await });
+        let edit_task = tokio::spawn(async move {
+            handle_with_ctx(&c, &b, &l, &edit_msg, CallContext::default()).await
+        });
 
         // Wait until the blocking pool thread has entered path normalization.
         tokio::time::timeout(Duration::from_secs(2), entered_rx)
@@ -1298,7 +1462,7 @@ mod tests {
         let ping_msg = json!({ "jsonrpc": "2.0", "id": 21, "method": "ping" });
         let ping_reply = tokio::time::timeout(
             Duration::from_secs(2),
-            handle_with_locks(&client, &base, &locks, None, &ping_msg),
+            handle_with_ctx(&client, &base, &locks, &ping_msg, CallContext::default()),
         )
         .await
         .expect("ping must not be blocked by lock path normalization")
@@ -1598,11 +1762,10 @@ mod tests {
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
-            handle_with_locks(
+            handle_with_ctx(
                 &client,
                 &base,
                 &locks,
-                None,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -1618,6 +1781,7 @@ mod tests {
                         }
                     }
                 }),
+                CallContext::default(),
             ),
         )
         .await
@@ -2318,13 +2482,11 @@ mod tests {
             max_tokens: None,
             temperature: None,
         };
-        let emitter = ProgressEmitter {
-            token: json!("tok-1"),
-            stdout: Arc::new(Mutex::new(tokio::io::stdout())),
-        };
+        let (tx, _rx) = mpsc::unbounded_channel();
         tasks::reset_schema_compile_count();
-        let res = generate_with_progress(&client, &req, emitter)
+        let res = generate_with_progress(&client, &req, &json!("tok-1"), &tx, None)
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(res.output, r#"{"ok":true}"#);
         assert_eq!(
@@ -2351,11 +2513,10 @@ mod tests {
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
-            handle_with_locks(
+            handle_with_ctx(
                 &client,
                 &base,
                 &locks,
-                None,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -2370,6 +2531,7 @@ mod tests {
                         }
                     }
                 }),
+                CallContext::default(),
             ),
         )
         .await
@@ -2453,7 +2615,7 @@ mod tests {
         for msg in &calls {
             let reply = tokio::time::timeout(
                 Duration::from_millis(500),
-                handle_with_locks(&client, &base, &locks, None, msg),
+                handle_with_ctx(&client, &base, &locks, msg, CallContext::default()),
             )
             .await
             .expect("dry_run must not block on WorkspaceLocks")

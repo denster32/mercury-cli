@@ -10,14 +10,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
+    self, CancelSignal, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions,
+    VerifyReport,
 };
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
@@ -375,6 +377,51 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+fn job_label(id: &Value) -> String {
+    id.as_str()
+        .map(String::from)
+        .unwrap_or_else(|| id.to_string())
+}
+
+async fn revert_written_outcomes(outcomes: &mut [JobOutcome], concurrency: usize) {
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let originals: Vec<(PathBuf, String)> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            JobOutcome::File { path, report, .. } if report.written => {
+                let orig = report.original()?;
+                if seen_paths.insert(path.clone()) {
+                    Some((path.clone(), orig.to_string()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    if originals.is_empty() {
+        return;
+    }
+    let items: Vec<(&Path, &str)> = originals
+        .iter()
+        .map(|(p, c)| (p.as_path(), c.as_str()))
+        .collect();
+    let write_results = ops::write_atomic_many(&items, concurrency).await;
+    let reverted: HashSet<PathBuf> = originals
+        .into_iter()
+        .zip(write_results)
+        .filter_map(|((path, _), res)| res.ok().map(|()| path))
+        .collect();
+    for outcome in outcomes {
+        if let JobOutcome::File { path, report, .. } = outcome {
+            if report.written && reverted.contains(path) {
+                report.written = false;
+                report.reverted = true;
+            }
+        }
+    }
+}
+
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
     run_with_report_and_normalized(client, jobs, opts, None).await
@@ -404,10 +451,13 @@ pub(crate) async fn run_with_report_and_normalized(
     opts: &RunOptions,
     normalized_file_paths: Option<&[PathBuf]>,
 ) -> BatchReport {
+    let cancel = opts.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
     let base_per_job = RunOptions {
         write: false,
         verify: None,
         concurrency: 1,
+        progress: None,
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -436,21 +486,34 @@ pub(crate) async fn run_with_report_and_normalized(
             Job::Gen { .. } => None,
         })
         .collect();
+    let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
+    let total = jobs.len() as u64 + u64::from(has_verify);
+    let completed = Arc::new(AtomicU64::new(0));
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let stop = AtomicBool::new(false);
     let fail_fast = opts.fail_fast;
-    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
+    let outcomes_fut = ops::run_unordered_in_order_with_stop(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
+            let completed = Arc::clone(&completed);
+            let progress = opts.progress.clone();
+            let cancel_clone = opts.cancel.clone();
             let stop = &stop;
             async move {
-                let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
-                        json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
-                    ),
+                let (outcome, label, ok) = match job {
+                    Job::File { id, .. } if dup.is_some() => {
+                        let label = job_label(&id);
+                        (
+                            JobOutcome::Json(
+                                json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
+                            ),
+                            label,
+                            false,
+                        )
+                    }
                     Job::File {
                         id,
                         job,
@@ -461,48 +524,73 @@ pub(crate) async fn run_with_report_and_normalized(
                         profile,
                         ..
                     } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                if fail_fast {
-                                    stop.store(true, Ordering::Release);
-                                }
-                                return JobOutcome::Json(
+                        let label = job_label(&id);
+                        match client.with_optional_profile(profile.as_deref()) {
+                            Err(e) => (
+                                JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
-                            }
-                        };
-                        if !context.is_empty() {
-                            match ops::read_context_with_options(
-                                &context,
-                                ops::ContextOptions { include_ignored },
-                            )
-                            .await
-                            {
-                                Ok(ctx) => per_job.context.extend(ctx),
-                                Err(e) => {
-                                    if fail_fast {
-                                        stop.store(true, Ordering::Release);
+                                ),
+                                label,
+                                false,
+                            ),
+                            Ok(job_client) => {
+                                let ctx_err = if context.is_empty() {
+                                    None
+                                } else {
+                                    match ops::read_context_with_options(
+                                        &context,
+                                        ops::ContextOptions { include_ignored },
+                                    )
+                                    .await
+                                    {
+                                        Ok(ctx) => {
+                                            per_job.context.extend(ctx);
+                                            None
+                                        }
+                                        Err(e) => Some(format!("{e:#}")),
                                     }
-                                    return JobOutcome::Json(
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                    );
+                                };
+                                if let Some(err) = ctx_err {
+                                    (
+                                        JobOutcome::Json(
+                                            json!({ "id": id, "ok": false, "error": err }),
+                                        ),
+                                        label,
+                                        false,
+                                    )
+                                } else {
+                                    let overrides = ExecOverrides {
+                                        max_tokens,
+                                        temperature,
+                                        profile: None,
+                                    };
+                                    per_job = per_job.with_overrides(&overrides, None);
+                                    let path = job.path.clone();
+                                    let mut report =
+                                        ops::run_jobs(&job_client, &[job], &per_job).await;
+                                    if report.files.is_empty() {
+                                        (
+                                            JobOutcome::Json(
+                                                json!({ "id": id, "ok": false, "error": "cancelled" }),
+                                            ),
+                                            label,
+                                            false,
+                                        )
+                                    } else {
+                                        let file = report.files.remove(0);
+                                        let ok = file.ok;
+                                        (
+                                            JobOutcome::File {
+                                                id,
+                                                path,
+                                                report: Box::new(file),
+                                            },
+                                            label,
+                                            ok,
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        let overrides = ExecOverrides {
-                            max_tokens,
-                            temperature,
-                            profile: None,
-                        };
-                        per_job = per_job.with_overrides(&overrides, None);
-                        let path = job.path.clone();
-                        let mut report = ops::run_jobs(&job_client, &[job], &per_job).await;
-                        let file = report.files.remove(0);
-                        JobOutcome::File {
-                            id,
-                            path,
-                            report: Box::new(file),
                         }
                     }
                     Job::Gen {
@@ -512,62 +600,81 @@ pub(crate) async fn run_with_report_and_normalized(
                         profile,
                         ..
                     } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                if fail_fast {
-                                    stop.store(true, Ordering::Release);
-                                }
-                                return JobOutcome::Json(
+                        let label = job_label(&id);
+                        match client.with_optional_profile(profile.as_deref()) {
+                            Err(e) => (
+                                JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
-                            }
-                        };
-                        if !no_instructions && req.instructions.is_none() {
-                            req.instructions = opts.instructions.clone();
-                        }
-                        if !opts.context.is_empty() {
-                            req.context.extend(opts.context.iter().cloned());
-                        }
-                        let merged = opts.with_overrides(
-                            &ExecOverrides {
-                                max_tokens: req.max_tokens,
-                                temperature: req.temperature,
-                                profile: None,
-                            },
-                            None,
-                        );
-                        req.temperature = merged.temperature;
-                        req.max_tokens = merged.max_tokens;
-                        let v = if opts.dry_run {
-                            let (messages, chat_opts) = tasks::prepare_gen(&req);
-                            match job_client.dry_run_charge(&messages, &chat_opts) {
-                                Ok(estimate) => json!({
-                                    "id": id,
-                                    "ok": true,
-                                    "dry_run": DryRunPreview {
-                                        estimate,
-                                        lines: None,
-                                        line: None,
-                                        messages,
+                                ),
+                                label,
+                                false,
+                            ),
+                            Ok(job_client) => {
+                                if !no_instructions && req.instructions.is_none() {
+                                    req.instructions = opts.instructions.clone();
+                                }
+                                if !opts.context.is_empty() {
+                                    req.context.extend(opts.context.iter().cloned());
+                                }
+                                let merged = opts.with_overrides(
+                                    &ExecOverrides {
+                                        max_tokens: req.max_tokens,
+                                        temperature: req.temperature,
+                                        profile: None,
                                     },
-                                }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
+                                    None,
+                                );
+                                req.temperature = merged.temperature;
+                                req.max_tokens = merged.max_tokens;
+                                let (v, ok) = if opts.dry_run {
+                                    let (messages, chat_opts) = tasks::prepare_gen(&req);
+                                    match job_client.dry_run_charge(&messages, &chat_opts) {
+                                        Ok(estimate) => (
+                                            json!({
+                                                "id": id,
+                                                "ok": true,
+                                                "dry_run": DryRunPreview {
+                                                    estimate,
+                                                    lines: None,
+                                                    line: None,
+                                                    messages,
+                                                },
+                                            }),
+                                            true,
+                                        ),
+                                        Err(e) => (
+                                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                            false,
+                                        ),
+                                    }
+                                } else {
+                                    match tasks::generate(&job_client, &req).await {
+                                        Ok(r) => (
+                                            json!({
+                                                "id": id, "ok": !r.truncated, "output": r.output,
+                                                "truncated": r.truncated, "meta": r.meta
+                                            }),
+                                            !r.truncated,
+                                        ),
+                                        Err(e) => (
+                                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                            false,
+                                        ),
+                                    }
+                                };
+                                (JobOutcome::Json(v), label, ok)
                             }
-                        } else {
-                            match tasks::generate(&job_client, &req).await {
-                                Ok(r) => json!({
-                                    "id": id, "ok": !r.truncated, "output": r.output,
-                                    "truncated": r.truncated, "meta": r.meta
-                                }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
-                            }
-                        };
-                        JobOutcome::Json(v)
+                        }
+                    }
+                };
+                if let Some(sink) = progress {
+                    if !cancel_clone
+                        .as_ref()
+                        .is_some_and(CancelSignal::is_cancelled)
+                    {
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        let status = if ok { "completed" } else { "failed" };
+                        sink.emit(done, Some(total), format!("{status} job {label}"));
                     }
                 };
                 if fail_fast && !outcome.is_ok() {
@@ -583,11 +690,15 @@ pub(crate) async fn run_with_report_and_normalized(
                 "error": "skipped due to --fail-fast"
             }))
         },
-    )
-    .await;
+    );
+    let mut outcomes: Vec<JobOutcome> = tokio::select! {
+        biased;
+        _ = ops::wait_cancelled(cancel) => return BatchReport { results: Vec::new(), verify: None },
+        outcomes = outcomes_fut => outcomes,
+    };
 
     let mut verify = None;
-    if opts.write && !opts.dry_run {
+    if opts.write && !opts.dry_run && !is_cancelled() {
         let to_write: Vec<usize> = outcomes
             .iter()
             .enumerate()
@@ -621,39 +732,50 @@ pub(crate) async fn run_with_report_and_normalized(
             }
         }
 
-        let verify_outcome = {
-            let mut seen_paths: HashSet<&Path> = HashSet::new();
-            let written: Vec<(&Path, &str)> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } if report.written => {
-                        let orig = report.original()?;
-                        if seen_paths.insert(path.as_path()) {
-                            Some((path.as_path(), orig))
-                        } else {
-                            None
+        if is_cancelled() {
+            revert_written_outcomes(&mut outcomes, opts.concurrency).await;
+        } else {
+            let verify_outcome = {
+                let mut seen_paths: HashSet<&Path> = HashSet::new();
+                let written: Vec<(&Path, &str)> = outcomes
+                    .iter()
+                    .filter_map(|outcome| match outcome {
+                        JobOutcome::File { path, report, .. } if report.written => {
+                            let orig = report.original()?;
+                            if seen_paths.insert(path.as_path()) {
+                                Some((path.as_path(), orig))
+                            } else {
+                                None
+                            }
                         }
-                    }
-                    _ => None,
-                })
-                .collect();
-            ops::verify_and_rollback(opts, &written).await
-        };
-        if let Some(verify_outcome) = verify_outcome {
-            for outcome in &mut outcomes {
-                if let JobOutcome::File { path, report, .. } = outcome {
-                    if report.written {
-                        if verify_outcome.reverted.contains(path) {
-                            report.written = false;
-                            report.reverted = true;
-                        } else if let Some(err) = verify_outcome.failed.get(path) {
-                            report.ok = false;
-                            report.error = Some(format!("rollback failed: {err}"));
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(cmd) = &opts.verify {
+                    if !written.is_empty() {
+                        if let Some(sink) = &opts.progress {
+                            sink.emit(total, Some(total), format!("running verify: {cmd}"));
                         }
                     }
                 }
+                ops::verify_and_rollback(opts, &written).await
+            };
+            if let Some(verify_outcome) = verify_outcome {
+                for outcome in &mut outcomes {
+                    if let JobOutcome::File { path, report, .. } = outcome {
+                        if report.written {
+                            if verify_outcome.reverted.contains(path) {
+                                report.written = false;
+                                report.reverted = true;
+                            } else if let Some(err) = verify_outcome.failed.get(path) {
+                                report.ok = false;
+                                report.error = Some(format!("rollback failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                verify = Some(verify_outcome.report);
             }
-            verify = Some(verify_outcome.report);
         }
     }
 

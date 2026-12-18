@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, Meta};
@@ -193,6 +194,72 @@ pub struct FileJob {
     pub task: FileTask,
 }
 
+/// Cooperative cancellation trigger paired with a [`CancelSignal`].
+#[derive(Debug)]
+pub struct CancelHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
+/// Lightweight cloneable signal checked by long-running operations.
+#[derive(Debug, Clone)]
+pub struct CancelSignal {
+    rx: watch::Receiver<bool>,
+}
+
+impl CancelSignal {
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.wait_for(|&v| v).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+pub fn cancel_pair() -> (CancelHandle, CancelSignal) {
+    let (tx, rx) = watch::channel(false);
+    (CancelHandle { tx }, CancelSignal { rx })
+}
+
+pub(crate) async fn wait_cancelled(cancel: Option<&CancelSignal>) {
+    match cancel {
+        Some(signal) => signal.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Callback sink for monotonic operation progress updates.
+#[derive(Clone)]
+pub struct ProgressSink(Arc<dyn Fn(u64, Option<u64>, String) + Send + Sync>);
+
+impl ProgressSink {
+    pub fn new(f: impl Fn(u64, Option<u64>, String) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn emit(&self, progress: u64, total: Option<u64>, message: impl Into<String>) {
+        (self.0)(progress, total, message.into());
+    }
+}
+
+impl std::fmt::Debug for ProgressSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressSink(..)")
+    }
+}
+
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
 
@@ -242,6 +309,8 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
+    pub progress: Option<ProgressSink>,
+    pub cancel: Option<CancelSignal>,
     pub fail_fast: bool,
 }
 
@@ -939,7 +1008,25 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
+    run_verify_with_cancel(command, timeout, None).await
+}
+
+pub async fn run_verify_with_cancel(
+    command: &str,
+    timeout: Duration,
+    cancel: Option<&CancelSignal>,
+) -> VerifyReport {
     let started = Instant::now();
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return VerifyReport {
+            command: command.into(),
+            passed: false,
+            exit_code: None,
+            duration_ms: 0,
+            output_tail: "cancelled".into(),
+            revert_errors: Vec::new(),
+        };
+    }
     #[cfg(windows)]
     let mut cmd = {
         // `arg` would escape inner quotes as `\"`, which cmd.exe doesn't understand,
@@ -1000,8 +1087,22 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
         }
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Err(_) => {
+    enum VerifyWait {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Stopped(String),
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => VerifyWait::Stopped("cancelled".into()),
+        res = tokio::time::timeout(timeout, child.wait()) => match res {
+            Ok(status) => VerifyWait::Exited(status),
+            Err(_) => VerifyWait::Stopped(format!("timed out after {}s", timeout.as_secs())),
+        },
+    };
+
+    match outcome {
+        VerifyWait::Stopped(reason) => {
             terminate_process_group(&mut child).await;
             stdout_task.abort();
             stderr_task.abort();
@@ -1010,11 +1111,11 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 passed: false,
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
-                output_tail: format!("timed out after {}s", timeout.as_secs()),
+                output_tail: reason,
                 revert_errors: Vec::new(),
             }
         }
-        Ok(Err(e)) => {
+        VerifyWait::Exited(Err(e)) => {
             stdout_task.abort();
             stderr_task.abort();
             VerifyReport {
@@ -1026,7 +1127,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 revert_errors: Vec::new(),
             }
         }
-        Ok(Ok(status)) => {
+        VerifyWait::Exited(Ok(status)) => {
             let mut lines = stdout_task.await.unwrap_or_default();
             let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -1072,6 +1173,32 @@ where
         .await;
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
+}
+
+async fn revert_written_files(files: &mut [FileReport], concurrency: usize) {
+    let written: Vec<(usize, PathBuf, String)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.written)
+        .map(|(i, f)| {
+            (
+                i,
+                PathBuf::from(&f.path),
+                f.original.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let items: Vec<(&Path, &str)> = written
+        .iter()
+        .map(|(_, p, orig)| (p.as_path(), orig.as_str()))
+        .collect();
+    let results = write_atomic_many(&items, concurrency).await;
+    for ((idx, _, _), res) in written.into_iter().zip(results) {
+        if res.is_ok() {
+            files[idx].written = false;
+            files[idx].reverted = true;
+        }
+    }
 }
 
 /// Like [`run_unordered_in_order`], but checks `stop` before dispatching each
@@ -1137,9 +1264,9 @@ pub(crate) struct VerifyRollbackOutcome {
 }
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
-/// and at least one file was written. On verification failure, restore every
-/// written file atomically (bounded by `opts.concurrency`), record any failed
-/// restores on `report.revert_errors`, and return the outcome.
+/// and at least one file was written. On verification failure or cancellation,
+/// restore every written file atomically (bounded by `opts.concurrency`), record
+/// any failed restores on `report.revert_errors`, and return the outcome.
 pub(crate) async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
@@ -1148,10 +1275,12 @@ pub(crate) async fn verify_and_rollback(
         return None;
     }
     let cmd = opts.verify.as_deref()?;
-    let mut report = run_verify(cmd, opts.verify_timeout).await;
+    let cancel = opts.cancel.as_ref();
+    let mut report = run_verify_with_cancel(cmd, opts.verify_timeout, cancel).await;
+    let cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
-    if !report.passed {
+    if !report.passed || cancelled {
         let results = write_atomic_many(written, opts.concurrency).await;
         for ((path, _), res) in written.iter().zip(results) {
             match res {
@@ -1218,6 +1347,8 @@ where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
     let started = Instant::now();
+    let cancel = opts.cancel.as_ref();
+    let is_cancelled = || cancel.is_some_and(CancelSignal::is_cancelled);
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
         match normalized_paths {
@@ -1230,17 +1361,47 @@ where
     } else {
         vec![None; jobs.len()]
     };
+    let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
+    let total = jobs.len() as u64 + u64::from(has_verify);
+    let completed = Arc::new(AtomicU64::new(0));
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
-    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
+    let jobs_fut = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
         let dup = dups[i].clone();
+        let completed = Arc::clone(&completed);
+        let progress = opts.progress.clone();
+        let cancel_clone = opts.cancel.clone();
         async move {
-            match dup {
+            let report = match dup {
                 Some(e) => failed(&jobs[i].path, e),
                 None => run_one(client, &jobs[i], opts).await,
+            };
+            if let Some(sink) = progress {
+                if !cancel_clone
+                    .as_ref()
+                    .is_some_and(CancelSignal::is_cancelled)
+                {
+                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    let status = if report.ok { "completed" } else { "failed" };
+                    sink.emit(done, Some(total), format!("{status} {}", report.path));
+                }
             }
+            report
         }
-    })
-    .await;
+    });
+    let mut files: Vec<FileReport> = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => {
+            return RunReport {
+                ok: false,
+                dry_run: opts.dry_run,
+                files: Vec::new(),
+                verify: None,
+                usage: Usage::default(),
+                wall_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+        files = jobs_fut => files,
+    };
 
     let mut usage = Usage::default();
     for f in &files {
@@ -1256,7 +1417,7 @@ where
     }
 
     let mut verify = None;
-    if opts.write && !opts.dry_run {
+    if opts.write && !opts.dry_run && !is_cancelled() {
         let to_write: Vec<usize> = files
             .iter()
             .enumerate()
@@ -1284,35 +1445,47 @@ where
                 }
             }
         }
-        let verify_outcome = {
-            let written: Vec<(&Path, &str)> = files
-                .iter()
-                .filter(|f| f.written)
-                .map(|f| {
-                    (
-                        Path::new(&f.path),
-                        f.original.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            verify_and_rollback(opts, &written).await
-        };
-        if let Some(outcome) = verify_outcome {
-            for f in files.iter_mut().filter(|f| f.written) {
-                let path = Path::new(&f.path);
-                if outcome.reverted.contains(path) {
-                    f.written = false;
-                    f.reverted = true;
-                } else if let Some(err) = outcome.failed.get(path) {
-                    f.ok = false;
-                    f.error = Some(format!("rollback failed: {err}"));
+        if is_cancelled() {
+            revert_written_files(&mut files, opts.concurrency).await;
+        } else {
+            let verify_outcome = {
+                let written: Vec<(&Path, &str)> = files
+                    .iter()
+                    .filter(|f| f.written)
+                    .map(|f| {
+                        (
+                            Path::new(&f.path),
+                            f.original.as_deref().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                if let Some(cmd) = &opts.verify {
+                    if !written.is_empty() {
+                        if let Some(sink) = &opts.progress {
+                            sink.emit(total, Some(total), format!("running verify: {cmd}"));
+                        }
+                    }
                 }
+                verify_and_rollback(opts, &written).await
+            };
+            if let Some(outcome) = verify_outcome {
+                for f in files.iter_mut().filter(|f| f.written) {
+                    let path = Path::new(&f.path);
+                    if outcome.reverted.contains(path) {
+                        f.written = false;
+                        f.reverted = true;
+                    } else if let Some(err) = outcome.failed.get(path) {
+                        f.ok = false;
+                        f.error = Some(format!("rollback failed: {err}"));
+                    }
+                }
+                verify = Some(outcome.report);
             }
-            verify = Some(outcome.report);
         }
     }
 
-    let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let ok =
+        !is_cancelled() && files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
         dry_run: opts.dry_run,
