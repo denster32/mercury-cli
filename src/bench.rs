@@ -107,6 +107,7 @@ async fn probe_provider(
     p: &Provider,
     opts: &BenchOptions,
     ledger: Arc<Ledger>,
+    explicit_target: bool,
 ) -> BenchRow {
     let mut provider = p.clone();
     apply_model_override(&mut provider, opts.model.as_deref());
@@ -121,8 +122,8 @@ async fn probe_provider(
         ..Default::default()
     };
 
-    if !cfg.is_provider_ready(name) {
-        let (st, msg) = if name == "local" && !cfg.is_local_configured() {
+    if !cfg.is_provider_ready_for(name, explicit_target) {
+        let (st, msg) = if !explicit_target && name == "local" && !cfg.is_local_configured() {
             (
                 "not_configured",
                 "set MERCURY_LOCAL_URL or add [providers.local] in config".into(),
@@ -197,6 +198,7 @@ async fn probe_provider(
 
 /// Run the micro-benchmark concurrently against all selected providers.
 pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport> {
+    let explicit_target = matches!(opts.provider.as_deref(), Some(name) if name != "auto");
     let targets: Vec<(&String, &Provider)> = match opts.provider.as_deref() {
         Some(name) if name != "auto" => {
             let (k, p) = cfg
@@ -217,7 +219,7 @@ pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport>
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
     let probes = targets
         .into_iter()
-        .map(|(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger)));
+        .map(|(n, p)| probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target));
     let providers = futures::future::join_all(probes).await;
     let (probed, passed, _) = summarize(&providers);
     Ok(BenchReport {

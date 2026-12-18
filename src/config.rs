@@ -440,14 +440,23 @@ impl Config {
         self.local_configured || env::var("MERCURY_LOCAL_URL").is_ok()
     }
 
-    pub fn is_provider_ready(&self, name: &str) -> bool {
+    /// Whether a provider is ready to be used or probed. When `explicit` is true
+    /// (the user explicitly named this provider via `--provider` or
+    /// `MERCURY_PROVIDER`), the built-in `local` preset does not require
+    /// `MERCURY_LOCAL_URL` or `[providers.local]` in config, matching
+    /// [`Self::candidates`].
+    pub fn is_provider_ready_for(&self, name: &str, explicit: bool) -> bool {
         let Some(p) = self.providers.get(name) else {
             return false;
         };
-        if name == "local" && !self.is_local_configured() {
+        if !explicit && name == "local" && !self.is_local_configured() {
             return false;
         }
         p.is_ready()
+    }
+
+    pub fn is_provider_ready(&self, name: &str) -> bool {
+        self.is_provider_ready_for(name, false)
     }
 
     /// Providers to try, in order, for a request. A named provider is tried alone;
@@ -941,5 +950,29 @@ modle = "typo"
         assert_eq!(normalize_profile(None), None);
         assert_eq!(normalize_profile(Some("")), None);
         assert_eq!(normalize_profile(Some("fast")), Some("fast"));
+    }
+
+    #[test]
+    fn is_provider_ready_for_allows_explicit_unconfigured_local() {
+        let mut file = ConfigFile::default();
+        file.providers.insert(
+            "needs_key".into(),
+            ProviderOverride {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                model: Some("m".into()),
+                api_key_env: Some("MERCURY_TEST_SURELY_UNSET_KEY".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        assert!(!cfg.local_configured);
+        if env::var("MERCURY_LOCAL_URL").is_err() {
+            assert!(!cfg.is_provider_ready("local"));
+            assert!(!cfg.is_provider_ready_for("local", false));
+        }
+        assert!(cfg.is_provider_ready_for("local", true));
+        assert!(!cfg.is_provider_ready_for("needs_key", false));
+        assert!(!cfg.is_provider_ready_for("needs_key", true));
+        assert!(!cfg.is_provider_ready_for("nonexistent", true));
     }
 }

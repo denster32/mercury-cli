@@ -852,17 +852,28 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                for r in rows {
+                let statuses: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let name = r["name"].as_str().unwrap_or("");
+                        if r["ready"].as_bool() == Some(true) {
+                            "ready".to_string()
+                        } else if name == "local" && !ctx.cfg.is_local_configured() {
+                            "not configured".to_string()
+                        } else if let Some(env_var) =
+                            r["api_key_env"].as_str().filter(|s| !s.is_empty())
+                        {
+                            format!("no ${env_var}")
+                        } else {
+                            "no key".to_string()
+                        }
+                    })
+                    .collect();
+                let status_width = statuses.iter().map(String::len).max().unwrap_or(14).max(14);
+                for (r, status) in rows.into_iter().zip(statuses) {
                     let name = r["name"].as_str().unwrap_or("");
-                    let status = if r["ready"].as_bool() == Some(true) {
-                        "ready"
-                    } else if name == "local" && !ctx.cfg.is_local_configured() {
-                        "not configured"
-                    } else {
-                        "no key"
-                    };
                     println!(
-                        "{:<12} {:<14} {:<10} {}  ({})",
+                        "{:<12} {:<status_width$} {:<10} {}  ({})",
                         name,
                         status,
                         if r["diffusion"].as_bool() == Some(true) {
@@ -917,6 +928,7 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
     let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
         Some(name) if name != "auto" => {
             let (k, p) =
@@ -974,8 +986,8 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
-            if !ctx.cfg.is_provider_ready(name) {
-                if name == "local" && !ctx.cfg.is_local_configured() {
+            if !ctx.cfg.is_provider_ready_for(name, explicit_target) {
+                if !explicit_target && name == "local" && !ctx.cfg.is_local_configured() {
                     row["status"] = json!("not_configured");
                     row["detail"] =
                         json!("set MERCURY_LOCAL_URL or add [providers.local] in config");
@@ -987,7 +999,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                     ));
                 }
             } else {
-                provider.timeout_secs = Some(20);
+                provider.timeout_secs = provider.timeout_secs.or(Some(20));
                 let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
                 client.max_retries = 0;
                 client.extra = extra.clone();

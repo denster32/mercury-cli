@@ -2091,6 +2091,118 @@ fn doctor_unknown_provider_errors() {
 }
 
 #[test]
+fn providers_plain_text_names_missing_key_env_vars() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"
+[providers.custom]
+base_url = "https://example.invalid/v1"
+model = "custom-model"
+api_key_env = "MERCURY_TEST_CUSTOM_KEY"
+"#,
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_TEST_CUSTOM_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let local_line = text.lines().find(|l| l.starts_with("local")).unwrap();
+    assert!(
+        local_line.contains("not configured"),
+        "expected `not configured` in: {local_line}"
+    );
+    let zenmux_line = text.lines().find(|l| l.starts_with("zenmux")).unwrap();
+    assert!(
+        zenmux_line.contains("$ZENMUX_API_KEY"),
+        "expected `$ZENMUX_API_KEY` in: {zenmux_line}"
+    );
+    let openrouter_line = text.lines().find(|l| l.starts_with("openrouter")).unwrap();
+    assert!(
+        openrouter_line.contains("$OPENROUTER_API_KEY"),
+        "expected `$OPENROUTER_API_KEY` in: {openrouter_line}"
+    );
+    let custom_line = text.lines().find(|l| l.starts_with("custom")).unwrap();
+    assert!(
+        custom_line.contains("$MERCURY_TEST_CUSTOM_KEY"),
+        "expected `$MERCURY_TEST_CUSTOM_KEY` in: {custom_line}"
+    );
+}
+
+#[test]
+fn doctor_explicit_local_probes_default_preset_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    for use_env in [false, true] {
+        let mut cmd = mercury(dir.path(), &cfg);
+        if use_env {
+            cmd.env("MERCURY_PROVIDER", "local")
+                .args(["doctor", "--json"]);
+        } else {
+            cmd.args(["doctor", "--provider", "local", "--json"]);
+        }
+        let out = cmd.output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let providers = v["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "local");
+        assert_eq!(providers[0]["base_url"], "http://127.0.0.1:30000/v1");
+        assert_ne!(
+            providers[0]["status"], "not_configured",
+            "explicit local should probe instead of returning not_configured: {v}"
+        );
+        assert_eq!(providers[0]["in_auto"], false);
+    }
+}
+
+#[test]
+fn doctor_preserves_configured_timeout_secs() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        (200, reply("ok"))
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+[providers.slow]
+base_url = "{}"
+model = "slow-model"
+timeout_secs = 1
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["doctor", "--provider", "slow", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let providers = v["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "slow");
+    assert_eq!(providers[0]["status"], "error");
+    assert!(
+        providers[0]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout detail when timeout_secs = 1 is preserved, got: {v}"
+    );
+}
+
+#[test]
 fn duplicate_write_targets_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
@@ -6330,6 +6442,31 @@ fn bench_exits_with_error_when_zero_providers_ready() {
         .clone();
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(body["ok"], false);
+}
+
+#[test]
+fn bench_explicit_local_probes_default_preset_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+
+    for use_env in [false, true] {
+        let mut cmd = mercury(dir.path(), &cfg);
+        if use_env {
+            cmd.env("MERCURY_PROVIDER", "local")
+                .args(["bench", "--json"]);
+        } else {
+            cmd.args(["bench", "--provider", "local", "--json"]);
+        }
+        let out = cmd.output().unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let providers = body["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0]["name"], "local");
+        assert_ne!(
+            providers[0]["status"], "not_configured",
+            "explicit local should probe instead of returning not_configured: {body}"
+        );
+    }
 }
 
 #[test]
