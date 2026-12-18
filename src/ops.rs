@@ -45,7 +45,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_target_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
