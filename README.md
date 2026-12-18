@@ -61,8 +61,8 @@ mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a un
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context)
 
-# Fill: put `MERCURY:FILL <hint>` on a line and let the model write it.
-mercury fill src/parse.rs --write
+# Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
+mercury fill src/parse.rs src/format.rs --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
 
 # Gen: free-form generation (prompt from the argument or stdin).

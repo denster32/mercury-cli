@@ -401,12 +401,46 @@ fn dry_run_one(
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             })?;
-            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            let mut total_estimate: Option<RequestEstimate> = None;
+            let mut messages = Vec::new();
+            let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
+            for hole in prepared.holes {
+                let est = client.dry_run_charge(&hole.messages, &hole.opts)?;
+                match &mut total_estimate {
+                    None => total_estimate = Some(est),
+                    Some(acc) => {
+                        acc.prompt_tokens = acc.prompt_tokens.saturating_add(est.prompt_tokens);
+                        acc.max_completion_tokens = acc
+                            .max_completion_tokens
+                            .saturating_add(est.max_completion_tokens);
+                        acc.cost_usd = match (acc.cost_usd, est.cost_usd) {
+                            (Some(a), Some(b)) => Some(a + b),
+                            _ => None,
+                        };
+                    }
+                }
+                messages.extend(hole.messages);
+            }
+            let estimate = total_estimate.expect("prepare_fill returns at least one hole");
+            let (lines, line) = if hole_lines.len() == 1 {
+                (None, Some(hole_lines[0]))
+            } else {
+                (
+                    Some(
+                        hole_lines
+                            .iter()
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                    None,
+                )
+            };
             Ok(DryRunPreview {
                 estimate,
-                lines: None,
-                line: Some(prepared.line),
-                messages: prepared.messages,
+                lines,
+                line,
+                messages,
             })
         }
     }
@@ -462,7 +496,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             .await
             .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill { marker, hint } => tasks::fill(
+        FileTask::Fill { marker, hint } => tasks::fill_with_concurrency(
             client,
             &FillRequest {
                 path: &job.path,
@@ -473,6 +507,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             },
+            opts.concurrency,
         )
         .await
         .map(|o| (o.new_content, o.meta)),

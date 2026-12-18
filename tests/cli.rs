@@ -8242,7 +8242,7 @@ fn mcp_supports_verify_timeout_flag_per_call_overrides_and_schema_file_paths() {
 }
 
 #[test]
-fn fill_rejects_empty_marker_duplicate_hits_and_inline_code() {
+fn fill_rejects_empty_marker_and_inline_code() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, _| (200, reply("```rs\nunreachable()\n```")));
     let cfg = stub_config(dir.path(), &stub.url);
@@ -8266,24 +8266,21 @@ fn fill_rejects_empty_marker_duplicate_hits_and_inline_code() {
         assert!(body["error"].as_str().unwrap().contains("empty"));
     }
 
-    // 2. Duplicate markers report 1-based line numbers and suggest --marker.
-    let dup = dir.path().join("dup.rs");
-    std::fs::write(
-        &dup,
-        "fn a() {\n    // MERCURY:FILL\n}\nfn b() {\n    // MERCURY:FILL\n}\n",
-    )
-    .unwrap();
+    // 2. Inline code on a second marker in a multi-marker file fails before any provider call.
+    let multi_bad = dir.path().join("multi_bad.rs");
+    let multi_bad_orig =
+        "fn a() {\n    // MERCURY:FILL ok\n}\nfn b() {\n    let y = 2; // MERCURY:FILL bad\n}\n";
+    std::fs::write(&multi_bad, multi_bad_orig).unwrap();
     let out = mercury(dir.path(), &cfg)
-        .args(["--json", "fill", "dup.rs"])
+        .args(["--json", "fill", "multi_bad.rs", "--write"])
         .assert()
         .code(1)
         .get_output()
         .clone();
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
     let err = body["files"][0]["error"].as_str().unwrap();
-    assert!(err.contains("appears 2 times"), "got: {err}");
-    assert!(err.contains("lines 2, 5"), "got: {err}");
-    assert!(err.contains("--marker"), "got: {err}");
+    assert!(err.contains("multi_bad.rs:5"), "got: {err}");
+    assert_eq!(std::fs::read_to_string(&multi_bad).unwrap(), multi_bad_orig);
 
     // 3. Inline code before the marker is rejected with the 1-based line number and file untouched.
     let inline = dir.path().join("inline.rs");
@@ -10063,6 +10060,104 @@ fn missing_mercury_config_fails_fast_without_falling_back_to_presets() {
 }
 
 #[test]
+fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    std::fs::write(&a, "fn a() {\n    // MERCURY:FILL a_body\n}\n").unwrap();
+    std::fs::write(
+        &b,
+        "fn b1() {\n    // MERCURY:FILL b1_body\n}\nfn b2() {\n    // MERCURY:FILL b2_body\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|body, _| {
+        let prompt = user_prompt(body);
+        let code = if prompt.contains("What belongs in the hole: a_body") {
+            "```rs\n1\n```"
+        } else if prompt.contains("What belongs in the hole: b1_body") {
+            "```rs\n2\n```"
+        } else if prompt.contains("What belongs in the hole: b2_body") {
+            "```rs\n3\n```"
+        } else {
+            panic!("unexpected prompt: {prompt}");
+        };
+        (200, reply(code))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = [
+        // 1. Single `file` still works (preview only)
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.rs"}}}),
+        // 2. Multi-file `files` array with write=true fills all markers across both files
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["a.rs","b.rs"],"write":true}}}),
+        // 3. Passing both `file` and `files` returns usage error
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.rs","files":["b.rs"]}}}),
+        // 4. Passing neither `file` nor `files` returns usage error
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{}}}),
+        // 5. Passing empty `files: []` returns usage error
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":[]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap().clone();
+
+    let r1 = by_id(1);
+    assert_eq!(r1["result"]["isError"], false);
+    assert_eq!(r1["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        r1["result"]["structuredContent"]["files"][0]["changed"],
+        true
+    );
+    assert_eq!(
+        r1["result"]["structuredContent"]["files"][0]["written"],
+        false
+    );
+
+    let r2 = by_id(2);
+    assert_eq!(r2["result"]["isError"], false);
+    assert_eq!(r2["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        r2["result"]["structuredContent"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {\n    1\n}\n");
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn b1() {\n    2\n}\nfn b2() {\n    3\n}\n"
+    );
+
+    for (id, expected) in [
+        (3, "not both"),
+        (4, "missing required"),
+        (5, "at least one"),
+    ] {
+        let r = by_id(id);
+        assert_eq!(r["error"]["code"], -32602, "id={id} reply={r}");
+        let msg = r["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(expected), "id={id} msg={msg}");
+    }
+}
+
+#[test]
 fn valid_mercury_config_trims_and_merges_project_config() {
     let stub = Stub::start(|_, _| (200, reply("merged-env")));
     let dir = tempfile::tempdir().unwrap();
@@ -10178,6 +10273,67 @@ fn empty_mercury_local_url_leaves_local_unconfigured_with_default_url() {
             .code(1)
             .stderr(predicates::str::contains("no provider is ready"));
     }
+}
+
+#[test]
+fn batch_write_single_fill_job_fills_multiple_markers_without_duplicate_target_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("multi.rs");
+    std::fs::write(
+        &f,
+        "fn first() {\n    // MERCURY:FILL one\n}\nfn second() {\n    // MERCURY:FILL two\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|body, _| {
+        let prompt = user_prompt(body);
+        let code = if prompt.contains("What belongs in the hole: one") {
+            "```rs\nfirst_impl();\n```"
+        } else if prompt.contains("What belongs in the hole: two") {
+            "```rs\nsecond_impl();\n```"
+        } else {
+            panic!("unexpected prompt: {prompt}");
+        };
+        (200, reply(code))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Single fill job fills both markers without triggering DuplicateTargetError.
+    let single_job = r#"{"id":"f1","op":"fill","file":"multi.rs"}"#;
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write"])
+        .write_stdin(format!("{single_job}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["results"][0]["ok"], true);
+    assert_eq!(body["results"][0]["written"], true);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn first() {\n    first_impl();\n}\nfn second() {\n    second_impl();\n}\n"
+    );
+
+    // Separate jobs targeting the same file still trigger DuplicateTargetError under --write.
+    std::fs::write(&f, "fn x() {\n    // MERCURY:FILL one\n}\n").unwrap();
+    let dup_jobs = "{\"id\":\"f1\",\"op\":\"fill\",\"file\":\"multi.rs\"}\n{\"id\":\"f2\",\"op\":\"fill\",\"file\":\"multi.rs\"}\n";
+    let dup_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write"])
+        .write_stdin(dup_jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let dup_body: Value = serde_json::from_slice(&dup_out.stdout).unwrap();
+    assert_eq!(dup_body["ok"], false);
+    assert_eq!(dup_body["results"][0]["ok"], true);
+    assert_eq!(dup_body["results"][1]["ok"], false);
+    assert!(dup_body["results"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("duplicate target path"));
 }
 
 #[test]
@@ -11171,5 +11327,232 @@ auth_token = "profilesecret"
     assert_eq!(
         v["providers"]["zenmux"]["field_sources"]["base_url"],
         "preset"
+    );
+}
+
+#[test]
+fn dry_run_fill_multi_marker_reports_all_lines_and_summed_estimates() {
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("multi.rs");
+    let orig = "fn a() {\n    // MERCURY:FILL first\n}\nfn b() {\n    // MERCURY:FILL second\n}\nfn c() {\n    // MERCURY:FILL third\n}\n";
+    std::fs::write(&f, orig).unwrap();
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+
+    let plain = mercury(dir.path(), &cfg)
+        .args(["fill", "--dry-run", "--write", "multi.rs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain_str = String::from_utf8(plain.stdout).unwrap();
+    assert!(plain_str.contains("(lines 2, 5, 8)"), "stdout: {plain_str}");
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "--dry-run", "multi.rs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["files"][0]["dry_run"]["lines"], "2, 5, 8");
+    assert!(body["files"][0]["dry_run"].get("line").is_none());
+    assert_eq!(
+        body["files"][0]["dry_run"]["max_completion_tokens"],
+        2048 * 3
+    );
+    assert_eq!(
+        body["files"][0]["dry_run"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn fill_multi_file_verify_and_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let a_orig =
+        "fn a1() {\n    // MERCURY:FILL alpha1\n}\nfn a2() {\n    // MERCURY:FILL alpha2\n}\n";
+    let b_orig = "fn b1() {\n    // MERCURY:FILL beta1\n}\n";
+    std::fs::write(&a, a_orig).unwrap();
+    std::fs::write(&b, b_orig).unwrap();
+
+    let stub = Stub::start(|body, _| {
+        let prompt = user_prompt(body);
+        let code = if prompt.contains("What belongs in the hole: alpha1") {
+            "```rs\nprintln!(\"a1\");\n```"
+        } else if prompt.contains("What belongs in the hole: alpha2") {
+            "```rs\nprintln!(\"a2\");\n```"
+        } else if prompt.contains("What belongs in the hole: beta1") {
+            "```rs\nprintln!(\"b1\");\n```"
+        } else {
+            panic!("unexpected prompt: {prompt}");
+        };
+        (200, reply(code))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Failed verify rolls back BOTH files and exits with code 3.
+    let fail = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "a.rs", "b.rs", "--verify", "exit 7"])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let fail_body: Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(fail_body["ok"], false);
+    assert_eq!(fail_body["verify"]["passed"], false);
+    assert_eq!(fail_body["files"][0]["reverted"], true);
+    assert_eq!(fail_body["files"][1]["reverted"], true);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), a_orig);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), b_orig);
+
+    // Passing verify writes BOTH files with all markers filled.
+    mercury(dir.path(), &cfg)
+        .args(["fill", "a.rs", "b.rs", "--verify", "exit 0"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a1() {\n    println!(\"a1\");\n}\nfn a2() {\n    println!(\"a2\");\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn b1() {\n    println!(\"b1\");\n}\n"
+    );
+}
+
+#[test]
+fn fill_multi_marker_rejects_truncated_or_empty_hole_without_partial_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("holes.rs");
+    let orig = "fn a() {\n    // MERCURY:FILL good\n}\nfn b() {\n    // MERCURY:FILL bad\n}\n";
+    std::fs::write(&f, orig).unwrap();
+
+    // 1. Truncated second hole -> exit code 4, file marked failed, untouched on disk.
+    let trunc_stub = Stub::start(|body, _| {
+        let prompt = user_prompt(body);
+        if prompt.contains("What belongs in the hole: bad") {
+            (
+                200,
+                json!({
+                    "model": "stub-dllm",
+                    "choices": [{ "message": { "role": "assistant", "content": "```rs\npartial" }, "finish_reason": "length" }],
+                    "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+                }),
+            )
+        } else {
+            (200, reply("```rs\nok();\n```"))
+        }
+    });
+    let trunc_cfg = stub_config(dir.path(), &trunc_stub.url);
+    let out = mercury(dir.path(), &trunc_cfg)
+        .args(["--json", "fill", "holes.rs", "--write"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["files"][0]["ok"], false);
+    assert_eq!(body["files"][0]["written"], false);
+    assert!(body["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("holes.rs:5"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+
+    // 2. Empty second hole -> exit code 1, file marked failed, untouched on disk.
+    let empty_stub = Stub::start(|body, _| {
+        let prompt = user_prompt(body);
+        if prompt.contains("What belongs in the hole: bad") {
+            (200, reply("```rs\n   \n```"))
+        } else {
+            (200, reply("```rs\nok();\n```"))
+        }
+    });
+    let empty_cfg = stub_config(dir.path(), &empty_stub.url);
+    let out = mercury(dir.path(), &empty_cfg)
+        .args(["--json", "fill", "holes.rs", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["files"][0]["ok"], false);
+    assert_eq!(body["files"][0]["written"], false);
+    assert!(body["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("empty fill"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+}
+
+#[test]
+fn fill_multi_marker_single_file_preserves_indents_and_trailing_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("lib.rs");
+    std::fs::write(
+        &f,
+        "fn one() -> i32 {\n    // MERCURY:FILL return one\n}\nfn two() -> i32 {\n\t// MERCURY:FILL return two\n}\nfn three() -> i32 {\n    if true {\n        // MERCURY:FILL return three\n    } else {\n        0\n    }\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start(|body, _| {
+        let prompt = user_prompt(body);
+        let code = if prompt.contains("What belongs in the hole: return one") {
+            "```rs\nlet a = 1;\na\n```"
+        } else if prompt.contains("What belongs in the hole: return two") {
+            "```rs\n2\n```"
+        } else if prompt.contains("What belongs in the hole: return three") {
+            "```rs\n3\n```"
+        } else {
+            panic!("unexpected fill prompt: {prompt}");
+        };
+        (200, reply(code))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "lib.rs", "--write"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["files"][0]["written"], true);
+    assert_eq!(body["files"][0]["meta"]["usage"]["prompt_tokens"], 300);
+    assert_eq!(body["files"][0]["meta"]["usage"]["completion_tokens"], 150);
+    assert_eq!(body["usage"]["prompt_tokens"], 300);
+    assert_eq!(body["usage"]["completion_tokens"], 150);
+    assert_eq!(stub.count(), 3);
+
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn one() -> i32 {\n    let a = 1;\n    a\n}\nfn two() -> i32 {\n\t2\n}\nfn three() -> i32 {\n    if true {\n        3\n    } else {\n        0\n    }\n}\n"
     );
 }
