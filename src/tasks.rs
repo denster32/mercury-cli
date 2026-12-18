@@ -1192,33 +1192,41 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     })
 }
 
-fn is_valid_marker_prefix(prefix: &str) -> bool {
+/// Comment openers that may precede the marker, alone or followed by a space
+/// and more comment text (`// TODO: MERCURY:FILL`).
+const MARKER_COMMENT_OPENERS: &[&str] = &[
+    "//", "///", "//!", "#", "##", "--", "---", "/*", "/**", "/*!", "<!--", "{/*", "{#", "(*", ";",
+    ";;", "%", "%%",
+];
+
+fn marker_comment_opener(prefix: &str) -> Option<&'static str> {
     let trimmed = prefix.trim();
-    trimmed.is_empty()
-        || matches!(
-            trimmed,
-            "//" | "///"
-                | "//!"
-                | "#"
-                | "##"
-                | "--"
-                | "---"
-                | "/*"
-                | "/**"
-                | "/*!"
-                | "<!--"
-                | "{/*"
-                | "{#"
-                | "(*"
-                | ";"
-                | ";;"
-                | "%"
-                | "%%"
-        )
+    MARKER_COMMENT_OPENERS
+        .iter()
+        .copied()
+        .filter(|op| {
+            trimmed == *op
+                || trimmed
+                    .strip_prefix(op)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .max_by_key(|op| op.len())
+}
+
+fn is_valid_marker_prefix(prefix: &str) -> bool {
+    if prefix.trim().is_empty() {
+        return true;
+    }
+    if marker_comment_opener(prefix).is_none() {
+        return false;
+    }
+    // A block comment that already closed before the marker means the marker
+    // sits after code or another comment, not inside a standalone comment.
+    block_comment_closer(prefix).is_none_or(|closer| !prefix.contains(closer))
 }
 
 fn block_comment_closer(prefix: &str) -> Option<&'static str> {
-    match prefix.trim() {
+    match marker_comment_opener(prefix)? {
         "/*" | "/**" | "/*!" => Some("*/"),
         "<!--" => Some("-->"),
         "{/*" => Some("*/}"),
@@ -2232,6 +2240,29 @@ class Loader:
         .to_string();
         assert!(err.contains("a.c:2"), "got: {err}");
 
+        // Comment-looking code, or a block comment closed before the marker,
+        // is not a standalone comment line.
+        for line in [
+            "    #[cfg(test)] MERCURY:FILL",
+            "    /* note */ let x = 1; // MERCURY:FILL",
+            "    x-- MERCURY:FILL",
+        ] {
+            let src = format!("before\n{line}\nafter\n");
+            assert!(
+                prepare_fill(&FillRequest {
+                    path: Path::new("a.txt"),
+                    original: &src,
+                    marker: DEFAULT_FILL_MARKER,
+                    hint: None,
+                    context: &[],
+                    temperature: None,
+                    max_tokens: None,
+                })
+                .is_err(),
+                "expected {line:?} to be rejected"
+            );
+        }
+
         // Standalone comment openers remain valid.
         for line in [
             "    MERCURY:FILL",
@@ -2243,6 +2274,9 @@ class Loader:
             "    {/* MERCURY:FILL */}",
             "    {# MERCURY:FILL #}",
             "    (* MERCURY:FILL *)",
+            "    // TODO: MERCURY:FILL",
+            "    # note MERCURY:FILL",
+            "    /* see below MERCURY:FILL */",
         ] {
             let src = format!("before\n{line}\nafter\n");
             let prepared = prepare_fill(&FillRequest {
