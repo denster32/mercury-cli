@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -197,20 +197,14 @@ async fn probe_provider(
 
 /// Run the micro-benchmark concurrently against all selected providers.
 pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport> {
-    let targets: Vec<(&String, &Provider)> = match opts.provider.as_deref() {
-        Some(name) if name != "auto" => {
-            let (k, p) = cfg
-                .providers
-                .get_key_value(name)
-                .with_context(|| format!("unknown provider `{name}` (see `mercury providers`)"))?;
-            vec![(k, p)]
-        }
-        _ => cfg.providers.iter().collect(),
+    let targets: Vec<(&str, &Provider)> = match opts.provider.as_deref() {
+        Some(name) if name != "auto" => vec![(name, cfg.get_provider(name)?)],
+        _ => cfg.providers.iter().map(|(k, p)| (k.as_str(), p)).collect(),
     };
     if let Some(pr) = config::normalize_profile(opts.profile.as_deref()) {
         let owned: Vec<_> = targets
             .iter()
-            .map(|(k, p)| ((*k).clone(), (*p).clone()))
+            .map(|(k, p)| ((*k).to_string(), (*p).clone()))
             .collect();
         config::validate_profile(&owned, pr)?;
     }

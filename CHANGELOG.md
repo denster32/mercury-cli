@@ -36,6 +36,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Fixed
 
+- Deterministic CLI input errors—unknown `--provider` (across `gen`/`edit`/`fill`/`batch`/`doctor`/`bench`), unknown `--profile`, invalid `gen -o` output paths, malformed `-c` context globs (e.g. `[z-a]`), and syntactically invalid `edit` selectors (`--lines`, `--regex`, `--symbol`, including under `--dry-run` and in `batch` JSONL)—now fail pre-flight with exit code `2` (usage error) and emit `{ "ok": false, "error": ... }` on stdout under `--json`.
 - Streaming requests drop `stream_options` when it is set to `null` or `false` instead of sending the literal, and a provider priced at zero no longer fails a `--max-cost` run when it omits `usage`.
 - `mercury doctor` now honors `--profile` and `--extra` in its probe requests, and rejects an unknown profile or a malformed `--extra` before sending any probe. Before, it ignored both.
 - TTY stdin usage errors for `edit -i -`, `batch`, and `gen -` now emit the JSON error envelope on stdout under `--json` instead of plain text on stderr.

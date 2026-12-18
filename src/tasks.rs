@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
+use crate::UsageError;
 
 pub const DEFAULT_FILL_MARKER: &str = "MERCURY:FILL";
 
@@ -226,7 +227,8 @@ impl std::str::FromStr for LineRange {
     }
 }
 
-/// Validate that at most one of `lines`, `regex`, or `symbol` is specified.
+/// Validate edit selector mutual exclusion and syntax (`lines`, `regex`, or
+/// `symbol`), returning [`UsageError`] on deterministic input errors.
 pub fn validate_edit_selectors(
     lines: Option<&str>,
     regex: Option<&str>,
@@ -235,7 +237,23 @@ pub fn validate_edit_selectors(
     if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
         > 1
     {
-        bail!("specify at most one of `lines`, `regex`, or `symbol`");
+        return Err(UsageError::new("specify at most one of `lines`, `regex`, or `symbol`").into());
+    }
+    if let Some(spec) = lines {
+        spec.parse::<LineRange>()
+            .map_err(|e| UsageError::new(format!("bad line range: {e}")))?;
+    }
+    if let Some(pattern) = regex {
+        if pattern.is_empty() {
+            return Err(UsageError::new("regex pattern cannot be empty").into());
+        }
+        regex_lite::Regex::new(pattern)
+            .map_err(|e| UsageError::new(format!("invalid regex `{pattern}`: {e}")))?;
+    }
+    if let Some(name) = symbol {
+        if name.trim().is_empty() {
+            return Err(UsageError::new("symbol name cannot be empty").into());
+        }
     }
     Ok(())
 }
@@ -2118,10 +2136,32 @@ class Loader:
             (None, Some("foo"), Some("bar")),
             (Some("1:2"), Some("foo"), Some("bar")),
         ] {
-            let err = validate_edit_selectors(lines, regex, symbol)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(err, "specify at most one of `lines`, `regex`, or `symbol`");
+            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()));
+            assert_eq!(
+                err.to_string(),
+                "specify at most one of `lines`, `regex`, or `symbol`"
+            );
+        }
+
+        for (lines, regex, symbol, expected) in [
+            (Some("bad"), None, None, "bad line range"),
+            (Some("5:2"), None, None, "bad line range"),
+            (Some("0:2"), None, None, "bad line range"),
+            (None, Some(""), None, "regex pattern cannot be empty"),
+            (None, Some("[unclosed"), None, "invalid regex `[unclosed`"),
+            (None, None, Some(""), "symbol name cannot be empty"),
+            (None, None, Some("   "), "symbol name cannot be empty"),
+        ] {
+            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for ({lines:?}, {regex:?}, {symbol:?}), got: {err:#}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{expected}` in `{err}`"
+            );
         }
     }
 

@@ -694,6 +694,7 @@ async fn run(cli: Cli) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -917,15 +918,14 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let targets: Vec<(&String, &config::Provider)> = match ctx.g.provider.as_deref() {
-        Some(name) if name != "auto" => {
-            let (k, p) =
-                ctx.cfg.providers.get_key_value(name).with_context(|| {
-                    format!("unknown provider `{name}` (see `mercury providers`)")
-                })?;
-            vec![(k, p)]
-        }
-        _ => ctx.cfg.providers.iter().collect(),
+    let targets: Vec<(&str, &config::Provider)> = match ctx.g.provider.as_deref() {
+        Some(name) if name != "auto" => vec![(name, ctx.cfg.get_provider(name)?)],
+        _ => ctx
+            .cfg
+            .providers
+            .iter()
+            .map(|(k, p)| (k.as_str(), p))
+            .collect(),
     };
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
@@ -933,7 +933,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     if let Some(profile) = profile {
         let owned: Vec<(String, config::Provider)> = targets
             .iter()
-            .map(|(k, p)| ((*k).clone(), (*p).clone()))
+            .map(|(k, p)| ((*k).to_string(), (*p).clone()))
             .collect();
         config::validate_profile(&owned, profile)?;
     }
@@ -988,7 +988,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 }
             } else {
                 provider.timeout_secs = Some(20);
-                let mut client = Client::new(vec![(name.clone(), provider)], Ledger::new(None));
+                let mut client = Client::new(vec![(name.to_string(), provider)], Ledger::new(None));
                 client.max_retries = 0;
                 client.extra = extra.clone();
                 // Validated above; providers that lack the profile probe without it.

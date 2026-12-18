@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::UsageError;
+
 /// One OpenAI-compatible endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -450,6 +452,16 @@ impl Config {
         p.is_ready()
     }
 
+    /// Look up a configured provider by name, returning [`UsageError`] when unknown.
+    pub fn get_provider(&self, name: &str) -> Result<&Provider> {
+        self.providers.get(name).ok_or_else(|| {
+            UsageError::new(format!(
+                "unknown provider `{name}` (see `mercury providers`)"
+            ))
+            .into()
+        })
+    }
+
     /// Providers to try, in order, for a request. A named provider is tried alone;
     /// `auto` yields every ready provider in fallback order. The `local` preset
     /// is only included in `auto` when the user opted in (config or env), so a
@@ -457,10 +469,7 @@ impl Config {
     pub fn candidates(&self, requested: Option<&str>) -> Result<Vec<(String, Provider)>> {
         let name = requested.unwrap_or(&self.default);
         if name != "auto" {
-            let p = self
-                .providers
-                .get(name)
-                .with_context(|| format!("unknown provider `{name}` (see `mercury providers`)"))?;
+            let p = self.get_provider(name)?;
             if !p.is_ready() {
                 bail!(
                     "provider `{name}` needs ${} to be set",
@@ -511,16 +520,18 @@ pub fn validate_profile(candidates: &[(String, Provider)], profile: &str) -> Res
     known.sort();
     let names: Vec<&str> = candidates.iter().map(|(n, _)| n.as_str()).collect();
     if known.is_empty() {
-        bail!(
+        return Err(UsageError::new(format!(
             "unknown profile `{profile}`: no profiles are defined for {}",
             names.join(", ")
-        );
+        ))
+        .into());
     }
-    bail!(
+    Err(UsageError::new(format!(
         "unknown profile `{profile}` for {} (defined: {})",
         names.join(", "),
         known.join(", ")
-    );
+    ))
+    .into())
 }
 
 /// Merge the named profile's fields into `extra` for every candidate that
@@ -941,5 +952,43 @@ modle = "typo"
         assert_eq!(normalize_profile(None), None);
         assert_eq!(normalize_profile(Some("")), None);
         assert_eq!(normalize_profile(Some("fast")), Some("fast"));
+    }
+
+    #[test]
+    fn unknown_provider_and_profile_return_usage_error() {
+        let cfg = Config::from_file(ConfigFile::default(), vec![]).unwrap();
+
+        let err = cfg.get_provider("nope").unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError for unknown provider, got: {err:#}"
+        );
+        assert!(err.to_string().contains("unknown provider `nope`"));
+
+        let err = cfg.candidates(Some("nope")).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError from candidates, got: {err:#}"
+        );
+
+        let mut provider = cfg.providers["local"].clone();
+        provider.api_key_env = Some("MERCURY_TEST_DEFINITELY_UNSET_KEY".into());
+        let mut cfg_with_key = cfg.clone();
+        cfg_with_key
+            .providers
+            .insert("needs_key".into(), provider.clone());
+        let missing_key_err = cfg_with_key.candidates(Some("needs_key")).unwrap_err();
+        assert!(
+            !missing_key_err.chain().any(|c| c.is::<UsageError>()),
+            "missing API key should remain a runtime error, got: {missing_key_err:#}"
+        );
+
+        let candidates = vec![("local".to_string(), provider)];
+        let profile_err = validate_profile(&candidates, "turbo").unwrap_err();
+        assert!(
+            profile_err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError for unknown profile, got: {profile_err:#}"
+        );
+        assert!(profile_err.to_string().contains("unknown profile `turbo`"));
     }
 }
