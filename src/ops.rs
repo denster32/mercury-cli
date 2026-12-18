@@ -1674,74 +1674,18 @@ mod tests {
 
     type RequestHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
-    async fn spawn_edit_stub(replacement: &'static str, on_request: Option<RequestHook>) -> Client {
-        use std::collections::BTreeMap;
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
-
-        use crate::config::Provider;
+    fn spawn_edit_stub(replacement: &'static str, on_request: Option<RequestHook>) -> Client {
         use crate::provider::Ledger;
+        use crate::test_support::{ok_completion_body, stub_provider, MockServer};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let resp = serde_json::json!({
-                "model": "stub",
-                "choices": [{
-                    "message": { "role": "assistant", "content": replacement },
-                    "finish_reason": "stop"
-                }],
-                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-            })
-            .to_string();
-            let http = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                resp.len()
-            );
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let http = http.clone();
-                let on_request = on_request.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let mut body = vec![0u8; len];
-                    if reader.read_exact(&mut body).await.is_ok() {
-                        if let Some(hook) = on_request {
-                            hook(&String::from_utf8_lossy(&body));
-                        }
-                    }
-                    let _ = stream.write_all(http.as_bytes()).await;
-                });
+        let server = MockServer::start_with_handler(move |_, body| {
+            if let Some(hook) = &on_request {
+                hook(body);
             }
+            (200, ok_completion_body(replacement))
         });
-
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(30),
-            request_usage_cost: false,
-        };
+        let mut provider = stub_provider(&server.url);
+        provider.timeout_secs = Some(30);
         Client::new(vec![("stub".into(), provider)], Ledger::new(None))
     }
 
@@ -1840,7 +1784,7 @@ mod tests {
                 },
             });
         }
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
         let opts = RunOptions {
             write: true,
             concurrency: 4,
@@ -1878,7 +1822,7 @@ mod tests {
                 },
             });
         }
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
 
         // With concurrency = 4, four forward writes must overlap
         // (barrier of 4 would time out otherwise) and never exceed 4 in flight.
@@ -1974,7 +1918,7 @@ mod tests {
                 },
             });
         }
-        let client = spawn_edit_stub("updated\n", None).await;
+        let client = spawn_edit_stub("updated\n", None);
         let opts = RunOptions {
             write: true,
             verify: Some("exit 1".into()),
@@ -2024,7 +1968,7 @@ mod tests {
                     let _ = std::fs::create_dir(&bad_path);
                 }
             });
-            let client = spawn_edit_stub("updated\n", Some(hook)).await;
+            let client = spawn_edit_stub("updated\n", Some(hook));
             let opts = RunOptions {
                 write: true,
                 verify: verify.clone(),
