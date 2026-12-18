@@ -35,6 +35,7 @@ pub struct BenchOptions {
     pub temperature: Option<f32>,
     pub max_cost: Option<f64>,
     pub runs: u32,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -119,13 +120,14 @@ async fn probe_provider(
     }
 
     provider.timeout_secs = provider.timeout_secs.or(Some(30));
-    let client = Client::for_probe(
+    let mut client = Client::for_probe(
         name,
         provider,
         ledger,
         &opts.extra,
         applied_profile.as_deref(),
     );
+    client.verbose = opts.verbose;
 
     let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
     let chat_opts = ChatOptions {
