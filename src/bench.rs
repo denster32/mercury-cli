@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -91,62 +91,43 @@ fn median_u64(values: &mut [u64]) -> Option<u64> {
     })
 }
 
-fn apply_model_override(p: &mut Provider, model: Option<&str>) {
-    let Some(m) = model.filter(|m| p.model != *m) else {
-        return;
-    };
-    if !(p.price_in_per_mtok == Some(0.0) && p.price_out_per_mtok == Some(0.0)) {
-        p.price_in_per_mtok = None;
-        p.price_out_per_mtok = None;
-    }
-    p.model = m.to_string();
-    p.diffusion = config::looks_like_diffusion(m);
-}
-
 async fn probe_provider(
     cfg: &Config,
-    name: &str,
-    p: &Provider,
+    name: String,
+    mut provider: Provider,
     opts: &BenchOptions,
     ledger: Arc<Ledger>,
+    explicit_target: bool,
 ) -> BenchRow {
-    let mut provider = p.clone();
-    apply_model_override(&mut provider, opts.model.as_deref());
+    provider.apply_model_override(opts.model.as_deref());
     let applied_profile = config::normalize_profile(opts.profile.as_deref())
         .filter(|pr| provider.profiles.contains_key(*pr))
         .map(str::to_string);
     let mut row = BenchRow {
-        name: name.into(),
+        name: name.clone(),
         model: provider.model.clone(),
         diffusion: provider.diffusion,
         profile: applied_profile.clone(),
         ..Default::default()
     };
 
-    if !cfg.is_provider_ready(name) {
-        let (st, msg) = if name == "local" && !cfg.is_local_configured() {
-            (
-                "not_configured",
-                "set MERCURY_LOCAL_URL or add [providers.local] in config".into(),
-            )
-        } else {
-            (
-                "missing_key",
-                format!("set ${}", provider.api_key_env.as_deref().unwrap_or("")),
-            )
-        };
+    if let Some((st, msg)) = cfg
+        .provider_readiness_for(&name, explicit_target)
+        .unready_status(&provider)
+    {
         row.status = st.into();
         row.detail = Some(msg);
         return row;
     }
 
     provider.timeout_secs = provider.timeout_secs.or(Some(30));
-    let mut client = Client::new(vec![(name.into(), provider)], ledger);
-    client.max_retries = 0;
-    client.extra = opts.extra.clone();
-    let client = client
-        .with_optional_profile(applied_profile.as_deref())
-        .unwrap_or(client);
+    let client = Client::for_probe(
+        name,
+        provider,
+        ledger,
+        &opts.extra,
+        applied_profile.as_deref(),
+    );
 
     let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
     let chat_opts = ChatOptions {
@@ -200,26 +181,14 @@ async fn probe_provider(
 
 /// Run the micro-benchmark concurrently against all selected providers.
 pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport> {
-    let targets: Vec<(&String, &Provider)> = match opts.provider.as_deref() {
-        Some(name) if name != "auto" => {
-            let (k, p) = cfg
-                .providers
-                .get_key_value(name)
-                .with_context(|| format!("unknown provider `{name}` (see `mercury providers`)"))?;
-            vec![(k, p)]
-        }
-        _ => cfg.providers.iter().collect(),
-    };
+    let explicit_target = matches!(opts.provider.as_deref(), Some(name) if name != "auto");
+    let targets = cfg.select_providers(opts.provider.as_deref())?;
     if let Some(pr) = config::normalize_profile(opts.profile.as_deref()) {
-        let owned: Vec<_> = targets
-            .iter()
-            .map(|(k, p)| ((*k).clone(), (*p).clone()))
-            .collect();
-        config::validate_profile(&owned, pr)?;
+        config::validate_profile(&targets, pr)?;
     }
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
     let providers = crate::ops::run_unordered_in_order(targets, opts.concurrency, |(n, p)| {
-        probe_provider(cfg, n, p, opts, Arc::clone(&ledger))
+        probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target)
     })
     .await;
     let (probed, passed, _) = summarize(&providers);
