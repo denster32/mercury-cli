@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use mercury::batch;
+use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::mcp;
 use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
@@ -161,6 +162,12 @@ enum Command {
     Mcp,
     /// Check configuration and ping each provider.
     Doctor,
+    /// Benchmark configured providers for latency, throughput, cost, and quality.
+    Bench {
+        /// Number of probe runs per provider (reports median latency and average throughput).
+        #[arg(long, default_value_t = 1)]
+        runs: u32,
+    },
     /// List configured providers.
     Providers,
     /// Write a starter config (./.mercury.toml, or the global config with --global).
@@ -731,6 +738,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
+        Command::Bench { runs } => run_bench(&ctx, runs).await,
         Command::Init { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
@@ -899,6 +907,36 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
     Ok(if any_ok { exit::OK } else { exit::ERROR })
 }
 
+async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
+    let opts = BenchOptions {
+        provider: ctx.g.provider.clone(),
+        model: ctx.g.model.clone(),
+        profile: ctx.g.profile.clone(),
+        extra: parse_extra(&ctx.g.extra)?,
+        temperature: ctx.g.temperature,
+        max_cost: ctx.g.max_cost,
+        runs,
+    };
+    let report = bench::run_bench(&ctx.cfg, &opts).await?;
+    if ctx.g.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", bench::format_table(&report));
+    }
+    let (probed, passed, completed) = bench::summarize(&report.providers);
+    ctx.stats(&format!(
+        "bench: {passed}/{probed} passed · {runs} run(s) · spent ${:.4}",
+        report.spent_usd
+    ));
+    Ok(if report.ok {
+        exit::OK
+    } else if completed > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
+}
+
 fn println_if(cond: bool, s: &str) {
     if cond {
         println!("{s}");
@@ -966,6 +1004,7 @@ fn check_usage(
         {
             "batch needs a JSONL file or jobs on stdin"
         }
+        Command::Bench { runs: 0 } => "--runs must be at least 1",
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -1429,6 +1468,53 @@ mod tests {
                 [normal_err].iter().any(is_batch_result_truncated)
             ),
             exit::ERROR
+        );
+    }
+
+    #[test]
+    fn bench_zero_runs_returns_usage_in_json_and_plain_modes() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(
+                &Command::Bench { runs: 0 },
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "--runs must be at least 1");
+
+        stdout.clear();
+        assert_eq!(
+            check_usage(
+                &Command::Bench { runs: 0 },
+                false,
+                false,
+                &mut stdout,
+                &mut stderr
+            ),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&stderr).unwrap(),
+            "mercury: --runs must be at least 1\n"
+        );
+        assert_eq!(
+            check_usage(
+                &Command::Bench { runs: 1 },
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            None
         );
     }
 

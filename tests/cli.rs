@@ -5399,3 +5399,309 @@ fn mcp_generate_streaming_does_not_block_concurrent_ping() {
     reader_handle.join().unwrap();
     assert!(child.wait().unwrap().success());
 }
+
+fn bench_good_reply() -> Value {
+    reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```")
+}
+
+#[test]
+fn bench_table_and_json_report_healthy_and_unready_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = Stub::start(|_, _| (200, bench_good_reply()));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "fast"
+fallback = ["fast"]
+[providers.fast]
+base_url = "{}"
+model = "llada-stub"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            fast.url
+        ),
+    );
+
+    // Table mode: prints aligned table with provider, status, latency, tok/s, cost, quality.
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stdout.contains("PROVIDER"));
+    assert!(stdout.contains("STATUS"));
+    assert!(stdout.contains("LATENCY"));
+    assert!(stdout.contains("TOK/S"));
+    assert!(stdout.contains("COST"));
+    assert!(stdout.contains("QUALITY"));
+    assert!(stdout.contains("fast"));
+    assert!(stdout.contains("pass"));
+    assert!(stdout.contains("not_configured"));
+    assert!(stdout.contains("missing_key"));
+    assert!(stderr.contains("bench: 1/1 passed"));
+
+    // JSON mode + --quiet: emits structured payload with all required fields and no stderr stats.
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench", "--json", "--quiet"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["runs"], 1);
+    let providers = body["providers"].as_array().unwrap();
+    let fast_row = providers.iter().find(|p| p["name"] == "fast").unwrap();
+    assert_eq!(fast_row["model"], "llada-stub");
+    assert_eq!(fast_row["diffusion"], true);
+    assert!(fast_row["profile"].is_null());
+    assert_eq!(fast_row["status"], "ok");
+    assert!(fast_row["latency_ms"].is_u64());
+    assert!(fast_row.get("tokens_per_sec").is_some());
+    assert_eq!(fast_row["prompt_tokens"], 100);
+    assert_eq!(fast_row["completion_tokens"], 50);
+    assert!((fast_row["cost_usd"].as_f64().unwrap() - 0.0002).abs() < 1e-9);
+    assert_eq!(fast_row["quality_ok"], true);
+    assert_eq!(fast_row["truncated"], false);
+
+    let local_row = providers.iter().find(|p| p["name"] == "local").unwrap();
+    assert_eq!(local_row["status"], "not_configured");
+    let zen_row = providers.iter().find(|p| p["name"] == "zenmux").unwrap();
+    assert_eq!(zen_row["status"], "missing_key");
+}
+
+#[test]
+fn bench_detects_failed_quality_and_truncated_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_quality = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\npub fn add(a: i32, b: i32) -> i32 { a + b }\n```"),
+        )
+    });
+    let truncated = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```" },
+                    "finish_reason": "length"
+                }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 256 }
+            }),
+        )
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "badq"
+fallback = ["badq"]
+[providers.badq]
+base_url = "{}"
+model = "m1"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+[providers.trunc]
+base_url = "{}"
+model = "m2"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            bad_quality.url, truncated.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    let providers = body["providers"].as_array().unwrap();
+    let badq_row = providers.iter().find(|p| p["name"] == "badq").unwrap();
+    assert_eq!(badq_row["status"], "quality_failed");
+    assert_eq!(badq_row["quality_ok"], false);
+    assert_eq!(badq_row["truncated"], false);
+
+    let trunc_row = providers.iter().find(|p| p["name"] == "trunc").unwrap();
+    assert_eq!(trunc_row["status"], "truncated");
+    assert_eq!(trunc_row["quality_ok"], false);
+    assert_eq!(trunc_row["truncated"], true);
+}
+
+#[test]
+fn bench_forwards_profile_extra_model_and_enforces_shared_max_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let dllm = Stub::start(|_, _| (200, bench_good_reply()));
+    let plain = Stub::start(|_, _| (200, bench_good_reply()));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "dllm"
+fallback = ["dllm", "plain"]
+[providers.dllm]
+base_url = "{}"
+model = "llada-base"
+diffusion = true
+price_in_per_mtok = 0.0
+price_out_per_mtok = 0.0
+[providers.dllm.profiles.fast]
+steps = 16
+block_length = 4
+[providers.plain]
+base_url = "{}"
+model = "plain-model"
+price_in_per_mtok = 100.0
+price_out_per_mtok = 200.0
+"#,
+            dllm.url, plain.url
+        ),
+    );
+
+    // Profile, --extra, --model, --temperature, and --provider forwarding.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "bench",
+            "--provider",
+            "dllm",
+            "--profile",
+            "fast",
+            "--extra",
+            "steps=12",
+            "--model",
+            "llada-override",
+            "--temperature",
+            "0.2",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(body["providers"][0]["profile"], "fast");
+    assert_eq!(body["providers"][0]["model"], "llada-override");
+    let req = dllm.last();
+    assert_eq!(req["model"], "llada-override");
+    assert_eq!(req["steps"], 12);
+    assert_eq!(req["block_length"], 4);
+    assert_eq!(req["max_tokens"], 256);
+    assert!((req["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+
+    // --max-cost exhaustion fails with budget error and exit code 1 when zero providers succeed.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "bench",
+            "--provider",
+            "plain",
+            "--max-cost",
+            "0.0001",
+            "--json",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["providers"][0]["status"], "error");
+    assert!(body["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("spend limit"));
+    assert_eq!(plain.count(), 0);
+
+    // Shared Ledger across providers: dllm (zero-priced) passes while plain hits spend limit -> exit 4.
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench", "--max-cost", "0.0001", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    let providers = body["providers"].as_array().unwrap();
+    assert_eq!(
+        providers.iter().find(|p| p["name"] == "dllm").unwrap()["status"],
+        "ok"
+    );
+    assert_eq!(
+        providers.iter().find(|p| p["name"] == "plain").unwrap()["status"],
+        "error"
+    );
+}
+
+#[test]
+fn bench_runs_flag_repeats_probes_and_rejects_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, bench_good_reply()));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // --runs 0 returns usage error (exit 2) in both plain and --json modes.
+    mercury(dir.path(), &cfg)
+        .args(["bench", "--runs", "0"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--runs must be at least 1"));
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["bench", "--runs", "0", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_body["ok"], false);
+    assert_eq!(err_body["error"], "--runs must be at least 1");
+    assert_eq!(stub.count(), 0);
+
+    // --runs 3 executes 3 probes and sums tokens and cost.
+    let out = mercury(dir.path(), &cfg)
+        .args(["bench", "--provider", "stub", "--runs", "3", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), 3);
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["runs"], 3);
+    assert_eq!(body["providers"][0]["prompt_tokens"], 300);
+    assert_eq!(body["providers"][0]["completion_tokens"], 150);
+    assert!((body["providers"][0]["cost_usd"].as_f64().unwrap() - 0.0006).abs() < 1e-9);
+}
+
+#[test]
+fn bench_exits_with_error_when_zero_providers_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    let out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["bench", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+}
