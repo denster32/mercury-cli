@@ -114,6 +114,9 @@ enum Command {
         /// Read-only reference file to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
+        /// Maximum completion tokens per file (default: sized from the region rewritten).
+        #[arg(long)]
+        max_tokens: Option<u32>,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -453,6 +456,7 @@ async fn run(cli: Cli) -> Result<u8> {
             regex,
             symbol,
             context,
+            max_tokens,
             apply,
         } => {
             let instruction = if instruction == "-" {
@@ -472,7 +476,14 @@ async fn run(cli: Cli) -> Result<u8> {
                     },
                 })
                 .collect();
-            run_file_jobs(&ctx, jobs, apply, ops::read_context(&context).await?, None).await
+            run_file_jobs(
+                &ctx,
+                jobs,
+                apply,
+                ops::read_context(&context).await?,
+                max_tokens,
+            )
+            .await
         }
         Command::Fill {
             file,
@@ -1035,6 +1046,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            max_tokens: None,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1078,6 +1090,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            max_tokens: None,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1109,6 +1122,7 @@ mod tests {
             regex: None,
             symbol: None,
             context: Vec::new(),
+            max_tokens: None,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
