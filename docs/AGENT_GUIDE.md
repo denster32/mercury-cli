@@ -33,6 +33,10 @@ mercury batch jobs.jsonl --verify "cargo check -q"
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs
 mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code or --json
+
+# 5. Benchmark configured providers before a batch (table or --json)
+mercury bench --json
+mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 ```
 
 Useful flags:
@@ -44,6 +48,7 @@ Useful flags:
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, and `batch`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code` or `--json`.
 - `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`).
+- `bench [--runs N]`: probe every ready configured provider concurrently (or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
 
 ## MCP setup and tools
 
@@ -153,7 +158,7 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 
 ## Exit codes
 
-`0` ok · `1` error (or every batch job failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed or output was truncated (nothing truncated is ever written).
+`0` ok · `1` error (or every batch job / probed benchmark provider failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed, a benchmark probe failed quality, or output was truncated (nothing truncated is ever written).
 
 ## Always
 
