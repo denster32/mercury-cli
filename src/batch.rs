@@ -380,77 +380,6 @@ mod tests {
         }
     }
 
-    async fn start_stub_client(
-        expected_requests: usize,
-        reply_content: &'static str,
-    ) -> (Client, Arc<std::sync::Mutex<Vec<Value>>>) {
-        use std::collections::BTreeMap;
-        use std::sync::Mutex;
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        use crate::config::Provider;
-        use crate::provider::Ledger;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = recorded.clone();
-
-        tokio::spawn(async move {
-            for _ in 0..expected_requests {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).await.unwrap();
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                recorded_srv.lock().unwrap().push(req);
-                let resp = json!({
-                    "model": "stub",
-                    "choices": [{
-                        "message": { "role": "assistant", "content": reply_content },
-                        "finish_reason": "stop"
-                    }],
-                    "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-                })
-                .to_string();
-                let http = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                    resp.len()
-                );
-                stream.write_all(http.as_bytes()).await.unwrap();
-            }
-        });
-
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: None,
-            request_usage_cost: false,
-        };
-        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
-        (client, recorded)
-    }
-
     fn user_message(req: &Value) -> &str {
         req["messages"]
             .as_array()
@@ -473,7 +402,7 @@ mod tests {
         })
         .to_string();
         let jobs = parse(&line).unwrap();
-        let (client, recorded) = start_stub_client(0, "ok").await;
+        let (client, recorded) = crate::test_support::mock_client("ok");
         let results = run(&client, jobs, &RunOptions::default()).await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["id"], "g1");
@@ -486,7 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_merges_opts_fallbacks_for_gen_jobs() {
-        let (client, recorded) = start_stub_client(2, "ok").await;
+        let (client, recorded) = crate::test_support::mock_client("ok");
 
         let jobs = parse(
             "{\"id\":\"fallback\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
@@ -585,7 +514,7 @@ mod tests {
 
         // Verify end-to-end prompts preserve exact context ordering for edit, fill, and gen.
         let jobs = parse(&input).unwrap();
-        let (client, recorded) = start_stub_client(3, "```\nnew\n```").await;
+        let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
         let opts = RunOptions {
             write: true,
             concurrency: 1,
@@ -681,7 +610,7 @@ mod tests {
         .join("\n");
 
         let jobs = parse(&input).unwrap();
-        let (client, recorded) = start_stub_client(2, "```\nnew\n```").await;
+        let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
         let opts = RunOptions {
             concurrency: 4,
             ..Default::default()

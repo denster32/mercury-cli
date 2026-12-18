@@ -759,79 +759,10 @@ mod tests {
         assert_eq!(match_trailing_newline("a\r\nb", "c\r\n".into()), "c");
     }
 
-    async fn mock_client(
-        reply_text: &'static str,
-    ) -> (
-        Client,
-        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-    ) {
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        use crate::config::Provider;
-        use crate::provider::Ledger;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let recorded: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = recorded.clone();
-
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap_or(0);
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body).await.unwrap();
-            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            recorded_srv.lock().unwrap().push(req);
-            let resp = serde_json::json!({
-                "model": "stub",
-                "choices": [{ "message": { "role": "assistant", "content": reply_text }, "finish_reason": "stop" }],
-                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-            })
-            .to_string();
-            let http = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                resp.len()
-            );
-            stream.write_all(http.as_bytes()).await.unwrap();
-        });
-
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: None,
-            request_usage_cost: false,
-        };
-        (
-            Client::new(vec![("stub".into(), provider)], Ledger::new(None)),
-            recorded,
-        )
-    }
-
     #[tokio::test]
     async fn edit_preserves_crlf_whole_file_and_range() {
-        let (client, recorded) = mock_client("```rs\nline1\nline2_new\nline3\n```").await;
+        let (client, recorded) =
+            crate::test_support::mock_client("```rs\nline1\nline2_new\nline3\n```");
         let out = edit(
             &client,
             &EditRequest {
@@ -855,7 +786,7 @@ mod tests {
             "prompt had trailing CR: {prompt:?}"
         );
 
-        let (client, _) = mock_client("```rs\nline2_a\nline2_b\n```").await;
+        let (client, _) = crate::test_support::mock_client("```rs\nline2_a\nline2_b\n```");
         let out = edit(
             &client,
             &EditRequest {
@@ -874,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn fill_preserves_crlf() {
-        let (client, _) = mock_client("```rs\nlet a = 1;\nlet b = 2;\n```").await;
+        let (client, _) = crate::test_support::mock_client("```rs\nlet a = 1;\nlet b = 2;\n```");
         let out = fill(
             &client,
             &FillRequest {
