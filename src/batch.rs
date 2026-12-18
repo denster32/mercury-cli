@@ -41,6 +41,8 @@ enum RawJob {
         temperature: Option<f32>,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default)]
+        skip_safety_guards: bool,
     },
     Fill {
         #[serde(default)]
@@ -121,6 +123,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 max_tokens,
                 temperature,
                 profile,
+                skip_safety_guards,
             } => {
                 if usize::from(lines.is_some())
                     + usize::from(regex.is_some())
@@ -141,6 +144,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                             lines,
                             regex,
                             symbol,
+                            skip_safety_guards,
                         },
                     },
                     context,
@@ -641,6 +645,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 },
                 context: Vec::new(),
@@ -854,6 +859,52 @@ mod tests {
         assert!(
             err.contains("batch line 1") && err.contains("at most one"),
             "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_skip_safety_guards_on_edit_and_rejects_on_other_ops() {
+        let jobs = parse(
+            "{\"id\":\"a\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\"}\n\
+             {\"id\":\"b\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"skip_safety_guards\":true}",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &jobs[0],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        skip_safety_guards: false,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            &jobs[1],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        skip_safety_guards: true,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(
+            parse("{\"op\":\"fill\",\"file\":\"a.rs\",\"skip_safety_guards\":true}")
+                .await
+                .is_err()
+        );
+        assert!(
+            parse("{\"op\":\"gen\",\"prompt\":\"p\",\"skip_safety_guards\":true}")
+                .await
+                .is_err()
         );
     }
 }

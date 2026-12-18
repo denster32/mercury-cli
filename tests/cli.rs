@@ -323,9 +323,10 @@ fn line_range_edit_uses_region_completion_budget() {
     let stub = Stub::start(|_, _| (200, reply("```\nREWRITTEN\n```")));
     let cfg = stub_config(dir.path(), &stub.url);
 
-    // Full-file edit without --lines uses full-file budget.
+    // Full-file edit without --lines uses full-file budget (--no-edit-guards because
+    // the stub returns a 1-line body for a 1000-line file).
     mercury(dir.path(), &cfg)
-        .args(["edit", "big.txt", "-i", "rewrite"])
+        .args(["edit", "big.txt", "-i", "rewrite", "--no-edit-guards"])
         .assert()
         .success();
     assert_eq!(stub.last()["max_tokens"], expected_full_budget);
@@ -4754,4 +4755,367 @@ fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
     assert!(String::from_utf8(jsonl_out.stderr)
         .unwrap()
         .contains("verify passed"));
+}
+
+#[test]
+fn edit_safety_guards_reject_placeholder_markers_on_whole_and_ranged_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.rs");
+    let orig = "fn alpha() {\n    println!(\"a\");\n}\nfn beta() {\n    println!(\"b\");\n}\n";
+    std::fs::write(&file, orig).unwrap();
+
+    // Whole-file edit introducing placeholder marker fails before writing.
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\nfn alpha() {\n    println!(\"a2\");\n}\n// ... existing code ...\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "app.rs", "-i", "update alpha", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("placeholder marker")
+            && stderr.contains("--lines")
+            && stderr.contains("--no-edit-guards"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+    // Ranged edit introducing placeholder marker also fails before writing.
+    let ranged_stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rust\nfn alpha() {\n    /* ... rest of file ... */\n}\n```"),
+        )
+    });
+    let ranged_cfg = stub_config(dir.path(), &ranged_stub.url);
+    mercury(dir.path(), &ranged_cfg)
+        .args([
+            "edit",
+            "app.rs",
+            "-i",
+            "update alpha",
+            "--lines",
+            "1:3",
+            "--write",
+        ])
+        .assert()
+        .code(1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+}
+
+#[test]
+fn edit_safety_guards_reject_truncation_and_allow_no_edit_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("large.rs");
+    let orig: String = (1..=50)
+        .map(|i| format!("pub fn item_{i:02}() -> usize {{ {i} }}\n"))
+        .collect();
+    std::fs::write(&file, &orig).unwrap();
+
+    let shortened: String = orig.lines().take(15).map(|l| format!("{l}\n")).collect();
+    let shortened_reply = format!("```rust\n{shortened}```");
+    let stub = Stub::start(move |_, _| (200, reply(&shortened_reply)));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Blocked by default.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "large.rs",
+            "-i",
+            "remove deprecated items",
+            "--write",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("truncation") && stderr.contains("--no-edit-guards"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+    // Succeeds with --no-edit-guards.
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "large.rs",
+            "-i",
+            "remove deprecated items",
+            "--write",
+            "--no-edit-guards",
+        ])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), shortened);
+
+    // --no-edit-guards still rejects finish_reason=length.
+    std::fs::write(&file, &orig).unwrap();
+    let length_stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{ "message": { "role": "assistant", "content": "```rust\nfn cut() {}\n```" }, "finish_reason": "length" }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+            }),
+        )
+    });
+    let length_cfg = stub_config(dir.path(), &length_stub.url);
+    mercury(dir.path(), &length_cfg)
+        .args([
+            "edit",
+            "large.rs",
+            "-i",
+            "trim",
+            "--write",
+            "--no-edit-guards",
+        ])
+        .assert()
+        .code(4);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+}
+
+#[test]
+fn edit_safety_guards_reject_dropped_imports_unless_instructed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mod.rs");
+    let orig = "use std::path::Path;\nuse std::fs;\n\npub fn run() -> usize { 1 }\n";
+    std::fs::write(&file, orig).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\npub fn run() -> usize { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Normal edit dropping all imports is blocked.
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "mod.rs", "-i", "return 2 from run", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("dropped imports"), "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+    // Explicit import-removal instruction is allowed.
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "mod.rs",
+            "-i",
+            "remove unused imports and return 2",
+            "--write",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "pub fn run() -> usize { 2 }\n"
+    );
+}
+
+#[test]
+fn batch_edit_safety_guards_isolate_failures_and_support_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("good.rs");
+    let bad = dir.path().join("bad.rs");
+    let good_orig = "pub fn a() -> i32 { 1 }\n";
+    let bad_orig: String = (1..=40)
+        .map(|i| format!("pub fn fn_{i:02}() -> usize {{ {i} }}\n"))
+        .collect();
+    std::fs::write(&good, good_orig).unwrap();
+    std::fs::write(&bad, &bad_orig).unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("good.rs") {
+            (200, reply("```rust\npub fn a() -> i32 { 2 }\n```"))
+        } else {
+            (200, reply("```rust\npub fn fn_01() -> usize { 1 }\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let jobs = [
+        json!({"id": "ok", "op": "edit", "file": "good.rs", "instruction": "return 2"}).to_string(),
+        json!({"id": "cut", "op": "edit", "file": "bad.rs", "instruction": "shrink"}).to_string(),
+    ]
+    .join("\n");
+
+    // Partial failure (exit 4): good.rs written, bad.rs untouched and reports guard error.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["results"][0]["ok"], true);
+    assert_eq!(body["results"][0]["written"], true);
+    assert_eq!(body["results"][1]["ok"], false);
+    assert_eq!(body["results"][1]["written"], false);
+    assert!(body["results"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("truncation"));
+    assert_eq!(
+        std::fs::read_to_string(&good).unwrap(),
+        "pub fn a() -> i32 { 2 }\n"
+    );
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), bad_orig);
+
+    // Per-job skip_safety_guards: true allows the deletion.
+    let opt_out_job = json!({
+        "id": "cut",
+        "op": "edit",
+        "file": "bad.rs",
+        "instruction": "shrink",
+        "skip_safety_guards": true
+    })
+    .to_string();
+    mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write"])
+        .write_stdin(opt_out_job)
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&bad).unwrap(),
+        "pub fn fn_01() -> usize { 1 }\n"
+    );
+
+    // CLI batch --no-edit-guards also overrides guards for edit jobs.
+    std::fs::write(&bad, &bad_orig).unwrap();
+    let single_job =
+        json!({"id": "cut", "op": "edit", "file": "bad.rs", "instruction": "shrink"}).to_string();
+    mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write", "--no-edit-guards"])
+        .write_stdin(single_job)
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&bad).unwrap(),
+        "pub fn fn_01() -> usize { 1 }\n"
+    );
+}
+
+#[test]
+fn mcp_edit_safety_guards_and_skip_safety_guards_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let guarded = dir.path().join("guarded.py");
+    let opt_out = dir.path().join("opt_out.py");
+    let orig = "import os\nimport sys\n\ndef greet():\n    return 'hi'\n";
+    std::fs::write(&guarded, orig).unwrap();
+    std::fs::write(&opt_out, orig).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```py\ndef greet():\n    return 'hello'\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let session = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["guarded.py"],
+                    "instruction": "change greeting",
+                    "write": true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["opt_out.py"],
+                    "instruction": "change greeting",
+                    "write": true,
+                    "skip_safety_guards": true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(session)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+
+    // 1. tools/list schema exposes skip_safety_guards without altering required args.
+    let list_reply = replies.iter().find(|r| r["id"] == 1).unwrap();
+    let edit_tool = list_reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_edit")
+        .unwrap();
+    assert_eq!(
+        edit_tool["inputSchema"]["properties"]["skip_safety_guards"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        edit_tool["inputSchema"]["properties"]["skip_safety_guards"]["default"],
+        false
+    );
+    assert_eq!(
+        edit_tool["inputSchema"]["required"],
+        json!(["files", "instruction"])
+    );
+
+    // 2. Guarded call fails before touching disk.
+    let r2 = replies.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(r2["result"]["isError"], true);
+    assert_eq!(r2["result"]["structuredContent"]["ok"], false);
+    assert_eq!(
+        r2["result"]["structuredContent"]["files"][0]["written"],
+        false
+    );
+    assert!(r2["result"]["structuredContent"]["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("dropped imports"));
+    assert_eq!(std::fs::read_to_string(&guarded).unwrap(), orig);
+
+    // 3. Call with skip_safety_guards: true succeeds and writes the file.
+    let r3 = replies.iter().find(|r| r["id"] == 3).unwrap();
+    assert_eq!(r3["result"]["isError"], false);
+    assert_eq!(r3["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        r3["result"]["structuredContent"]["files"][0]["written"],
+        true
+    );
+    assert_eq!(
+        std::fs::read_to_string(&opt_out).unwrap(),
+        "def greet():\n    return 'hello'\n"
+    );
 }

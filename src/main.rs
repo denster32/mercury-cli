@@ -117,6 +117,9 @@ enum Command {
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports).
+        #[arg(long)]
+        no_edit_guards: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -139,6 +142,9 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
+        #[arg(long)]
+        no_edit_guards: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -457,6 +463,7 @@ async fn run(cli: Cli) -> Result<u8> {
             symbol,
             context,
             max_tokens,
+            no_edit_guards,
             apply,
         } => {
             let instruction = if instruction == "-" {
@@ -473,6 +480,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         lines: lines.clone(),
                         regex: regex.clone(),
                         symbol: symbol.clone(),
+                        skip_safety_guards: no_edit_guards,
                     },
                 })
                 .collect();
@@ -509,7 +517,11 @@ async fn run(cli: Cli) -> Result<u8> {
             )
             .await
         }
-        Command::Batch { file, apply } => {
+        Command::Batch {
+            file,
+            no_edit_guards,
+            apply,
+        } => {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -525,6 +537,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 verify_timeout: Duration::from_secs(apply.verify_timeout),
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
+                skip_safety_guards: no_edit_guards,
                 ..Default::default()
             };
             let started = std::time::Instant::now();
@@ -654,6 +667,7 @@ async fn run_file_jobs(
         context,
         temperature: ctx.g.temperature,
         max_tokens,
+        skip_safety_guards: false,
     };
     let report = ops::run_jobs(&client, &jobs, &opts).await;
     Ok(print_report(ctx, &report, write))
@@ -1078,6 +1092,7 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             max_tokens: None,
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1122,6 +1137,7 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             max_tokens: None,
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1154,6 +1170,7 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             max_tokens: None,
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -1171,6 +1188,7 @@ mod tests {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
                 file,
+                no_edit_guards: false,
                 apply: dummy_apply(),
             };
             let mut stdout = Vec::new();
@@ -1207,6 +1225,7 @@ mod tests {
 
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
+            no_edit_guards: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
