@@ -8,7 +8,7 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ use crate::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
 };
 use crate::provider::Client;
-use crate::tasks::{self, GenRequest, SchemaInput};
+use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
 use crate::UsageError;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -165,8 +165,31 @@ pub struct BatchReport {
     pub verify: Option<VerifyReport>,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum SchemaCacheKey {
+    String(String),
+    Object(String),
+}
+
+fn resolve_cached_schema(
+    input: SchemaInput,
+    cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
+) -> Result<CompiledSchema> {
+    let key = match &input {
+        SchemaInput::String(s) => SchemaCacheKey::String(s.clone()),
+        SchemaInput::Object(map) => SchemaCacheKey::Object(serde_json::to_string(map)?),
+    };
+    if let Some(compiled) = cache.get(&key) {
+        return Ok(compiled.clone());
+    }
+    let compiled = input.resolve_compiled()?;
+    cache.insert(key, compiled.clone());
+    Ok(compiled)
+}
+
 pub async fn parse(input: &str) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
+    let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
     for (n, line) in input.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -273,7 +296,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     .into());
                 }
                 let schema = schema
-                    .map(SchemaInput::resolve)
+                    .map(|s| resolve_cached_schema(s, &mut schema_cache))
                     .transpose()
                     .map_err(|e| UsageError::new(format!("batch line {}: {e:#}", n + 1)))?;
                 Job::Gen {
@@ -964,13 +987,16 @@ mod tests {
         let jobs = parse(&input).await.unwrap();
         assert_eq!(jobs.len(), 2);
         match &jobs[0] {
-            Job::Gen { req, .. } => assert_eq!(req.schema, Some(json!({"type": "object"}))),
+            Job::Gen { req, .. } => assert_eq!(
+                req.schema.as_ref().map(CompiledSchema::value),
+                Some(&json!({"type": "object"}))
+            ),
             _ => panic!("expected Job::Gen"),
         }
         match &jobs[1] {
             Job::Gen { req, .. } => {
                 assert_eq!(
-                    req.schema.as_ref().unwrap()["properties"]["name"]["type"],
+                    req.schema.as_ref().unwrap().value()["properties"]["name"]["type"],
                     "string"
                 );
             }
@@ -1154,6 +1180,206 @@ mod tests {
         assert!(
             !io_err.chain().any(|c| c.is::<UsageError>()),
             "missing context file should not be a UsageError, got: {io_err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_deduplicates_shared_schema_files_and_inline_objects() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema_file = dir.path().join("shared.schema.json");
+        std::fs::write(
+            &schema_file,
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#,
+        )
+        .unwrap();
+        let schema_path = schema_file.to_string_lossy();
+
+        let input = [
+            json!({"id": "file-1", "op": "gen", "prompt": "p1", "schema": schema_path}).to_string(),
+            json!({"id": "file-2", "op": "gen", "prompt": "p2", "schema": schema_path}).to_string(),
+            r#"{"id":"inline-1","op":"gen","prompt":"p3","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}"#.to_string(),
+            r#"{"id":"inline-2","op":"gen","prompt":"p4","schema":{"required":["a"],"properties":{"a":{"type":"integer"}},"type":"object"}}"#.to_string(),
+            r#"{"id":"other","op":"gen","prompt":"p5","schema":{"type":"object","properties":{"b":{"type":"string"}}}}"#.to_string(),
+        ]
+        .join("\n");
+
+        tasks::reset_schema_compile_count();
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 5);
+        assert_eq!(
+            tasks::schema_compile_count(),
+            3,
+            "expected 1 compile per unique schema (file, shared inline, distinct inline)"
+        );
+
+        let schemas: Vec<&CompiledSchema> = jobs
+            .iter()
+            .map(|j| match j {
+                Job::Gen { req, .. } => req.schema.as_ref().unwrap(),
+                Job::File { .. } => panic!("expected gen job"),
+            })
+            .collect();
+
+        assert!(Arc::ptr_eq(
+            schemas[0].validator_arc(),
+            schemas[1].validator_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            schemas[0].pretty_arc(),
+            schemas[1].pretty_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            schemas[2].validator_arc(),
+            schemas[3].validator_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            schemas[2].pretty_arc(),
+            schemas[3].pretty_arc()
+        ));
+        assert!(!Arc::ptr_eq(
+            schemas[0].validator_arc(),
+            schemas[2].validator_arc()
+        ));
+        assert!(!Arc::ptr_eq(
+            schemas[2].validator_arc(),
+            schemas[4].validator_arc()
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "manual release benchmark"]
+    async fn bench_shared_schema_batch_and_large_json_validation() {
+        use std::time::Instant;
+
+        fn build_schema(prop_count: usize) -> Value {
+            let mut props = serde_json::Map::new();
+            let mut required = Vec::with_capacity(prop_count);
+            for i in 0..prop_count {
+                let key = format!("field_{i:03}");
+                props.insert(
+                    key.clone(),
+                    json!({
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                    }),
+                );
+                required.push(Value::String(key));
+            }
+            json!({
+                "type": "object",
+                "properties": props,
+                "required": required,
+                "additionalProperties": false
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (label, prop_count) in [("medium_50", 50), ("complex_200", 200)] {
+            let schema_val = build_schema(prop_count);
+            let schema_file = dir.path().join(format!("{label}.schema.json"));
+            std::fs::write(&schema_file, serde_json::to_string(&schema_val).unwrap()).unwrap();
+            let schema_path = schema_file.to_string_lossy().into_owned();
+
+            let mut lines = Vec::with_capacity(100);
+            for i in 0..100 {
+                lines.push(
+                    json!({
+                        "id": format!("job-{i}"),
+                        "op": "gen",
+                        "prompt": format!("Generate record {i}"),
+                        "schema": schema_path,
+                    })
+                    .to_string(),
+                );
+            }
+            let input = lines.join("\n");
+
+            // Baseline (simulating old behavior: 100 file loads + 100 recompiles + 100 pretty-prints).
+            let t0 = Instant::now();
+            for _ in 0..100 {
+                let loaded = tasks::load_schema(&schema_path).unwrap();
+                let _validator = tasks::compile_schema(&loaded).unwrap();
+                let _pretty = serde_json::to_string_pretty(&loaded).unwrap();
+            }
+            let before = t0.elapsed();
+
+            // New behavior: batch::parse + 100 prepare_gen calls reusing CompiledSchema.
+            tasks::reset_schema_compile_count();
+            let t1 = Instant::now();
+            let jobs = parse(&input).await.unwrap();
+            let parse_elapsed = t1.elapsed();
+            for job in &jobs {
+                if let Job::Gen { req, .. } = job {
+                    let _ = tasks::prepare_gen(req);
+                }
+            }
+            let after = t1.elapsed();
+            let compiles = tasks::schema_compile_count();
+            eprintln!(
+                "BENCH {label}: before={:.2}ms parse={:.2}ms total_with_prepare_gen={:.2}ms speedup={:.1}x compiles={compiles}",
+                before.as_secs_f64() * 1000.0,
+                parse_elapsed.as_secs_f64() * 1000.0,
+                after.as_secs_f64() * 1000.0,
+                before.as_secs_f64() / after.as_secs_f64(),
+            );
+            assert_eq!(compiles, 1);
+            assert!(
+                after.as_millis() < 50,
+                "expected shared-schema batch setup well under 50ms, got {after:?}"
+            );
+        }
+
+        // 100 x ~60KB JSON payload validation benchmark.
+        let payload_schema = json!({
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "integer" },
+                            "text": { "type": "string" }
+                        },
+                        "required": ["id", "text"]
+                    }
+                }
+            },
+            "required": ["items"]
+        });
+        let compiled = CompiledSchema::from_value(payload_schema).unwrap();
+        let mut items = Vec::with_capacity(600);
+        for i in 0..600 {
+            items.push(json!({
+                "id": i,
+                "text": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+            }));
+        }
+        let raw = serde_json::to_string(&json!({ "items": items })).unwrap();
+        assert!(raw.len() > 55_000, "payload len = {}", raw.len());
+
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let extracted = tasks::extract_json(&raw).unwrap();
+            let parsed: Value = serde_json::from_str(&extracted).unwrap();
+            compiled.validator().validate(&parsed).unwrap();
+        }
+        let before_val = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            let _ = tasks::extract_and_validate_json(&raw, compiled.validator()).unwrap();
+        }
+        let after_val = t1.elapsed();
+        eprintln!(
+            "BENCH validate_60kb_x100 (len={}B): before_double_parse={:.2}ms after_single_parse={:.2}ms saved={:.2}ms",
+            raw.len(),
+            before_val.as_secs_f64() * 1000.0,
+            after_val.as_secs_f64() * 1000.0,
+            (before_val.as_secs_f64() - after_val.as_secs_f64()) * 1000.0,
         );
     }
 }

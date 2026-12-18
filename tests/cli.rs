@@ -9009,6 +9009,7 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
 #[test]
 fn project_instructions_and_system_flag_across_edit_fill_gen_batch_and_mcp() {
     let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
     let sub = dir.path().join("nested");
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(
@@ -9066,7 +9067,8 @@ price_out_per_mtok = 2.0
     //    appends `--system`, and still extracts fenced code cleanly.
     let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args([
             "edit",
             "a.rs",
@@ -9092,7 +9094,8 @@ price_out_per_mtok = 2.0
     // 2. `edit --no-instructions --system "..."` skips config instructions but keeps `--system`.
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args([
             "edit",
             "a.rs",
@@ -9112,7 +9115,8 @@ price_out_per_mtok = 2.0
     // 3. `fill` with project instructions + `--system` (and whitespace-only `--system` ignored).
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args(["fill", "b.rs", "--system", "Use let bindings."])
         .assert()
         .success();
@@ -9123,7 +9127,8 @@ price_out_per_mtok = 2.0
 
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args(["fill", "b.rs", "--no-instructions", "--system", "   "])
         .assert()
         .success();
@@ -9135,7 +9140,8 @@ price_out_per_mtok = 2.0
     // 4. `gen` prepends project instructions before `--system`, and `--no-instructions` suppresses them.
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args(["gen", "--system", "Be brief.", "hello"])
         .assert()
         .success();
@@ -9148,7 +9154,8 @@ price_out_per_mtok = 2.0
 
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args(["gen", "--no-instructions", "hello"])
         .assert()
         .success();
@@ -9157,7 +9164,8 @@ price_out_per_mtok = 2.0
     // 5. `edit --dry-run --json` includes composed system message and reflects its token estimate.
     let dry_with = assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args([
             "edit",
             "a.rs",
@@ -9184,7 +9192,8 @@ price_out_per_mtok = 2.0
 
     let dry_without = assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args([
             "edit",
             "a.rs",
@@ -9217,7 +9226,8 @@ price_out_per_mtok = 2.0
     let before_batch = stub.count();
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args(["-j", "1", "batch"])
         .write_stdin(jobs_jsonl)
         .assert()
@@ -9269,7 +9279,8 @@ price_out_per_mtok = 2.0
     );
     let mcp_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
         .current_dir(&sub)
-        .env("MERCURY_CONFIG", dir.path().join("nonexistent-global.toml"))
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("MERCURY_CONFIG")
         .args(["-j", "1", "mcp"])
         .write_stdin(mcp_stdin)
         .assert()
@@ -9321,4 +9332,188 @@ fn missing_instructions_file_exits_nonzero_with_clear_error() {
         stderr.contains("MISSING_RULES.md"),
         "expected missing file path in stderr, got: {stderr}"
     );
+}
+
+#[test]
+fn missing_mercury_config_fails_fast_without_falling_back_to_presets() {
+    let stub = Stub::start(|_, _| (200, reply("should-not-run")));
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-config.toml");
+
+    for args in [&["providers"][..], &["gen", "hello"][..]] {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("MERCURY_CONFIG", &missing)
+            .env("MERCURY_LOCAL_URL", &stub.url)
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("missing-config.toml"));
+    }
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn valid_mercury_config_trims_and_merges_project_config() {
+    let stub = Stub::start(|_, _| (200, reply("merged-env")));
+    let dir = tempfile::tempdir().unwrap();
+    let global_cfg = dir.path().join("custom-global.toml");
+    std::fs::write(
+        &global_cfg,
+        format!(
+            r#"default = "custom"
+max_cost_usd = 0.50
+[providers.custom]
+base_url = "{}"
+model = "model-from-global"
+price_in_per_mtok = 0.1
+price_out_per_mtok = 0.2
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".mercury.toml"),
+        r#"[providers.custom]
+model = "model-from-project"
+"#,
+    )
+    .unwrap();
+
+    let padded = format!("  {}  ", global_cfg.display());
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("MERCURY_CONFIG", &padded)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["gen", "q"])
+        .assert()
+        .success()
+        .stdout("merged-env\n");
+    assert_eq!(stub.last()["model"], "model-from-project");
+}
+
+#[test]
+fn empty_mercury_config_init_global_uses_xdg_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let expected = xdg.join("mercury").join("config.toml");
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_CONFIG", "")
+        .args(["init", "--global"])
+        .assert()
+        .success();
+    assert!(
+        expected.is_file(),
+        "expected starter config at {}",
+        expected.display()
+    );
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_CONFIG", "   ")
+        .args(["init", "--global", "--force"])
+        .assert()
+        .success();
+    assert!(expected.is_file());
+}
+
+#[test]
+fn empty_mercury_local_url_leaves_local_unconfigured_with_default_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+
+    for blank in ["", "   "] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_LOCAL_URL", blank)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(["--json", "providers"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let local = v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "local")
+            .unwrap();
+        assert_eq!(local["ready"], false);
+        assert_eq!(local["base_url"], "http://127.0.0.1:30000/v1");
+
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_LOCAL_URL", blank)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .args(["gen", "q"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("no provider is ready"));
+    }
+}
+
+#[test]
+fn invalid_config_fields_fail_fast_at_load_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("max_cost_zero", "max_cost_usd = 0\n", "max_cost_usd"),
+        ("max_cost_neg", "max_cost_usd = -1\n", "max_cost_usd"),
+        ("max_cost_nan", "max_cost_usd = nan\n", "max_cost_usd"),
+        (
+            "blank_base_url",
+            "[providers.zenmux]\nbase_url = \"   \"\n",
+            "base_url",
+        ),
+        (
+            "non_http_base_url",
+            "[providers.custom]\nbase_url = \"ftp://example.com/v1\"\nmodel = \"m\"\n",
+            "base_url",
+        ),
+        (
+            "blank_model",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"   \"\n",
+            "model",
+        ),
+        (
+            "empty_fallback_auto",
+            "default = \"auto\"\nfallback = []\n",
+            "fallback",
+        ),
+    ];
+
+    for (name, body, expected_field) in cases {
+        let cfg_path = dir.path().join(format!("{name}.toml"));
+        std::fs::write(&cfg_path, body).unwrap();
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .args(["--config", cfg_path.to_str().unwrap(), "gen", "hello"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains(expected_field));
+    }
 }
