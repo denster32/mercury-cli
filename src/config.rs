@@ -391,10 +391,17 @@ fn resolve_relative_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
-    match base_dir {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(path),
-        _ => path.to_path_buf(),
+    let mut out = match base_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::new(),
+    };
+    for component in path.components() {
+        if matches!(component, std::path::Component::CurDir) && !out.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(component);
     }
+    out
 }
 
 fn read_file(path: &Path) -> Result<ConfigFile> {
@@ -1037,9 +1044,14 @@ instructions = "  Keep functions small. "
             cfg.instructions.as_deref(),
             Some("Use anyhow::Context.\n\nKeep functions small.")
         );
+        let expected_path = sub.join("CONVENTIONS.md");
+        assert_eq!(
+            cfg.instructions_file.as_deref().map(Path::new),
+            Some(expected_path.as_path())
+        );
         assert_eq!(
             cfg.instructions_file.as_deref(),
-            Some(sub.join("CONVENTIONS.md").to_string_lossy().as_ref())
+            Some(expected_path.to_string_lossy().as_ref())
         );
     }
 
