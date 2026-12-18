@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use similar::TextDiff;
 
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
+use crate::UsageError;
 
 pub const DEFAULT_FILL_MARKER: &str = "MERCURY:FILL";
 
@@ -226,7 +227,19 @@ impl std::str::FromStr for LineRange {
     }
 }
 
-/// Validate that at most one of `lines`, `regex`, or `symbol` is specified.
+/// Error message when `lines` is combined with more than one target file.
+pub const MULTI_FILE_LINES_ERR: &str = "--lines applies to a single file";
+
+/// Validate that `lines` is not applied across multiple target files.
+pub fn validate_lines_target_count(lines: Option<&str>, file_count: usize) -> Result<()> {
+    if lines.is_some() && file_count > 1 {
+        return Err(UsageError::new(MULTI_FILE_LINES_ERR).into());
+    }
+    Ok(())
+}
+
+/// Validate edit selector mutual exclusion and syntax (`lines`, `regex`, or
+/// `symbol`), returning [`UsageError`] on deterministic input errors.
 pub fn validate_edit_selectors(
     lines: Option<&str>,
     regex: Option<&str>,
@@ -235,7 +248,23 @@ pub fn validate_edit_selectors(
     if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
         > 1
     {
-        bail!("specify at most one of `lines`, `regex`, or `symbol`");
+        return Err(UsageError::new("specify at most one of `lines`, `regex`, or `symbol`").into());
+    }
+    if let Some(spec) = lines {
+        spec.parse::<LineRange>()
+            .map_err(|e| UsageError::new(format!("bad line range: {e}")))?;
+    }
+    if let Some(pattern) = regex {
+        if pattern.is_empty() {
+            return Err(UsageError::new("regex pattern cannot be empty").into());
+        }
+        regex_lite::Regex::new(pattern)
+            .map_err(|e| UsageError::new(format!("invalid regex `{pattern}`: {e}")))?;
+    }
+    if let Some(name) = symbol {
+        if name.trim().is_empty() {
+            return Err(UsageError::new("symbol name cannot be empty").into());
+        }
     }
     Ok(())
 }
@@ -1515,13 +1544,17 @@ pub struct FillOutcome {
     pub meta: Meta,
 }
 
-pub struct PreparedFill<'a> {
+pub struct PreparedFillHole {
     pub messages: Vec<Message>,
     pub opts: ChatOptions,
     pub line: usize,
     indent: String,
-    lines: Vec<&'a str>,
     idx: usize,
+}
+
+pub struct PreparedFill<'a> {
+    pub holes: Vec<PreparedFillHole>,
+    lines: Vec<&'a str>,
 }
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
@@ -1536,102 +1569,159 @@ pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
         .filter(|(_, l)| l.contains(req.marker))
         .map(|(i, _)| i)
         .collect();
-    let idx = match hits.as_slice() {
-        [i] => *i,
-        [] => bail!("{display}: marker `{}` not found", req.marker),
-        many => {
-            let nums = many
-                .iter()
-                .map(|i| (i + 1).to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!(
-                "{display}: marker `{}` appears {} times (lines {nums}); use a more specific --marker to fill one hole per call",
-                req.marker,
-                many.len()
-            )
-        }
-    };
-    let line_num = idx + 1;
-    let marker_line = lines[idx];
-    let (before, after) = marker_line
-        .split_once(req.marker)
-        .expect("matched line must contain marker");
-    if !is_valid_marker_prefix(before) {
-        bail!(
-            "{display}:{line_num}: marker `{}` must be on its own comment line (found code before marker); move the marker to a standalone line or use `edit`",
-            req.marker
-        );
+    if hits.is_empty() {
+        bail!("{display}: marker `{}` not found", req.marker);
     }
-    if has_code_after_block_closer(before, after) {
-        bail!(
-            "{display}:{line_num}: marker `{}` must be on its own comment line (found code after comment closer); move the marker to a standalone line or use `edit`",
-            req.marker
-        );
-    }
-    let indent: String = marker_line
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect();
-    let inline_hint = extract_inline_hint(after);
-    let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
     let ctx = context_block(req.context);
-    let prefix = lines[..idx].join("\n");
-    let suffix = lines[idx + 1..].join("\n");
-    let mut user = format!(
-        "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
-         Code AFTER the hole:\n```{lang}\n{suffix}\n```\n\n\
-         The hole is at indentation {:?}.",
-        indent
-    );
-    if let Some(h) = hint {
-        user.push_str(&format!("\nWhat belongs in the hole: {h}"));
+    let mut holes = Vec::with_capacity(hits.len());
+    for idx in hits {
+        let line_num = idx + 1;
+        let marker_line = lines[idx];
+        let (before, after) = marker_line
+            .split_once(req.marker)
+            .expect("matched line must contain marker");
+        if !is_valid_marker_prefix(before) {
+            bail!(
+                "{display}:{line_num}: marker `{}` must be on its own comment line (found code before marker); move the marker to a standalone line or use `edit`",
+                req.marker
+            );
+        }
+        if has_code_after_block_closer(before, after) {
+            bail!(
+                "{display}:{line_num}: marker `{}` must be on its own comment line (found code after comment closer); move the marker to a standalone line or use `edit`",
+                req.marker
+            );
+        }
+        let indent: String = marker_line
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let inline_hint = extract_inline_hint(after);
+        let hint = req.hint.or(inline_hint);
+
+        let prefix = lines[..idx].join("\n");
+        let suffix = lines[idx + 1..].join("\n");
+        let mut user = format!(
+            "{ctx}File `{display}`.\n\nCode BEFORE the hole:\n```{lang}\n{prefix}\n```\n\n\
+             Code AFTER the hole:\n```{lang}\n{suffix}\n```\n\n\
+             The hole is at indentation {:?}.",
+            indent
+        );
+        if let Some(h) = hint {
+            user.push_str(&format!("\nWhat belongs in the hole: {h}"));
+        }
+        let opts = ChatOptions {
+            max_tokens: Some(req.max_tokens.unwrap_or(2048)),
+            temperature: Some(req.temperature.unwrap_or(0.0)),
+            ..Default::default()
+        };
+        holes.push(PreparedFillHole {
+            messages: vec![Message::system(FILL_SYSTEM), Message::user(user)],
+            opts,
+            line: line_num,
+            indent,
+            idx,
+        });
     }
-    let opts = ChatOptions {
-        max_tokens: Some(req.max_tokens.unwrap_or(2048)),
-        temperature: Some(req.temperature.unwrap_or(0.0)),
-        ..Default::default()
+    Ok(PreparedFill { holes, lines })
+}
+
+fn aggregate_meta(completions: &[Completion]) -> Meta {
+    if completions.len() == 1 {
+        return Meta::from(&completions[0]);
+    }
+    let first = &completions[0];
+    let mut usage = Usage::default();
+    let mut latency_ms = 0u64;
+    let mut fell_back_from = Vec::new();
+    for c in completions {
+        usage.add(&c.usage);
+        latency_ms = latency_ms.saturating_add(c.latency_ms);
+        for provider in &c.fell_back_from {
+            if !fell_back_from.contains(provider) {
+                fell_back_from.push(provider.clone());
+            }
+        }
+    }
+    let tokens_per_sec = if usage.completion_tokens > 0 && latency_ms > 0 {
+        let tps = usage.completion_tokens as f64 / (latency_ms as f64 / 1000.0);
+        Some((tps * 10.0).round() / 10.0)
+    } else {
+        None
     };
-    Ok(PreparedFill {
-        messages: vec![Message::system(FILL_SYSTEM), Message::user(user)],
-        opts,
-        line: idx + 1,
-        indent,
-        lines,
-        idx,
-    })
+    Meta {
+        provider: first.provider.clone(),
+        model: first.model.clone(),
+        diffusion: first.diffusion,
+        latency_ms,
+        tokens_per_sec,
+        usage,
+        fell_back_from,
+    }
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
+    fill_with_concurrency(client, req, crate::ops::RunOptions::default().concurrency).await
+}
+
+pub(crate) async fn fill_with_concurrency(
+    client: &Client,
+    req: &FillRequest<'_>,
+    concurrency: usize,
+) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
     let prepared = prepare_fill(req)?;
-    let c = client.chat(&prepared.messages, &prepared.opts).await?;
-    if c.truncated() {
-        bail!("{display}: fill output was cut off (finish_reason=length); raise --max-tokens");
+    let multi = prepared.holes.len() > 1;
+    let hole_results =
+        crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {
+            let hole = &prepared.holes[i];
+            let display = &display;
+            async move {
+                let loc = if multi {
+                    format!("{display}:{}", hole.line)
+                } else {
+                    display.clone()
+                };
+                let c = client.chat(&hole.messages, &hole.opts).await?;
+                if c.truncated() {
+                    bail!(
+                        "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
+                    );
+                }
+                let filled = extract_code(&c.text);
+                if filled.trim().is_empty() {
+                    return Err(anyhow!("{loc}: model returned an empty fill"));
+                }
+                Ok((filled, c))
+            }
+        })
+        .await;
+
+    let mut completions = Vec::with_capacity(hole_results.len());
+    let mut filled_snippets = Vec::with_capacity(hole_results.len());
+    for res in hole_results {
+        let (filled, c) = res?;
+        filled_snippets.push(filled);
+        completions.push(c);
     }
-    let filled = extract_code(&c.text);
-    if filled.trim().is_empty() {
-        return Err(anyhow!("{display}: model returned an empty fill"));
-    }
+
     let eol = detect_line_ending(req.original);
-    let filled = normalize_line_endings(&reindent(&filled, &prepared.indent), eol);
-    let mut parts: Vec<String> = prepared.lines[..prepared.idx]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    parts.push(filled.clone());
-    parts.extend(
-        prepared.lines[prepared.idx + 1..]
-            .iter()
-            .map(|s| s.to_string()),
-    );
+    let mut parts: Vec<String> = prepared.lines.iter().map(|s| (*s).to_string()).collect();
+    let mut normalized_snippets = Vec::with_capacity(filled_snippets.len());
+    for (hole, filled) in prepared.holes.iter().zip(filled_snippets.iter()).rev() {
+        let replacement = normalize_line_endings(&reindent(filled, &hole.indent), eol);
+        parts[hole.idx] = replacement.clone();
+        normalized_snippets.push(replacement);
+    }
+    normalized_snippets.reverse();
+
     Ok(FillOutcome {
         new_content: match_trailing_newline(req.original, parts.join(eol)),
-        filled,
-        line: prepared.line,
-        meta: Meta::from(&c),
+        filled: normalized_snippets.join(eol),
+        line: prepared.holes[0].line,
+        meta: aggregate_meta(&completions),
     })
 }
 
@@ -2221,11 +2311,46 @@ class Loader:
             (None, Some("foo"), Some("bar")),
             (Some("1:2"), Some("foo"), Some("bar")),
         ] {
-            let err = validate_edit_selectors(lines, regex, symbol)
-                .unwrap_err()
-                .to_string();
-            assert_eq!(err, "specify at most one of `lines`, `regex`, or `symbol`");
+            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()));
+            assert_eq!(
+                err.to_string(),
+                "specify at most one of `lines`, `regex`, or `symbol`"
+            );
         }
+
+        for (lines, regex, symbol, expected) in [
+            (Some("bad"), None, None, "bad line range"),
+            (Some("5:2"), None, None, "bad line range"),
+            (Some("0:2"), None, None, "bad line range"),
+            (None, Some(""), None, "regex pattern cannot be empty"),
+            (None, Some("[unclosed"), None, "invalid regex `[unclosed`"),
+            (None, None, Some(""), "symbol name cannot be empty"),
+            (None, None, Some("   "), "symbol name cannot be empty"),
+        ] {
+            let err = validate_edit_selectors(lines, regex, symbol).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for ({lines:?}, {regex:?}, {symbol:?}), got: {err:#}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{expected}` in `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_lines_target_count_rejects_multiple_files() {
+        assert!(validate_lines_target_count(None, 0).is_ok());
+        assert!(validate_lines_target_count(None, 3).is_ok());
+        assert!(validate_lines_target_count(Some("1:2"), 0).is_ok());
+        assert!(validate_lines_target_count(Some("1:2"), 1).is_ok());
+
+        let err = validate_lines_target_count(Some("1:2"), 2)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, MULTI_FILE_LINES_ERR);
     }
 
     #[test]
@@ -3114,22 +3239,28 @@ export function target() {
     }
 
     #[test]
-    fn prepare_fill_reports_duplicate_marker_line_numbers() {
-        let err = prepare_fill(&FillRequest {
+    fn prepare_fill_collects_multiple_markers_with_independent_indents_and_hints() {
+        let prepared = prepare_fill(&FillRequest {
             path: Path::new("a.rs"),
-            original: "fn a() {\n    // MERCURY:FILL\n}\nfn b() {\n    // MERCURY:FILL\n}\n",
+            original: "fn a() {\n    // MERCURY:FILL return one\n}\nfn b() {\n\t// MERCURY:FILL return two\n}\n",
             marker: DEFAULT_FILL_MARKER,
             hint: None,
             context: &[],
             temperature: None,
             max_tokens: None,
         })
-        .err()
-        .expect("duplicate markers should fail")
-        .to_string();
-        assert!(err.contains("appears 2 times"), "got: {err}");
-        assert!(err.contains("lines 2, 5"), "got: {err}");
-        assert!(err.contains("--marker"), "got: {err}");
+        .expect("multiple markers should succeed");
+        assert_eq!(prepared.holes.len(), 2);
+        assert_eq!(prepared.holes[0].line, 2);
+        assert_eq!(prepared.holes[0].indent, "    ");
+        assert!(prepared.holes[0].messages[1]
+            .content
+            .ends_with("What belongs in the hole: return one"));
+        assert_eq!(prepared.holes[1].line, 5);
+        assert_eq!(prepared.holes[1].indent, "\t");
+        assert!(prepared.holes[1].messages[1]
+            .content
+            .ends_with("What belongs in the hole: return two"));
     }
 
     #[test]
@@ -3148,6 +3279,22 @@ export function target() {
         .expect("inline marker should fail")
         .to_string();
         assert!(err.contains("a.rs:2"), "got: {err}");
+        assert!(err.contains("standalone"), "got: {err}");
+
+        // Invalid second marker in a multi-marker file fails with its exact 1-based line number.
+        let err = prepare_fill(&FillRequest {
+            path: Path::new("multi.rs"),
+            original: "fn a() {\n    // MERCURY:FILL ok\n}\nfn b() {\n    let y = 2; // MERCURY:FILL bad\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            temperature: None,
+            max_tokens: None,
+        })
+        .err()
+        .expect("invalid second marker should fail")
+        .to_string();
+        assert!(err.contains("multi.rs:5"), "got: {err}");
         assert!(err.contains("standalone"), "got: {err}");
 
         // Inline code after block-comment closer is also rejected.
@@ -3214,8 +3361,9 @@ export function target() {
                 max_tokens: None,
             })
             .unwrap_or_else(|e| panic!("expected valid marker line {line:?}, got: {e}"));
-            assert_eq!(prepared.line, 2);
-            assert_eq!(prepared.indent, "    ");
+            assert_eq!(prepared.holes.len(), 1);
+            assert_eq!(prepared.holes[0].line, 2);
+            assert_eq!(prepared.holes[0].indent, "    ");
         }
     }
 
@@ -3240,7 +3388,7 @@ export function target() {
                 max_tokens: None,
             })
             .unwrap();
-            let prompt = &prepared.messages[1].content;
+            let prompt = &prepared.holes[0].messages[1].content;
             assert!(
                 prompt.ends_with(&format!("What belongs in the hole: {expected}")),
                 "for {line:?}, got prompt: {prompt:?}"
@@ -3259,11 +3407,11 @@ export function target() {
         })
         .unwrap();
         assert!(
-            !prepared.messages[1]
+            !prepared.holes[0].messages[1]
                 .content
                 .contains("What belongs in the hole:"),
             "unexpected hint in: {:?}",
-            prepared.messages[1].content
+            prepared.holes[0].messages[1].content
         );
     }
 

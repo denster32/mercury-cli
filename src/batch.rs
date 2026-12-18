@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,8 @@ enum RawJob {
         symbol: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        include_ignored: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
         #[serde(default)]
@@ -53,6 +56,8 @@ enum RawJob {
         hint: Option<String>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        include_ignored: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
@@ -68,6 +73,8 @@ enum RawJob {
         schema: Option<SchemaInput>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
+        #[serde(default)]
+        include_ignored: bool,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
@@ -83,6 +90,7 @@ const EDIT_JOB_KEYS: &[&str] = &[
     "symbol",
     "context",
     "context_files",
+    "include_ignored",
     "skip_safety_guards",
 ];
 
@@ -94,6 +102,7 @@ const FILL_JOB_KEYS: &[&str] = &[
     "hint",
     "context",
     "context_files",
+    "include_ignored",
 ];
 
 const GEN_JOB_KEYS: &[&str] = &[
@@ -106,6 +115,7 @@ const GEN_JOB_KEYS: &[&str] = &[
     "schema",
     "context",
     "context_files",
+    "include_ignored",
 ];
 
 fn validate_raw_job_keys(line_no: usize, value: &Value) -> Result<()> {
@@ -133,15 +143,48 @@ pub enum Job {
         id: Value,
         job: FileJob,
         context: Vec<PathBuf>,
+        include_ignored: bool,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         profile: Option<String>,
+        raw_line: String,
     },
     Gen {
         id: Value,
         req: GenRequest,
         profile: Option<String>,
+        raw_line: String,
     },
+}
+
+impl Job {
+    pub fn id(&self) -> &Value {
+        match self {
+            Self::File { id, .. } | Self::Gen { id, .. } => id,
+        }
+    }
+
+    pub fn raw_line(&self) -> &str {
+        match self {
+            Self::File { raw_line, .. } | Self::Gen { raw_line, .. } => raw_line,
+        }
+    }
+}
+
+/// Format the original trimmed JSONL lines for every job that failed (`ok != true`)
+/// or was reverted by a failed `--verify`, preserving input order.
+/// Returns an empty string when every job succeeded and none were reverted.
+pub fn failed_jsonl(raw_lines: &[String], results: &[Value]) -> String {
+    let mut out = String::new();
+    for (line, result) in raw_lines.iter().zip(results.iter()) {
+        let failed = !result["ok"].as_bool().unwrap_or(false);
+        let reverted = result["reverted"].as_bool().unwrap_or(false);
+        if failed || reverted {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 pub struct BatchReport {
@@ -194,6 +237,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 regex,
                 symbol,
                 context,
+                include_ignored,
                 overrides,
                 skip_safety_guards,
             } => {
@@ -223,9 +267,11 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                         },
                     },
                     context,
+                    include_ignored,
                     max_tokens: overrides.max_tokens,
                     temperature: overrides.temperature,
                     profile: overrides.profile,
+                    raw_line: line.to_string(),
                 }
             }
             RawJob::Fill {
@@ -234,6 +280,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 marker,
                 hint,
                 context,
+                include_ignored,
                 overrides,
             } => Job::File {
                 id: id.unwrap_or_else(default_id),
@@ -242,9 +289,11 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     task: FileTask::Fill { marker, hint },
                 },
                 context,
+                include_ignored,
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
+                raw_line: line.to_string(),
             },
             RawJob::Gen {
                 id,
@@ -253,6 +302,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 code,
                 schema,
                 context,
+                include_ignored,
                 overrides,
             } => {
                 if prompt.trim().is_empty() {
@@ -276,15 +326,19 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     req: GenRequest {
                         prompt,
                         system,
-                        context: ops::read_context(&context)
-                            .await
-                            .with_context(|| format!("batch line {}", n + 1))?,
+                        context: ops::read_context_with_options(
+                            &context,
+                            ops::ContextOptions { include_ignored },
+                        )
+                        .await
+                        .with_context(|| format!("batch line {}", n + 1))?,
                         code_only: code,
                         schema,
                         max_tokens: overrides.max_tokens,
                         temperature: overrides.temperature,
                     },
                     profile: overrides.profile,
+                    raw_line: line.to_string(),
                 }
             }
         };
@@ -305,6 +359,15 @@ enum JobOutcome {
         report: Box<FileReport>,
     },
     Json(Value),
+}
+
+impl JobOutcome {
+    fn is_ok(&self) -> bool {
+        match self {
+            JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
+        }
+    }
 }
 
 pub(crate) async fn run_with_report_and_normalized(
@@ -346,11 +409,17 @@ pub(crate) async fn run_with_report_and_normalized(
         })
         .collect();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
-    let mut outcomes: Vec<JobOutcome> =
-        ops::run_unordered_in_order(jobs.into_iter().zip(dups), concurrency, |(job, dup)| {
+    let stop = AtomicBool::new(false);
+    let fail_fast = opts.fail_fast;
+    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
+        jobs.into_iter().zip(dups),
+        concurrency,
+        &stop,
+        |(job, dup)| {
             let mut per_job = base_per_job.clone();
+            let stop = &stop;
             async move {
-                match job {
+                let outcome = match job {
                     Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
                         json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
                     ),
@@ -358,22 +427,35 @@ pub(crate) async fn run_with_report_and_normalized(
                         id,
                         job,
                         context,
+                        include_ignored,
                         max_tokens,
                         temperature,
                         profile,
+                        ..
                     } => {
                         let job_client = match client.with_optional_profile(profile.as_deref()) {
                             Ok(c) => c,
                             Err(e) => {
+                                if fail_fast {
+                                    stop.store(true, Ordering::Release);
+                                }
                                 return JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                 );
                             }
                         };
                         if !context.is_empty() {
-                            match ops::read_context(&context).await {
+                            match ops::read_context_with_options(
+                                &context,
+                                ops::ContextOptions { include_ignored },
+                            )
+                            .await
+                            {
                                 Ok(ctx) => per_job.context.extend(ctx),
                                 Err(e) => {
+                                    if fail_fast {
+                                        stop.store(true, Ordering::Release);
+                                    }
                                     return JobOutcome::Json(
                                         json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                     );
@@ -399,10 +481,14 @@ pub(crate) async fn run_with_report_and_normalized(
                         id,
                         mut req,
                         profile,
+                        ..
                     } => {
                         let job_client = match client.with_optional_profile(profile.as_deref()) {
                             Ok(c) => c,
                             Err(e) => {
+                                if fail_fast {
+                                    stop.store(true, Ordering::Release);
+                                }
                                 return JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
                                 );
@@ -451,10 +537,22 @@ pub(crate) async fn run_with_report_and_normalized(
                         };
                         JobOutcome::Json(v)
                     }
+                };
+                if fail_fast && !outcome.is_ok() {
+                    stop.store(true, Ordering::Release);
                 }
+                outcome
             }
-        })
-        .await;
+        },
+        |(job, _dup)| {
+            JobOutcome::Json(json!({
+                "id": job.id().clone(),
+                "ok": false,
+                "error": "skipped due to --fail-fast"
+            }))
+        },
+    )
+    .await;
 
     let mut verify = None;
     if opts.write && !opts.dry_run {
@@ -509,16 +607,21 @@ pub(crate) async fn run_with_report_and_normalized(
                 .collect();
             ops::verify_and_rollback(opts, &written).await
         };
-        if let Some((report, reverted)) = verify_outcome {
+        if let Some(verify_outcome) = verify_outcome {
             for outcome in &mut outcomes {
                 if let JobOutcome::File { path, report, .. } = outcome {
-                    if report.written && reverted.contains(path) {
-                        report.written = false;
-                        report.reverted = true;
+                    if report.written {
+                        if verify_outcome.reverted.contains(path) {
+                            report.written = false;
+                            report.reverted = true;
+                        } else if let Some(err) = verify_outcome.failed.get(path) {
+                            report.ok = false;
+                            report.error = Some(format!("rollback failed: {err}"));
+                        }
                     }
                 }
             }
-            verify = Some(report);
+            verify = Some(verify_outcome.report);
         }
     }
 
@@ -583,7 +686,9 @@ mod tests {
         let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
-            Job::Gen { id, req, profile } => {
+            Job::Gen {
+                id, req, profile, ..
+            } => {
                 assert_eq!(id, "g1");
                 assert_eq!(req.context.len(), 1);
                 assert_eq!(req.context[0].1, "context body");
@@ -767,9 +872,11 @@ mod tests {
                     },
                 },
                 context: Vec::new(),
+                include_ignored: false,
                 max_tokens: None,
                 temperature: None,
                 profile: None,
+                raw_line: String::new(),
             });
         }
 
@@ -1053,6 +1160,7 @@ mod tests {
                     regex: Some("fn".into()),
                     symbol: Some("main".into()),
                     context: vec![PathBuf::from("ctx.rs")],
+                    include_ignored: false,
                     overrides: overrides.clone(),
                     skip_safety_guards: true,
                 },
@@ -1066,6 +1174,7 @@ mod tests {
                     marker: Some("MERCURY:FILL".into()),
                     hint: Some("hint".into()),
                     context: vec![PathBuf::from("ctx.rs")],
+                    include_ignored: false,
                     overrides: overrides.clone(),
                 },
                 FILL_JOB_KEYS,
@@ -1079,6 +1188,7 @@ mod tests {
                     code: false,
                     schema: Some(SchemaInput::Object(serde_json::Map::new())),
                     context: vec![PathBuf::from("ctx.rs")],
+                    include_ignored: false,
                     overrides,
                 },
                 GEN_JOB_KEYS,
@@ -1138,6 +1248,205 @@ mod tests {
             !io_err.chain().any(|c| c.is::<UsageError>()),
             "missing context file should not be a UsageError, got: {io_err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_with_report_marks_unreverted_batch_entry_failed_with_error() {
+        use std::time::Duration;
+
+        use crate::provider::Ledger;
+        use crate::test_support::{ok_completion_body, stub_provider, MockServer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let bad = subdir.join("bad.txt");
+        std::fs::write(&good, "orig-good\n").unwrap();
+        std::fs::write(&bad, "orig-bad\n").unwrap();
+
+        let server = MockServer::start_with_handler(|_, _| (200, ok_completion_body("modified\n")));
+        let mut provider = stub_provider(&server.url);
+        provider.timeout_secs = Some(30);
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+
+        let subdir_str = subdir.display().to_string();
+        let verify_cmd = if cfg!(windows) {
+            format!("rmdir /S /Q \"{subdir_str}\" && type nul > \"{subdir_str}\" && exit /B 1")
+        } else {
+            format!("rm -rf \"{subdir_str}\" && printf x > \"{subdir_str}\" && exit 1")
+        };
+        let opts = RunOptions {
+            write: true,
+            verify: Some(verify_cmd),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let jsonl = format!(
+            "{}\n{}",
+            json!({"id": "bad", "op": "edit", "file": bad, "instruction": "modify"}),
+            json!({"id": "good", "op": "edit", "file": good, "instruction": "modify"}),
+        );
+        let jobs = parse(&jsonl).await.unwrap();
+
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert_eq!(report.results.len(), 2);
+
+        let bad_res = &report.results[0];
+        assert_eq!(bad_res["id"], "bad");
+        assert_eq!(bad_res["ok"], false);
+        assert_eq!(bad_res["written"], true);
+        assert!(bad_res.get("reverted").is_none());
+        let err = bad_res["error"]
+            .as_str()
+            .expect("un-reverted batch entry should include error");
+        assert!(
+            err.starts_with("rollback failed: "),
+            "unexpected error: {err}"
+        );
+
+        let good_res = &report.results[1];
+        assert_eq!(good_res["id"], "good");
+        assert_eq!(good_res["ok"], true);
+        assert_eq!(good_res["written"], false);
+        assert_eq!(good_res["reverted"], true);
+        assert!(good_res.get("error").is_none());
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good\n");
+
+        let verify = report.verify.as_ref().expect("verify should run");
+        assert!(!verify.passed);
+        assert_eq!(verify.revert_errors.len(), 1);
+        assert_eq!(verify.revert_errors[0].path, bad.display().to_string());
+        assert!(!verify.revert_errors[0].error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parse_preserves_exact_trimmed_raw_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = dir.path().join("ctx.txt");
+        std::fs::write(&ctx, "ref").unwrap();
+
+        let line1 = format!(
+            "  {{\"prompt\": \"hi\", \"code_only\": true, \"id\": \"g1\", \"op\": \"gen\", \"context_files\": [\"{}\"]}}  ",
+            ctx.display().to_string().replace('\\', "\\\\")
+        );
+        let line2 =
+            "\t{\"file\": \"a.rs\", \"op\": \"edit\", \"instruction\": \"fix\", \"id\": 2}\t";
+        let line3 = "  {\"op\":\"fill\",\"file\":\"b.rs\",\"hint\":\"x\"}";
+        let input = format!("# header comment\n\n{line1}\n// another comment\n{line2}\n{line3}\n");
+
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].raw_line(), line1.trim());
+        assert_eq!(jobs[1].raw_line(), line2.trim());
+        assert_eq!(jobs[2].raw_line(), line3.trim());
+    }
+
+    #[test]
+    fn failed_jsonl_includes_failed_and_reverted_in_order_and_empty_when_clean() {
+        let raw = vec![
+            "{\"id\":\"a\",\"op\":\"gen\",\"prompt\":\"1\"}".to_string(),
+            "{\"id\":\"b\",\"op\":\"gen\",\"prompt\":\"2\"}".to_string(),
+            "{\"id\":\"c\",\"op\":\"edit\",\"file\":\"x.rs\",\"instruction\":\"z\"}".to_string(),
+        ];
+        let clean = vec![
+            json!({"id": "a", "ok": true}),
+            json!({"id": "b", "ok": true}),
+            json!({"id": "c", "ok": true, "written": true}),
+        ];
+        assert_eq!(failed_jsonl(&raw, &clean), "");
+
+        let mixed = vec![
+            json!({"id": "a", "ok": true}),
+            json!({"id": "b", "ok": false, "error": "boom"}),
+            json!({"id": "c", "ok": true, "written": false, "reverted": true}),
+        ];
+        assert_eq!(
+            failed_jsonl(&raw, &mixed),
+            format!("{}\n{}\n", raw[1], raw[2])
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_fast_stops_after_truncation_and_duplicate_target() {
+        use crate::provider::Ledger;
+        use crate::test_support::{stub_provider, MockServer};
+
+        // 1. Truncation on job 1 (index 0) stops jobs 2 and 3.
+        let trunc_server = MockServer::start(|_| {
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "cut" },
+                        "finish_reason": "length"
+                    }],
+                    "usage": { "prompt_tokens": 2, "completion_tokens": 2 }
+                }),
+            )
+        });
+        let recorded = trunc_server.recorded;
+        let client = Client::new(
+            vec![("stub".into(), stub_provider(&trunc_server.url))],
+            Ledger::new(None),
+        );
+        let jobs = parse(
+            "{\"id\":\"t1\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
+             {\"id\":\"t2\",\"op\":\"gen\",\"prompt\":\"p2\"}\n\
+             {\"id\":\"t3\",\"op\":\"gen\",\"prompt\":\"p3\"}",
+        )
+        .await
+        .unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            fail_fast: true,
+            ..Default::default()
+        };
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+        assert_eq!(report.results.len(), 3);
+        assert_eq!(report.results[0]["ok"], false);
+        assert_eq!(report.results[0]["truncated"], true);
+        for (i, expected_id) in [(1, "t2"), (2, "t3")] {
+            assert_eq!(report.results[i]["id"], expected_id);
+            assert_eq!(report.results[i]["ok"], false);
+            assert_eq!(report.results[i]["error"], "skipped due to --fail-fast");
+        }
+
+        // 2. Duplicate target error on job 2 stops job 3 without hitting provider for job 3.
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("a.txt");
+        std::fs::write(&file_a, "hello\n").unwrap();
+        let ok_server = MockServer::start_ok("updated\n");
+        let ok_recorded = ok_server.recorded;
+        let ok_client = Client::new(
+            vec![("stub".into(), stub_provider(&ok_server.url))],
+            Ledger::new(None),
+        );
+        let dup_input = format!(
+            "{}\n{}\n{}",
+            json!({"id": "e1", "op": "edit", "file": &file_a, "instruction": "first"}),
+            json!({"id": "e2", "op": "edit", "file": &file_a, "instruction": "dup"}),
+            json!({"id": "g3", "op": "gen", "prompt": "should skip"}),
+        );
+        let dup_jobs = parse(&dup_input).await.unwrap();
+        let dup_opts = RunOptions {
+            write: true,
+            concurrency: 1,
+            fail_fast: true,
+            ..Default::default()
+        };
+        let dup_report = run_with_report(&ok_client, dup_jobs, &dup_opts).await;
+        assert_eq!(ok_recorded.lock().unwrap().len(), 1);
+        assert_eq!(dup_report.results[0]["ok"], true);
+        assert_eq!(dup_report.results[1]["ok"], false);
+        assert!(dup_report.results[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate target"));
+        assert_eq!(dup_report.results[2]["id"], "g3");
+        assert_eq!(dup_report.results[2]["ok"], false);
+        assert_eq!(dup_report.results[2]["error"], "skipped due to --fail-fast");
     }
 
     #[tokio::test]
