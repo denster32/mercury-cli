@@ -8,8 +8,8 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -233,41 +233,38 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     .await;
 
     let mut results = Vec::with_capacity(outcomes.len());
-    let mut originals: HashMap<PathBuf, String> = HashMap::new();
+    let mut written_originals: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
         results.push(val);
         if let Some((path, content)) = orig {
-            originals.entry(path.clone()).or_insert(content);
+            if seen_paths.insert(path.clone()) {
+                written_originals.push((path.clone(), content));
+            }
             written_indices.push((idx, path));
         }
     }
 
-    let mut verify = None;
-    if opts.write {
-        if let Some(cmd) = &opts.verify {
-            if !written_indices.is_empty() {
-                let report = ops::run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    let mut reverted_paths = HashSet::new();
-                    for (path, original) in &originals {
-                        if ops::write_atomic(path, original).await.is_ok() {
-                            reverted_paths.insert(path.clone());
-                        }
-                    }
-                    for (idx, path) in &written_indices {
-                        if reverted_paths.contains(path) {
-                            if let Some(obj) = results[*idx].as_object_mut() {
-                                obj.insert("written".into(), json!(false));
-                                obj.insert("reverted".into(), json!(true));
-                            }
+    let verify = {
+        let written: Vec<(&Path, &str)> = written_originals
+            .iter()
+            .map(|(p, c)| (p.as_path(), c.as_str()))
+            .collect();
+        ops::verify_and_rollback(opts, &written)
+            .await
+            .map(|(report, reverted)| {
+                for (idx, path) in &written_indices {
+                    if reverted.contains(path) {
+                        if let Some(obj) = results[*idx].as_object_mut() {
+                            obj.insert("written".into(), json!(false));
+                            obj.insert("reverted".into(), json!(true));
                         }
                     }
                 }
-                verify = Some(report);
-            }
-        }
-    }
+                report
+            })
+    };
 
     BatchReport { results, verify }
 }
