@@ -9,17 +9,17 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 
 ## Commands
 
-- Preview an edit (no writes): `mercury edit FILES... -i "precise instruction"`
+- Preview an edit (no writes): `mercury edit FILES... -i "precise instruction"` (`--max-tokens N` caps completion per file; `--no-edit-guards` bypasses placeholder/truncation/dropped-import guards for intentional large deletions)
 - Apply with rollback safety: `mercury edit FILES... -i "..." --verify "<fast check, e.g. cargo check -q / tsc --noEmit / pytest -q -x>"` (set `--verify-timeout SECS` to override the `600`s default)
-- Rewrite just a region: `mercury edit FILE --lines START:END -i "..." --write`
-- Read-only context: add `-c path/to/types.rs` (repeatable, works on `edit`, `fill`, and `gen`)
+- Rewrite just a region: `mercury edit FILE --lines START:END -i "..." --write`, or across files with `--regex PATTERN` or `--symbol NAME` (mutually exclusive)
+- Read-only context: add `-c path/or/dir/or/glob` (`--context`, repeatable; expands files, directories, and globs on `edit`, `fill`, and `gen`)
 - Infill: put a line `MERCURY:FILL <what goes here>` in the file, then `mercury fill FILE --write` (or `--verify "..."`)
-- Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`)
-- Generate text/code: `mercury gen --code "..."` or `mercury gen --stream "..."` (SSE plain text; incompatible with `--code` and `--json`)
-- Inspect setup: `mercury providers` (list providers and profiles) and `mercury doctor` (check config and ping providers)
-- MCP stdio server: `mercury mcp` (accepts global flags; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`)
+- Many independent jobs: write JSONL (`{"op":"edit","file":"a.rs","instruction":"..."}` per line; supports `context`, `max_tokens`, `temperature`, `profile`, `schema`, `regex`, `symbol`, `skip_safety_guards`) and run `mercury batch jobs.jsonl --write` (or `--verify "..."`, `--no-edit-guards`)
+- Generate text/code: `mercury gen --code "..."`, `mercury gen --schema schema.json -o out.json "..."` (`-o/--output` writes atomically), or `mercury gen --stream "..."` (SSE plain text; incompatible with `--code`, `--schema`, `--json`, `--output`, and `--dry-run`)
+- Inspect and setup: `mercury providers` (list providers/profiles), `mercury doctor` (check config/ping), `mercury bench` (probe latency/cost/quality), `mercury init` (write starter config), `mercury completions <SHELL>`
+- MCP stdio server: `mercury mcp` (accepts global flags; exposes `mercury_edit`, `mercury_fill`, `mercury_generate`, `mercury_batch`; `mercury_generate` streams `notifications/progress` when `_meta.progressToken` is set)
 
-Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
+Global flags: `--profile NAME` (`MERCURY_PROFILE`), `--config PATH`, `--max-cost USD`, `--extra KEY=VALUE` (repeatable), `--color auto|always|never`, `--dry-run` (pre-flight preview without calling a model or modifying files), `--json`. Preview mode prints `mercury: no change to <path>` on stderr when a file is unchanged. Exit codes: 0 ok, 1 error (or every batch job failed), 2 usage, 3 verify failed (all changes rolled back), 4 partial failure or truncated output (truncated output is never written).
 
 ## Rules
 

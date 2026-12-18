@@ -17,19 +17,13 @@ A small, fast worker CLI that *other* agents call to do well-specified code edit
   - Truncated or empty model output is never applied.
   - A failed verify restores every file it touched.
   - Writes are atomic.
+- **Keep docs in sync.** Any PR that adds or changes a CLI subcommand, flag, batch JSONL field, or MCP tool parameter must update `README.md`, `docs/AGENT_GUIDE.md`, and `skills/mercury/SKILL.md` in the same PR. Drift-guard tests in `tests/cli.rs` enforce this in CI.
 - **Tests:** every behavior change comes with a test in `tests/cli.rs` (it runs the real binary against a stub server, so no API keys are needed) or a unit test.
 - Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo test` before pushing.
 
-## Roadmap (good next PRs)
+## Finding unclaimed work
 
-In rough priority order. Take one item per PR.
-
-1. **`edit --regex`/`--symbol` targeting**: select the region by a regex or a function name instead of line numbers. Plain text search only, no tree-sitter.
-2. **Prompt caching hints**: send identical context files first, so provider-side prefix caches hit across a batch.
-3. **`mercury bench`**: a tiny built-in latency/cost/quality probe against the configured providers, printed as a table or JSON.
-4. **Streaming over MCP**: forward `gen --stream` deltas as MCP progress notifications, for clients that show them.
-5. **Per-job `profile` in batch and MCP**: let a batch line or MCP call pick a sampler profile.
-6. **Docs**: worked examples in `docs/AGENT_GUIDE.md` for Codex and Cursor MCP setup.
+Before starting a PR, check open GitHub issues and open pull requests to pick an unclaimed item and avoid duplicating work already in flight. Look for focused, single-concern improvements (bug fixes, test coverage, provider/UX ergonomics, or clearly scoped CLI/MCP enhancements) that fit the ground rules above.
 
 ## Out of scope
 
