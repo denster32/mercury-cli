@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -20,32 +20,52 @@ use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
 #[derive(Debug, Deserialize)]
-struct RawJob {
-    #[serde(default)]
-    id: Option<Value>,
-    op: String,
-    #[serde(default)]
-    file: Option<PathBuf>,
-    #[serde(default)]
-    instruction: Option<String>,
-    #[serde(default)]
-    lines: Option<String>,
-    #[serde(default)]
-    marker: Option<String>,
-    #[serde(default)]
-    hint: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    code: bool,
-    #[serde(default, alias = "context_files")]
-    context: Vec<PathBuf>,
-    #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    temperature: Option<f32>,
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum RawJob {
+    Edit {
+        #[serde(default)]
+        id: Option<Value>,
+        file: PathBuf,
+        instruction: String,
+        #[serde(default)]
+        lines: Option<String>,
+        #[serde(default, alias = "context_files")]
+        context: Vec<PathBuf>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+    },
+    Fill {
+        #[serde(default)]
+        id: Option<Value>,
+        file: PathBuf,
+        #[serde(default)]
+        marker: Option<String>,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default, alias = "context_files")]
+        context: Vec<PathBuf>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+    },
+    Gen {
+        #[serde(default)]
+        id: Option<Value>,
+        prompt: String,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default, alias = "code_only")]
+        code: bool,
+        #[serde(default, alias = "context_files")]
+        context: Vec<PathBuf>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+    },
 }
 
 pub enum Job {
@@ -76,61 +96,65 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
         }
         let raw: RawJob =
             serde_json::from_str(line).with_context(|| format!("batch line {}", n + 1))?;
-        let id = raw.id.unwrap_or_else(|| json!(jobs.len()));
-        let need_file = || {
-            raw.file
-                .clone()
-                .with_context(|| format!("batch line {}: `{}` needs `file`", n + 1, raw.op))
-        };
-        let job = match raw.op.as_str() {
-            "edit" => Job::File {
+        let default_id = || json!(jobs.len());
+        let job = match raw {
+            RawJob::Edit {
                 id,
+                file,
+                instruction,
+                lines,
+                context,
+                max_tokens,
+                temperature,
+            } => Job::File {
+                id: id.unwrap_or_else(default_id),
                 job: FileJob {
-                    path: need_file()?,
-                    task: FileTask::Edit {
-                        instruction: raw.instruction.clone().with_context(|| {
-                            format!("batch line {}: edit needs `instruction`", n + 1)
-                        })?,
-                        lines: raw.lines.clone(),
-                    },
+                    path: file,
+                    task: FileTask::Edit { instruction, lines },
                 },
-                context: raw.context,
-                max_tokens: raw.max_tokens,
-                temperature: raw.temperature,
+                context,
+                max_tokens,
+                temperature,
             },
-            "fill" => Job::File {
+            RawJob::Fill {
                 id,
+                file,
+                marker,
+                hint,
+                context,
+                max_tokens,
+                temperature,
+            } => Job::File {
+                id: id.unwrap_or_else(default_id),
                 job: FileJob {
-                    path: need_file()?,
-                    task: FileTask::Fill {
-                        marker: raw.marker.clone(),
-                        hint: raw.hint.clone(),
-                    },
+                    path: file,
+                    task: FileTask::Fill { marker, hint },
                 },
-                context: raw.context,
-                max_tokens: raw.max_tokens,
-                temperature: raw.temperature,
+                context,
+                max_tokens,
+                temperature,
             },
-            "gen" => Job::Gen {
+            RawJob::Gen {
                 id,
+                prompt,
+                system,
+                code,
+                context,
+                max_tokens,
+                temperature,
+            } => Job::Gen {
+                id: id.unwrap_or_else(default_id),
                 req: GenRequest {
-                    prompt: raw
-                        .prompt
-                        .clone()
-                        .with_context(|| format!("batch line {}: gen needs `prompt`", n + 1))?,
-                    system: raw.system.clone(),
-                    context: ops::read_context(&raw.context)
+                    prompt,
+                    system,
+                    context: ops::read_context(&context)
                         .await
                         .with_context(|| format!("batch line {}", n + 1))?,
-                    code_only: raw.code,
-                    max_tokens: raw.max_tokens,
-                    temperature: raw.temperature,
+                    code_only: code,
+                    max_tokens,
+                    temperature,
                 },
             },
-            other => bail!(
-                "batch line {}: unknown op `{other}` (expected edit, fill or gen)",
-                n + 1
-            ),
         };
         jobs.push(job);
     }
@@ -334,6 +358,108 @@ mod tests {
         let err = parse(line).await.err().unwrap();
         let msg = format!("{err:#}");
         assert!(msg.contains("batch line 2"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_keys_with_line_number() {
+        let cases = [
+            (
+                "\n{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"line\":\"1:5\"}",
+                "batch line 2",
+                "line",
+            ),
+            (
+                "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"write\":true}",
+                "batch line 1",
+                "write",
+            ),
+            (
+                "{\"op\":\"fill\",\"file\":\"a.rs\",\"unknown_key\":1}",
+                "batch line 1",
+                "unknown_key",
+            ),
+        ];
+        for (input, expected_line, expected_key) in cases {
+            let err = parse(input).await.err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_line), "got: {msg}");
+            assert!(msg.contains(expected_key), "got: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_op_mismatched_keys_with_line_number() {
+        let cases = [
+            (
+                "{\"op\":\"gen\",\"prompt\":\"p\",\"lines\":\"1:5\"}",
+                "batch line 1",
+                "lines",
+            ),
+            (
+                "# comment\n{\"op\":\"fill\",\"file\":\"a.rs\",\"lines\":\"1:5\"}",
+                "batch line 2",
+                "lines",
+            ),
+            (
+                "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"prompt\":\"p\"}",
+                "batch line 1",
+                "prompt",
+            ),
+            (
+                "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"code_only\":true}",
+                "batch line 1",
+                "code_only",
+            ),
+        ];
+        for (input, expected_line, expected_key) in cases {
+            let err = parse(input).await.err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_line), "got: {msg}");
+            assert!(msg.contains(expected_key), "got: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_mistyped_values_with_line_number() {
+        let cases = [
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"code\":\"true\"}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"max_tokens\":\"512\"}",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":[1,2]}",
+            "{\"op\":\"fill\",\"file\":\"a.rs\",\"context\":\"ref.rs\"}",
+        ];
+        for input in cases {
+            let err = parse(input).await.err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("batch line 1"), "got: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_code_only_and_context_files_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_path = dir.path().join("ctx.txt");
+        std::fs::write(&ctx_path, "ctx").unwrap();
+        let input = [
+            json!({"op": "edit", "file": "a.rs", "instruction": "x", "context_files": [&ctx_path]}),
+            json!({"op": "fill", "file": "b.rs", "context_files": [&ctx_path]}),
+            json!({"op": "gen", "prompt": "p", "code_only": true, "context_files": [&ctx_path]}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(
+            matches!(&jobs[0], Job::File { context, .. } if context == std::slice::from_ref(&ctx_path))
+        );
+        assert!(
+            matches!(&jobs[1], Job::File { context, .. } if context == std::slice::from_ref(&ctx_path))
+        );
+        assert!(matches!(
+            &jobs[2],
+            Job::Gen { req, .. } if req.code_only && req.context.len() == 1
+        ));
     }
 
     #[tokio::test]

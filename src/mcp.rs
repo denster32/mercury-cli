@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{
@@ -108,6 +110,7 @@ fn tool_list() -> Value {
     roll back all files automatically if it fails (implies write=true).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
                     "instruction": {"type": "string", "description": "Precise description of the change."},
@@ -128,6 +131,7 @@ fn tool_list() -> Value {
     automatically if it fails (implies write=true).",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "file": {"type": "string"},
                     "hint": {"type": "string"},
@@ -146,6 +150,7 @@ fn tool_list() -> Value {
     (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
@@ -163,6 +168,7 @@ fn tool_list() -> Value {
     {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "jobs": {"type": "array", "items": {"type": "object"}},
                     "write": {"type": "boolean", "default": false},
@@ -174,26 +180,65 @@ fn tool_list() -> Value {
     ])
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str)
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    files: Vec<PathBuf>,
+    instruction: String,
+    #[serde(default)]
+    lines: Option<String>,
+    #[serde(default, alias = "context")]
+    context_files: Vec<PathBuf>,
+    #[serde(default)]
+    write: bool,
+    #[serde(default)]
+    verify: Option<String>,
 }
 
-fn u32_arg(args: &Value, key: &str) -> Option<u32> {
-    args.get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FillArgs {
+    file: PathBuf,
+    #[serde(default)]
+    hint: Option<String>,
+    #[serde(default)]
+    marker: Option<String>,
+    #[serde(default, alias = "context")]
+    context_files: Vec<PathBuf>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    write: bool,
+    #[serde(default)]
+    verify: Option<String>,
 }
 
-fn paths_arg(args: &Value, key: &str) -> Vec<PathBuf> {
-    args.get(key)
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerateArgs {
+    prompt: String,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default, alias = "context")]
+    context_files: Vec<PathBuf>,
+    #[serde(default, alias = "code")]
+    code_only: bool,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchArgs {
+    jobs: Vec<Value>,
+    #[serde(default)]
+    write: bool,
+    #[serde(default)]
+    verify: Option<String>,
+}
+
+fn parse_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T> {
+    serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
 
 async fn call_tool(
@@ -203,80 +248,74 @@ async fn call_tool(
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
-    let verify = str_arg(args, "verify").map(String::from);
-    let write = args.get("write").and_then(Value::as_bool).unwrap_or(false) || verify.is_some();
     match name {
         "mercury_edit" => {
-            let instruction = str_arg(args, "instruction")
-                .ok_or_else(|| anyhow::anyhow!("`instruction` is required"))?;
-            let files = paths_arg(args, "files");
-            if files.is_empty() {
+            let parsed: EditArgs = parse_args(name, args)?;
+            if parsed.files.is_empty() {
                 anyhow::bail!("`files` must list at least one path");
             }
+            let write = parsed.write || parsed.verify.is_some();
             let _guard = if write {
-                locks.acquire(verify.is_some(), &files).await
+                locks.acquire(parsed.verify.is_some(), &parsed.files).await
             } else {
                 None
             };
-            let jobs: Vec<FileJob> = files
-                .into_iter()
+            let jobs: Vec<FileJob> = parsed
+                .files
+                .iter()
+                .cloned()
                 .map(|path| FileJob {
                     path,
                     task: FileTask::Edit {
-                        instruction: instruction.to_string(),
-                        lines: str_arg(args, "lines").map(String::from),
+                        instruction: parsed.instruction.clone(),
+                        lines: parsed.lines.clone(),
                     },
                 })
                 .collect();
             let opts = RunOptions {
                 write,
-                verify,
-                context: ops::read_context(&paths_arg(args, "context_files")).await?,
+                verify: parsed.verify,
+                context: ops::read_context(&parsed.context_files).await?,
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &jobs, &opts).await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
-            let file =
-                str_arg(args, "file").ok_or_else(|| anyhow::anyhow!("`file` is required"))?;
-            let path = PathBuf::from(file);
+            let parsed: FillArgs = parse_args(name, args)?;
+            let write = parsed.write || parsed.verify.is_some();
             let _guard = if write {
                 locks
-                    .acquire(verify.is_some(), std::slice::from_ref(&path))
+                    .acquire(parsed.verify.is_some(), std::slice::from_ref(&parsed.file))
                     .await
             } else {
                 None
             };
             let job = FileJob {
-                path,
+                path: parsed.file.clone(),
                 task: FileTask::Fill {
-                    marker: str_arg(args, "marker").map(String::from),
-                    hint: str_arg(args, "hint").map(String::from),
+                    marker: parsed.marker,
+                    hint: parsed.hint,
                 },
             };
             let opts = RunOptions {
                 write,
-                verify,
-                context: ops::read_context(&paths_arg(args, "context_files")).await?,
-                max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
+                verify: parsed.verify,
+                context: ops::read_context(&parsed.context_files).await?,
+                max_tokens: parsed.max_tokens.or(base.max_tokens),
                 ..base.clone()
             };
             let report = ops::run_jobs(client, &[job], &opts).await;
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_generate" => {
-            let prompt =
-                str_arg(args, "prompt").ok_or_else(|| anyhow::anyhow!("`prompt` is required"))?;
+            let parsed: GenerateArgs = parse_args(name, args)?;
             let req = GenRequest {
-                prompt: prompt.to_string(),
-                system: str_arg(args, "system").map(String::from),
-                context: ops::read_context(&paths_arg(args, "context_files")).await?,
-                code_only: args
-                    .get("code_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                max_tokens: u32_arg(args, "max_tokens").or(base.max_tokens),
+                prompt: parsed.prompt,
+                system: parsed.system,
+                context: ops::read_context(&parsed.context_files).await?,
+                code_only: parsed.code_only,
+                max_tokens: parsed.max_tokens.or(base.max_tokens),
                 temperature: base.temperature,
             };
             let r = tasks::generate(client, &req).await?;
@@ -284,34 +323,33 @@ async fn call_tool(
             Ok((serde_json::to_value(&r)?, ok))
         }
         "mercury_batch" => {
-            let jobs = args
-                .get("jobs")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow::anyhow!("`jobs` must be an array"))?;
-            let jsonl = jobs
+            let parsed: BatchArgs = parse_args(name, args)?;
+            let write = parsed.write || parsed.verify.is_some();
+            let jsonl = parsed
+                .jobs
                 .iter()
                 .map(|j| j.to_string())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let parsed = batch::parse(&jsonl).await?;
+            let jobs = batch::parse(&jsonl).await?;
             let _guard = if write {
-                let target_paths: Vec<PathBuf> = parsed
+                let target_paths: Vec<PathBuf> = jobs
                     .iter()
                     .filter_map(|j| match j {
                         batch::Job::File { job, .. } => Some(job.path.clone()),
                         batch::Job::Gen { .. } => None,
                     })
                     .collect();
-                locks.acquire(verify.is_some(), &target_paths).await
+                locks.acquire(parsed.verify.is_some(), &target_paths).await
             } else {
                 None
             };
             let opts = RunOptions {
                 write,
-                verify,
+                verify: parsed.verify,
                 ..base.clone()
             };
-            let report = batch::run_with_report(client, parsed, &opts).await;
+            let report = batch::run_with_report(client, jobs, &opts).await;
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
             let ok = verify_ok
                 && report
@@ -366,9 +404,17 @@ async fn handle_with_locks(
         "tools/list" => response(id, json!({ "tools": tool_list() })),
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
-            let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+            let args_res = match msg["params"].get("arguments") {
+                None => Ok(json!({})),
+                Some(v) if v.is_object() => Ok(v.clone()),
+                Some(_) => Err(anyhow::anyhow!("`arguments` must be a JSON object")),
+            };
             let call_client = client.with_fresh_ledger();
-            match call_tool(&call_client, base, locks, name, &args).await {
+            let outcome = match args_res {
+                Ok(args) => call_tool(&call_client, base, locks, name, &args).await,
+                Err(e) => Err(e),
+            };
+            match outcome {
                 Ok((value, ok)) => response(
                     id,
                     json!({
