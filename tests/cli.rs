@@ -2855,7 +2855,7 @@ fn providers_lists_profiles() {
 }
 
 #[test]
-fn mcp_concurrent_same_file_edits_preserve_both_updates() {
+fn mcp_concurrent_same_file_edits_detect_stale_conflict_without_clobbering() {
     let dir = tempfile::tempdir().unwrap();
     let sub = dir.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
@@ -2863,8 +2863,9 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(dir.path().join("target.txt"), dir.path().join("link.txt")).unwrap();
 
-    // Read the current file content from the prompt and append the requested tag.
-    // Sleeping inside the stub would cause lost updates without per-path locking.
+    // All concurrent calls run inference outside WorkspaceLocks. The first commit
+    // succeeds; later commits detect that target.txt changed on disk since Phase 1
+    // and return a stale-file conflict instead of clobbering the committed update.
     let stub = Stub::start_concurrent(|req, _| {
         let prompt = user_prompt(req);
         let tag = if prompt.contains("APPEND_ONE") {
@@ -2874,19 +2875,8 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
         } else {
             "three"
         };
-        let mut lines = vec!["base"];
-        if prompt.contains("\none\n") {
-            lines.push("one");
-        }
-        if prompt.contains("\ntwo\n") {
-            lines.push("two");
-        }
-        if prompt.contains("\nthree\n") {
-            lines.push("three");
-        }
-        lines.push(tag);
         thread::sleep(Duration::from_millis(60));
-        (200, reply(&format!("```\n{}\n```", lines.join("\n"))))
+        (200, reply(&format!("```\nbase\n{tag}\n```")))
     });
     let cfg = stub_config(dir.path(), &stub.url);
 
@@ -2915,44 +2905,56 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), calls.len());
+
+    let mut succeeded = 0usize;
+    let mut conflicts = 0usize;
+    let mut winning_tag = None;
     for r in &replies {
-        assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
-        assert_eq!(
-            r["result"]["structuredContent"]["files"][0]["written"],
-            true
-        );
+        let file = &r["result"]["structuredContent"]["files"][0];
+        if r["result"]["isError"] == false {
+            succeeded += 1;
+            assert_eq!(file["written"], true);
+            winning_tag = Some(match r["id"].as_i64().unwrap() {
+                1 => "one",
+                2 => "two",
+                _ => "three",
+            });
+        } else {
+            conflicts += 1;
+            assert_eq!(file["written"], false);
+            assert!(
+                file["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("stale file conflict"),
+                "expected stale file conflict, got: {r}"
+            );
+        }
     }
+    assert_eq!(succeeded, 1, "exactly one concurrent edit should commit");
+    assert_eq!(
+        conflicts,
+        calls.len() - 1,
+        "remaining concurrent edits should report stale file conflicts"
+    );
 
     let final_text = std::fs::read_to_string(dir.path().join("target.txt")).unwrap();
-    assert!(final_text.contains("base\n"), "final={final_text:?}");
-    assert!(final_text.contains("one\n"), "final={final_text:?}");
-    assert!(final_text.contains("two\n"), "final={final_text:?}");
-    #[cfg(unix)]
-    assert!(final_text.contains("three\n"), "final={final_text:?}");
+    assert_eq!(final_text, format!("base\n{}\n", winning_tag.unwrap()));
 }
 
 #[test]
 fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("fail.txt"), "orig-fail\n").unwrap();
     std::fs::write(dir.path().join("pass.txt"), "orig-pass\n").unwrap();
 
-    let active = Arc::new(AtomicUsize::new(0));
-    let max_active = Arc::new(AtomicUsize::new(0));
-    let a = Arc::clone(&active);
-    let m = Arc::clone(&max_active);
     let stub = Stub::start_concurrent(move |_, _| {
-        let now = a.fetch_add(1, Ordering::SeqCst) + 1;
-        m.fetch_max(now, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(60));
-        a.fetch_sub(1, Ordering::SeqCst);
         (200, reply("```\nupdated\n```"))
     });
     let cfg = stub_config(dir.path(), &stub.url);
 
-    // On Unix, also prove the two verify shell commands never overlap via an atomic mkdir guard.
+    // On Unix, prove the two verify shell commands never overlap via an atomic mkdir guard.
     #[cfg(unix)]
     let (fail_cmd, pass_cmd) = (
         "mkdir .verify-guard && sleep 0.08 && rmdir .verify-guard && exit 7",
@@ -2983,11 +2985,6 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(
-        max_active.load(Ordering::SeqCst),
-        1,
-        "concurrent verify calls must not overlap"
-    );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
     let r1 = by_id(1);
@@ -3017,27 +3014,25 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
 
 #[test]
 fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("batch.txt"), "orig-batch\n").unwrap();
     std::fs::write(dir.path().join("edit.txt"), "orig-edit\n").unwrap();
 
-    let active = Arc::new(AtomicUsize::new(0));
-    let max_active = Arc::new(AtomicUsize::new(0));
-    let a = Arc::clone(&active);
-    let m = Arc::clone(&max_active);
     let stub = Stub::start_concurrent(move |_, _| {
-        let now = a.fetch_add(1, Ordering::SeqCst) + 1;
-        m.fetch_max(now, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(60));
-        a.fetch_sub(1, Ordering::SeqCst);
         (200, reply("```\nupdated\n```"))
     });
     let cfg = stub_config(dir.path(), &stub.url);
 
+    // On Unix, assert edit.txt does not mutate while batch verify is running.
+    #[cfg(unix)]
+    let verify_cmd =
+        "cp edit.txt .edit-snap && sleep 0.08 && cmp -s .edit-snap edit.txt && rm .edit-snap && exit 7";
+    #[cfg(not(unix))]
+    let verify_cmd = "exit 7";
+
     let input = [
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"b1","op":"edit","file":"batch.txt","instruction":"x"}],"verify":"exit 7"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"b1","op":"edit","file":"batch.txt","instruction":"x"}],"verify":verify_cmd}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["edit.txt"],"instruction":"x","write":true}}}),
     ]
     .iter()
@@ -3058,16 +3053,15 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(
-        max_active.load(Ordering::SeqCst),
-        1,
-        "mercury_batch with verify must serialize against concurrent mercury_edit write"
-    );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
     let r1 = by_id(1);
     assert_eq!(r1["result"]["isError"], true);
     assert_eq!(r1["result"]["structuredContent"]["verify"]["passed"], false);
+    assert_eq!(
+        r1["result"]["structuredContent"]["verify"]["exit_code"], 7,
+        "verify should fail with exit 7 (not cmp mismatch): {r1}"
+    );
     assert_eq!(
         r1["result"]["structuredContent"]["results"][0]["reverted"],
         true
@@ -3087,6 +3081,313 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
         std::fs::read_to_string(dir.path().join("edit.txt")).unwrap(),
         "updated\n"
     );
+}
+
+#[test]
+fn mcp_concurrent_verified_edits_overlap_llm_calls() {
+    use std::sync::Condvar;
+
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        std::fs::write(dir.path().join(format!("f{i}.txt")), format!("old-{i}\n")).unwrap();
+    }
+
+    // Rendezvous in the stub: all 4 verified mercury_edit calls must hit the LLM
+    // concurrently before any of them returns. If WorkspaceLocks serialized them,
+    // this would time out.
+    let pair = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let p = Arc::clone(&pair);
+    let stub = Stub::start_concurrent(move |_, _| {
+        let (lock, cvar) = &*p;
+        let mut arrived = lock.lock().unwrap();
+        *arrived += 1;
+        if *arrived >= 4 {
+            cvar.notify_all();
+        } else {
+            let (guard, timeout) = cvar
+                .wait_timeout_while(arrived, Duration::from_secs(5), |n| *n < 4)
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "4 concurrent verified mercury_edit calls must overlap LLM inference"
+            );
+            arrived = guard;
+        }
+        drop(arrived);
+        (200, reply("```\nupdated\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // On Unix, also prove the commit+verify critical sections still serialize.
+    #[cfg(unix)]
+    let verify_cmd = "mkdir .verify-guard && sleep 0.03 && rmdir .verify-guard && exit 0";
+    #[cfg(not(unix))]
+    let verify_cmd = "exit 0";
+
+    let input = (0..4)
+        .map(|i| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": i + 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [format!("f{i}.txt")],
+                        "instruction": "update",
+                        "verify": verify_cmd
+                    }
+                }
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    for r in &replies {
+        assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
+        assert_eq!(r["result"]["structuredContent"]["verify"]["passed"], true);
+        assert_eq!(
+            r["result"]["structuredContent"]["files"][0]["written"],
+            true
+        );
+    }
+    for i in 0..4 {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("f{i}.txt"))).unwrap(),
+            "updated\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_queued_verify_calls_do_not_starve_generate() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["hold.txt", "q1.txt", "q2.txt"] {
+        std::fs::write(dir.path().join(name), "old\n").unwrap();
+    }
+
+    let edit_calls = Arc::new(AtomicUsize::new(0));
+    let edit_calls_srv = Arc::clone(&edit_calls);
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("QUEUED_EDIT") {
+            edit_calls_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        (200, reply("```\nupdated\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&cfg)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["-j", "2", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let _ = line_tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+
+    // 1. Start a verified edit whose verify command holds WorkspaceLocks until `.release` appears.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["hold.txt"],
+                    "instruction": "HOLD_VERIFY",
+                    "verify": "touch .verify-started && while [ ! -f .release ]; do sleep 0.02; done"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let started_marker = dir.path().join(".verify-started");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !started_marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for hold verify to acquire WorkspaceLocks"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. Send `base.concurrency` (2) more verified edits; both finish LLM calls and queue on WorkspaceLocks.
+    for (id, file) in [(2, "q1.txt"), (3, "q2.txt")] {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [file],
+                        "instruction": "QUEUED_EDIT",
+                        "verify": "exit 0"
+                    }
+                }
+            })
+        )
+        .unwrap();
+    }
+    stdin.flush().unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while edit_calls.load(Ordering::SeqCst) < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for queued verify calls to finish LLM inference"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Give both queued tasks a moment to drop their permits and block on WorkspaceLocks.
+    thread::sleep(Duration::from_millis(40));
+
+    // 3. Send mercury_generate; it must complete while the 2 verify calls remain queued.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "hi" }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let gen_reply = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mercury_generate must not be starved by base.concurrency queued verify calls");
+    assert_eq!(gen_reply["id"], 4);
+    assert_eq!(gen_reply["result"]["isError"], false);
+
+    // 4. Release the active verify lock and confirm all 3 verified edits finish cleanly.
+    std::fs::write(dir.path().join(".release"), "go").unwrap();
+    drop(stdin);
+
+    let mut remaining = Vec::new();
+    for _ in 0..3 {
+        remaining.push(
+            line_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("verified edit reply should arrive after release"),
+        );
+    }
+    for r in &remaining {
+        assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
+        assert_eq!(r["result"]["structuredContent"]["verify"]["passed"], true);
+    }
+
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    reader_handle.join().unwrap();
+}
+
+#[test]
+fn mcp_external_modification_during_inference_triggers_stale_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh.txt");
+    let stale = dir.path().join("stale.txt");
+    std::fs::write(&fresh, "orig-fresh\n").unwrap();
+    std::fs::write(&stale, "orig-stale\n").unwrap();
+
+    let stale_for_stub = stale.clone();
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("orig-stale") {
+            std::fs::write(&stale_for_stub, "external-edit\n").unwrap();
+        }
+        (200, reply("```\nmodel-edit\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": {
+                "files": ["fresh.txt", "stale.txt"],
+                "instruction": "update",
+                "verify": "exit 0"
+            }
+        }
+    })
+    .to_string();
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        reply["result"]["structuredContent"].get("verify").is_none(),
+        "verify must not run when a staleness conflict occurs: {reply}"
+    );
+    let files = reply["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap();
+    assert_eq!(files[0]["written"], false);
+    assert_eq!(files[1]["ok"], false);
+    assert_eq!(files[1]["written"], false);
+    assert!(files[1]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("stale file conflict"));
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "orig-fresh\n");
+    assert_eq!(std::fs::read_to_string(&stale).unwrap(), "external-edit\n");
 }
 
 #[test]

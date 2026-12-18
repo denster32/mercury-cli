@@ -736,9 +736,65 @@ pub(crate) async fn verify_and_rollback(
     Some((report, reverted))
 }
 
-/// Run every job concurrently, then (if asked) write all changes, verify once,
-/// and roll every write back on verification failure.
-pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
+/// Output of Phase 1 (`prepare_jobs`): inference completed without touching disk.
+pub(crate) struct PreparedJobs {
+    pub(crate) files: Vec<FileReport>,
+    usage: Usage,
+    started: Instant,
+}
+
+impl PreparedJobs {
+    pub(crate) fn has_changes(&self) -> bool {
+        self.files.iter().any(|f| f.ok && f.changed)
+    }
+
+    pub(crate) fn changed_paths(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter(|f| f.ok && f.changed)
+            .map(|f| PathBuf::from(&f.path))
+            .collect()
+    }
+
+    pub(crate) fn into_report(self) -> RunReport {
+        let ok = self.files.iter().all(|f| f.ok);
+        RunReport {
+            ok,
+            files: self.files,
+            verify: None,
+            usage: self.usage,
+            wall_ms: self.started.elapsed().as_millis() as u64,
+        }
+    }
+}
+
+/// Check whether `path` on disk still matches the pre-inference snapshot.
+/// Returns a human-readable conflict message if the file changed or cannot be read.
+pub(crate) async fn check_file_stale(
+    path: &Path,
+    expected_original: Option<&str>,
+) -> Option<String> {
+    let expected = expected_original?;
+    match tokio::fs::read_to_string(path).await {
+        Ok(current) if current == expected => None,
+        Ok(_) => Some(format!(
+            "stale file conflict: {} changed on disk during inference",
+            path.display()
+        )),
+        Err(e) => Some(format!(
+            "stale file conflict: {} could not be verified on disk before write: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Phase 1: check duplicates, read target files, resolve edit ranges, and call
+/// the remote LLM without writing anything to disk.
+pub(crate) async fn prepare_jobs(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+) -> PreparedJobs {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
@@ -746,7 +802,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
     } else {
         vec![None; jobs.len()]
     };
-    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), opts.concurrency, |i| {
+    let files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), opts.concurrency, |i| {
         let dup = dups[i].clone();
         async move {
             match dup {
@@ -764,9 +820,36 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
         }
     }
 
+    PreparedJobs {
+        files,
+        usage,
+        started,
+    }
+}
+
+/// Phase 2: optionally check file freshness, write changed files atomically,
+/// run `verify`, and roll back on verification failure.
+pub(crate) async fn commit_jobs(
+    mut prepared: PreparedJobs,
+    opts: &RunOptions,
+    check_stale: bool,
+) -> RunReport {
     let mut verify = None;
     if opts.write {
-        for f in files.iter_mut().filter(|f| f.ok && f.changed) {
+        if check_stale {
+            let mut any_stale = false;
+            for f in prepared.files.iter_mut().filter(|f| f.ok && f.changed) {
+                if let Some(err) = check_file_stale(Path::new(&f.path), f.original()).await {
+                    f.ok = false;
+                    f.error = Some(err);
+                    any_stale = true;
+                }
+            }
+            if any_stale && opts.verify.is_some() {
+                return prepared.into_report();
+            }
+        }
+        for f in prepared.files.iter_mut().filter(|f| f.ok && f.changed) {
             let content = f.new_content.as_deref().unwrap_or_default();
             match write_atomic(Path::new(&f.path), content).await {
                 Ok(()) => f.written = true,
@@ -777,7 +860,8 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
             }
         }
         let verify_outcome = {
-            let written: Vec<(&Path, &str)> = files
+            let written: Vec<(&Path, &str)> = prepared
+                .files
                 .iter()
                 .filter(|f| f.written)
                 .map(|f| {
@@ -790,7 +874,7 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
             verify_and_rollback(opts, &written).await
         };
         if let Some((report, reverted)) = verify_outcome {
-            for f in files.iter_mut().filter(|f| f.written) {
+            for f in prepared.files.iter_mut().filter(|f| f.written) {
                 if reverted.contains(Path::new(&f.path)) {
                     f.written = false;
                     f.reverted = true;
@@ -800,14 +884,21 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
         }
     }
 
-    let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let ok = prepared.files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
-        files,
+        files: prepared.files,
         verify,
-        usage,
-        wall_ms: started.elapsed().as_millis() as u64,
+        usage: prepared.usage,
+        wall_ms: prepared.started.elapsed().as_millis() as u64,
     }
+}
+
+/// Run every job concurrently, then (if asked) write all changes, verify once,
+/// and roll every write back on verification failure.
+pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
+    let prepared = prepare_jobs(client, jobs, opts).await;
+    commit_jobs(prepared, opts, false).await
 }
 
 /// Read `--context` files as (path, body) pairs.
@@ -1476,6 +1567,164 @@ mod tests {
         assert_eq!(reqs[0]["max_tokens"], 77);
         assert_ne!(reqs[1]["max_tokens"], 77);
         assert!(reqs[1]["max_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn commit_jobs_detects_stale_file_conflict_without_clobbering() {
+        let client = spawn_edit_stub("model-output\n", None).await;
+
+        // Non-verify: stale file fails without clobbering; fresh file still writes.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let fresh = dir.path().join("fresh.txt");
+            let stale = dir.path().join("stale.txt");
+            std::fs::write(&fresh, "orig-fresh\n").unwrap();
+            std::fs::write(&stale, "orig-stale\n").unwrap();
+            let jobs = vec![
+                FileJob {
+                    path: fresh.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                    },
+                },
+                FileJob {
+                    path: stale.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                    },
+                },
+            ];
+            let opts = RunOptions {
+                write: true,
+                concurrency: 2,
+                ..Default::default()
+            };
+            let prepared = prepare_jobs(&client, &jobs, &opts).await;
+            // External edit between prepare and commit.
+            std::fs::write(&stale, "external-newer\n").unwrap();
+
+            let report = commit_jobs(prepared, &opts, true).await;
+            assert!(!report.ok);
+            assert!(report.files[0].ok && report.files[0].written);
+            assert!(!report.files[1].ok && !report.files[1].written);
+            assert!(report.files[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale file conflict"));
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "model-output\n");
+            assert_eq!(std::fs::read_to_string(&stale).unwrap(), "external-newer\n");
+        }
+
+        // Verify set: staleness conflict aborts all writes and skips verify.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let fresh = dir.path().join("fresh.txt");
+            let stale = dir.path().join("stale.txt");
+            std::fs::write(&fresh, "orig-fresh\n").unwrap();
+            std::fs::write(&stale, "orig-stale\n").unwrap();
+            let jobs = vec![
+                FileJob {
+                    path: fresh.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                    },
+                },
+                FileJob {
+                    path: stale.clone(),
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                    },
+                },
+            ];
+            let opts = RunOptions {
+                write: true,
+                verify: Some("exit 0".into()),
+                verify_timeout: Duration::from_secs(10),
+                concurrency: 2,
+                ..Default::default()
+            };
+            let prepared = prepare_jobs(&client, &jobs, &opts).await;
+            std::fs::write(&stale, "external-newer\n").unwrap();
+
+            let report = commit_jobs(prepared, &opts, true).await;
+            assert!(!report.ok);
+            assert!(
+                report.verify.is_none(),
+                "verify must not run on stale state"
+            );
+            assert!(!report.files[0].written);
+            assert!(!report.files[1].ok && !report.files[1].written);
+            assert!(report.files[1]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("stale file conflict"));
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "orig-fresh\n");
+            assert_eq!(std::fs::read_to_string(&stale).unwrap(), "external-newer\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_and_commit_rolls_back_on_failed_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&b, "orig-b\n").unwrap();
+        let jobs = vec![
+            FileJob {
+                path: a.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                },
+            },
+            FileJob {
+                path: b.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                },
+            },
+        ];
+        let client = spawn_edit_stub("updated\n", None).await;
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 2,
+            ..Default::default()
+        };
+        let prepared = prepare_jobs(&client, &jobs, &opts).await;
+        // Phase 1 must not touch disk.
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+
+        let report = commit_jobs(prepared, &opts, true).await;
+        assert!(!report.ok);
+        assert!(!report.verify.as_ref().unwrap().passed);
+        for f in &report.files {
+            assert!(f.ok && f.changed && !f.written && f.reverted);
+        }
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
     }
 }
 

@@ -29,13 +29,13 @@ use crate::tasks::{self, GenRequest};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Coordinates concurrent mutating MCP tool calls within a single `mercury mcp`
-/// server process:
-/// - Calls with `verify` hold an exclusive workspace write lock across read,
-///   model call, write, verify, and rollback.
+/// server process during commit:
+/// - Calls with `verify` hold an exclusive workspace write lock across
+///   staleness check, atomic write, verify, and rollback.
 /// - Mutating calls without `verify` hold a shared workspace read lock plus
-///   per-path mutexes acquired in sorted canonical path order.
-/// - Read-only calls (`mercury_generate`, dry-run edits/fills/batches) bypass
-///   these locks entirely.
+///   per-path mutexes acquired in sorted canonical path order during commit.
+/// - Read-only calls (`mercury_generate`, dry-run or no-op edits/fills/batches)
+///   and all remote LLM inference bypass these locks entirely.
 #[derive(Default)]
 struct WorkspaceLocks {
     workspace: Arc<RwLock<()>>,
@@ -389,6 +389,7 @@ async fn call_tool(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    sem: &Semaphore,
     name: &str,
     args: &Value,
 ) -> Result<(Value, bool)> {
@@ -407,15 +408,9 @@ async fn call_tool(
                 anyhow::bail!("specify at most one of `lines`, `regex`, or `symbol`");
             }
             let write = parsed.write || parsed.verify.is_some();
-            let _guard = if write {
-                locks.acquire(parsed.verify.is_some(), &parsed.files).await
-            } else {
-                None
-            };
             let jobs: Vec<FileJob> = parsed
                 .files
-                .iter()
-                .cloned()
+                .into_iter()
                 .map(|path| FileJob {
                     path,
                     task: FileTask::Edit {
@@ -426,14 +421,25 @@ async fn call_tool(
                     },
                 })
                 .collect();
-            let opts = RunOptions {
-                write,
-                verify: parsed.verify,
-                context: ops::read_context(&parsed.context_files).await?,
-                max_tokens: parsed.max_tokens.or(base.max_tokens),
-                ..base.clone()
+            let (opts, prepared) = {
+                let _permit = sem.acquire().await.expect("semaphore open");
+                let opts = RunOptions {
+                    write,
+                    verify: parsed.verify,
+                    context: ops::read_context(&parsed.context_files).await?,
+                    max_tokens: parsed.max_tokens.or(base.max_tokens),
+                    ..base.clone()
+                };
+                let prepared = ops::prepare_jobs(client, &jobs, &opts).await;
+                (opts, prepared)
             };
-            let report = ops::run_jobs(client, &jobs, &opts).await;
+            let report = if write && prepared.has_changes() {
+                let changed_paths = prepared.changed_paths();
+                let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
+                ops::commit_jobs(prepared, &opts, true).await
+            } else {
+                prepared.into_report()
+            };
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_fill" => {
@@ -441,34 +447,39 @@ async fn call_tool(
             let scoped = scoped_client(client, parsed.profile.as_deref())?;
             let client = scoped.as_ref().unwrap_or(client);
             let write = parsed.write || parsed.verify.is_some();
-            let _guard = if write {
-                locks
-                    .acquire(parsed.verify.is_some(), std::slice::from_ref(&parsed.file))
-                    .await
-            } else {
-                None
-            };
             let job = FileJob {
-                path: parsed.file.clone(),
+                path: parsed.file,
                 task: FileTask::Fill {
                     marker: parsed.marker,
                     hint: parsed.hint,
                 },
             };
-            let opts = RunOptions {
-                write,
-                verify: parsed.verify,
-                context: ops::read_context(&parsed.context_files).await?,
-                max_tokens: parsed.max_tokens.or(base.max_tokens),
-                ..base.clone()
+            let (opts, prepared) = {
+                let _permit = sem.acquire().await.expect("semaphore open");
+                let opts = RunOptions {
+                    write,
+                    verify: parsed.verify,
+                    context: ops::read_context(&parsed.context_files).await?,
+                    max_tokens: parsed.max_tokens.or(base.max_tokens),
+                    ..base.clone()
+                };
+                let prepared = ops::prepare_jobs(client, &[job], &opts).await;
+                (opts, prepared)
             };
-            let report = ops::run_jobs(client, &[job], &opts).await;
+            let report = if write && prepared.has_changes() {
+                let changed_paths = prepared.changed_paths();
+                let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
+                ops::commit_jobs(prepared, &opts, true).await
+            } else {
+                prepared.into_report()
+            };
             Ok((serde_json::to_value(&report)?, report.ok))
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args)?;
             let scoped = scoped_client(client, parsed.profile.as_deref())?;
             let client = scoped.as_ref().unwrap_or(client);
+            let _permit = sem.acquire().await.expect("semaphore open");
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
@@ -493,24 +504,22 @@ async fn call_tool(
                 .collect::<Vec<_>>()
                 .join("\n");
             let jobs = batch::parse(&jsonl).await?;
-            let _guard = if write {
-                let target_paths: Vec<PathBuf> = jobs
-                    .iter()
-                    .filter_map(|j| match j {
-                        batch::Job::File { job, .. } => Some(job.path.clone()),
-                        batch::Job::Gen { .. } => None,
-                    })
-                    .collect();
-                locks.acquire(parsed.verify.is_some(), &target_paths).await
-            } else {
-                None
-            };
             let opts = RunOptions {
                 write,
                 verify: parsed.verify,
                 ..base.clone()
             };
-            let report = batch::run_with_report(client, jobs, &opts).await;
+            let prepared = {
+                let _permit = sem.acquire().await.expect("semaphore open");
+                batch::prepare(client, jobs, &opts).await
+            };
+            let report = if write && prepared.has_changes() {
+                let changed_paths = prepared.changed_paths();
+                let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
+                batch::commit(prepared, &opts, true).await
+            } else {
+                prepared.into_report()
+            };
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
             let ok = verify_ok
                 && report
@@ -537,13 +546,15 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
     let locks = WorkspaceLocks::default();
-    handle_with_locks(client, base, &locks, msg).await
+    let sem = Semaphore::new(base.concurrency.max(1));
+    handle_with_locks(client, base, &locks, &sem, msg).await
 }
 
 async fn handle_with_locks(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    sem: &Semaphore,
     msg: &Value,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -572,7 +583,7 @@ async fn handle_with_locks(
             };
             let call_client = client.with_fresh_ledger();
             let outcome = match args_res {
-                Ok(args) => call_tool(&call_client, base, locks, name, &args).await,
+                Ok(args) => call_tool(&call_client, base, locks, sem, name, &args).await,
                 Err(e) => Err(e),
             };
             match outcome {
@@ -624,20 +635,14 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
         }
         match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
-                let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && msg.get("id").is_some();
                 let client = Arc::clone(&client);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
                 let stdout = Arc::clone(&stdout);
                 let sem = Arc::clone(&sem);
                 tasks.spawn(async move {
-                    let _permit = if is_tool_call {
-                        Some(sem.acquire_owned().await.expect("semaphore open"))
-                    } else {
-                        None
-                    };
-                    if let Some(reply) = handle_with_locks(&client, &base, &locks, &msg).await {
+                    if let Some(reply) = handle_with_locks(&client, &base, &locks, &sem, &msg).await
+                    {
                         write_reply(&stdout, &reply).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -926,5 +931,93 @@ mod tests {
         })
         .await
         .expect("sorted path locking must not deadlock");
+    }
+
+    #[tokio::test]
+    async fn queued_verify_calls_do_not_starve_generate() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("f1.txt");
+        let f2 = dir.path().join("f2.txt");
+        std::fs::write(&f1, "orig1\n").unwrap();
+        std::fs::write(&f2, "orig2\n").unwrap();
+
+        let (client, recorded) = crate::test_support::mock_client("updated\n");
+        let client = Arc::new(client);
+        let base = Arc::new(default_options(2));
+        let locks = Arc::new(WorkspaceLocks::default());
+        let sem = Arc::new(Semaphore::new(base.concurrency));
+
+        // Simulate an active verify commit holding the exclusive workspace lock.
+        let active_verify_guard = locks.acquire(true, &[]).await;
+
+        // Spawn `base.concurrency` (2) verified edits; both complete inference,
+        // drop their semaphore permits, and queue on `WorkspaceLocks`.
+        let mut verify_tasks = Vec::new();
+        for (id, file) in [(1, f1), (2, f2)] {
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [file.to_string_lossy()],
+                        "instruction": "update",
+                        "verify": "exit 0"
+                    }
+                }
+            });
+            let c = Arc::clone(&client);
+            let b = Arc::clone(&base);
+            let l = Arc::clone(&locks);
+            let s = Arc::clone(&sem);
+            verify_tasks.push(tokio::spawn(async move {
+                handle_with_locks(&c, &b, &l, &s, &msg).await
+            }));
+        }
+
+        // Wait until both verified calls have finished LLM inference and released permits.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = recorded.lock().unwrap().len();
+                if done >= 2 && sem.available_permits() == base.concurrency {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("queued verify calls should release semaphore permits while waiting on locks");
+
+        // A concurrent mercury_generate must complete immediately while both verify calls are queued.
+        let gen_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "hello" }
+            }
+        });
+        let gen_reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with_locks(&client, &base, &locks, &sem, &gen_msg),
+        )
+        .await
+        .expect("mercury_generate must not be starved by queued verify calls")
+        .expect("mercury_generate should return a response");
+        assert_eq!(gen_reply["id"], 3);
+        assert_eq!(gen_reply["result"]["isError"], false);
+
+        // Release the active verify lock so queued edits finish cleanly.
+        drop(active_verify_guard);
+        for t in verify_tasks {
+            let reply = tokio::time::timeout(Duration::from_secs(5), t)
+                .await
+                .expect("queued verify edit should complete after lock release")
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], false);
+        }
     }
 }
