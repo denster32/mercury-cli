@@ -7461,7 +7461,6 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
         vec!["--dry-run", "init"],
         vec!["--dry-run", "providers"],
         vec!["--dry-run", "doctor"],
-        vec!["--dry-run", "mcp"],
         vec!["--dry-run", "completions", "bash"],
         vec!["--dry-run", "gen", "--stream", "hi"],
     ] {
@@ -8696,5 +8695,348 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
         .contains("invalid JSON schema"));
 
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
+    assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn mcp_dry_run_all_tools_zero_http_schema_valid_and_no_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_path = dir.path().join("a.rs");
+    let fill_path = dir.path().join("f.rs");
+    let verify_marker = dir.path().join("verify_ran.txt");
+    let edit_orig = "fn one() {\n    let x = 1;\n}\n";
+    let fill_orig = "fn f() {\n    // MERCURY:FILL body\n}\n";
+    std::fs::write(&edit_path, edit_orig).unwrap();
+    std::fs::write(&fill_path, fill_orig).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+    let touch_cmd = format!("echo ran > {}", verify_marker.display());
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"mercury_edit",
+                "arguments":{
+                    "files":["a.rs"],
+                    "instruction":"update one",
+                    "symbol":"one",
+                    "write":true,
+                    "verify":touch_cmd,
+                    "dry_run":true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"mercury_fill",
+                "arguments":{
+                    "file":"f.rs",
+                    "write":true,
+                    "verify":touch_cmd,
+                    "dry_run":true
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{
+                "name":"mercury_generate",
+                "arguments":{
+                    "prompt":"hello",
+                    "max_tokens":128,
+                    "dry_run":true
+                },
+                "_meta":{"progressToken":"tok-dry-run"}
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[
+                        {"id":"e1","op":"edit","file":"a.rs","instruction":"inc","symbol":"one"},
+                        {"id":"f1","op":"fill","file":"f.rs"},
+                        {"id":"g1","op":"gen","prompt":"hi","max_tokens":64}
+                    ],
+                    "write":true,
+                    "verify":touch_cmd,
+                    "dry_run":true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // No progress notifications should be emitted in dry_run mode.
+    assert!(
+        frames
+            .iter()
+            .all(|f| f.get("method").and_then(Value::as_str) != Some("notifications/progress")),
+        "dry_run must not stream progress notifications: {frames:?}"
+    );
+
+    let reply_by_id = |id: i64| frames.iter().find(|r| r["id"] == id).unwrap();
+    let tools = reply_by_id(1)["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+
+    for (id, name) in [
+        (2, "mercury_edit"),
+        (3, "mercury_fill"),
+        (4, "mercury_generate"),
+        (5, "mercury_batch"),
+    ] {
+        let r = reply_by_id(id);
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["ok"], true, "{name}: {sc}");
+        assert_eq!(sc["dry_run"], true, "{name}: {sc}");
+        assert_matches_schema(sc, &tool(name)["outputSchema"], name);
+    }
+
+    assert_eq!(
+        reply_by_id(2)["result"]["structuredContent"]["files"][0]["dry_run"]["lines"],
+        "1:3"
+    );
+    assert_eq!(
+        reply_by_id(3)["result"]["structuredContent"]["files"][0]["dry_run"]["line"],
+        2
+    );
+    assert_eq!(
+        reply_by_id(4)["result"]["structuredContent"]["max_completion_tokens"],
+        128
+    );
+    assert!(
+        reply_by_id(4)["result"]["structuredContent"]["cost_usd"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+    let batch_results = reply_by_id(5)["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(batch_results.len(), 3);
+    assert_eq!(batch_results[0]["dry_run"]["lines"], "1:3");
+    assert_eq!(batch_results[1]["dry_run"]["line"], 2);
+    assert_eq!(batch_results[2]["dry_run"]["max_completion_tokens"], 64);
+
+    assert_eq!(stub.count(), 0);
+    assert!(!verify_marker.exists());
+    assert_eq!(std::fs::read_to_string(&edit_path).unwrap(), edit_orig);
+    assert_eq!(std::fs::read_to_string(&fill_path).unwrap(), fill_orig);
+}
+
+#[test]
+fn mcp_server_dry_run_flag_forces_dry_run_and_unpriced_schema_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("f.rs"),
+        "fn f() {\n    // MERCURY:FILL\n}\n",
+    )
+    .unwrap();
+
+    // Unpriced provider -> cost_usd is null; verifies schema allows ["number", "null"].
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = []
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"mercury_edit","arguments":{"files":["a.rs"],"instruction":"x","write":true}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"mercury_fill","arguments":{"file":"f.rs","write":true}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"mercury_generate","arguments":{"prompt":"hi"}}
+        }),
+        json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"g1","op":"gen","prompt":"hi"}],"write":true}}
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["mcp", "--dry-run"])
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let reply_by_id = |id: i64| frames.iter().find(|r| r["id"] == id).unwrap();
+    let tools = reply_by_id(1)["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+
+    for (id, name) in [
+        (2, "mercury_edit"),
+        (3, "mercury_fill"),
+        (4, "mercury_generate"),
+        (5, "mercury_batch"),
+    ] {
+        let r = reply_by_id(id);
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        let sc = &r["result"]["structuredContent"];
+        assert_eq!(sc["dry_run"], true, "{name}: {sc}");
+        assert_matches_schema(sc, &tool(name)["outputSchema"], name);
+    }
+    assert!(reply_by_id(4)["result"]["structuredContent"]["cost_usd"].is_null());
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn mcp_edit_rejects_multi_file_lines_and_batch_honors_skip_safety_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let big = (0..30)
+        .map(|i| format!("let line_{i} = \"boilerplate line content\";\n"))
+        .collect::<String>();
+    std::fs::write(&a, &big).unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```\nlet line_0 = 1;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = [
+        // 1. Multi-file lines rejected before HTTP
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{
+                "name":"mercury_edit",
+                "arguments":{
+                    "files":["a.rs","b.rs"],
+                    "instruction":"edit",
+                    "lines":"1:2"
+                }
+            }
+        }),
+        // 2. Batch without skip_safety_guards fails severe-truncation guard
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[{"id":"j1","op":"edit","file":"a.rs","instruction":"trim"}]
+                }
+            }
+        }),
+        // 3. Batch with top-level skip_safety_guards=true succeeds and writes
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"mercury_batch",
+                "arguments":{
+                    "jobs":[{"id":"j1","op":"edit","file":"a.rs","instruction":"trim"}],
+                    "skip_safety_guards":true,
+                    "write":true
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let frames: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let reply_by_id = |id: i64| frames.iter().find(|r| r["id"] == id).unwrap();
+
+    let r1 = reply_by_id(1);
+    assert_eq!(r1["result"]["isError"], true);
+    assert!(
+        r1["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--lines applies to a single file"),
+        "got: {r1}"
+    );
+
+    let r2 = reply_by_id(2);
+    assert_eq!(r2["result"]["isError"], true);
+    assert_eq!(r2["result"]["structuredContent"]["results"][0]["ok"], false);
+
+    let r3 = reply_by_id(3);
+    assert_eq!(r3["result"]["isError"], false, "got: {r3}");
+    assert_eq!(r3["result"]["structuredContent"]["results"][0]["ok"], true);
+    assert_eq!(
+        r3["result"]["structuredContent"]["results"][0]["written"],
+        true
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "let line_0 = 1;\n");
+    // Only calls 2 and 3 hit the stub; call 1 was rejected before any provider call.
     assert_eq!(stub.count(), 2);
 }

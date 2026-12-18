@@ -814,6 +814,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Mcp { timeout } => {
             let client = ctx.client()?;
             let mut base = mcp::default_options(ctx.concurrency());
+            base.dry_run = ctx.g.dry_run;
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
             mcp::serve(client, base).await?;
@@ -1135,9 +1136,10 @@ fn check_dry_run(
         Command::Init { .. }
         | Command::Providers
         | Command::Doctor
-        | Command::Mcp { .. }
         | Command::Completions { .. }
-        | Command::Bench { .. } => "--dry-run is only supported for gen, edit, fill, and batch",
+        | Command::Bench { .. } => {
+            "--dry-run is only supported for gen, edit, fill, batch, and mcp"
+        }
         Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
         _ => return None,
     };
@@ -1174,11 +1176,11 @@ fn check_usage(
         {
             "empty instruction"
         }
-        Command::Edit {
-            files,
-            lines: Some(_),
-            ..
-        } if files.len() > 1 => "--lines applies to a single file",
+        Command::Edit { files, lines, .. }
+            if tasks::validate_lines_target_count(lines.as_deref(), files.len()).is_err() =>
+        {
+            tasks::MULTI_FILE_LINES_ERR
+        }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -1749,11 +1751,6 @@ mod tests {
             },
             Command::Providers,
             Command::Doctor,
-            Command::Mcp {
-                timeout: VerifyTimeoutArgs {
-                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
-                },
-            },
             Command::Completions {
                 shell: clap_complete::Shell::Bash,
             },
@@ -1823,6 +1820,16 @@ mod tests {
         };
         assert_eq!(
             check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
+            None
+        );
+
+        let mcp_cmd = Command::Mcp {
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
+        };
+        assert_eq!(
+            check_dry_run(&mcp_cmd, true, true, &mut stdout, &mut stderr),
             None
         );
     }

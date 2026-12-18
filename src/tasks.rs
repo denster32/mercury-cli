@@ -226,6 +226,17 @@ impl std::str::FromStr for LineRange {
     }
 }
 
+/// Error message when `lines` is combined with more than one target file.
+pub const MULTI_FILE_LINES_ERR: &str = "--lines applies to a single file";
+
+/// Validate that `lines` is not applied across multiple target files.
+pub fn validate_lines_target_count(lines: Option<&str>, file_count: usize) -> Result<()> {
+    if lines.is_some() && file_count > 1 {
+        bail!("{MULTI_FILE_LINES_ERR}");
+    }
+    Ok(())
+}
+
 /// Validate that at most one of `lines`, `regex`, or `symbol` is specified.
 pub fn validate_edit_selectors(
     lines: Option<&str>,
@@ -2123,6 +2134,19 @@ class Loader:
                 .to_string();
             assert_eq!(err, "specify at most one of `lines`, `regex`, or `symbol`");
         }
+    }
+
+    #[test]
+    fn validate_lines_target_count_rejects_multiple_files() {
+        assert!(validate_lines_target_count(None, 0).is_ok());
+        assert!(validate_lines_target_count(None, 3).is_ok());
+        assert!(validate_lines_target_count(Some("1:2"), 0).is_ok());
+        assert!(validate_lines_target_count(Some("1:2"), 1).is_ok());
+
+        let err = validate_lines_target_count(Some("1:2"), 2)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, MULTI_FILE_LINES_ERR);
     }
 
     #[test]
