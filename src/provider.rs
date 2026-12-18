@@ -1159,24 +1159,14 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::test_support::{ok_completion_body, stub_provider, MockServer};
 
     fn provider() -> Provider {
-        let mut extra = BTreeMap::new();
-        extra.insert("steps".into(), toml::Value::Integer(32));
-        Provider {
-            base_url: "http://x/v1".into(),
-            model: "m".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra,
-            profiles: BTreeMap::new(),
-            timeout_secs: None,
-            request_usage_cost: true,
-        }
+        let mut p = stub_provider("http://x/v1");
+        p.model = "m".into();
+        p.extra.insert("steps".into(), toml::Value::Integer(32));
+        p.request_usage_cost = true;
+        p
     }
 
     #[test]
@@ -1369,95 +1359,29 @@ mod tests {
         assert_eq!(truncate("héllo", 2), "h…");
     }
 
-    struct MiniStub {
-        url: String,
-        hits: Arc<AtomicU64>,
-    }
-
-    impl MiniStub {
-        fn start(handler: impl Fn(u64) -> (u16, Value) + Send + Sync + 'static) -> Self {
-            use std::io::{BufRead, BufReader, Read, Write};
-            use std::net::TcpListener;
-
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/v1", listener.local_addr().unwrap());
-            let hits = Arc::new(AtomicU64::new(0));
-            let hits_bg = hits.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let mut body = vec![0; len];
-                    let _ = reader.read_exact(&mut body);
-                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                    let (status, resp) = handler(n);
-                    let text = resp.to_string();
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                        text.len()
-                    );
-                }
-            });
-            Self { url, hits }
-        }
-
-        fn count(&self) -> u64 {
-            self.hits.load(Ordering::SeqCst)
-        }
-    }
-
-    fn stub_provider(url: &str) -> Provider {
-        Provider {
-            base_url: url.into(),
-            model: "m".into(),
-            api_key_env: None,
-            diffusion: false,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: Some(5),
-            request_usage_cost: false,
-        }
-    }
-
-    fn ok_body(text: &str) -> Value {
-        json!({
-            "model": "m",
-            "choices": [{ "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
-            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-        })
+    fn cooldown_provider(url: &str) -> Provider {
+        let mut p = stub_provider(url);
+        p.model = "m".into();
+        p.diffusion = false;
+        p.timeout_secs = Some(5);
+        p
     }
 
     #[tokio::test]
     async fn expired_cooldown_retries_recovered_primary() {
-        let primary = MiniStub::start(|n| {
+        let primary = MockServer::start(|n| {
             if n == 1 {
                 (503, json!({"error": "down"}))
             } else {
-                (200, ok_body("from primary"))
+                (200, ok_completion_body("from primary"))
             }
         });
-        let secondary = MiniStub::start(|_| (200, ok_body("from secondary")));
+        let secondary = MockServer::start_ok("from secondary");
 
         let mut client = Client::new(
             vec![
-                ("primary".into(), stub_provider(&primary.url)),
-                ("secondary".into(), stub_provider(&secondary.url)),
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
             ],
             Ledger::new(None),
         );
@@ -1499,13 +1423,13 @@ mod tests {
 
     #[tokio::test]
     async fn all_candidates_in_cooldown_still_attempts_and_returns_error() {
-        let p1 = MiniStub::start(|_| (503, json!({"error": "p1 down"})));
-        let p2 = MiniStub::start(|_| (503, json!({"error": "p2 down"})));
+        let p1 = MockServer::start(|_| (503, json!({"error": "p1 down"})));
+        let p2 = MockServer::start(|_| (503, json!({"error": "p2 down"})));
 
         let mut client = Client::new(
             vec![
-                ("p1".into(), stub_provider(&p1.url)),
-                ("p2".into(), stub_provider(&p2.url)),
+                ("p1".into(), cooldown_provider(&p1.url)),
+                ("p2".into(), cooldown_provider(&p2.url)),
             ],
             Ledger::new(None),
         );
@@ -1530,19 +1454,19 @@ mod tests {
 
     #[tokio::test]
     async fn non_transport_error_does_not_trigger_cooldown() {
-        let primary = MiniStub::start(|n| {
+        let primary = MockServer::start(|n| {
             if n == 1 {
                 (400, json!({"error": "bad request"}))
             } else {
-                (200, ok_body("ok"))
+                (200, ok_completion_body("ok"))
             }
         });
-        let secondary = MiniStub::start(|_| (200, ok_body("secondary")));
+        let secondary = MockServer::start_ok("secondary");
 
         let mut client = Client::new(
             vec![
-                ("primary".into(), stub_provider(&primary.url)),
-                ("secondary".into(), stub_provider(&secondary.url)),
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
             ],
             Ledger::new(None),
         );

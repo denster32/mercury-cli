@@ -12,3 +12,5 @@ pub mod mcp;
 pub mod ops;
 pub mod provider;
 pub mod tasks;
+#[cfg(test)]
+pub(crate) mod test_support;
