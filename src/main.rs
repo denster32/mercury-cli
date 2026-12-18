@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::config::{self, Config};
 use mercury::mcp;
-use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
+use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 
@@ -77,7 +77,7 @@ struct Global {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`).
+    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
     Gen {
         prompt: Option<String>,
         /// Context file to include (repeatable).
@@ -219,6 +219,49 @@ fn fmt_cost(c: Option<f64>) -> String {
         .unwrap_or_else(|| "cost n/a".into())
 }
 
+fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
+    if let Some(v) = verify {
+        if v.passed {
+            let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+        } else {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED ({}), all changes rolled back:\n{}",
+                v.command, v.output_tail
+            );
+        }
+    }
+}
+
+fn print_verify_status(verify: Option<&VerifyReport>) {
+    write_verify_status(verify, &mut std::io::stderr());
+}
+
+fn is_length_truncation_error(err: Option<&str>) -> bool {
+    err.is_some_and(|e| e.contains("finish_reason=length"))
+}
+
+fn is_batch_result_truncated(r: &Value) -> bool {
+    r["truncated"].as_bool().unwrap_or(false) || is_length_truncation_error(r["error"].as_str())
+}
+
+fn classify_exit(
+    verify: Option<&VerifyReport>,
+    all_ok: bool,
+    any_ok: bool,
+    any_truncated: bool,
+) -> u8 {
+    if verify.is_some_and(|v| !v.passed) {
+        exit::VERIFY_FAILED
+    } else if all_ok {
+        exit::OK
+    } else if any_ok || any_truncated {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    }
+}
+
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     if ctx.g.json {
         println!(
@@ -243,16 +286,7 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: no change to {}", f.path);
             }
         }
-        if let Some(v) = &report.verify {
-            if v.passed {
-                eprintln!("mercury: verify passed: {}", v.command);
-            } else {
-                eprintln!(
-                    "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                    v.command, v.output_tail
-                );
-            }
-        }
+        print_verify_status(report.verify.as_ref());
     }
     let first = report.files.iter().find_map(|f| f.meta.as_ref());
     if let Some(m) = first {
@@ -268,26 +302,49 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             fmt_cost(report.usage.cost_usd),
         ));
     }
-    if report.verify.as_ref().is_some_and(|v| !v.passed) {
-        exit::VERIFY_FAILED
-    } else if !report.ok {
-        let any_ok = report.files.iter().any(|f| f.ok);
-        let any_truncated = report.files.iter().any(|f| {
-            f.error
-                .as_deref()
-                .is_some_and(|e| e.contains("finish_reason=length"))
-        });
-        if any_ok || any_truncated {
-            exit::PARTIAL
-        } else {
-            exit::ERROR
-        }
+    let any_ok = report.files.iter().any(|f| f.ok);
+    let any_truncated = report
+        .files
+        .iter()
+        .any(|f| is_length_truncation_error(f.error.as_deref()));
+    classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
+}
+
+fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
+    let path = if global {
+        config::global_config_path().context("cannot locate a home directory")?
     } else {
-        exit::OK
+        PathBuf::from(config::PROJECT_CONFIG_NAME)
+    };
+    if path.exists() && !force {
+        bail!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        );
     }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, config::STARTER_CONFIG)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+            }))?
+        );
+    } else {
+        println!("wrote {}", path.display());
+    }
+    Ok(exit::OK)
 }
 
 async fn run(cli: Cli) -> Result<u8> {
+    if let Command::Init { global, force } = cli.command {
+        return run_init(global, force, cli.global.json);
+    }
+
     let cfg = Config::load(cli.global.config.as_deref())?;
     let ctx = Ctx { cfg, g: cli.global };
 
@@ -302,7 +359,20 @@ async fn run(cli: Cli) -> Result<u8> {
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
-                Some(p) => p.to_string(),
+                Some(p) => {
+                    if !std::io::stdin().is_terminal() {
+                        let stdin = read_stdin()?;
+                        if stdin.trim().is_empty() {
+                            p.to_string()
+                        } else if p.trim().is_empty() {
+                            stdin
+                        } else {
+                            format!("{p}\n\n{stdin}")
+                        }
+                    } else {
+                        p.to_string()
+                    }
+                }
             };
             if prompt.trim().is_empty() {
                 return Ok(emit_usage_error(
@@ -430,16 +500,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 }
                 println!("{r}");
             }
-            if let Some(v) = &report.verify {
-                if v.passed {
-                    eprintln!("mercury: verify passed: {}", v.command);
-                } else {
-                    eprintln!(
-                        "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                        v.command, v.output_tail
-                    );
-                }
-            }
+            print_verify_status(report.verify.as_ref());
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),
@@ -449,21 +510,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 .results
                 .iter()
                 .any(|r| r["ok"].as_bool().unwrap_or(false));
-            let any_truncated = report.results.iter().any(|r| {
-                r["truncated"].as_bool().unwrap_or(false)
-                    || r["error"]
-                        .as_str()
-                        .is_some_and(|e| e.contains("finish_reason=length"))
-            });
-            let code = if report.verify.as_ref().is_some_and(|v| !v.passed) {
-                exit::VERIFY_FAILED
-            } else if failed == 0 {
-                exit::OK
-            } else if any_ok || any_truncated {
-                exit::PARTIAL
-            } else {
-                exit::ERROR
-            };
+            let any_truncated = report.results.iter().any(is_batch_result_truncated);
+            let code = classify_exit(report.verify.as_ref(), failed == 0, any_ok, any_truncated);
             Ok(code)
         }
         Command::Mcp => {
@@ -538,35 +586,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
-        Command::Init { global, force } => {
-            let path = if global {
-                config::global_config_path().context("cannot locate a home directory")?
-            } else {
-                PathBuf::from(config::PROJECT_CONFIG_NAME)
-            };
-            if path.exists() && !force {
-                bail!(
-                    "{} already exists (use --force to overwrite)",
-                    path.display()
-                );
-            }
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, config::STARTER_CONFIG)?;
-            if ctx.g.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "path": path.display().to_string(),
-                    }))?
-                );
-            } else {
-                println!("wrote {}", path.display());
-            }
-            Ok(exit::OK)
-        }
+        Command::Init { .. } => unreachable!("handled before config load"),
     }
 }
 
@@ -762,7 +782,7 @@ fn check_usage(
         }
         Command::Gen {
             prompt: Some(p), ..
-        } if p != "-" && p.trim().is_empty() => "empty prompt",
+        } if p != "-" && p.trim().is_empty() && stdin_is_terminal => "empty prompt",
         Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
             "edit -i - needs instruction text on stdin"
         }
@@ -952,7 +972,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -962,7 +982,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, false, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -970,6 +990,15 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "mercury: empty prompt\n"
         );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 
     #[test]
@@ -1112,5 +1141,109 @@ mod tests {
         );
         assert!(stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    fn sample_verify(passed: bool) -> VerifyReport {
+        VerifyReport {
+            command: "cargo test".into(),
+            passed,
+            exit_code: Some(if passed { 0 } else { 1 }),
+            duration_ms: 42,
+            output_tail: "test failed".into(),
+        }
+    }
+
+    #[test]
+    fn write_verify_status_formats_pass_fail_and_none() {
+        let mut buf = Vec::new();
+        write_verify_status(None, &mut buf);
+        assert!(buf.is_empty());
+
+        write_verify_status(Some(&sample_verify(true)), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify passed: cargo test\n"
+        );
+
+        let mut buf = Vec::new();
+        write_verify_status(Some(&sample_verify(false)), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test), all changes rolled back:\ntest failed\n"
+        );
+    }
+
+    #[test]
+    fn classify_exit_covers_all_four_outcomes_and_precedence() {
+        let passed = sample_verify(true);
+        let failed = sample_verify(false);
+
+        assert_eq!(classify_exit(None, true, true, false), exit::OK);
+        assert_eq!(classify_exit(Some(&passed), true, true, false), exit::OK);
+        assert_eq!(classify_exit(None, false, false, false), exit::ERROR);
+        assert_eq!(
+            classify_exit(Some(&passed), false, false, false),
+            exit::ERROR
+        );
+        assert_eq!(classify_exit(None, false, true, false), exit::PARTIAL);
+        assert_eq!(classify_exit(None, false, false, true), exit::PARTIAL);
+        assert_eq!(
+            classify_exit(Some(&failed), true, true, false),
+            exit::VERIFY_FAILED
+        );
+        assert_eq!(
+            classify_exit(Some(&failed), false, true, true),
+            exit::VERIFY_FAILED
+        );
+        assert_eq!(
+            classify_exit(Some(&failed), false, false, false),
+            exit::VERIFY_FAILED
+        );
+    }
+
+    #[test]
+    fn truncation_helpers_detect_gen_flag_and_finish_reason_length() {
+        assert!(is_length_truncation_error(Some(
+            "model output truncated (finish_reason=length)"
+        )));
+        assert!(!is_length_truncation_error(Some("network error")));
+        assert!(!is_length_truncation_error(None));
+
+        let gen_truncated = json!({ "id": "g1", "ok": false, "truncated": true });
+        let edit_truncated =
+            json!({ "id": "e1", "ok": false, "error": "truncated: finish_reason=length" });
+        let normal_err = json!({ "id": "e2", "ok": false, "error": "boom" });
+
+        assert!(is_batch_result_truncated(&gen_truncated));
+        assert!(is_batch_result_truncated(&edit_truncated));
+        assert!(!is_batch_result_truncated(&normal_err));
+
+        assert_eq!(
+            classify_exit(
+                None,
+                false,
+                false,
+                [gen_truncated].iter().any(is_batch_result_truncated)
+            ),
+            exit::PARTIAL
+        );
+        assert_eq!(
+            classify_exit(
+                None,
+                false,
+                false,
+                [edit_truncated].iter().any(is_batch_result_truncated)
+            ),
+            exit::PARTIAL
+        );
+        assert_eq!(
+            classify_exit(
+                None,
+                false,
+                false,
+                [normal_err].iter().any(is_batch_result_truncated)
+            ),
+            exit::ERROR
+        );
     }
 }

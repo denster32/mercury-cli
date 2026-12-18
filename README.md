@@ -56,7 +56,7 @@ mercury doctor
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a region
-mercury edit src/*.rs -i "..." --verify "cargo test -q"             # auto-rollback on failure
+mercury edit src/*.rs -i "..." --verify "cargo test -q"             # auto-rollback on failure (--verify-timeout SECS, default 600)
 mercury edit handler.go -i "..." -c types.go -c errors.go           # read-only context files
 
 # Fill: put `MERCURY:FILL <hint>` on a line and let the model write it.
@@ -77,7 +77,7 @@ mercury batch jobs.jsonl --verify "cargo check"
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--profile`, `--config`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`).
+Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -108,26 +108,34 @@ claude mcp add mercury -- mercury mcp
 
 **Any agent with a shell**: add [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) to its instructions (or drop [skills/mercury/SKILL.md](skills/mercury/SKILL.md) into `~/.claude/skills/`). The short version: plan the change yourself, hand mercury a precise instruction, use `--verify`, and review the diff.
 
-**Codex** (MCP):
+**Codex** (`~/.codex/config.toml`):
 
-```bash
-codex mcp add mercury -- mercury mcp
+```toml
+[mcp_servers.mercury]
+command = "mercury"
+args = ["mcp"]
+
+[mcp_servers.mercury.env]
+ZENMUX_API_KEY = "your-zenmux-key"
 ```
 
-**Cursor** (`.cursor/mcp.json` or `~/.cursor/mcp.json`):
+**Cursor** (`.cursor/mcp.json`):
 
 ```json
 {
   "mcpServers": {
     "mercury": {
       "command": "mercury",
-      "args": ["mcp"]
+      "args": ["mcp"],
+      "env": {
+        "ZENMUX_API_KEY": "your-zenmux-key"
+      }
     }
   }
 }
 ```
 
-See [docs/AGENT_GUIDE.md#mcp-setup](docs/AGENT_GUIDE.md#mcp-setup) for Codex TOML config and other stdio MCP clients.
+Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas, global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
 
 ## Configuration
 
