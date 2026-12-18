@@ -186,10 +186,6 @@ pub fn resolve_edit_range(
     Ok(None)
 }
 
-fn byte_to_line(text: &str, byte_idx: usize) -> usize {
-    text[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1
-}
-
 fn resolve_regex_range(original: &str, pattern: &str) -> Result<LineRange> {
     if pattern.is_empty() {
         bail!("regex pattern cannot be empty");
@@ -199,11 +195,23 @@ fn resolve_regex_range(original: &str, pattern: &str) -> Result<LineRange> {
     let matches: Vec<LineRange> = if original.is_empty() {
         Vec::new()
     } else {
+        let bytes = original.as_bytes();
+        let mut cursor_byte = 0usize;
+        let mut cursor_line = 1usize;
+        let mut advance_to = |target_byte: usize| -> usize {
+            debug_assert!(target_byte >= cursor_byte);
+            cursor_line += bytes[cursor_byte..target_byte]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            cursor_byte = target_byte;
+            cursor_line
+        };
         re.find_iter(original)
             .map(|m| {
-                let start = byte_to_line(original, m.start());
+                let start = advance_to(m.start());
                 let end = if m.end() > m.start() {
-                    byte_to_line(original, m.end() - 1)
+                    advance_to(m.end() - 1)
                 } else {
                     start
                 };
@@ -1178,6 +1186,106 @@ mod tests {
         assert!(resolve_edit_range(src, Some("1:2"), Some("alpha"), None).is_err());
         assert!(resolve_edit_range(src, None, Some("alpha"), Some("foo")).is_err());
         assert!(resolve_edit_range(src, Some("1:2"), None, Some("foo")).is_err());
+    }
+
+    #[test]
+    fn resolve_regex_range_handles_empty_multiline_trailing_newline_utf8_and_large_inputs() {
+        // Empty input with empty-matching pattern still yields 0 matches.
+        let err = resolve_edit_range("", None, Some("^"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matched 0 times"), "got: {err}");
+
+        // Empty single match at start of file (m.start() == m.end() == 0).
+        assert_eq!(
+            resolve_edit_range("alpha\nbeta\n", None, Some("^"), None).unwrap(),
+            Some(LineRange { start: 1, end: 1 })
+        );
+
+        // Multiple empty matches across lines do not underflow and advance line numbers.
+        let err = resolve_edit_range("a\nb\nc", None, Some("(?m)^"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times (lines 1, 2, 3)"),
+            "got: {err}"
+        );
+
+        // Trailing-newline matches keep the match on its own line and leave '\n' for the next match.
+        let err = resolve_edit_range("a\nb\nc\n", None, Some(r"[a-z]\n"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times (lines 1, 2, 3)"),
+            "got: {err}"
+        );
+
+        // Single-byte newline matches leave '\n' to advance subsequent matches.
+        let err = resolve_edit_range("a\nb\nc\n", None, Some(r"\n"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times (lines 1, 2, 3)"),
+            "got: {err}"
+        );
+
+        // Multi-line LF and CRLF matches including trailing newlines.
+        assert_eq!(
+            resolve_edit_range("l1\nl2\nl3\nl4\n", None, Some(r"l2\nl3\n"), None).unwrap(),
+            Some(LineRange { start: 2, end: 3 })
+        );
+        assert_eq!(
+            resolve_edit_range(
+                "l1\r\nl2\r\nl3\r\nl4\r\n",
+                None,
+                Some(r"l2\r\nl3\r\n"),
+                None
+            )
+            .unwrap(),
+            Some(LineRange { start: 2, end: 3 })
+        );
+        let err = resolve_edit_range(
+            "a1\r\nb1\r\na2\r\nb2\r\n",
+            None,
+            Some(r"a\d\r\nb\d\r\n"),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("matched 2 times (lines 1:2, 3:4)"),
+            "got: {err}"
+        );
+
+        // Multi-byte UTF-8 match endings must not panic on non-char boundaries and must track lines.
+        let utf8_src = "line 1\ncafé\nnaïve — 🚀\ncafé\n";
+        assert_eq!(
+            resolve_edit_range(utf8_src, None, Some("🚀"), None).unwrap(),
+            Some(LineRange { start: 3, end: 3 })
+        );
+        let err = resolve_edit_range(utf8_src, None, Some("café"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matched 2 times (lines 2, 4)"), "got: {err}");
+
+        // Large multi-match input resolves linearly with exact count and line numbers.
+        let line_count = 25_000usize;
+        let large: String = (1..=line_count)
+            .map(|i| format!("let item_{i} = value;\n"))
+            .collect();
+        let err = resolve_edit_range(&large, None, Some("value"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("matched {line_count} times (lines 1, 2, 3, ")),
+            "unexpected prefix: {}",
+            &err[..err.len().min(120)]
+        );
+        assert!(
+            err.contains(", 24999, 25000); narrow the pattern or use --lines"),
+            "unexpected suffix: {}",
+            &err[err.len().saturating_sub(120)..]
+        );
     }
 
     #[test]
