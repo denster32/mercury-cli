@@ -36,6 +36,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Fixed
 
+- Post-write `--verify` rollback write failures are now surfaced instead of dropped: `verify.revert_errors` (an optional array of `{path, error}` objects, omitted when empty and declared in the MCP `verify` output schema) records every failed restore, un-reverted files in CLI, `batch`, and MCP reports are marked `ok: false` with `"error": "rollback failed: ..."` while keeping `written: true`, and CLI stderr warns with each failed path and error instead of claiming all changes rolled back.
 - Streaming requests drop `stream_options` when it is set to `null` or `false` instead of sending the literal, and a provider priced at zero no longer fails a `--max-cost` run when it omits `usage`.
 - `mercury doctor` now honors `--profile` and `--extra` in its probe requests, and rejects an unknown profile or a malformed `--extra` before sending any probe. Before, it ignored both.
 - TTY stdin usage errors for `edit -i -`, `batch`, and `gen -` now emit the JSON error envelope on stdout under `--json` instead of plain text on stderr.

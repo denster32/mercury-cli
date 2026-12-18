@@ -451,16 +451,21 @@ pub(crate) async fn run_with_report_and_normalized(
             .collect();
         ops::verify_and_rollback(opts, &written)
             .await
-            .map(|(report, reverted)| {
+            .map(|outcome| {
                 for (idx, path) in &written_indices {
-                    if reverted.contains(path) {
+                    if outcome.reverted.contains(path) {
                         if let Some(obj) = results[*idx].as_object_mut() {
                             obj.insert("written".into(), json!(false));
                             obj.insert("reverted".into(), json!(true));
                         }
+                    } else if let Some(err) = outcome.failed.get(path) {
+                        if let Some(obj) = results[*idx].as_object_mut() {
+                            obj.insert("ok".into(), json!(false));
+                            obj.insert("error".into(), json!(format!("rollback failed: {err}")));
+                        }
                     }
                 }
-                report
+                outcome.report
             })
     };
 
@@ -1065,5 +1070,75 @@ mod tests {
             !io_err.chain().any(|c| c.is::<UsageError>()),
             "missing context file should not be a UsageError, got: {io_err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_with_report_marks_unreverted_batch_entry_failed_with_error() {
+        use std::time::Duration;
+
+        use crate::provider::Ledger;
+        use crate::test_support::{ok_completion_body, stub_provider, MockServer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let bad = subdir.join("bad.txt");
+        std::fs::write(&good, "orig-good\n").unwrap();
+        std::fs::write(&bad, "orig-bad\n").unwrap();
+
+        let server = MockServer::start_with_handler(|_, _| (200, ok_completion_body("modified\n")));
+        let mut provider = stub_provider(&server.url);
+        provider.timeout_secs = Some(30);
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+
+        let subdir_str = subdir.display().to_string();
+        let verify_cmd = if cfg!(windows) {
+            format!("rmdir /S /Q \"{subdir_str}\" && type nul > \"{subdir_str}\" && exit /B 1")
+        } else {
+            format!("rm -rf \"{subdir_str}\" && printf x > \"{subdir_str}\" && exit 1")
+        };
+        let opts = RunOptions {
+            write: true,
+            verify: Some(verify_cmd),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let jsonl = format!(
+            "{}\n{}",
+            json!({"id": "bad", "op": "edit", "file": bad, "instruction": "modify"}),
+            json!({"id": "good", "op": "edit", "file": good, "instruction": "modify"}),
+        );
+        let jobs = parse(&jsonl).await.unwrap();
+
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert_eq!(report.results.len(), 2);
+
+        let bad_res = &report.results[0];
+        assert_eq!(bad_res["id"], "bad");
+        assert_eq!(bad_res["ok"], false);
+        assert_eq!(bad_res["written"], true);
+        assert!(bad_res.get("reverted").is_none());
+        let err = bad_res["error"]
+            .as_str()
+            .expect("un-reverted batch entry should include error");
+        assert!(
+            err.starts_with("rollback failed: "),
+            "unexpected error: {err}"
+        );
+
+        let good_res = &report.results[1];
+        assert_eq!(good_res["id"], "good");
+        assert_eq!(good_res["ok"], true);
+        assert_eq!(good_res["written"], false);
+        assert_eq!(good_res["reverted"], true);
+        assert!(good_res.get("error").is_none());
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good\n");
+
+        let verify = report.verify.as_ref().expect("verify should run");
+        assert!(!verify.passed);
+        assert_eq!(verify.revert_errors.len(), 1);
+        assert_eq!(verify.revert_errors[0].path, bad.display().to_string());
+        assert!(!verify.revert_errors[0].error.is_empty());
     }
 }
