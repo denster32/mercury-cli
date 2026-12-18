@@ -566,7 +566,6 @@ async fn generate_with_progress(
     req: &GenRequest,
     emitter: ProgressEmitter,
 ) -> Result<tasks::GenResult> {
-    let validator = req.schema.as_ref().map(tasks::compile_schema).transpose()?;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let forwarder = tokio::spawn(async move {
         let mut progress = 0u64;
@@ -588,7 +587,7 @@ async fn generate_with_progress(
     });
 
     let res = {
-        let schema_mode = validator.is_some();
+        let schema_mode = req.schema.is_some();
         let mut buffered_bytes = 0usize;
         let mut sink = |delta: &str| {
             if schema_mode {
@@ -606,12 +605,12 @@ async fn generate_with_progress(
     let _ = forwarder.await;
 
     let mut r = res?;
-    if let Some(validator) = validator {
+    if let Some(schema) = &req.schema {
         // Same contract as `tasks::generate`: structured output must be complete, valid JSON.
         if r.truncated {
             return Err(tasks::TruncatedError.into());
         }
-        r.output = tasks::extract_and_validate_json(&r.output, &validator)?;
+        r.output = tasks::extract_and_validate_json(&r.output, schema.validator())?;
     } else if req.code_only {
         r.output = tasks::extract_code(&r.output);
     }
@@ -711,7 +710,10 @@ async fn call_tool(
             if parsed.code_only && parsed.schema.is_some() {
                 anyhow::bail!("`schema` cannot be combined with `code_only`");
             }
-            let schema = parsed.schema.map(SchemaInput::resolve).transpose()?;
+            let schema = parsed
+                .schema
+                .map(SchemaInput::resolve_compiled)
+                .transpose()?;
             let client = client.with_optional_profile(parsed.overrides.profile.as_deref())?;
             let opts = base.with_overrides(&parsed.overrides, None);
             let req = GenRequest {
@@ -2077,6 +2079,68 @@ mod tests {
         assert!(
             !validator.is_valid(&incomplete_live),
             "incomplete live payload must fail gen_schema validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn mercury_generate_compiles_schema_once_without_recompiling_in_progress_path() {
+        let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let base = default_options(1);
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+
+        tasks::reset_schema_compile_count();
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": {
+                        "prompt": "emit json",
+                        "schema": schema
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "unexpected: {reply}");
+        assert_eq!(
+            tasks::schema_compile_count(),
+            1,
+            "mercury_generate must compile the schema once, not twice"
+        );
+
+        let compiled = tasks::CompiledSchema::from_value(schema).unwrap();
+        let req = GenRequest {
+            prompt: "emit json".into(),
+            system: None,
+            context: Vec::new(),
+            code_only: false,
+            schema: Some(compiled),
+            max_tokens: None,
+            temperature: None,
+        };
+        let emitter = ProgressEmitter {
+            token: json!("tok-1"),
+            stdout: Arc::new(Mutex::new(tokio::io::stdout())),
+        };
+        tasks::reset_schema_compile_count();
+        let res = generate_with_progress(&client, &req, emitter)
+            .await
+            .unwrap();
+        assert_eq!(res.output, r#"{"ok":true}"#);
+        assert_eq!(
+            tasks::schema_compile_count(),
+            0,
+            "generate_with_progress must reuse the pre-compiled validator"
         );
     }
 }
