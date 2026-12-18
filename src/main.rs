@@ -77,7 +77,7 @@ struct Global {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`).
+    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
     Gen {
         prompt: Option<String>,
         /// Context file to include (repeatable).
@@ -293,7 +293,41 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     }
 }
 
+fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
+    let path = if global {
+        config::global_config_path().context("cannot locate a home directory")?
+    } else {
+        PathBuf::from(config::PROJECT_CONFIG_NAME)
+    };
+    if path.exists() && !force {
+        bail!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, config::STARTER_CONFIG)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+            }))?
+        );
+    } else {
+        println!("wrote {}", path.display());
+    }
+    Ok(exit::OK)
+}
+
 async fn run(cli: Cli) -> Result<u8> {
+    if let Command::Init { global, force } = cli.command {
+        return run_init(global, force, cli.global.json);
+    }
+
     let cfg = Config::load(cli.global.config.as_deref())?;
     let ctx = Ctx { cfg, g: cli.global };
 
@@ -308,7 +342,20 @@ async fn run(cli: Cli) -> Result<u8> {
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
-                Some(p) => p.to_string(),
+                Some(p) => {
+                    if !std::io::stdin().is_terminal() {
+                        let stdin = read_stdin()?;
+                        if stdin.trim().is_empty() {
+                            p.to_string()
+                        } else if p.trim().is_empty() {
+                            stdin
+                        } else {
+                            format!("{p}\n\n{stdin}")
+                        }
+                    } else {
+                        p.to_string()
+                    }
+                }
             };
             if prompt.trim().is_empty() {
                 bail!("empty prompt");
@@ -556,35 +603,7 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
-        Command::Init { global, force } => {
-            let path = if global {
-                config::global_config_path().context("cannot locate a home directory")?
-            } else {
-                PathBuf::from(config::PROJECT_CONFIG_NAME)
-            };
-            if path.exists() && !force {
-                bail!(
-                    "{} already exists (use --force to overwrite)",
-                    path.display()
-                );
-            }
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, config::STARTER_CONFIG)?;
-            if ctx.g.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "path": path.display().to_string(),
-                    }))?
-                );
-            } else {
-                println!("wrote {}", path.display());
-            }
-            Ok(exit::OK)
-        }
+        Command::Init { .. } => unreachable!("handled before config load"),
     }
 }
 
