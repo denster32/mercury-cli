@@ -8,6 +8,7 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ### Added
 
+- `mercury batch --failed-out <PATH>` and `--fail-fast` for partial-failure recovery and early abort: `--failed-out` retains each job's exact original trimmed JSONL line and atomically writes failed, skipped, or `--verify`-reverted job lines in input order for direct replay (or an empty file when every job succeeds; skipped during `--dry-run`), and `--fail-fast` stops dispatching new queued jobs after the first failure or truncation while letting already in-flight jobs finish and emitting `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}` for each unstarted job.
 - Unified CLI, batch, and MCP execution parameter contracts: `mercury mcp --verify-timeout SECS` (default `600`) and per-call `verify_timeout` on `mercury_edit`, `mercury_fill`, and `mercury_batch`; per-call `temperature` on all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`) plus `max_tokens` on `mercury_batch`; and JSON Schema file path support (`type: ["object", "string"]`) on `mercury_generate.schema` matching CLI `gen --schema` and batch `gen.schema`.
 - `mercury completions <SHELL>` (alias `completion`) prints a shell completion script for bash, zsh, fish, PowerShell or elvish; it rejects `--json`.
 - Global `--color auto|always|never` flag for diff output (`auto` respects `NO_COLOR` and only colors a terminal). Edit stats on stderr now include `+added/-removed` line counts, and `--write` prints them per file.

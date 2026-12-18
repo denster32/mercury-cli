@@ -7940,6 +7940,14 @@ fn docs_cli_subcommands_and_flags_match_help() {
         .clone();
     let gen_flags = parse_help_long_flags(&String::from_utf8(gen_help_out.stdout).unwrap());
 
+    let batch_help_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args(["batch", "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let batch_flags = parse_help_long_flags(&String::from_utf8(batch_help_out.stdout).unwrap());
+
     let key_flags = [
         "--lines",
         "--regex",
@@ -7947,6 +7955,8 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--context",
         "--max-tokens",
         "--no-edit-guards",
+        "--failed-out",
+        "--fail-fast",
         "--write",
         "--verify",
         "--verify-timeout",
@@ -7967,7 +7977,8 @@ fn docs_cli_subcommands_and_flags_match_help() {
         assert!(
             global_flags.contains(&flag_str)
                 || edit_flags.contains(&flag_str)
-                || gen_flags.contains(&flag_str),
+                || gen_flags.contains(&flag_str)
+                || batch_flags.contains(&flag_str),
             "expected key flag `{flag}` to be present in CLI --help output"
         );
         for (rel, body) in &docs {
@@ -8697,4 +8708,286 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
 
     // Only calls 1 and 2 hit the provider; malformed schema call 3 failed fast.
     assert_eq!(stub.count(), 2);
+}
+
+#[test]
+fn batch_failed_out_writes_replayable_failed_lines_and_clears_on_clean_run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fail_transient = Arc::new(AtomicBool::new(true));
+    let fail_flag = fail_transient.clone();
+    let stub = Stub::start(move |req, _| {
+        let prompt = user_prompt(req);
+        if fail_flag.load(Ordering::SeqCst) && prompt.contains("FAIL_ME") {
+            (400, json!({"error": {"message": "transient error"}}))
+        } else {
+            (200, reply("ok-output"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let line1 = r#"{"prompt": "good-1", "id": "j1", "op": "gen"}"#;
+    let line2 = r#"{"code_only": true, "prompt": "FAIL_ME-2", "id": "j2", "op": "gen"}"#;
+    let line3 = r#"{"id": "j3", "op": "gen", "prompt": "good-3"}"#;
+    let line4 = r#"{"prompt": "FAIL_ME-4", "op": "gen", "id": "j4"}"#;
+    let input_path = dir.path().join("jobs.jsonl");
+    let failed_path = dir.path().join("failed.jsonl");
+    std::fs::write(
+        &input_path,
+        format!("  {line1}  \n\n# comment\n  {line2}\n{line3}\n{line4}\n"),
+    )
+    .unwrap();
+
+    // Mixed outcome -> exit 4, writes only failed lines in exact trimmed input order.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[2]["ok"], true);
+    assert_eq!(results[3]["ok"], false);
+
+    let written = std::fs::read_to_string(&failed_path).unwrap();
+    assert_eq!(written, format!("{line2}\n{line4}\n"));
+
+    // Replay the generated failed.jsonl directly; now all succeed -> exit 0 and empty failed.jsonl.
+    fail_transient.store(false, Ordering::SeqCst);
+    let replay_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            failed_path.to_str().unwrap(),
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replay_results: Vec<Value> = String::from_utf8(replay_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replay_results.len(), 2);
+    assert_eq!(replay_results[0]["id"], "j2");
+    assert_eq!(replay_results[0]["ok"], true);
+    assert_eq!(replay_results[1]["id"], "j4");
+    assert_eq!(replay_results[1]["ok"], true);
+    assert_eq!(std::fs::read_to_string(&failed_path).unwrap(), "");
+}
+
+#[test]
+fn batch_fail_fast_stops_queued_jobs_and_combines_with_failed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("job-2") {
+            (400, json!({"error": {"message": "bad request"}}))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let lines: Vec<String> = (1..=5)
+        .map(|i| format!(r#"{{"id":"j{i}","op":"gen","prompt":"job-{i}"}}"#))
+        .collect();
+    let input_path = dir.path().join("five.jsonl");
+    let failed_path = dir.path().join("failed.jsonl");
+    std::fs::write(&input_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--fail-fast",
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+
+    // Only jobs 1 and 2 hit the provider.
+    assert_eq!(stub.count(), 2);
+
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0]["id"], "j1");
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["id"], "j2");
+    assert_eq!(results[1]["ok"], false);
+    for (idx, item) in results.iter().enumerate().skip(2) {
+        assert_eq!(item["id"], format!("j{}", idx + 1));
+        assert_eq!(item["ok"], false);
+        assert_eq!(item["error"], "skipped due to --fail-fast");
+    }
+
+    // Jobs 2 through 5 are written to failed.jsonl in input order.
+    let expected_failed = format!("{}\n", lines[1..].join("\n"));
+    assert_eq!(
+        std::fs::read_to_string(&failed_path).unwrap(),
+        expected_failed
+    );
+}
+
+#[test]
+fn batch_fail_fast_concurrent_waits_for_in_flight_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("slow-1") {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            (200, reply("slow-done"))
+        } else if prompt.contains("fail-2") {
+            (400, json!({"error": {"message": "boom"}}))
+        } else {
+            (200, reply("unexpected"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let lines = [
+        r#"{"id":"j1","op":"gen","prompt":"slow-1"}"#,
+        r#"{"id":"j2","op":"gen","prompt":"fail-2"}"#,
+        r#"{"id":"j3","op":"gen","prompt":"queued-3"}"#,
+        r#"{"id":"j4","op":"gen","prompt":"queued-4"}"#,
+    ];
+    let input_path = dir.path().join("concurrent.jsonl");
+    std::fs::write(&input_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "2",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--fail-fast",
+        ])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+
+    assert_eq!(stub.count(), 2);
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["id"], "j1");
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["output"], "slow-done");
+    assert_eq!(results[1]["id"], "j2");
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[2]["error"], "skipped due to --fail-fast");
+    assert_eq!(results[3]["error"], "skipped due to --fail-fast");
+}
+
+#[test]
+fn batch_verify_failure_writes_reverted_jobs_to_failed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("updated content\n")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let a_path = dir.path().join("a.txt");
+    let b_path = dir.path().join("b.txt");
+    std::fs::write(&a_path, "orig a\n").unwrap();
+    std::fs::write(&b_path, "orig b\n").unwrap();
+
+    let line1 =
+        json!({"id": "e1", "op": "edit", "file": "a.txt", "instruction": "update"}).to_string();
+    let line2 =
+        json!({"id": "e2", "op": "edit", "file": "b.txt", "instruction": "update"}).to_string();
+    let input_path = dir.path().join("verify.jsonl");
+    let failed_path = dir.path().join("failed.jsonl");
+    std::fs::write(&input_path, format!("{line1}\n{line2}\n")).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--verify",
+            "exit 1",
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(3);
+
+    // Files were rolled back, and both reverted jobs were written to failed.jsonl.
+    assert_eq!(std::fs::read_to_string(&a_path).unwrap(), "orig a\n");
+    assert_eq!(std::fs::read_to_string(&b_path).unwrap(), "orig b\n");
+    assert_eq!(
+        std::fs::read_to_string(&failed_path).unwrap(),
+        format!("{line1}\n{line2}\n")
+    );
+}
+
+#[test]
+fn batch_dry_run_skips_writing_failed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("unused")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"g1","op":"gen","prompt":"hi"}
+{"id":"bad","op":"gen","prompt":"hi","profile":"missing"}
+"#,
+    )
+    .unwrap();
+
+    // 1. Does not create a new file.
+    let missing_out = dir.path().join("should-not-exist.jsonl");
+    mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            missing_out.to_str().unwrap(),
+        ])
+        .assert()
+        .code(4);
+    assert!(!missing_out.exists());
+
+    // 2. Does not overwrite an existing file.
+    let existing_out = dir.path().join("existing.jsonl");
+    std::fs::write(&existing_out, "keep-me\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            existing_out.to_str().unwrap(),
+        ])
+        .assert()
+        .code(4);
+    assert_eq!(std::fs::read_to_string(&existing_out).unwrap(), "keep-me\n");
+    assert_eq!(stub.count(), 0);
 }
