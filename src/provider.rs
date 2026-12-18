@@ -778,6 +778,27 @@ impl Client {
         provider.estimate_cost(prompt_tokens, completion_tokens)
     }
 
+    /// Mark `body` as streaming. Asks for usage in the final chunk unless the
+    /// caller set `stream_options` themselves; `null` or `false` drops the field
+    /// so it is never sent as a literal. Returns whether it was injected here.
+    fn apply_stream_body(body: &mut Value) -> bool {
+        let Some(obj) = body.as_object_mut() else {
+            return false;
+        };
+        obj.insert("stream".into(), json!(true));
+        match obj.get("stream_options") {
+            None => {
+                obj.insert("stream_options".into(), json!({ "include_usage": true }));
+                true
+            }
+            Some(Value::Null) | Some(Value::Bool(false)) => {
+                obj.remove("stream_options");
+                false
+            }
+            Some(_) => false,
+        }
+    }
+
     /// Clone this client with a fresh spend ledger preserving `limit_usd`.
     pub fn with_fresh_ledger(&self) -> Self {
         Self {
@@ -1007,11 +1028,7 @@ impl Client {
         };
         let mut injected_stream_options = false;
         if sink.is_some() {
-            body["stream"] = json!(true);
-            if body.get("stream_options").is_none() {
-                body["stream_options"] = json!({ "include_usage": true });
-                injected_stream_options = true;
-            }
+            injected_stream_options = Self::apply_stream_body(&mut body);
         }
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
@@ -1274,7 +1291,9 @@ impl Client {
             },
             None => Usage {
                 cost_usd: messages
-                    .and_then(|msgs| Self::estimate_completion_cost(provider, msgs, &parsed.text)),
+                    .and_then(|msgs| Self::estimate_completion_cost(provider, msgs, &parsed.text))
+                    // A provider priced at zero costs nothing even when it omits usage.
+                    .or_else(|| (provider.estimate_cost(1, 1) == Some(0.0)).then_some(0.0)),
                 ..Usage::default()
             },
         };
@@ -1317,6 +1336,65 @@ mod tests {
         p.extra.insert("steps".into(), toml::Value::Integer(32));
         p.request_usage_cost = true;
         p
+    }
+
+    #[test]
+    fn stream_body_respects_stream_options_overrides() {
+        let msgs = [Message::user("hi")];
+
+        let mut body = Client::build_body(&provider(), &msgs, &ChatOptions::default());
+        assert!(Client::apply_stream_body(&mut body));
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+
+        let mut opts = ChatOptions::default();
+        opts.extra.insert("stream_options".into(), Value::Null);
+        let mut body = Client::build_body(&provider(), &msgs, &opts);
+        assert!(!Client::apply_stream_body(&mut body));
+        assert_eq!(body["stream"], true);
+        assert!(body.get("stream_options").is_none());
+
+        let mut p = provider();
+        p.extra
+            .insert("stream_options".into(), toml::Value::Boolean(false));
+        let mut body = Client::build_body(&p, &msgs, &ChatOptions::default());
+        assert!(!Client::apply_stream_body(&mut body));
+        assert!(body.get("stream_options").is_none());
+
+        let mut opts = ChatOptions::default();
+        opts.extra
+            .insert("stream_options".into(), json!({ "include_usage": false }));
+        let mut body = Client::build_body(&p, &msgs, &opts);
+        assert!(!Client::apply_stream_body(&mut body));
+        assert_eq!(body["stream_options"], json!({ "include_usage": false }));
+    }
+
+    #[test]
+    fn zero_priced_finish_without_usage_commits_zero() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(0.0);
+        let ledger = Ledger::new(Some(0.01));
+        let res = ledger.reserve(0.0).unwrap();
+        let client = Client::new(vec![("local".into(), p.clone())], ledger.clone());
+        let c = client
+            .finish(
+                "local",
+                &p,
+                None,
+                ParsedResponse {
+                    text: "hi".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                    model: None,
+                },
+                10,
+                Some(res),
+            )
+            .unwrap();
+        assert_eq!(c.usage.cost_usd, Some(0.0));
+        assert!(ledger.reserved().abs() < 1e-9);
+        assert!(ledger.spent().abs() < 1e-9);
     }
 
     #[test]
