@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -392,6 +392,7 @@ enum HashMode {
 struct ScanConfig {
     hash: HashMode,
     escape_backtick: bool,
+    python_blocks: bool,
 }
 
 impl ScanConfig {
@@ -406,13 +407,14 @@ impl ScanConfig {
             ) => HashMode::Always,
             Some(
                 "rs" | "go" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "c" | "h" | "cc"
-                | "cpp" | "cxx" | "hpp" | "java" | "kt" | "swift" | "cs",
+                | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "java" | "kt" | "swift" | "cs",
             ) => HashMode::Never,
             _ => HashMode::Auto,
         };
         Self {
             hash,
             escape_backtick: ext.as_deref() != Some("go"),
+            python_blocks: hash != HashMode::Never,
         }
     }
 
@@ -688,7 +690,7 @@ fn expand_symbol_block(
     if cfg.hash == HashMode::Auto && py_def {
         cfg.hash = HashMode::Always;
     }
-    let py_decl = py_def || starts_with_kw(lines[start_idx], "class");
+    let py_decl = py_def || (cfg.python_blocks && starts_with_kw(lines[start_idx], "class"));
     let (mut state, mut last_continued) = (BlockScanState::default(), false);
 
     for (idx, line) in lines.iter().enumerate().skip(start_idx) {
@@ -749,7 +751,7 @@ fn expand_symbol_block(
             ]
             .iter()
             .any(|p| next.starts_with(p));
-            if state.in_where || state.angle_depth > 0 || ends_cont || next_cont {
+            if state.in_where || state.angle_depth > 0 || ends_cont || ends_colon || next_cont {
                 last_continued = true;
                 continue;
             }
@@ -812,12 +814,57 @@ fn completion_budget(input: &str, floor: u32) -> u32 {
 
 // ---------------------------------------------------------------- gen
 
+/// A validated, compiled JSON Schema paired with its original JSON value and
+/// pre-formatted pretty-printed representation for prompt embedding.
+#[derive(Debug, Clone)]
+pub struct CompiledSchema {
+    value: Arc<Value>,
+    validator: Arc<jsonschema::Validator>,
+    pretty: Arc<str>,
+}
+
+impl CompiledSchema {
+    /// Validate and compile a JSON Schema value once, caching both the
+    /// compiled validator and pretty-printed JSON prompt representation.
+    pub fn from_value(value: Value) -> Result<Self> {
+        let validator = compile_schema(&value)?;
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        Ok(Self {
+            value: Arc::new(value),
+            validator: Arc::new(validator),
+            pretty: Arc::from(pretty),
+        })
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn validator(&self) -> &jsonschema::Validator {
+        &self.validator
+    }
+
+    pub fn pretty(&self) -> &str {
+        &self.pretty
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validator_arc(&self) -> &Arc<jsonschema::Validator> {
+        &self.validator
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pretty_arc(&self) -> &Arc<str> {
+        &self.pretty
+    }
+}
+
 pub struct GenRequest {
     pub prompt: String,
     pub system: Option<String>,
     pub context: Vec<(String, String)>,
     pub code_only: bool,
-    pub schema: Option<Value>,
+    pub schema: Option<CompiledSchema>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
 }
@@ -833,9 +880,38 @@ pub struct GenResult {
 #[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
 pub struct TruncatedError;
 
+#[cfg(test)]
+thread_local! {
+    static SCHEMA_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXTRACT_JSON_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_schema_compile_count() {
+    SCHEMA_COMPILE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn schema_compile_count() -> usize {
+    SCHEMA_COMPILE_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_extract_json_parse_count() {
+    EXTRACT_JSON_PARSE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn extract_json_parse_count() -> usize {
+    EXTRACT_JSON_PARSE_COUNT.with(std::cell::Cell::get)
+}
+
 /// Compile a JSON Schema value using Draft 2020-12 by default (with external
 /// network/file resolution disabled at the crate level).
 pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
+    #[cfg(test)]
+    SCHEMA_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+
     if !schema.is_object() {
         bail!("schema must be a JSON object");
     }
@@ -878,10 +954,17 @@ impl SchemaInput {
             Self::String(s) => load_schema(&s),
         }
     }
+
+    /// Resolve this input into a reusable [`CompiledSchema`].
+    pub fn resolve_compiled(self) -> Result<CompiledSchema> {
+        match self {
+            Self::Object(map) => CompiledSchema::from_value(Value::Object(map)),
+            Self::String(s) => load_compiled_schema(&s),
+        }
+    }
 }
 
-/// Load and compile a JSON Schema from an inline JSON object string or a file path.
-pub fn load_schema(input: &str) -> Result<Value> {
+fn read_schema_value(input: &str) -> Result<Value> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         bail!("schema cannot be empty");
@@ -901,36 +984,58 @@ pub fn load_schema(input: &str) -> Result<Value> {
             bail!("schema file `{input}` not found (and input is not a JSON object)");
         }
     };
+    Ok(value)
+}
+
+/// Load and compile a JSON Schema from an inline JSON object string or a file path.
+pub fn load_schema(input: &str) -> Result<Value> {
+    let value = read_schema_value(input)?;
     compile_schema(&value)?;
     Ok(value)
 }
 
-pub fn extract_json(raw: &str) -> Result<String> {
+/// Load and compile a JSON Schema from an inline JSON object string or a file
+/// path, returning a reusable [`CompiledSchema`].
+pub fn load_compiled_schema(input: &str) -> Result<CompiledSchema> {
+    let value = read_schema_value(input)?;
+    CompiledSchema::from_value(value)
+}
+
+fn parse_json_value(s: &str) -> std::result::Result<Value, serde_json::Error> {
+    #[cfg(test)]
+    EXTRACT_JSON_PARSE_COUNT.with(|c| c.set(c.get() + 1));
+
+    serde_json::from_str::<Value>(s)
+}
+
+fn extract_json_with_value(raw: &str) -> Result<(String, Value)> {
     let stripped = strip_think(raw);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {
         bail!("model returned empty output when JSON was expected");
     }
-    if serde_json::from_str::<Value>(trimmed).is_ok() {
-        return Ok(trimmed.to_string());
-    }
+    let first_err = match parse_json_value(trimmed) {
+        Ok(value) => return Ok((trimmed.to_string(), value)),
+        Err(err) => err,
+    };
     let fenced = extract_code(raw);
     let candidate = fenced.trim();
     if !candidate.is_empty() && candidate != trimmed {
-        match serde_json::from_str::<Value>(candidate) {
-            Ok(_) => return Ok(candidate.to_string()),
+        match parse_json_value(candidate) {
+            Ok(value) => return Ok((candidate.to_string(), value)),
             Err(e) => bail!("model did not return valid JSON: {e}"),
         }
     }
-    let err = serde_json::from_str::<Value>(trimmed).unwrap_err();
-    bail!("model did not return valid JSON: {err}");
+    bail!("model did not return valid JSON: {first_err}");
+}
+
+pub fn extract_json(raw: &str) -> Result<String> {
+    extract_json_with_value(raw).map(|(extracted, _)| extracted)
 }
 
 /// Extract JSON from raw model output and validate it against a compiled schema.
 pub fn extract_and_validate_json(raw: &str, validator: &jsonschema::Validator) -> Result<String> {
-    let extracted = extract_json(raw)?;
-    let parsed: Value =
-        serde_json::from_str(&extracted).context("model did not return valid JSON")?;
+    let (extracted, parsed) = extract_json_with_value(raw)?;
     if let Err(err) = validator.validate(&parsed) {
         let path = err.instance_path().as_str();
         let loc = if path.is_empty() { "/" } else { path };
@@ -948,8 +1053,7 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
     if req.code_only {
         user.push_str("\n\nRespond with code only, in a single fenced code block.");
     } else if let Some(schema) = &req.schema {
-        let schema_json =
-            serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+        let schema_json = schema.pretty();
         user.push_str(&format!(
             "\n\nRespond with valid JSON only, matching this JSON Schema, with no surrounding prose or markdown:\n```json\n{schema_json}\n```"
         ));
@@ -965,7 +1069,7 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
             "json_schema": {
                 "name": "output",
                 "strict": true,
-                "schema": schema,
+                "schema": schema.value(),
             }
         })
     });
@@ -979,14 +1083,13 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
-    let validator = req.schema.as_ref().map(compile_schema).transpose()?;
     let (messages, opts) = prepare_gen(req);
     let c = client.chat(&messages, &opts).await?;
-    let output = if let Some(validator) = validator {
+    let output = if let Some(schema) = &req.schema {
         if c.truncated() {
             return Err(TruncatedError.into());
         }
-        extract_and_validate_json(&c.text, &validator)?
+        extract_and_validate_json(&c.text, schema.validator())?
     } else if req.code_only {
         extract_code(&c.text)
     } else {
@@ -2534,12 +2637,13 @@ export function target() {
     #[test]
     fn gen_messages_sets_openai_json_schema_response_format() {
         let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        let compiled = CompiledSchema::from_value(schema.clone()).unwrap();
         let req = GenRequest {
             prompt: "emit status".into(),
             system: None,
             context: Vec::new(),
             code_only: false,
-            schema: Some(schema.clone()),
+            schema: Some(compiled),
             max_tokens: None,
             temperature: None,
         };
@@ -2583,6 +2687,132 @@ export function target() {
         assert!(extract_json("Here is some prose").is_err());
         assert!(extract_json("{\"a\": ").is_err());
         assert!(extract_json("```json\n{\"a\": }\n```").is_err());
+    }
+
+    #[test]
+    fn extract_and_validate_json_parses_once_and_preserves_error_messages() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "required": ["id"],
+            "additionalProperties": false
+        });
+        let compiled = CompiledSchema::from_value(schema).unwrap();
+
+        reset_extract_json_parse_count();
+        let ok = extract_and_validate_json(r#"  {"id": 7}  "#, compiled.validator()).unwrap();
+        assert_eq!(ok, r#"{"id": 7}"#);
+        assert_eq!(
+            extract_json_parse_count(),
+            1,
+            "raw valid JSON must be parsed exactly once"
+        );
+
+        reset_extract_json_parse_count();
+        let fenced_ok =
+            extract_and_validate_json("```json\n{\"id\": 9}\n```", compiled.validator()).unwrap();
+        assert_eq!(fenced_ok, r#"{"id": 9}"#);
+        assert_eq!(
+            extract_json_parse_count(),
+            2,
+            "fenced valid JSON should parse raw once (fail) and fenced once (succeed), never re-parsing the extracted string"
+        );
+
+        assert_eq!(
+            extract_and_validate_json("", compiled.validator())
+                .unwrap_err()
+                .to_string(),
+            "model returned empty output when JSON was expected"
+        );
+        assert!(extract_and_validate_json("{\"id\": ", compiled.validator())
+            .unwrap_err()
+            .to_string()
+            .starts_with("model did not return valid JSON:"));
+        assert!(
+            extract_and_validate_json("```json\n{\"id\": }\n```", compiled.validator())
+                .unwrap_err()
+                .to_string()
+                .starts_with("model did not return valid JSON:")
+        );
+        let mismatch = extract_and_validate_json(r#"{"id": "nope"}"#, compiled.validator())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch.starts_with("model JSON does not match schema at /id:"),
+            "unexpected mismatch error: {mismatch}"
+        );
+    }
+
+    #[test]
+    fn prepare_gen_emits_byte_identical_prompt_and_response_format() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "count": { "type": "integer" }
+            },
+            "required": ["ok", "count"]
+        });
+        let expected_pretty = serde_json::to_string_pretty(&schema).unwrap();
+        let compiled = CompiledSchema::from_value(schema.clone()).unwrap();
+        let req = GenRequest {
+            prompt: "emit status".into(),
+            system: Some("sys".into()),
+            context: vec![("ctx.txt".into(), "hello".into())],
+            code_only: false,
+            schema: Some(compiled),
+            max_tokens: Some(128),
+            temperature: Some(0.2),
+        };
+        let (msgs, opts) = prepare_gen(&req);
+        assert_eq!(msgs.len(), 2);
+        let expected_user = format!(
+            "File `ctx.txt`:\n```\nhello\n```\n\nemit status\n\nRespond with valid JSON only, matching this JSON Schema, with no surrounding prose or markdown:\n```json\n{expected_pretty}\n```"
+        );
+        assert_eq!(msgs[1].content, expected_user);
+        assert_eq!(
+            opts.response_format,
+            Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "output",
+                    "strict": true,
+                    "schema": schema,
+                }
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_reuses_compiled_schema_without_recompiling() {
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+        reset_schema_compile_count();
+        let compiled = CompiledSchema::from_value(schema).unwrap();
+        assert_eq!(schema_compile_count(), 1);
+
+        let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let req = GenRequest {
+            prompt: "emit status".into(),
+            system: None,
+            context: Vec::new(),
+            code_only: false,
+            schema: Some(compiled),
+            max_tokens: None,
+            temperature: None,
+        };
+
+        reset_schema_compile_count();
+        let res = generate(&client, &req).await.unwrap();
+        assert_eq!(res.output, r#"{"ok":true}"#);
+        assert_eq!(
+            schema_compile_count(),
+            0,
+            "tasks::generate must not recompile a pre-compiled schema"
+        );
     }
 
     fn make_req<'a>(
@@ -3049,5 +3279,207 @@ export function target() {
         assert_eq!(reindent("\u{3000}a\n\u{3000}  b", "    "), "    a\n      b");
         // Empty and whitespace-only interior lines stay empty without trailing spaces or tabs.
         assert_eq!(reindent("  a\n   \n\n  b", "\t"), "\ta\n\n\n\tb");
+    }
+
+    #[test]
+    fn resolve_symbol_gates_python_blocks_for_brace_language_class_inheritance() {
+        // C++ Allman and K&R multi-line inheritance across .cpp, .hpp, .hh, and .hxx.
+        let cpp_allman = r#"class Widget :
+    public Base,
+    private Mixin
+{
+    int value;
+};
+
+int helper() { return 0; }
+"#;
+        for file in ["widget.cpp", "widget.hpp", "widget.hh", "widget.hxx"] {
+            assert_eq!(
+                resolve_edit_range_for_path(
+                    Some(Path::new(file)),
+                    cpp_allman,
+                    None,
+                    None,
+                    Some("Widget"),
+                )
+                .unwrap(),
+                Some(LineRange { start: 1, end: 6 }),
+                "Allman C++ class failed for {file}"
+            );
+        }
+
+        let cpp_kr = r#"class Widget :
+    public Base,
+    private Mixin {
+    int value;
+};
+
+int helper() { return 0; }
+"#;
+        for file in ["widget.cpp", "widget.hpp", "widget.hh", "widget.hxx"] {
+            assert_eq!(
+                resolve_edit_range_for_path(
+                    Some(Path::new(file)),
+                    cpp_kr,
+                    None,
+                    None,
+                    Some("Widget"),
+                )
+                .unwrap(),
+                Some(LineRange { start: 1, end: 5 }),
+                "K&R C++ class failed for {file}"
+            );
+        }
+
+        // C# Allman and K&R multi-line inheritance.
+        let cs_allman = r#"class Service :
+    IBaseService,
+    IDisposable
+{
+    public void Dispose() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.cs")),
+                cs_allman,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let cs_kr = r#"class Service :
+    IBaseService,
+    IDisposable {
+    public void Dispose() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.cs")),
+                cs_kr,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Kotlin Allman and K&R multi-line inheritance.
+        let kt_allman = r#"class Service :
+    BaseService(),
+    Runnable
+{
+    override fun run() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.kt")),
+                kt_allman,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let kt_kr = r#"class Service :
+    BaseService(),
+    Runnable {
+    override fun run() {}
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("Service.kt")),
+                kt_kr,
+                None,
+                None,
+                Some("Service"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Swift Allman and K&R multi-line inheritance.
+        let swift_allman = r#"class ViewModel :
+    ObservableObject,
+    Sendable
+{
+    var count = 0
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ViewModel.swift")),
+                swift_allman,
+                None,
+                None,
+                Some("ViewModel"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 6 })
+        );
+
+        let swift_kr = r#"class ViewModel:
+    ObservableObject,
+    Sendable {
+    var count = 0
+}
+"#;
+        assert_eq!(
+            resolve_edit_range_for_path(
+                Some(Path::new("ViewModel.swift")),
+                swift_kr,
+                None,
+                None,
+                Some("ViewModel"),
+            )
+            .unwrap(),
+            Some(LineRange { start: 1, end: 5 })
+        );
+
+        // Regression: Python class blocks work both with a .py/.pyi path and without a path.
+        let py_src = r#"class Loader(
+    BaseLoader,
+):
+    def run(self):
+        return 1
+
+def after():
+    return 2
+"#;
+        for path in [
+            Some(Path::new("loader.py")),
+            Some(Path::new("loader.pyi")),
+            None,
+        ] {
+            assert_eq!(
+                resolve_edit_range_for_path(path, py_src, None, None, Some("Loader")).unwrap(),
+                Some(LineRange { start: 1, end: 5 }),
+                "Python class failed for path {path:?}"
+            );
+        }
+
+        // Unterminated colon header in a brace-delimited language errors instead of truncating.
+        let err = resolve_edit_range_for_path(
+            Some(Path::new("broken.cpp")),
+            "class Broken :\n",
+            None,
+            None,
+            Some("Broken"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unterminated declaration for symbol `Broken`"),
+            "unexpected error: {err}"
+        );
     }
 }
