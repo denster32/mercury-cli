@@ -478,14 +478,90 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
     )
 }
 
-/// Write atomically: resolve symlinks, write to a unique exclusive temp file
-/// in the resolved target directory, sync, preserve permissions, then rename.
+/// Validate that `path` can be used as a file write target without modifying
+/// the filesystem. Rejects empty paths, paths without a file name, existing
+/// directory targets (including symlinks to directories), and paths whose
+/// nearest existing ancestor is not a directory.
+pub fn validate_output_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("output path is empty");
+    }
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\")) {
+        bail!("{}: output path is a directory", path.display());
+    }
+    if path.file_name().is_none() {
+        bail!("{}: output path has no file name", path.display());
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!("{}: output path is a directory", path.display());
+            }
+            return Ok(());
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting output path {}", path.display()));
+        }
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::metadata(ancestor) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    bail!(
+                        "{}: parent path {} is not a directory",
+                        path.display(),
+                        ancestor.display()
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(ancestor).is_ok() {
+                    bail!(
+                        "{}: parent path {} is not a directory",
+                        path.display(),
+                        ancestor.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "inspecting parent path {} for {}",
+                        ancestor.display(),
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write atomically: resolve symlinks, create missing parent directories,
+/// write to a unique exclusive temp file in the resolved target directory,
+/// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
         Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
     };
+    if let Ok(meta) = tokio::fs::metadata(&target).await {
+        if meta.is_dir() {
+            bail!("{}: target is a directory", target.display());
+        }
+    }
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -494,6 +570,10 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .file_name()
         .context("path has no file name")?
         .to_string_lossy();
+
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("creating parent directory {}", dir.display()))?;
 
     let (tmp_path, file) = create_unique_temp(dir, &name).await?;
     let mut guard = TempFileGuard::new(tmp_path);
@@ -1324,6 +1404,70 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[tokio::test]
+    async fn atomic_write_creates_missing_parents_and_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b").join("out.txt");
+        write_atomic(&nested, "hello").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "hello");
+
+        let existing_dir = dir.path().join("existing_dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let err = write_atomic(&existing_dir, "nope").await.unwrap_err();
+        assert!(format!("{err:#}").contains("directory"), "err: {err:#}");
+        // Must not leave temporary files in parent dir.
+        let temp_count = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("mercury-tmp"))
+            .count();
+        assert_eq!(temp_count, 0);
+    }
+
+    #[test]
+    fn validate_output_path_checks_targets_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Empty and nameless paths fail.
+        assert!(validate_output_path(Path::new("")).is_err());
+        assert!(validate_output_path(Path::new(".")).is_err());
+        assert!(validate_output_path(Path::new("..")).is_err());
+        assert!(validate_output_path(Path::new("sub/")).is_err());
+
+        // Existing directory fails.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(validate_output_path(&sub).is_err());
+
+        // Non-directory ancestor fails.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a dir").unwrap();
+        assert!(validate_output_path(&blocker.join("child.rs")).is_err());
+        assert!(validate_output_path(&blocker.join("deep/child.rs")).is_err());
+
+        // Missing parent directories are allowed and not created by validation.
+        let missing_parent = dir.path().join("will_not_be_created");
+        let nested = missing_parent.join("deep").join("file.rs");
+        assert!(validate_output_path(&nested).is_ok());
+        assert!(!missing_parent.exists());
+
+        // Existing regular file is allowed.
+        assert!(validate_output_path(&blocker).is_ok());
+
+        // Symlink pointing to a directory fails via metadata lookup.
+        #[cfg(unix)]
+        {
+            let link_to_dir = dir.path().join("link_to_dir");
+            std::os::unix::fs::symlink(&sub, &link_to_dir).unwrap();
+            assert!(validate_output_path(&link_to_dir).is_err());
+
+            let link_to_file = dir.path().join("link_to_file");
+            std::os::unix::fs::symlink(&blocker, &link_to_file).unwrap();
+            assert!(validate_output_path(&link_to_file).is_ok());
+            assert!(validate_output_path(&link_to_file.join("nested.rs")).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn valid_pgid_rejects_invalid_pids() {
@@ -1647,7 +1791,9 @@ mod tests {
     async fn verify_and_rollback_partial_revert_failure_reports_only_restored() {
         let dir = tempfile::tempdir().unwrap();
         let good = dir.path().join("good.txt");
-        let missing = dir.path().join("no_such_dir").join("bad.txt");
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, "file blocking directory").unwrap();
+        let missing = blocker.join("bad.txt");
         std::fs::write(&good, "new-good").unwrap();
         let opts = RunOptions {
             write: true,
