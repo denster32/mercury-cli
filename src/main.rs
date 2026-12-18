@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::{json, Value};
 
 use mercury::batch;
@@ -154,6 +154,12 @@ enum Command {
         global: bool,
         #[arg(long)]
         force: bool,
+    },
+    /// Generate shell completion scripts.
+    #[command(alias = "completion")]
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
     },
 }
 
@@ -358,8 +364,18 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
 }
 
 async fn run(cli: Cli) -> Result<u8> {
-    if let Command::Init { global, force } = cli.command {
-        return run_init(global, force, cli.global.json);
+    match cli.command {
+        Command::Init { global, force } => return run_init(global, force, cli.global.json),
+        Command::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "mercury",
+                &mut std::io::stdout(),
+            );
+            return Ok(exit::OK);
+        }
+        _ => {}
     }
 
     let cfg = Config::load(cli.global.config.as_deref())?;
@@ -633,7 +649,9 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
-        Command::Init { .. } => unreachable!("handled before config load"),
+        Command::Init { .. } | Command::Completions { .. } => {
+            unreachable!("handled before config load")
+        }
     }
 }
 
@@ -842,6 +860,9 @@ fn check_usage(
     let msg = match command {
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
+        }
+        Command::Completions { .. } if json => {
+            "completions prints a shell script; it cannot be combined with --json"
         }
         Command::Gen { prompt, .. }
             if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
@@ -1322,5 +1343,38 @@ mod tests {
             ),
             exit::ERROR
         );
+    }
+
+    #[test]
+    fn completions_rejects_json_and_allows_plain_mode() {
+        let cmd = Command::Completions {
+            shell: clap_complete::Shell::Bash,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(
+            v["error"],
+            "completions prints a shell script; it cannot be combined with --json"
+        );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            check_usage(&cmd, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 }
