@@ -193,8 +193,16 @@ impl Ctx {
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
             if let Some(m) = &self.g.model {
-                p.model = m.clone();
-                p.diffusion = config::looks_like_diffusion(m);
+                if p.model != *m {
+                    let is_zero_priced =
+                        p.price_in_per_mtok == Some(0.0) && p.price_out_per_mtok == Some(0.0);
+                    if !is_zero_priced {
+                        p.price_in_per_mtok = None;
+                        p.price_out_per_mtok = None;
+                    }
+                    p.model = m.clone();
+                    p.diffusion = config::looks_like_diffusion(m);
+                }
             }
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
