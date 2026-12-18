@@ -5,11 +5,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Either};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -232,6 +233,7 @@ pub struct RunOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
+    pub fail_fast: bool,
 }
 
 impl RunOptions {
@@ -984,6 +986,38 @@ where
         .map(move |(idx, item)| {
             let fut = f(item);
             async move { (idx, fut.await) }
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect()
+        .await;
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, value)| value).collect()
+}
+
+/// Like [`run_unordered_in_order`], but checks `stop` before dispatching each
+/// newly pulled item. Once `stop` is `true`, already in-flight futures run to
+/// completion while unstarted items are converted synchronously with `on_skip`.
+pub(crate) async fn run_unordered_in_order_with_stop<I, T, Fut, F, S>(
+    items: I,
+    concurrency: usize,
+    stop: &AtomicBool,
+    mut f: F,
+    mut on_skip: S,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    S: FnMut(I::Item) -> T,
+{
+    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+        .map(move |(idx, item)| {
+            if stop.load(Ordering::Acquire) {
+                Either::Left(std::future::ready((idx, on_skip(item))))
+            } else {
+                let fut = f(item);
+                Either::Right(async move { (idx, fut.await) })
+            }
         })
         .buffer_unordered(concurrency.max(1))
         .collect()
@@ -3198,6 +3232,38 @@ mod order_tests {
         .await;
         assert_eq!(out, (0..9).collect::<Vec<_>>());
         assert!(started.elapsed() < Duration::from_millis(330));
+    }
+
+    #[tokio::test]
+    async fn unordered_with_stop_skips_queued_items_and_finishes_in_flight() {
+        use std::sync::atomic::AtomicUsize;
+
+        let stop = AtomicBool::new(false);
+        let started = AtomicUsize::new(0);
+        let out = run_unordered_in_order_with_stop(
+            0..5usize,
+            2,
+            &stop,
+            |i| {
+                let stop = &stop;
+                let started = &started;
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    if i == 0 {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        format!("done-{i}")
+                    } else {
+                        stop.store(true, Ordering::Release);
+                        format!("fail-{i}")
+                    }
+                }
+            },
+            |i| format!("skip-{i}"),
+        )
+        .await;
+
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(out, vec!["done-0", "fail-1", "skip-2", "skip-3", "skip-4"]);
     }
 
     #[test]

@@ -27,8 +27,9 @@ mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --ve
 # 3. Infill: put `MERCURY:FILL <what goes here>` on its own line in the file
 mercury fill path/file.py -c path/types.py --verify "pytest -q"
 
-# 4. Many independent jobs at once (supports --verify with rollback)
-mercury batch jobs.jsonl --verify "cargo check -q"
+# 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
+mercury batch jobs.jsonl --verify "cargo check -q" --failed-out failed.jsonl
+mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl
 
 # Free-form generation (stdin works)
 mercury gen --code "..." -c path/for/context.rs -c "src/types/*.rs"
@@ -58,6 +59,8 @@ Useful flags:
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
+- `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed (skipped in `--dry-run`).
+- `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
