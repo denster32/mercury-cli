@@ -247,6 +247,73 @@ impl ProviderOverride {
     }
 }
 
+/// Controls whether prompt and response text are persisted in request logs.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogContentMode {
+    /// Metadata only (model, provider, tokens, cost, timing); no prompt or response text.
+    #[default]
+    None,
+    Preview,
+    Full,
+}
+
+/// Partial `[logging]` table from a config file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingConfigOverride {
+    /// Enable or disable append-only JSONL request logging (default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Override the default JSONL log file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Capture mode for prompt/response text: `"none"` (default, metadata only), `"preview"`, or `"full"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<LogContentMode>,
+    /// Maximum characters stored for prompt/response when `content = "preview"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+}
+
+impl LoggingConfigOverride {
+    fn merge(&mut self, over: Self) {
+        if over.enabled.is_some() {
+            self.enabled = over.enabled;
+        }
+        if over.path.is_some() {
+            self.path = over.path;
+        }
+        if over.content.is_some() {
+            self.content = over.content;
+        }
+        if over.max_chars.is_some() {
+            self.max_chars = over.max_chars;
+        }
+    }
+}
+
+/// Resolved request logging configuration.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LoggingConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    pub content: LogContentMode,
+    pub max_chars: usize,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: None,
+            content: LogContentMode::None,
+            max_chars: 512,
+        }
+    }
+}
+
 /// On-disk config file shape. Every field is optional so files can be partial.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +330,9 @@ pub struct ConfigFile {
     /// Hard ceiling on spend for a single invocation (USD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    /// Append-only JSONL request log settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logging: Option<LoggingConfigOverride>,
     /// Persistent project or user instructions appended to system prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -303,6 +373,7 @@ pub struct Config {
     pub fallback: Vec<String>,
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
+    pub logging: LoggingConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -457,6 +528,12 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     if over.max_cost_usd.is_some() {
         base.max_cost_usd = over.max_cost_usd;
     }
+    if let Some(over_logging) = over.logging {
+        match &mut base.logging {
+            Some(base_logging) => base_logging.merge(over_logging),
+            None => base.logging = Some(over_logging),
+        }
+    }
     if over.instructions.is_some() || over.instructions_file.is_some() {
         base.instructions = over.instructions;
         base.instructions_file = over.instructions_file;
@@ -488,6 +565,31 @@ pub fn global_config_path() -> Option<PathBuf> {
             .join(".config")
             .join("mercury")
             .join("config.toml"),
+    )
+}
+
+/// Default JSONL request log path following `MERCURY_LOG_FILE`, `XDG_STATE_HOME`,
+/// or `$HOME/.local/state/mercury/logs.jsonl` (`%USERPROFILE%` on Windows).
+pub fn default_log_path() -> Option<PathBuf> {
+    if let Ok(p) = env::var("MERCURY_LOG_FILE") {
+        if !p.trim().is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("mercury").join("logs.jsonl"));
+        }
+    }
+    let home = env::var("HOME")
+        .ok()
+        .or_else(|| env::var("USERPROFILE").ok())?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("mercury")
+            .join("logs.jsonl"),
     )
 }
 
@@ -728,6 +830,14 @@ impl Config {
                 bail!("config names unknown provider `{name}`");
             }
         }
+        let logging_over = merged.logging.unwrap_or_default();
+        let defaults = LoggingConfig::default();
+        let logging = LoggingConfig {
+            enabled: logging_over.enabled.unwrap_or(defaults.enabled),
+            path: logging_over.path.filter(|p| !p.as_os_str().is_empty()),
+            content: logging_over.content.unwrap_or(defaults.content),
+            max_chars: logging_over.max_chars.unwrap_or(defaults.max_chars),
+        };
         let instructions_file = merged
             .instructions_file
             .as_deref()
@@ -764,6 +874,7 @@ impl Config {
             fallback,
             concurrency: merged.concurrency.unwrap_or(8).max(1),
             max_cost_usd: merged.max_cost_usd,
+            logging,
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             providers,
@@ -771,6 +882,19 @@ impl Config {
             local_configured,
             setting_sources,
         })
+    }
+
+    /// Resolve the effective JSONL log path: `MERCURY_LOG_FILE` > `[logging].path` > default state path.
+    pub fn resolve_log_path(&self) -> Option<PathBuf> {
+        if let Ok(p) = env::var("MERCURY_LOG_FILE") {
+            if !p.trim().is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+        if let Some(p) = &self.logging.path {
+            return Some(p.clone());
+        }
+        default_log_path()
     }
 
     pub fn is_local_configured(&self) -> bool {
@@ -1235,6 +1359,13 @@ concurrency = 8
 # request_usage_cost = true enforces the cap after each response using server-reported cost.
 # max_cost_usd = 0.50
 
+# Append-only JSONL request log (inspected with `mercury logs`; disable per call with `--no-log`).
+# [logging]
+# enabled = true
+# path = "~/.local/state/mercury/logs.jsonl"
+# content = "none"                          # "none" (metadata only) | "preview" | "full"
+# max_chars = 512                           # preview length limit when content = "preview"
+#
 # Persistent project instructions appended to every edit/fill/gen system prompt
 # (skip per call with --no-instructions). Relative instructions_file paths
 # resolve against this config file's directory.
