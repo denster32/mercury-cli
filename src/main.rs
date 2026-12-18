@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::config::{self, Config};
 use mercury::mcp;
-use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport};
+use mercury::ops::{self, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 
@@ -219,6 +219,49 @@ fn fmt_cost(c: Option<f64>) -> String {
         .unwrap_or_else(|| "cost n/a".into())
 }
 
+fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
+    if let Some(v) = verify {
+        if v.passed {
+            let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+        } else {
+            let _ = writeln!(
+                stderr,
+                "mercury: verify FAILED ({}), all changes rolled back:\n{}",
+                v.command, v.output_tail
+            );
+        }
+    }
+}
+
+fn print_verify_status(verify: Option<&VerifyReport>) {
+    write_verify_status(verify, &mut std::io::stderr());
+}
+
+fn is_length_truncation_error(err: Option<&str>) -> bool {
+    err.is_some_and(|e| e.contains("finish_reason=length"))
+}
+
+fn is_batch_result_truncated(r: &Value) -> bool {
+    r["truncated"].as_bool().unwrap_or(false) || is_length_truncation_error(r["error"].as_str())
+}
+
+fn classify_exit(
+    verify: Option<&VerifyReport>,
+    all_ok: bool,
+    any_ok: bool,
+    any_truncated: bool,
+) -> u8 {
+    if verify.is_some_and(|v| !v.passed) {
+        exit::VERIFY_FAILED
+    } else if all_ok {
+        exit::OK
+    } else if any_ok || any_truncated {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    }
+}
+
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     if ctx.g.json {
         println!(
@@ -243,16 +286,7 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: no change to {}", f.path);
             }
         }
-        if let Some(v) = &report.verify {
-            if v.passed {
-                eprintln!("mercury: verify passed: {}", v.command);
-            } else {
-                eprintln!(
-                    "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                    v.command, v.output_tail
-                );
-            }
-        }
+        print_verify_status(report.verify.as_ref());
     }
     let first = report.files.iter().find_map(|f| f.meta.as_ref());
     if let Some(m) = first {
@@ -268,23 +302,12 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
             fmt_cost(report.usage.cost_usd),
         ));
     }
-    if report.verify.as_ref().is_some_and(|v| !v.passed) {
-        exit::VERIFY_FAILED
-    } else if !report.ok {
-        let any_ok = report.files.iter().any(|f| f.ok);
-        let any_truncated = report.files.iter().any(|f| {
-            f.error
-                .as_deref()
-                .is_some_and(|e| e.contains("finish_reason=length"))
-        });
-        if any_ok || any_truncated {
-            exit::PARTIAL
-        } else {
-            exit::ERROR
-        }
-    } else {
-        exit::OK
-    }
+    let any_ok = report.files.iter().any(|f| f.ok);
+    let any_truncated = report
+        .files
+        .iter()
+        .any(|f| is_length_truncation_error(f.error.as_deref()));
+    classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
 async fn run(cli: Cli) -> Result<u8> {
@@ -438,16 +461,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 }
                 println!("{r}");
             }
-            if let Some(v) = &report.verify {
-                if v.passed {
-                    eprintln!("mercury: verify passed: {}", v.command);
-                } else {
-                    eprintln!(
-                        "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                        v.command, v.output_tail
-                    );
-                }
-            }
+            print_verify_status(report.verify.as_ref());
             ctx.stats(&format!(
                 "batch: {n} job(s), {failed} failed · {:.1}s · spent ${:.4}",
                 started.elapsed().as_secs_f64(),
@@ -457,21 +471,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 .results
                 .iter()
                 .any(|r| r["ok"].as_bool().unwrap_or(false));
-            let any_truncated = report.results.iter().any(|r| {
-                r["truncated"].as_bool().unwrap_or(false)
-                    || r["error"]
-                        .as_str()
-                        .is_some_and(|e| e.contains("finish_reason=length"))
-            });
-            let code = if report.verify.as_ref().is_some_and(|v| !v.passed) {
-                exit::VERIFY_FAILED
-            } else if failed == 0 {
-                exit::OK
-            } else if any_ok || any_truncated {
-                exit::PARTIAL
-            } else {
-                exit::ERROR
-            };
+            let any_truncated = report.results.iter().any(is_batch_result_truncated);
+            let code = classify_exit(report.verify.as_ref(), failed == 0, any_ok, any_truncated);
             Ok(code)
         }
         Command::Mcp => {
@@ -896,5 +897,109 @@ mod tests {
         );
         assert!(stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    fn sample_verify(passed: bool) -> VerifyReport {
+        VerifyReport {
+            command: "cargo test".into(),
+            passed,
+            exit_code: Some(if passed { 0 } else { 1 }),
+            duration_ms: 42,
+            output_tail: "test failed".into(),
+        }
+    }
+
+    #[test]
+    fn write_verify_status_formats_pass_fail_and_none() {
+        let mut buf = Vec::new();
+        write_verify_status(None, &mut buf);
+        assert!(buf.is_empty());
+
+        write_verify_status(Some(&sample_verify(true)), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify passed: cargo test\n"
+        );
+
+        let mut buf = Vec::new();
+        write_verify_status(Some(&sample_verify(false)), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test), all changes rolled back:\ntest failed\n"
+        );
+    }
+
+    #[test]
+    fn classify_exit_covers_all_four_outcomes_and_precedence() {
+        let passed = sample_verify(true);
+        let failed = sample_verify(false);
+
+        assert_eq!(classify_exit(None, true, true, false), exit::OK);
+        assert_eq!(classify_exit(Some(&passed), true, true, false), exit::OK);
+        assert_eq!(classify_exit(None, false, false, false), exit::ERROR);
+        assert_eq!(
+            classify_exit(Some(&passed), false, false, false),
+            exit::ERROR
+        );
+        assert_eq!(classify_exit(None, false, true, false), exit::PARTIAL);
+        assert_eq!(classify_exit(None, false, false, true), exit::PARTIAL);
+        assert_eq!(
+            classify_exit(Some(&failed), true, true, false),
+            exit::VERIFY_FAILED
+        );
+        assert_eq!(
+            classify_exit(Some(&failed), false, true, true),
+            exit::VERIFY_FAILED
+        );
+        assert_eq!(
+            classify_exit(Some(&failed), false, false, false),
+            exit::VERIFY_FAILED
+        );
+    }
+
+    #[test]
+    fn truncation_helpers_detect_gen_flag_and_finish_reason_length() {
+        assert!(is_length_truncation_error(Some(
+            "model output truncated (finish_reason=length)"
+        )));
+        assert!(!is_length_truncation_error(Some("network error")));
+        assert!(!is_length_truncation_error(None));
+
+        let gen_truncated = json!({ "id": "g1", "ok": false, "truncated": true });
+        let edit_truncated =
+            json!({ "id": "e1", "ok": false, "error": "truncated: finish_reason=length" });
+        let normal_err = json!({ "id": "e2", "ok": false, "error": "boom" });
+
+        assert!(is_batch_result_truncated(&gen_truncated));
+        assert!(is_batch_result_truncated(&edit_truncated));
+        assert!(!is_batch_result_truncated(&normal_err));
+
+        assert_eq!(
+            classify_exit(
+                None,
+                false,
+                false,
+                [gen_truncated].iter().any(is_batch_result_truncated)
+            ),
+            exit::PARTIAL
+        );
+        assert_eq!(
+            classify_exit(
+                None,
+                false,
+                false,
+                [edit_truncated].iter().any(is_batch_result_truncated)
+            ),
+            exit::PARTIAL
+        );
+        assert_eq!(
+            classify_exit(
+                None,
+                false,
+                false,
+                [normal_err].iter().any(is_batch_result_truncated)
+            ),
+            exit::ERROR
+        );
     }
 }

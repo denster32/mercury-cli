@@ -2,7 +2,7 @@
 //! run edit/fill jobs concurrently, optionally write them, optionally verify
 //! with a shell command, and roll every write back if verification fails.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -659,6 +659,30 @@ where
     indexed.into_iter().map(|(_, value)| value).collect()
 }
 
+/// Run post-write verification when `opts.write` and `opts.verify` are enabled
+/// and at least one file was written. On verification failure, restore every
+/// written file atomically in input order and return the set of successfully
+/// reverted paths.
+pub(crate) async fn verify_and_rollback(
+    opts: &RunOptions,
+    written: &[(&Path, &str)],
+) -> Option<(VerifyReport, HashSet<PathBuf>)> {
+    if !opts.write || written.is_empty() {
+        return None;
+    }
+    let cmd = opts.verify.as_deref()?;
+    let report = run_verify(cmd, opts.verify_timeout).await;
+    let mut reverted = HashSet::new();
+    if !report.passed {
+        for (path, original) in written {
+            if write_atomic(path, original).await.is_ok() {
+                reverted.insert(path.to_path_buf());
+            }
+        }
+    }
+    Some((report, reverted))
+}
+
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
@@ -699,20 +723,27 @@ pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> R
                 }
             }
         }
-        if let Some(cmd) = &opts.verify {
-            if files.iter().any(|f| f.written) {
-                let report = run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    for f in files.iter_mut().filter(|f| f.written) {
-                        let original = f.original.as_deref().unwrap_or_default();
-                        if write_atomic(Path::new(&f.path), original).await.is_ok() {
-                            f.written = false;
-                            f.reverted = true;
-                        }
-                    }
+        let verify_outcome = {
+            let written: Vec<(&Path, &str)> = files
+                .iter()
+                .filter(|f| f.written)
+                .map(|f| {
+                    (
+                        Path::new(&f.path),
+                        f.original.as_deref().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            verify_and_rollback(opts, &written).await
+        };
+        if let Some((report, reverted)) = verify_outcome {
+            for f in files.iter_mut().filter(|f| f.written) {
+                if reverted.contains(Path::new(&f.path)) {
+                    f.written = false;
+                    f.reverted = true;
                 }
-                verify = Some(report);
             }
+            verify = Some(report);
         }
     }
 
@@ -914,6 +945,118 @@ mod tests {
         assert_eq!(lines[0].len(), MAX_VERIFY_LINE_BYTES);
         assert!(lines[0].bytes().all(|b| b == b'x'));
         assert_eq!(lines[1], "hello \u{FFFD}\u{FFFD} world");
+    }
+
+    #[tokio::test]
+    async fn verify_and_rollback_respects_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.txt");
+        std::fs::write(&p, "modified").unwrap();
+
+        let no_write = RunOptions {
+            write: false,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        assert!(verify_and_rollback(&no_write, &[(p.as_path(), "orig")])
+            .await
+            .is_none());
+
+        let no_verify = RunOptions {
+            write: true,
+            verify: None,
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        assert!(verify_and_rollback(&no_verify, &[(p.as_path(), "orig")])
+            .await
+            .is_none());
+
+        let with_verify = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        assert!(verify_and_rollback(&with_verify, &[]).await.is_none());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "modified");
+    }
+
+    #[tokio::test]
+    async fn verify_and_rollback_pass_leaves_files_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.txt");
+        std::fs::write(&p, "modified").unwrap();
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 0".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let (report, reverted) = verify_and_rollback(&opts, &[(p.as_path(), "original")])
+            .await
+            .expect("verify should run");
+        assert!(report.passed);
+        assert!(reverted.is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "modified");
+    }
+
+    #[tokio::test]
+    async fn verify_and_rollback_fail_reverts_all_written_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "new-a").unwrap();
+        std::fs::write(&b, "new-b").unwrap();
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 2".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let (report, reverted) =
+            verify_and_rollback(&opts, &[(a.as_path(), "orig-a"), (b.as_path(), "orig-b")])
+                .await
+                .expect("verify should run");
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, Some(2));
+        assert_eq!(reverted.len(), 2);
+        assert!(reverted.contains(&a));
+        assert!(reverted.contains(&b));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b");
+    }
+
+    #[tokio::test]
+    async fn verify_and_rollback_partial_revert_failure_reports_only_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        let missing = dir.path().join("no_such_dir").join("bad.txt");
+        std::fs::write(&good, "new-good").unwrap();
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let (report, reverted) = verify_and_rollback(
+            &opts,
+            &[
+                (missing.as_path(), "orig-bad"),
+                (good.as_path(), "orig-good"),
+            ],
+        )
+        .await
+        .expect("verify should run");
+        assert!(!report.passed);
+        assert_eq!(reverted.len(), 1);
+        assert!(reverted.contains(&good));
+        assert!(!reverted.contains(&missing));
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
     }
 }
 
