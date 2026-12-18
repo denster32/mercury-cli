@@ -75,6 +75,7 @@ mercury gen --stream "explain this stack trace" < trace.txt        # print token
 # (with --json: one object with ok, results and verify).
 mercury batch jobs.jsonl --write
 mercury batch jobs.jsonl --verify "cargo check"
+mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop dispatching on first error and save failed/skipped/reverted lines for replay
 
 # Inspect, benchmark, and shell completions.
 mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)

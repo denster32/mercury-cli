@@ -181,6 +181,12 @@ enum Command {
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
         #[arg(long)]
         no_edit_guards: bool,
+        /// Atomically write original JSONL lines for failed, skipped, or verify-reverted jobs to this path (empty file when all succeed; skipped in --dry-run).
+        #[arg(long, value_name = "PATH")]
+        failed_out: Option<PathBuf>,
+        /// Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish).
+        #[arg(long)]
+        fail_fast: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -761,6 +767,8 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Batch {
             file,
             no_edit_guards,
+            failed_out,
+            fail_fast,
             apply,
         } => {
             let input = match file {
@@ -770,6 +778,11 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
+            let raw_lines: Vec<String> = if failed_out.is_some() && !ctx.g.dry_run {
+                jobs.iter().map(|j| j.raw_line().to_string()).collect()
+            } else {
+                Vec::new()
+            };
             let client = ctx.client()?;
             let verify = apply.into_verify_options();
             let opts = RunOptions {
@@ -777,11 +790,18 @@ async fn run(cli: Cli) -> Result<u8> {
                 concurrency: ctx.concurrency(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
+                fail_fast,
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
+            if let Some(path) = failed_out.as_deref().filter(|_| !ctx.g.dry_run) {
+                let content = batch::failed_jsonl(&raw_lines, &report.results);
+                ops::write_atomic(path, &content)
+                    .await
+                    .with_context(|| format!("writing --failed-out {}", path.display()))?;
+            }
             let failed = report
                 .results
                 .iter()
@@ -1601,6 +1621,8 @@ mod tests {
             let cmd = Command::Batch {
                 file,
                 no_edit_guards: false,
+                failed_out: None,
+                fail_fast: false,
                 apply: dummy_apply(),
             };
             let mut stdout = Vec::new();
@@ -1638,6 +1660,8 @@ mod tests {
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
             no_edit_guards: false,
+            failed_out: None,
+            fail_fast: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
