@@ -13431,3 +13431,98 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .collect();
     assert_eq!(lines.len(), 12);
 }
+
+#[test]
+fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cap = 4usize;
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for f in 0..4usize {
+        let path = dir.path().join(format!("m{f}.rs"));
+        let mut src = String::from("fn run() {\n");
+        for m in 0..4usize {
+            src.push_str(&format!("    // MERCURY:FILL mcp_{f}_{m}\n"));
+        }
+        src.push_str("}\n");
+        std::fs::write(&path, src).unwrap();
+        files.push(path);
+    }
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let rate_limited = Arc::new(AtomicUsize::new(0));
+    let in_flight_bg = Arc::clone(&in_flight);
+    let peak_bg = Arc::clone(&peak);
+    let rate_limited_bg = Arc::clone(&rate_limited);
+
+    let stub = Stub::start_concurrent(move |_req, _n| {
+        let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_bg.fetch_max(cur, Ordering::SeqCst);
+        if cur > cap {
+            rate_limited_bg.fetch_add(1, Ordering::SeqCst);
+            in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+            return (
+                429,
+                json!({ "error": { "message": "concurrency limit exceeded" } }),
+            );
+        }
+        thread::sleep(Duration::from_millis(35));
+        in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+        (200, reply("```rust\nlet filled = 1;\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Dispatch 4 concurrent multi-file mercury_fill tool calls (each 2 files x 4 markers = 32 calls).
+    // Without a shared server-wide semaphore, nested MCP x file x marker pools would exceed `cap`.
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[0], files[1]]}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[2], files[3]]}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[0], files[2]]}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[1], files[3]]}}}),
+    ];
+    let mut stdin = String::new();
+    for req in &requests {
+        stdin.push_str(&req.to_string());
+        stdin.push('\n');
+    }
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
+        .collect();
+    assert_eq!(responses.len(), 5, "expected 5 JSON-RPC responses");
+    for resp in responses.iter().filter(|r| r["id"] != 1) {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "mercury_fill tool call failed: {resp}"
+        );
+    }
+
+    assert_eq!(
+        rate_limited.load(Ordering::SeqCst),
+        0,
+        "concurrent MCP mercury_fill calls exceeded concurrency cap {cap}"
+    );
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= cap,
+        "peak in-flight {observed_peak} exceeded cap {cap}"
+    );
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent MCP execution, got peak={observed_peak}"
+    );
+    assert_eq!(stub.count(), 32);
+}

@@ -672,6 +672,7 @@ async fn call_tool(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    llm_permits: Option<&Arc<Semaphore>>,
     progress: Option<ProgressEmitter>,
     name: &str,
     args: &Value,
@@ -736,9 +737,14 @@ async fn call_tool(
             )
             .await
             .map_err(McpError::ToolExecution)?;
-            let report =
-                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
-                    .await;
+            let report = ops::run_jobs_with_normalized(
+                &client,
+                &jobs,
+                &opts,
+                normalized_paths.as_deref(),
+                llm_permits.cloned(),
+            )
+            .await;
             let value =
                 serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
             Ok((value, report.ok))
@@ -798,9 +804,14 @@ async fn call_tool(
             )
             .await
             .map_err(McpError::ToolExecution)?;
-            let report =
-                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
-                    .await;
+            let report = ops::run_jobs_with_normalized(
+                &client,
+                &jobs,
+                &opts,
+                normalized_paths.as_deref(),
+                llm_permits.cloned(),
+            )
+            .await;
             let value =
                 serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
             Ok((value, report.ok))
@@ -863,14 +874,16 @@ async fn call_tool(
                 }
                 return Ok((val, true));
             }
-            let r = match progress {
-                Some(emitter) => generate_with_progress(&client, &req, emitter)
-                    .await
-                    .map_err(McpError::ToolExecution)?,
-                None => tasks::generate(&client, &req)
-                    .await
-                    .map_err(McpError::ToolExecution)?,
+            let _permit = match llm_permits {
+                Some(sem) => Some(sem.acquire().await.expect("semaphore open")),
+                None => None,
             };
+            let res = match progress {
+                Some(emitter) => generate_with_progress(&client, &req, emitter).await,
+                None => tasks::generate(&client, &req).await,
+            };
+            drop(_permit);
+            let r = res.map_err(McpError::ToolExecution)?;
             let ok = !r.truncated;
             let mut val =
                 serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
@@ -921,6 +934,7 @@ async fn call_tool(
                 jobs,
                 &opts,
                 normalized_paths.as_deref(),
+                llm_permits.cloned(),
             )
             .await;
             let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
@@ -955,13 +969,14 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
     let locks = WorkspaceLocks::default();
-    handle_with_locks(client, base, &locks, None, msg).await
+    handle_with_locks(client, base, &locks, None, None, msg).await
 }
 
 async fn handle_with_locks(
     client: &Client,
     base: &RunOptions,
     locks: &WorkspaceLocks,
+    llm_permits: Option<&Arc<Semaphore>>,
     stdout: Option<&Arc<Mutex<tokio::io::Stdout>>>,
     msg: &Value,
 ) -> Option<Value> {
@@ -1007,7 +1022,16 @@ async fn handle_with_locks(
             let call_client = client.with_fresh_ledger();
             let outcome = match (name_res, args_res) {
                 (Ok(name), Ok(args)) => {
-                    call_tool(&call_client, base, locks, progress, name, &args).await
+                    call_tool(
+                        &call_client,
+                        base,
+                        locks,
+                        llm_permits,
+                        progress,
+                        name,
+                        &args,
+                    )
+                    .await
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
@@ -1050,6 +1074,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let base = Arc::new(base);
     let locks = Arc::new(WorkspaceLocks::default());
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
+    let llm_sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let mut tasks = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
@@ -1068,14 +1093,22 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                 let locks = Arc::clone(&locks);
                 let stdout = Arc::clone(&stdout);
                 let sem = Arc::clone(&sem);
+                let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
                     let _permit = if is_tool_call {
                         Some(sem.acquire_owned().await.expect("semaphore open"))
                     } else {
                         None
                     };
-                    if let Some(reply) =
-                        handle_with_locks(&client, &base, &locks, Some(&stdout), &msg).await
+                    if let Some(reply) = handle_with_locks(
+                        &client,
+                        &base,
+                        &locks,
+                        Some(&llm_sem),
+                        Some(&stdout),
+                        &msg,
+                    )
+                    .await
                     {
                         write_reply(&stdout, &reply).await?;
                     }
@@ -1285,7 +1318,7 @@ mod tests {
         let b = Arc::clone(&base);
         let l = Arc::clone(&locks);
         let edit_task =
-            tokio::spawn(async move { handle_with_locks(&c, &b, &l, None, &edit_msg).await });
+            tokio::spawn(async move { handle_with_locks(&c, &b, &l, None, None, &edit_msg).await });
 
         // Wait until the blocking pool thread has entered path normalization.
         tokio::time::timeout(Duration::from_secs(2), entered_rx)
@@ -1298,7 +1331,7 @@ mod tests {
         let ping_msg = json!({ "jsonrpc": "2.0", "id": 21, "method": "ping" });
         let ping_reply = tokio::time::timeout(
             Duration::from_secs(2),
-            handle_with_locks(&client, &base, &locks, None, &ping_msg),
+            handle_with_locks(&client, &base, &locks, None, None, &ping_msg),
         )
         .await
         .expect("ping must not be blocked by lock path normalization")
@@ -1602,6 +1635,7 @@ mod tests {
                 &client,
                 &base,
                 &locks,
+                None,
                 None,
                 &json!({
                     "jsonrpc": "2.0",
@@ -2356,6 +2390,7 @@ mod tests {
                 &base,
                 &locks,
                 None,
+                None,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -2453,7 +2488,7 @@ mod tests {
         for msg in &calls {
             let reply = tokio::time::timeout(
                 Duration::from_millis(500),
-                handle_with_locks(&client, &base, &locks, None, msg),
+                handle_with_locks(&client, &base, &locks, None, None, msg),
             )
             .await
             .expect("dry_run must not block on WorkspaceLocks")

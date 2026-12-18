@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use similar::TextDiff;
+use tokio::sync::Semaphore;
 
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 use crate::UsageError;
@@ -1706,13 +1707,20 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
-    fill_with_concurrency(client, req, crate::ops::RunOptions::default().concurrency).await
+    fill_with_concurrency(
+        client,
+        req,
+        crate::ops::RunOptions::default().concurrency,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn fill_with_concurrency(
     client: &Client,
     req: &FillRequest<'_>,
     concurrency: usize,
+    permits: Option<Arc<Semaphore>>,
 ) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
     let prepared = prepare_fill(req)?;
@@ -1721,13 +1729,20 @@ pub(crate) async fn fill_with_concurrency(
         crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {
             let hole = &prepared.holes[i];
             let display = &display;
+            let permits = permits.clone();
             async move {
                 let loc = if multi {
                     format!("{display}:{}", hole.line)
                 } else {
                     display.clone()
                 };
-                let c = client.chat(&hole.messages, &hole.opts).await?;
+                let _permit = match permits {
+                    Some(sem) => Some(sem.acquire_owned().await.expect("semaphore open")),
+                    None => None,
+                };
+                let c = client.chat(&hole.messages, &hole.opts).await;
+                drop(_permit);
+                let c = c?;
                 if c.truncated() {
                     bail!(
                         "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
