@@ -16,6 +16,7 @@ use mercury::mcp;
 use mercury::ops::{self, DryRunPreview, FileJob, FileTask, RunOptions, RunReport, VerifyReport};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
+use mercury::UsageError;
 
 /// Exit codes are part of the agent-facing contract.
 mod exit {
@@ -213,9 +214,9 @@ struct ApplyArgs {
 fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
     let mut map = serde_json::Map::new();
     for item in items {
-        let (k, v) = item
-            .split_once('=')
-            .with_context(|| format!("--extra expects KEY=VALUE, got `{item}`"))?;
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(UsageError::new(format!("--extra expects KEY=VALUE, got `{item}`")).into());
+        };
         let value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()));
         map.insert(k.trim().to_string(), value);
     }
@@ -270,6 +271,7 @@ impl Ctx {
 
 #[derive(Serialize)]
 struct GenJsonOutput<'a> {
+    ok: bool,
     #[serde(flatten)]
     result: &'a tasks::GenResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -554,6 +556,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 if ctx.g.json {
                     let mut val = serde_json::to_value(&preview)?;
                     if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), json!(true));
                         obj.insert("dry_run".into(), json!(true));
                     }
                     println!("{}", serde_json::to_string_pretty(&val)?);
@@ -600,6 +603,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&GenJsonOutput {
+                        ok: !r.truncated,
                         result: &r,
                         output_path,
                         written,
@@ -653,6 +657,14 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 instruction
             };
+            if instruction.trim().is_empty() {
+                return Ok(emit_usage_error(
+                    "empty instruction",
+                    ctx.g.json,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                ));
+            }
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -800,6 +812,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
+                        "ok": true,
                         "default": ctx.cfg.default,
                         "fallback": ctx.cfg.fallback,
                         "providers": rows
@@ -999,6 +1012,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
+                "ok": any_ok,
                 "config_files": config_files,
                 "providers": rows
             }))?
@@ -1119,6 +1133,11 @@ fn check_usage(
         Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
             "edit -i - needs instruction text on stdin"
         }
+        Command::Edit { instruction, .. }
+            if instruction != "-" && instruction.trim().is_empty() =>
+        {
+            "empty instruction"
+        }
         Command::Edit {
             files,
             lines: Some(_),
@@ -1133,6 +1152,24 @@ fn check_usage(
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
+}
+
+fn handle_run_error(
+    e: &anyhow::Error,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let msg = format!("{e:#}");
+    if e.chain().any(|cause| cause.is::<UsageError>()) {
+        return emit_usage_error(&msg, json, stdout, stderr);
+    }
+    if json {
+        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+    } else {
+        let _ = writeln!(stderr, "mercury: error: {msg}");
+    }
+    exit::ERROR
 }
 
 #[tokio::main]
@@ -1175,14 +1212,12 @@ async fn main() -> ExitCode {
     let json = cli.global.json;
     match run(cli).await {
         Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            if json {
-                println!("{}", json!({ "ok": false, "error": format!("{e:#}") }));
-            } else {
-                eprintln!("mercury: error: {e:#}");
-            }
-            ExitCode::from(exit::ERROR)
-        }
+        Err(e) => ExitCode::from(handle_run_error(
+            &e,
+            json,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )),
     }
 }
 
@@ -1810,5 +1845,155 @@ mod tests {
         assert_eq!(never.global.color, ColorChoice::Never);
 
         assert!(Cli::try_parse_from(["mercury", "--color", "bogus", "providers"]).is_err());
+    }
+
+    #[test]
+    fn parse_extra_returns_usage_error_when_missing_equals() {
+        let err = parse_extra(&["bad".to_string()]).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError in chain, got: {err:#}"
+        );
+        assert!(err.to_string().contains("KEY=VALUE"));
+    }
+
+    #[test]
+    fn handle_run_error_routes_usage_error_to_code_2_and_runtime_to_code_1() {
+        let direct: anyhow::Error = UsageError::new("bad flag").into();
+        let wrapped = Err::<(), anyhow::Error>(UsageError::new("bad line").into())
+            .context("outer")
+            .unwrap_err();
+        let runtime = anyhow::anyhow!("connection refused");
+
+        for err in [&direct, &wrapped] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                handle_run_error(err, true, &mut stdout, &mut stderr),
+                exit::USAGE
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert!(v["error"].as_str().unwrap().contains("bad "));
+
+            stdout.clear();
+            assert_eq!(
+                handle_run_error(err, false, &mut stdout, &mut stderr),
+                exit::USAGE
+            );
+            assert!(stdout.is_empty());
+            assert!(String::from_utf8(stderr).unwrap().starts_with("mercury: "));
+        }
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            handle_run_error(&runtime, true, &mut stdout, &mut stderr),
+            exit::ERROR
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "connection refused");
+
+        stdout.clear();
+        assert_eq!(
+            handle_run_error(&runtime, false, &mut stdout, &mut stderr),
+            exit::ERROR
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: error: connection refused\n"
+        );
+    }
+
+    #[test]
+    fn empty_edit_instruction_returns_usage_in_json_and_plain_modes() {
+        for instruction in ["", "   \t\n  "] {
+            let cmd = Command::Edit {
+                files: vec![PathBuf::from("a.rs")],
+                instruction: instruction.into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                context: Vec::new(),
+                max_tokens: None,
+                no_edit_guards: false,
+                apply: dummy_apply(),
+            };
+            for is_tty in [true, false] {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                assert_eq!(
+                    check_usage(&cmd, is_tty, true, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stderr.is_empty());
+                let v: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(v["ok"], false);
+                assert_eq!(v["error"], "empty instruction");
+
+                stdout.clear();
+                assert_eq!(
+                    check_usage(&cmd, is_tty, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8(stderr).unwrap(),
+                    "mercury: empty instruction\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gen_json_output_includes_top_level_ok_alongside_existing_fields() {
+        let meta = tasks::Meta {
+            provider: "stub".into(),
+            model: "test-model".into(),
+            diffusion: false,
+            latency_ms: 12,
+            tokens_per_sec: None,
+            usage: mercury::provider::Usage::default(),
+            fell_back_from: Vec::new(),
+        };
+        let complete = tasks::GenResult {
+            output: "hello".into(),
+            truncated: false,
+            meta: meta.clone(),
+        };
+        let v = serde_json::to_value(GenJsonOutput {
+            ok: !complete.truncated,
+            result: &complete,
+            output_path: Some("out.txt".into()),
+            written: Some(true),
+        })
+        .unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["output"], "hello");
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["output_path"], "out.txt");
+        assert_eq!(v["written"], true);
+        assert_eq!(v["meta"]["provider"], "stub");
+
+        let truncated = tasks::GenResult {
+            output: "cut".into(),
+            truncated: true,
+            meta,
+        };
+        let v = serde_json::to_value(GenJsonOutput {
+            ok: !truncated.truncated,
+            result: &truncated,
+            output_path: None,
+            written: None,
+        })
+        .unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["truncated"], true);
+        assert!(v.get("output_path").is_none());
+        assert!(v.get("written").is_none());
     }
 }
