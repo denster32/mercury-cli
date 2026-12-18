@@ -533,10 +533,18 @@ impl Config {
     }
 
     pub fn provider_readiness(&self, name: &str) -> ProviderReadiness {
+        self.provider_readiness_for(name, false)
+    }
+
+    /// Readiness of a provider for use or probing. When `explicit` is true
+    /// (the user named this provider via `--provider` or `MERCURY_PROVIDER`),
+    /// the built-in `local` preset does not require `MERCURY_LOCAL_URL` or
+    /// `[providers.local]` in config, matching [`Self::candidates`].
+    pub fn provider_readiness_for(&self, name: &str, explicit: bool) -> ProviderReadiness {
         let Some(p) = self.providers.get(name) else {
             return ProviderReadiness::NotConfigured;
         };
-        if name == "local" && !self.is_local_configured() {
+        if !explicit && name == "local" && !self.is_local_configured() {
             return ProviderReadiness::NotConfigured;
         }
         if p.is_ready() {
@@ -548,6 +556,10 @@ impl Config {
 
     pub fn is_provider_ready(&self, name: &str) -> bool {
         self.provider_readiness(name).is_ready()
+    }
+
+    pub fn is_provider_ready_for(&self, name: &str, explicit: bool) -> bool {
+        self.provider_readiness_for(name, explicit).is_ready()
     }
 
     /// Resolve a single named provider (when `requested` is `Some(name)` and
@@ -1322,5 +1334,29 @@ fallback = []
 
         let err = cfg.select_providers(Some("nope")).unwrap_err().to_string();
         assert_eq!(err, "unknown provider `nope` (see `mercury providers`)");
+    }
+
+    #[test]
+    fn is_provider_ready_for_allows_explicit_unconfigured_local() {
+        let mut file = ConfigFile::default();
+        file.providers.insert(
+            "needs_key".into(),
+            ProviderOverride {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                model: Some("m".into()),
+                api_key_env: Some("MERCURY_TEST_SURELY_UNSET_KEY".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        let cfg = Config::from_file(file, vec![]).unwrap();
+        assert!(!cfg.local_configured);
+        if env::var("MERCURY_LOCAL_URL").is_err() {
+            assert!(!cfg.is_provider_ready("local"));
+            assert!(!cfg.is_provider_ready_for("local", false));
+        }
+        assert!(cfg.is_provider_ready_for("local", true));
+        assert!(!cfg.is_provider_ready_for("needs_key", false));
+        assert!(!cfg.is_provider_ready_for("needs_key", true));
+        assert!(!cfg.is_provider_ready_for("nonexistent", true));
     }
 }

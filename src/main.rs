@@ -841,15 +841,28 @@ async fn run(cli: Cli) -> Result<u8> {
                     ctx.cfg.default,
                     ctx.cfg.fallback.join(" → ")
                 );
-                for r in rows {
+                let statuses: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        let name = r["name"].as_str().unwrap_or("");
+                        if r["ready"].as_bool() == Some(true) {
+                            "ready".to_string()
+                        } else if name == "local" && !ctx.cfg.is_local_configured() {
+                            "not configured".to_string()
+                        } else if let Some(env_var) =
+                            r["api_key_env"].as_str().filter(|s| !s.is_empty())
+                        {
+                            format!("no ${env_var}")
+                        } else {
+                            "no key".to_string()
+                        }
+                    })
+                    .collect();
+                let status_width = statuses.iter().map(String::len).max().unwrap_or(14).max(14);
+                for (r, status) in rows.into_iter().zip(statuses) {
                     let name = r["name"].as_str().unwrap_or("");
-                    let status = match ctx.cfg.provider_readiness(name) {
-                        config::ProviderReadiness::Ready => "ready",
-                        config::ProviderReadiness::NotConfigured => "not configured",
-                        config::ProviderReadiness::MissingKey => "no key",
-                    };
                     println!(
-                        "{:<12} {:<14} {:<10} {}  ({})",
+                        "{:<12} {:<status_width$} {:<10} {}  ({})",
                         name,
                         status,
                         if r["diffusion"].as_bool() == Some(true) {
@@ -904,6 +917,7 @@ async fn run_file_jobs(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
     let targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
@@ -944,13 +958,15 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
-            if let Some((status, detail)) =
-                ctx.cfg.provider_readiness(&name).unready_status(&provider)
+            if let Some((status, detail)) = ctx
+                .cfg
+                .provider_readiness_for(&name, explicit_target)
+                .unready_status(&provider)
             {
                 row["status"] = json!(status);
                 row["detail"] = json!(detail);
             } else {
-                provider.timeout_secs = Some(20);
+                provider.timeout_secs = provider.timeout_secs.or(Some(20));
                 // Validated above; providers that lack the profile probe without it.
                 let client =
                     Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile);
