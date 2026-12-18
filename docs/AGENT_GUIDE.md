@@ -58,6 +58,7 @@ Useful flags:
 - `--extra KEY=VALUE` (repeatable): merge an extra field into the request body (e.g. `--extra steps=32`; values are parsed as JSON when possible).
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
 - `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH`; cannot be combined with `--global`).
+- `--env-file PATH`: load environment variables from an explicit `.env` file (layered after `~/.env`, `<git-root>/.env`, and `./.env`; existing process environment variables always win).
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, and `init --mcp`).
 - `--no-log` (or `MERCURY_NO_LOG=1`): disable appending to the JSONL request log for this invocation.

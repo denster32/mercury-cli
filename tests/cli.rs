@@ -8098,6 +8098,197 @@ fn dry_run_rejects_non_model_subcommands_and_stream() {
 }
 
 #[test]
+fn dotenv_layered_precedence_home_git_root_cwd_and_env_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let cwd = repo.join("sub");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = write_config(
+        tmp.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "default-model"
+api_key_env = "STUB_API_KEY"
+"#,
+            stub.url
+        ),
+    );
+
+    let run_gen = |extra_args: &[&str]| {
+        let mut cmd = mercury(&cwd, &cfg);
+        cmd.env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("STUB_API_KEY")
+            .args(extra_args)
+            .args(["gen", "hi"]);
+        cmd.assert().success();
+        stub.last()["model"].as_str().unwrap().to_string()
+    };
+
+    // 1. Home .env supplies API key and MERCURY_MODEL.
+    std::fs::write(
+        home.join(".env"),
+        "export STUB_API_KEY=\"secret-from-home\"\nMERCURY_MODEL=home-model\n",
+    )
+    .unwrap();
+    assert_eq!(run_gen(&[]), "home-model");
+
+    // 2. Git root .env overrides home while inheriting STUB_API_KEY from home.
+    std::fs::write(repo.join(".env"), "MERCURY_MODEL=git-model\n").unwrap();
+    assert_eq!(run_gen(&[]), "git-model");
+
+    // 3. Current directory .env overrides git root.
+    std::fs::write(cwd.join(".env"), "MERCURY_MODEL=cwd-model\n").unwrap();
+    assert_eq!(run_gen(&[]), "cwd-model");
+
+    // 4. Explicit --env-file overrides current directory (both space and `=` forms).
+    let custom = tmp.path().join("custom.env");
+    std::fs::write(&custom, "MERCURY_MODEL='explicit-model'\n").unwrap();
+    let custom_str = custom.to_str().unwrap();
+    assert_eq!(run_gen(&["--env-file", custom_str]), "explicit-model");
+    let eq_arg = format!("--env-file={custom_str}");
+    assert_eq!(run_gen(&[&eq_arg]), "explicit-model");
+}
+
+#[test]
+fn dotenv_process_env_overrides_all_layers_including_env_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(tmp.path(), &stub.url);
+
+    std::fs::write(home.join(".env"), "MERCURY_MODEL=home-model\n").unwrap();
+    std::fs::write(cwd.join(".env"), "MERCURY_MODEL=cwd-model\n").unwrap();
+    let custom = tmp.path().join("custom.env");
+    std::fs::write(&custom, "MERCURY_MODEL=explicit-model\n").unwrap();
+
+    mercury(&cwd, &cfg)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("MERCURY_MODEL", "shell-model")
+        .args(["--env-file", custom.to_str().unwrap(), "gen", "hi"])
+        .assert()
+        .success();
+
+    assert_eq!(stub.last()["model"], "shell-model");
+}
+
+#[test]
+fn dotenv_missing_env_file_errors_in_text_and_json_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let missing = tmp.path().join("missing.env");
+    let missing_str = missing.to_str().unwrap();
+
+    let text_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--env-file", missing_str, "providers"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(text_out.stderr).unwrap();
+    assert!(stderr.contains("mercury: error:"), "stderr: {stderr}");
+    assert!(stderr.contains("reading env file"), "stderr: {stderr}");
+
+    let json_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--json", "--env-file", missing_str, "providers"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(json_out.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().contains("reading env file"));
+}
+
+#[test]
+fn dotenv_malformed_file_errors_in_text_and_json_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join(".env"), "NOT_A_VALID_LINE\n").unwrap();
+
+    let text_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["providers"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(text_out.stderr).unwrap();
+    assert!(stderr.contains("parsing env file"), "stderr: {stderr}");
+
+    let json_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--json", "providers"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(json_out.stderr.is_empty());
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().contains("parsing env file"));
+}
+
+#[test]
+fn dotenv_env_file_without_value_returns_usage_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--env-file"])
+        .assert()
+        .code(2);
+
+    let json_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--env-file", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+}
+
+#[test]
 fn mcp_supports_verify_timeout_flag_per_call_overrides_and_schema_file_paths() {
     let dir = tempfile::tempdir().unwrap();
     let edit_file = dir.path().join("edit.txt");
