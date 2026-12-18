@@ -6,6 +6,27 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### Added
+
+- `mercury edit --max-tokens N` and `max_tokens` on the MCP `mercury_edit` tool cap the completion per file. Batch edit jobs now honor their `max_tokens`, which was previously ignored for edits.
+- Per-request sampler `profile` selection in `mercury batch` JSONL jobs and all four MCP tools (`mercury_edit`, `mercury_fill`, `mercury_generate`, and `mercury_batch`). Each job or MCP call can pick a named profile without mutating or leaking across sibling jobs or calls, while preserving `provider.extra < profile < --extra` precedence.
+- `mercury edit --regex PATTERN` and `--symbol NAME` region targeting using `regex-lite` and plain-text block heuristics (brace depth and Python indentation blocks, no tree-sitter). Both selectors work across multiple files, conflict with `--lines` and each other, and fail before any model call with match counts and candidate line numbers when zero or multiple targets match.
+- `mercury batch` edit jobs and the MCP `mercury_edit` tool now accept optional `regex` and `symbol` fields (mutually exclusive with `lines`) with the same targeting behavior as the CLI.
+- MCP tools now declare an `outputSchema` describing their `structuredContent`, and `annotations` hints: `mercury_edit`, `mercury_fill` and `mercury_batch` are marked as writing (`destructiveHint`), and `mercury_generate` as read-only. All four are marked `openWorldHint`, since they call a model provider.
+
+### Changed
+
+- Empty `gen` prompts and multi-file `edit --lines` now return exit code `2` (usage error) instead of `1`, and emit the JSON error envelope on stdout under `--json`.
+- `mercury batch` and `mercury mcp` now validate job and tool arguments with strict typed `serde` deserialization (`deny_unknown_fields`), rejecting unknown keys, op-mismatched batch keys, mistyped values, and non-object MCP `arguments` before dispatching any provider request.
+- All MCP tool `inputSchema` definitions now declare `"additionalProperties": false`.
+- Cross-surface field aliases are accepted without silent drops: `context`/`context_files` across batch and MCP tools, and `code`/`code_only` across `batch` `gen` jobs and `mercury_generate`.
+
+### Fixed
+
+- Streaming requests drop `stream_options` when it is set to `null` or `false` instead of sending the literal, and a provider priced at zero no longer fails a `--max-cost` run when it omits `usage`.
+- `mercury doctor` now honors `--profile` and `--extra` in its probe requests, and rejects an unknown profile or a malformed `--extra` before sending any probe. Before, it ignored both.
+- TTY stdin usage errors for `edit -i -`, `batch`, and `gen -` now emit the JSON error envelope on stdout under `--json` instead of plain text on stderr.
+
 ## [2.0.0-alpha.2] - 2026-12-16
 
 Streaming `gen`, sampler profiles, and a hardening pass that pulls in the best of the first round of automated (Stitch) pull requests. Overlapping proposals were merged once and the rest were closed.

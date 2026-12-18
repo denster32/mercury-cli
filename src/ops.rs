@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Usage};
-use crate::tasks::{self, EditRequest, FillRequest, LineRange, Meta};
+use crate::tasks::{self, EditRequest, FillRequest, Meta};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(
@@ -45,7 +45,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn normalize_target_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -123,6 +123,10 @@ pub enum FileTask {
         instruction: String,
         #[serde(default)]
         lines: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
     },
     Fill {
         #[serde(default)]
@@ -222,10 +226,20 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
     let result = match &job.task {
-        FileTask::Edit { instruction, lines } => {
-            let range = match lines.as_deref().map(str::parse::<LineRange>).transpose() {
+        FileTask::Edit {
+            instruction,
+            lines,
+            regex,
+            symbol,
+        } => {
+            let range = match tasks::resolve_edit_range(
+                &original,
+                lines.as_deref(),
+                regex.as_deref(),
+                symbol.as_deref(),
+            ) {
                 Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("bad line range: {e}")),
+                Err(e) => return failed(&job.path, format!("{e:#}")),
             };
             tasks::edit(
                 client,
@@ -236,6 +250,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     range,
                     context: &opts.context,
                     temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
                 },
             )
             .await
@@ -1310,6 +1325,8 @@ mod tests {
                 task: FileTask::Edit {
                     instruction: "update".into(),
                     lines: None,
+                    regex: None,
+                    symbol: None,
                 },
             });
         }
@@ -1341,6 +1358,8 @@ mod tests {
                 task: FileTask::Edit {
                     instruction: "update".into(),
                     lines: None,
+                    regex: None,
+                    symbol: None,
                 },
             });
         }
@@ -1381,6 +1400,8 @@ mod tests {
                     task: FileTask::Edit {
                         instruction: "update".into(),
                         lines: None,
+                        regex: None,
+                        symbol: None,
                     },
                 });
             }
@@ -1425,6 +1446,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_forwards_max_tokens_to_edit_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}\n").unwrap();
+        let (client, recorded) = crate::test_support::mock_client("```rs\nfn b() {}\n```");
+        let job = FileJob {
+            path: path.clone(),
+            task: FileTask::Edit {
+                instruction: "rename".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+            },
+        };
+        let opts = RunOptions {
+            max_tokens: Some(77),
+            ..Default::default()
+        };
+        let report = run_jobs(&client, std::slice::from_ref(&job), &opts).await;
+        assert!(report.ok);
+        let defaults = RunOptions::default();
+        let report = run_jobs(&client, &[job], &defaults).await;
+        assert!(report.ok);
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs[0]["max_tokens"], 77);
+        assert_ne!(reqs[1]["max_tokens"], 77);
+        assert!(reqs[1]["max_tokens"].as_u64().unwrap() > 0);
     }
 }
 
