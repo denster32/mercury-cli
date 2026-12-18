@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use similar::TextDiff;
 
@@ -840,6 +840,44 @@ pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
         bail!("schema must be a JSON object");
     }
     jsonschema::validator_for(schema).map_err(|e| anyhow!("invalid JSON schema: {e}"))
+}
+
+/// A JSON Schema supplied either as an inline JSON object or as a string
+/// (file path or inline JSON object string), resolved through [`load_schema`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum SchemaInput {
+    Object(serde_json::Map<String, Value>),
+    String(String),
+}
+
+impl<'de> Deserialize<'de> for SchemaInput {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::Object(map) => Ok(Self::Object(map)),
+            Value::String(s) => Ok(Self::String(s)),
+            _ => Err(serde::de::Error::custom(
+                "must be a JSON object or path to a JSON schema file",
+            )),
+        }
+    }
+}
+
+impl SchemaInput {
+    /// Resolve this input into a validated JSON Schema object via [`load_schema`].
+    pub fn resolve(self) -> Result<Value> {
+        match self {
+            Self::Object(map) => {
+                let v = Value::Object(map);
+                compile_schema(&v)?;
+                Ok(v)
+            }
+            Self::String(s) => load_schema(&s),
+        }
+    }
 }
 
 /// Load and compile a JSON Schema from an inline JSON object string or a file path.
@@ -2778,6 +2816,52 @@ export function target() {
         .unwrap_err()
         .to_string();
         assert!(err.contains("empty file"), "got: {err}");
+    }
+
+    #[test]
+    fn schema_input_accepts_object_file_and_inline_string_and_rejects_other_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("schema.json");
+        std::fs::write(
+            &file,
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#,
+        )
+        .unwrap();
+
+        let obj: SchemaInput = serde_json::from_value(json!({"type": "object"})).unwrap();
+        assert_eq!(obj.resolve().unwrap(), json!({"type": "object"}));
+
+        let from_file: SchemaInput = serde_json::from_value(json!(file.to_string_lossy())).unwrap();
+        assert_eq!(
+            from_file.resolve().unwrap(),
+            json!({"type": "object", "properties": {"ok": {"type": "boolean"}}})
+        );
+
+        let inline_str: SchemaInput =
+            serde_json::from_value(json!(r#"{"type":"object"}"#)).unwrap();
+        assert_eq!(inline_str.resolve().unwrap(), json!({"type": "object"}));
+
+        let missing: SchemaInput =
+            serde_json::from_value(json!(dir.path().join("missing.json").to_string_lossy()))
+                .unwrap();
+        assert!(missing
+            .resolve()
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
+
+        for bad in [json!([1, 2]), json!(42), json!(true)] {
+            let err = serde_json::from_value::<SchemaInput>(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("JSON object or path"),
+                "expected clear schema type error, got: {err}"
+            );
+        }
+
+        let none: Option<SchemaInput> = serde_json::from_value(Value::Null).unwrap();
+        assert!(none.is_none());
     }
 
     #[test]
