@@ -8837,8 +8837,22 @@ auth_token = "profilesecret"
 fn config_path_reports_missing_active_and_explicit_override() {
     let root = tempfile::tempdir().unwrap();
     let global_path = root.path().join("global.toml");
-    let project_dir = root.path().join("work");
-    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir = {
+        let dir = root.path().join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
     let project_path = project_dir.join(".mercury.toml");
 
     // 1. Both global and project missing -> reported with exists: false.
