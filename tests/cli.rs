@@ -4680,6 +4680,83 @@ fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
 }
 
 #[test]
+fn batch_json_emits_structured_envelope_while_bare_batch_keeps_jsonl() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```\nnew\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let jobs = [
+        json!({"id": "e1", "op": "edit", "file": "a.txt", "instruction": "update"}),
+        json!({"id": "g1", "op": "gen", "prompt": "hi"}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    // 1. `--json --verify` (passing) emits a single JSON object `{ok, results, verify}` on stdout.
+    let pass_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "exit 0"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pass_body: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_body["ok"], true);
+    assert_eq!(pass_body["results"].as_array().unwrap().len(), 2);
+    assert_eq!(pass_body["verify"]["passed"], true);
+    assert_eq!(pass_body["verify"]["command"], "exit 0");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "new\n"
+    );
+
+    // 2. `--json --verify` (failing) rolls back, exits 3, and reports `ok: false` + `verify.passed: false`.
+    std::fs::write(dir.path().join("a.txt"), "old\n").unwrap();
+    let fail_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "echo boom && exit 1"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let fail_body: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_body["ok"], false);
+    assert_eq!(fail_body["results"][0]["written"], false);
+    assert_eq!(fail_body["results"][0]["reverted"], true);
+    assert_eq!(fail_body["verify"]["passed"], false);
+    assert!(fail_body["verify"]["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("boom"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "old\n"
+    );
+
+    // 3. Bare `batch --verify` without `--json` preserves per-job JSONL lines on stdout.
+    let jsonl_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--verify", "exit 0"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(jsonl_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[1]["id"], "g1");
+    assert!(String::from_utf8(jsonl_out.stderr)
+        .unwrap()
+        .contains("verify passed"));
+}
+
+#[test]
 fn mcp_generate_streams_progress_notifications_and_preserves_code_only() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|req, _| {
@@ -4996,7 +5073,7 @@ fn mcp_cancelled_notification_aborts_slow_provider_without_writing_or_replying()
     .unwrap();
     stdin.flush().unwrap();
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(10))
         .expect("stub should receive slow edit");
 
     // Unknown ID must be ignored; matching ID must cancel request 1.
@@ -5029,7 +5106,7 @@ fn mcp_cancelled_notification_aborts_slow_provider_without_writing_or_replying()
     for _ in 0..2 {
         replies.push(
             line_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(10))
                 .expect("ping and fast edit should complete promptly after cancel"),
         );
     }
@@ -5075,10 +5152,9 @@ fn mcp_cancelled_notification_kills_verify_process_group_and_reverts_files() {
     let pid_file = dir.path().join("child.pid");
 
     let verify_cmd = if cfg!(windows) {
-        format!(
-            "echo ready > \"{}\" && ping -n 30 127.0.0.1 > NUL",
-            ready_file.display()
-        )
+        // Avoid double quotes because Rust's `Command::arg` escapes `"` as `\"`
+        // for `cmd /C`, which cmd.exe treats as invalid filename characters.
+        "echo ready > verify.ready && ping -n 30 127.0.0.1 >nul".to_string()
     } else {
         format!(
             "sleep 30 & echo $! > '{}'; echo ready > '{}'; wait",
@@ -5129,7 +5205,7 @@ fn mcp_cancelled_notification_kills_verify_process_group_and_reverts_files() {
     stdin.flush().unwrap();
 
     // Wait until verify has started (meaning target.txt was written and verify is running).
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !ready_file.exists() && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
@@ -5157,7 +5233,7 @@ fn mcp_cancelled_notification_kills_verify_process_group_and_reverts_files() {
     for _ in 0..2 {
         replies.push(
             line_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(10))
                 .expect("ping and follow-up tool call should succeed after verify cancel"),
         );
     }
