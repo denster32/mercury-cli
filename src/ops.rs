@@ -349,7 +349,7 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
 
 /// Write atomically: resolve symlinks, write to a unique exclusive temp file
 /// in the resolved target directory, sync, preserve permissions, then rename.
-pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
