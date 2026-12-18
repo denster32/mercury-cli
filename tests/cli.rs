@@ -4885,6 +4885,290 @@ fn completions_succeeds_with_malformed_config() {
 }
 
 #[test]
+fn gen_output_writes_code_atomically_and_leaves_stdout_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\npub fn parse() -> i32 { 42 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let target = dir.path().join("new_module.rs");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "--code", "-o", "new_module.rs", "Write a parser"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("mercury: wrote new_module.rs"));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "pub fn parse() -> i32 { 42 }"
+    );
+
+    // `-q` suppresses the `mercury: wrote ...` status line as well as stats.
+    let quiet_out = mercury(dir.path(), &cfg)
+        .args([
+            "-q",
+            "gen",
+            "--code",
+            "--output",
+            "new_module.rs",
+            "Write a parser",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(quiet_out.stdout.is_empty());
+    assert!(quiet_out.stderr.is_empty());
+}
+
+#[test]
+fn gen_output_refuses_truncated_output_without_touching_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        let mut r = reply("partial module");
+        r["choices"][0]["finish_reason"] = json!("length");
+        (200, r)
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Non-existent file must not be created.
+    let missing = dir.path().join("absent.rs");
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "absent.rs", "Write a large module"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("warning: output hit max_tokens and was cut off"));
+    assert!(!missing.exists());
+
+    // Existing file must remain unmodified.
+    let existing = dir.path().join("existing.rs");
+    std::fs::write(&existing, "original content\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "existing.rs", "Write a large module"])
+        .assert()
+        .code(4);
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "original content\n"
+    );
+}
+
+#[test]
+fn gen_output_refuses_empty_or_whitespace_output_without_touching_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| {
+        if n == 1 {
+            (200, reply(""))
+        } else {
+            (200, reply("   \n\t  "))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Empty output does not create target file and exits 1.
+    let absent = dir.path().join("empty.rs");
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "empty.rs", "Write code"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("empty output"));
+    assert!(!absent.exists());
+
+    // Whitespace-only output does not modify existing file and exits 1.
+    let existing = dir.path().join("keep.rs");
+    std::fs::write(&existing, "keep me\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "keep.rs", "Write code"])
+        .assert()
+        .code(1);
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep me\n");
+}
+
+#[test]
+fn gen_output_conflicts_with_stream_at_parse_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), "http://127.0.0.1:9/v1");
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--stream", "-o", "out.rs", "say hi"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn gen_output_json_writes_file_and_emits_extended_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| {
+        if n == 1 {
+            (200, reply("```rust\nfn ok() {}\n```"))
+        } else {
+            let mut r = reply("cut off");
+            r["choices"][0]["finish_reason"] = json!("length");
+            (200, r)
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Complete output writes the file and reports output_path + written=true.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "--code", "-o", "out.rs", "Write fn ok"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["output"], "fn ok() {}");
+    assert_eq!(v["truncated"], false);
+    assert!(v["meta"].is_object());
+    assert_eq!(v["output_path"], "out.rs");
+    assert_eq!(v["written"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("out.rs")).unwrap(),
+        "fn ok() {}"
+    );
+
+    // Truncated output leaves file absent, exits 4, and reports written=false.
+    let trunc_out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "-o", "trunc.rs", "Write huge"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let tv: Value = serde_json::from_slice(&trunc_out.stdout).unwrap();
+    assert_eq!(tv["output"], "cut off");
+    assert_eq!(tv["truncated"], true);
+    assert!(tv["meta"].is_object());
+    assert_eq!(tv["output_path"], "trunc.rs");
+    assert_eq!(tv["written"], false);
+    assert!(!dir.path().join("trunc.rs").exists());
+}
+
+#[test]
+fn gen_output_does_not_create_missing_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("fn hello() {}")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let missing_dir = dir.path().join("no_such_dir");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "-o", "no_such_dir/out.rs", "Write hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(!missing_dir.exists());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("mercury: error:"));
+}
+
+#[test]
+fn edit_color_flag_no_color_and_diff_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "let x = 1;\n").unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("a.rs") {
+            (
+                200,
+                reply("```rust\nfn a() {}\nfn b_new() {}\nfn c() {}\n```"),
+            )
+        } else {
+            (200, reply("```rust\nlet x = 2;\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. `--color always` emits ANSI codes on stdout and +added/-removed stats on stderr.
+    let always = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args(["edit", "a.rs", "-i", "update", "--color", "always"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(always.stdout).unwrap();
+    let stderr = String::from_utf8(always.stderr).unwrap();
+    assert!(stdout.contains("\x1b[1m--- a/a.rs\x1b[0m"));
+    assert!(stdout.contains("\x1b[1m+++ b/a.rs\x1b[0m"));
+    assert!(stdout.contains("\x1b[36m@@ "));
+    assert!(stdout.contains("\x1b[31m-fn b() {}\x1b[0m"));
+    assert!(stdout.contains("\x1b[32m+fn b_new() {}\x1b[0m"));
+    assert!(stdout.contains("\x1b[32m+fn c() {}\x1b[0m"));
+    assert!(stderr.contains("+2/-1"), "stderr: {stderr}");
+
+    // 2. `--color never` suppresses ANSI codes.
+    let never = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args(["edit", "a.rs", "-i", "update", "--color", "never"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(never.stdout).unwrap();
+    assert!(!stdout.contains("\x1b["));
+    assert!(stdout.contains("-fn b() {}") && stdout.contains("+fn b_new() {}"));
+
+    // 3. `NO_COLOR=1` keeps default auto output uncolored.
+    let no_color = mercury(dir.path(), &cfg)
+        .env("NO_COLOR", "1")
+        .args(["edit", "a.rs", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(no_color.stdout).unwrap();
+    assert!(!stdout.contains("\x1b["));
+    assert!(stdout.contains("+fn c() {}"));
+
+    // 4. `--json` keeps `files[0].diff` plain even with `--color always`.
+    let json_out = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args([
+            "--json", "--color", "always", "edit", "a.rs", "-i", "update",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let json_diff = body["files"][0]["diff"].as_str().unwrap();
+    assert!(!json_diff.contains("\x1b["), "json diff: {json_diff:?}");
+    assert!(json_diff.contains("+fn b_new() {}"));
+
+    // 5. `--write` prints per-file `wrote` line counts and summed stderr stats across files.
+    let write_out = mercury(dir.path(), &cfg)
+        .env_remove("NO_COLOR")
+        .args(["edit", "a.rs", "b.rs", "-i", "update", "--write"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(write_out.stderr).unwrap();
+    assert!(
+        stderr.contains("mercury: wrote a.rs +2/-1"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: wrote b.rs +1/-1"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("2 file(s)") && stderr.contains("+3/-2"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn mcp_generate_streams_progress_notifications_with_progress_token() {
     let dir = tempfile::tempdir().unwrap();
 

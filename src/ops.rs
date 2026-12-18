@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -79,24 +80,61 @@ pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
-    let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
+pub(crate) async fn normalize_target_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    normalize_target_paths_with(paths, normalize_target_path).await
+}
+
+pub(crate) async fn normalize_target_paths_with<F>(
+    paths: Vec<PathBuf>,
+    normalize: F,
+) -> Vec<PathBuf>
+where
+    F: Fn(&Path) -> PathBuf + Send + 'static,
+{
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let paths = Arc::new(paths);
+    let blocking_paths = Arc::clone(&paths);
+    match tokio::task::spawn_blocking(move || blocking_paths.iter().map(|p| normalize(p)).collect())
+        .await
+    {
+        Ok(normalized) => normalized,
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => paths.iter().map(|p| normalize_lexical(p)).collect(),
+    }
+}
+
+pub(crate) fn duplicate_targets_from_normalized(
+    paths: &[PathBuf],
+    normalized: &[PathBuf],
+) -> Vec<Option<DuplicateTargetError>> {
+    debug_assert_eq!(paths.len(), normalized.len());
+    if paths.len() < 2 {
+        return vec![None; paths.len()];
+    }
+    let mut seen: HashMap<&Path, &Path> = HashMap::with_capacity(paths.len());
     paths
-        .into_iter()
-        .map(|path| {
-            let canonical = normalize_target_path(&path);
-            if let Some(first) = seen.get(&canonical) {
+        .iter()
+        .zip(normalized.iter())
+        .map(|(path, canonical)| {
+            if let Some(first) = seen.get(canonical.as_path()) {
                 Some(DuplicateTargetError {
-                    canonical,
-                    first: first.clone(),
-                    second: path,
+                    canonical: canonical.clone(),
+                    first: (*first).to_path_buf(),
+                    second: path.clone(),
                 })
             } else {
-                seen.insert(canonical, path);
+                seen.insert(canonical.as_path(), path.as_path());
                 None
             }
         })
         .collect()
+}
+
+fn duplicate_targets_sync(paths: Vec<PathBuf>) -> Vec<Option<DuplicateTargetError>> {
+    let normalized: Vec<PathBuf> = paths.iter().map(|p| normalize_target_path(p)).collect();
+    duplicate_targets_from_normalized(&paths, &normalized)
 }
 
 /// For each path, the duplicate-target error if an earlier path in the list
@@ -349,7 +387,7 @@ async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::f
 
 /// Write atomically: resolve symlinks, write to a unique exclusive temp file
 /// in the resolved target directory, sync, preserve permissions, then rename.
-pub(crate) async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -740,12 +778,22 @@ pub(crate) async fn verify_and_rollback(
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_writer(client, jobs, opts, |path, content| {
+    run_jobs_with_normalized(client, jobs, opts, None).await
+}
+
+pub(crate) async fn run_jobs_with_normalized(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    normalized_paths: Option<&[PathBuf]>,
+) -> RunReport {
+    run_jobs_with_normalized_and_writer(client, jobs, opts, normalized_paths, |path, content| {
         Box::pin(write_atomic(path, content))
     })
     .await
 }
 
+#[cfg(test)]
 async fn run_jobs_with_writer<F>(
     client: &Client,
     jobs: &[FileJob],
@@ -755,10 +803,29 @@ async fn run_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
+    run_jobs_with_normalized_and_writer(client, jobs, opts, None, writer).await
+}
+
+async fn run_jobs_with_normalized_and_writer<F>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    normalized_paths: Option<&[PathBuf]>,
+    writer: F,
+) -> RunReport
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
     let dups = if opts.write {
-        duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await
+        match normalized_paths {
+            Some(normalized) if normalized.len() == jobs.len() => {
+                let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+                duplicate_targets_from_normalized(&paths, normalized)
+            }
+            _ => duplicate_targets(jobs.iter().map(|j| j.path.as_path())).await,
+        }
     } else {
         vec![None; jobs.len()]
     };
@@ -1080,6 +1147,37 @@ mod tests {
         let err = dups[2]
             .as_ref()
             .expect("alias should be flagged as duplicate");
+        assert_eq!(err.first, file);
+        assert_eq!(err.second, alias);
+    }
+
+    #[tokio::test]
+    async fn normalize_target_paths_and_duplicate_targets_from_normalized_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = dir.path().join("target.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let alias = sub.join("..").join("target.rs");
+        let other = dir.path().join("other.rs");
+        std::fs::write(&other, "fn other() {}\n").unwrap();
+
+        assert!(normalize_target_paths(Vec::new()).await.is_empty());
+
+        let inputs = vec![file.clone(), other.clone(), alias.clone()];
+        let normalized = normalize_target_paths(inputs.clone()).await;
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0], normalized[2]);
+        assert_ne!(normalized[0], normalized[1]);
+
+        let dups = duplicate_targets_from_normalized(&inputs, &normalized);
+        assert_eq!(dups.len(), 3);
+        assert!(dups[0].is_none());
+        assert!(dups[1].is_none());
+        let err = dups[2]
+            .as_ref()
+            .expect("alias should be flagged as duplicate");
+        assert_eq!(err.canonical, normalized[0]);
         assert_eq!(err.first, file);
         assert_eq!(err.second, alias);
     }
