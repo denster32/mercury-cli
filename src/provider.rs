@@ -333,6 +333,7 @@ pub struct ChatOptions {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub stop: Vec<String>,
+    pub response_format: Option<Value>,
     /// Extra request-body fields for this call; merged over provider extras.
     pub extra: serde_json::Map<String, Value>,
 }
@@ -982,6 +983,9 @@ impl Client {
         if !opts.stop.is_empty() {
             obj.insert("stop".into(), json!(opts.stop));
         }
+        if let Some(rf) = &opts.response_format {
+            obj.insert("response_format".into(), rf.clone());
+        }
         if provider.request_usage_cost {
             obj.insert("usage".into(), json!({ "include": true }));
         }
@@ -1408,6 +1412,25 @@ mod tests {
         assert_eq!(body["steps"], 64);
         assert_eq!(body["max_tokens"], 10);
         assert_eq!(body["usage"]["include"], true);
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn body_serializes_response_format_when_present() {
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "output",
+                "strict": true,
+                "schema": { "type": "object" }
+            }
+        });
+        let opts = ChatOptions {
+            response_format: Some(rf.clone()),
+            ..Default::default()
+        };
+        let body = Client::build_body(&provider(), &[Message::user("hi")], &opts);
+        assert_eq!(body["response_format"], rf);
     }
 
     #[test]

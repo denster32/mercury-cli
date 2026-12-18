@@ -102,10 +102,13 @@ enum Command {
         /// Return only the code from the first fenced block.
         #[arg(long)]
         code: bool,
+        /// Enforce structured JSON output matching a JSON Schema (file path or inline JSON object).
+        #[arg(long, value_name = "SCHEMA_OR_FILE", conflicts_with_all = ["code", "stream"])]
+        schema: Option<String>,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code, --json, or --output.
-        #[arg(long, conflicts_with = "code")]
+        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, or --output.
+        #[arg(long, conflicts_with_all = ["code", "schema"])]
         stream: bool,
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
@@ -441,6 +444,7 @@ async fn run(cli: Cli) -> Result<u8> {
             context,
             system,
             code,
+            schema,
             max_tokens,
             stream,
             output,
@@ -470,12 +474,27 @@ async fn run(cli: Cli) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            let schema = match schema {
+                Some(raw) => match tasks::load_schema(&raw) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        return Ok(emit_usage_error(
+                            &format!("{e:#}"),
+                            ctx.g.json,
+                            &mut std::io::stdout(),
+                            &mut std::io::stderr(),
+                        ));
+                    }
+                },
+                None => None,
+            };
             let client = ctx.client()?;
             let req = GenRequest {
                 prompt,
                 system,
                 context: ops::read_context(&context).await?,
                 code_only: code,
+                schema,
                 max_tokens,
                 temperature: ctx.g.temperature,
             };
@@ -1083,6 +1102,7 @@ mod tests {
                 context: Vec::new(),
                 system: None,
                 code: false,
+                schema: None,
                 max_tokens: None,
                 stream: false,
                 output: None,
@@ -1106,6 +1126,7 @@ mod tests {
                 context: Vec::new(),
                 system: None,
                 code: false,
+                schema: None,
                 max_tokens: None,
                 stream: false,
                 output: None,
@@ -1129,6 +1150,7 @@ mod tests {
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
             output: None,
@@ -1138,6 +1160,7 @@ mod tests {
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
             output: None,
@@ -1147,6 +1170,7 @@ mod tests {
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
             output: None,
@@ -1180,6 +1204,7 @@ mod tests {
             context: Vec::new(),
             system: None,
             code: false,
+            schema: None,
             max_tokens: None,
             stream: false,
             output: None,

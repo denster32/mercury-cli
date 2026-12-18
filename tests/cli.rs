@@ -5877,3 +5877,385 @@ fn mcp_tools_expand_directory_and_glob_context_files() {
     assert!(gen_prompt.contains("const B: i32 = 2;"));
     assert!(!gen_prompt.contains("skip me"));
 }
+
+#[test]
+fn gen_schema_file_and_inline_send_response_format_and_output_clean_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "age": { "type": "integer" }
+        },
+        "required": ["name", "age"],
+        "additionalProperties": false
+    });
+    let schema_path = dir.path().join("user.schema.json");
+    std::fs::write(&schema_path, serde_json::to_string_pretty(&schema).unwrap()).unwrap();
+
+    let stub = Stub::start(|_, n| {
+        if n <= 2 {
+            (200, reply(r#"{"name":"Ada","age":36}"#))
+        } else {
+            (
+                200,
+                reply("<think>drafting</think>\n```json\n{\"name\":\"Grace\",\"age\":85}\n```"),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. File path schema -> clean JSON on stdout
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "one user fixture",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed, json!({"name": "Ada", "age": 36}));
+    let req1 = stub.last();
+    assert_eq!(req1["response_format"]["type"], "json_schema");
+    assert_eq!(req1["response_format"]["json_schema"]["strict"], true);
+    assert_eq!(req1["response_format"]["json_schema"]["schema"], schema);
+
+    // 2. File path schema with global --json -> GenResult envelope preserved
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "gen",
+            "--schema",
+            schema_path.to_str().unwrap(),
+            "one user fixture",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let env: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(env["output"], r#"{"name":"Ada","age":36}"#);
+    assert_eq!(env["truncated"], false);
+    assert_eq!(env["meta"]["provider"], "stub");
+
+    // 3. Inline JSON schema string + <think>/fenced JSON reply -> clean JSON on stdout
+    let inline_out = mercury(dir.path(), &cfg)
+        .args(["gen", "--schema", &schema.to_string(), "another user"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed_inline: Value = serde_json::from_slice(&inline_out.stdout).unwrap();
+    assert_eq!(parsed_inline, json!({"name": "Grace", "age": 85}));
+    let req3 = stub.last();
+    assert_eq!(req3["response_format"]["type"], "json_schema");
+    assert_eq!(req3["response_format"]["json_schema"]["schema"], schema);
+}
+
+#[test]
+fn gen_schema_rejects_invalid_empty_and_truncated_model_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| match n {
+        1 => (200, reply("Sure, here is a user: Ada Lovelace")),
+        2 => (200, reply(r#"{"name": "Ada""#)),
+        3 => (200, reply("   ")),
+        _ => (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{
+                    "message": { "role": "assistant", "content": r#"{"name":"Ada"}"# },
+                    "finish_reason": "length"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            }),
+        ),
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = r#"{"type":"object","properties":{"name":{"type":"string"}}}"#;
+
+    for expected in [
+        "valid JSON",
+        "valid JSON",
+        "empty output",
+        "finish_reason=length",
+    ] {
+        let out = mercury(dir.path(), &cfg)
+            .args(["gen", "--schema", schema, "make json"])
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        assert!(
+            out.stdout.is_empty(),
+            "must not emit invalid JSON to stdout"
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(expected),
+            "expected `{expected}`, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn gen_schema_usage_errors_and_conflicts_exit_2_without_calling_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("{}")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = r#"{"type":"object"}"#;
+
+    // Conflicts with --code and --stream
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--schema", schema, "--code", "hi"])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--schema", schema, "--stream", "hi"])
+        .assert()
+        .code(2);
+
+    // Missing file path (plain and --json)
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--schema", "missing.schema.json", "hi"])
+        .assert()
+        .code(2);
+    let json_err = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "--schema", "missing.schema.json", "hi"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let env: Value = serde_json::from_slice(&json_err.stdout).unwrap();
+    assert_eq!(env["ok"], false);
+    assert!(env["error"]
+        .as_str()
+        .unwrap()
+        .contains("missing.schema.json"));
+
+    // Non-object JSON and malformed JSON
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--schema", "[1, 2, 3]", "hi"])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--schema", "{not-json", "hi"])
+        .assert()
+        .code(2);
+
+    assert_eq!(
+        stub.count(),
+        0,
+        "provider must not be contacted on schema errors"
+    );
+}
+
+#[test]
+fn batch_gen_schema_forwards_response_format_and_fails_invalid_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("item.schema.json");
+    std::fs::write(
+        &schema_path,
+        r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#,
+    )
+    .unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("bad") {
+            (200, reply("not valid json"))
+        } else if prompt.contains("fenced") {
+            (200, reply("```json\n{\"id\":2}\n```"))
+        } else {
+            (200, reply(r#"{"id":1}"#))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let jobs = [
+        json!({"id": "g1", "op": "gen", "prompt": "good", "schema": {"type": "object"}}),
+        json!({"id": "g2", "op": "gen", "prompt": "fenced", "schema": schema_path}),
+        json!({"id": "g3", "op": "gen", "prompt": "bad", "schema": {"type": "object"}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["results"][0]["ok"], true);
+    assert_eq!(body["results"][0]["output"], r#"{"id":1}"#);
+    assert_eq!(body["results"][1]["ok"], true);
+    assert_eq!(body["results"][1]["output"], r#"{"id":2}"#);
+    assert_eq!(body["results"][2]["ok"], false);
+    assert!(body["results"][2]["error"]
+        .as_str()
+        .unwrap()
+        .contains("valid JSON"));
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    for req in reqs.iter() {
+        assert_eq!(req["response_format"]["type"], "json_schema");
+        assert_eq!(req["response_format"]["json_schema"]["strict"], true);
+    }
+}
+
+#[test]
+fn mcp_generate_schema_forwards_response_format_and_rejects_invalid_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("bad") {
+            (200, reply("not json at all"))
+        } else {
+            (200, reply(r#"{"ok":true}"#))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+
+    let messages = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "good json",
+                    "schema": schema
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "bad json",
+                    "schema": schema
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["mcp"])
+        .write_stdin(messages)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let r1 = replies.iter().find(|r| r["id"] == 1).unwrap();
+    let r2 = replies.iter().find(|r| r["id"] == 2).unwrap();
+
+    assert_eq!(r1["result"]["isError"], false);
+    assert_eq!(
+        r1["result"]["structuredContent"]["output"],
+        r#"{"ok":true}"#
+    );
+
+    assert_eq!(r2["result"]["isError"], true);
+    assert!(r2["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("valid JSON"));
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs.iter() {
+        assert_eq!(req["response_format"]["type"], "json_schema");
+        assert_eq!(req["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(req["response_format"]["json_schema"]["schema"], schema);
+    }
+}
+
+#[test]
+fn mcp_generate_schema_with_progress_token_still_validates_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        if user_prompt(req).contains("bad") {
+            (200, sse(&["not ", "json"], "stop"))
+        } else {
+            (
+                200,
+                sse(&["```json\n", r#"{"ok":"#, "true}", "\n```"], "stop"),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+    let call = |id: u64, prompt: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": prompt, "schema": schema },
+                "_meta": { "progressToken": format!("p{id}") }
+            }
+        })
+        .to_string()
+    };
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(format!(
+            "{}\n{}\n",
+            call(1, "good json"),
+            call(2, "bad json")
+        ))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let frames: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(frames
+        .iter()
+        .any(|f| f["method"] == "notifications/progress"));
+    let r1 = frames.iter().find(|r| r["id"] == 1).unwrap();
+    let r2 = frames.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+    assert_eq!(
+        r1["result"]["structuredContent"]["output"],
+        r#"{"ok":true}"#
+    );
+    assert_eq!(r2["result"]["isError"], true);
+    assert!(r2["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("valid JSON"));
+    for req in stub.requests.lock().unwrap().iter() {
+        assert_eq!(req["stream"], true);
+        assert_eq!(req["response_format"]["type"], "json_schema");
+    }
+}
