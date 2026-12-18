@@ -8,7 +8,7 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -233,46 +233,38 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     .await;
 
     let mut results = Vec::with_capacity(outcomes.len());
-    let mut originals: HashMap<PathBuf, String> = HashMap::new();
+    let mut written_originals: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
         results.push(val);
         if let Some((path, content)) = orig {
-            originals.entry(path.clone()).or_insert(content);
+            if seen_paths.insert(path.clone()) {
+                written_originals.push((path.clone(), content));
+            }
             written_indices.push((idx, path));
         }
     }
 
-    let mut verify = None;
-    if opts.write {
-        if let Some(cmd) = &opts.verify {
-            if !written_indices.is_empty() {
-                let report = ops::run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    let to_revert: Vec<(&Path, &str)> = originals
-                        .iter()
-                        .map(|(path, original)| (path.as_path(), original.as_str()))
-                        .collect();
-                    let revert_results = ops::write_atomic_many(&to_revert, opts.concurrency).await;
-                    let mut reverted_paths = HashSet::new();
-                    for ((path, _), res) in to_revert.into_iter().zip(revert_results) {
-                        if res.is_ok() {
-                            reverted_paths.insert(path);
-                        }
-                    }
-                    for (idx, path) in &written_indices {
-                        if reverted_paths.contains(path.as_path()) {
-                            if let Some(obj) = results[*idx].as_object_mut() {
-                                obj.insert("written".into(), json!(false));
-                                obj.insert("reverted".into(), json!(true));
-                            }
+    let verify = {
+        let written: Vec<(&Path, &str)> = written_originals
+            .iter()
+            .map(|(p, c)| (p.as_path(), c.as_str()))
+            .collect();
+        ops::verify_and_rollback(opts, &written)
+            .await
+            .map(|(report, reverted)| {
+                for (idx, path) in &written_indices {
+                    if reverted.contains(path) {
+                        if let Some(obj) = results[*idx].as_object_mut() {
+                            obj.insert("written".into(), json!(false));
+                            obj.insert("reverted".into(), json!(true));
                         }
                     }
                 }
-                verify = Some(report);
-            }
-        }
-    }
+                report
+            })
+    };
 
     BatchReport { results, verify }
 }
@@ -343,67 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_merges_opts_fallbacks_for_gen_jobs() {
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        use crate::config::Provider;
-        use crate::provider::Ledger;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded_srv = recorded.clone();
-
-        tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        break;
-                    }
-                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let mut body = vec![0; len];
-                reader.read_exact(&mut body).await.unwrap();
-                let req: Value = serde_json::from_slice(&body).unwrap();
-                recorded_srv.lock().unwrap().push(req);
-                let resp = json!({
-                    "model": "stub",
-                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
-                    "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
-                })
-                .to_string();
-                let http = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
-                    resp.len()
-                );
-                stream.write_all(http.as_bytes()).await.unwrap();
-            }
-        });
-
-        let provider = Provider {
-            base_url: url,
-            model: "stub".into(),
-            api_key_env: None,
-            diffusion: true,
-            price_in_per_mtok: None,
-            price_out_per_mtok: None,
-            extra: BTreeMap::new(),
-            profiles: BTreeMap::new(),
-            timeout_secs: None,
-            request_usage_cost: false,
-        };
-        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+        let (client, recorded) = crate::test_support::mock_client("ok");
 
         let jobs = parse(
             "{\"id\":\"fallback\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
