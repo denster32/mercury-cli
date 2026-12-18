@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use mercury::batch;
@@ -91,9 +92,12 @@ enum Command {
         code: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code or --json.
+        /// Print text as it arrives (SSE). Not combinable with --code, --json, or --output.
         #[arg(long, conflicts_with = "code")]
         stream: bool,
+        /// Write generated output atomically to this file (refuses truncated or empty output).
+        #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
+        output: Option<PathBuf>,
     },
     /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
     Edit {
@@ -160,6 +164,12 @@ enum Command {
         global: bool,
         #[arg(long)]
         force: bool,
+    },
+    /// Generate shell completion scripts.
+    #[command(alias = "completion")]
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
     },
 }
 
@@ -235,6 +245,16 @@ impl Ctx {
             eprintln!("mercury: {line}");
         }
     }
+}
+
+#[derive(Serialize)]
+struct GenJsonOutput<'a> {
+    #[serde(flatten)]
+    result: &'a tasks::GenResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<bool>,
 }
 
 fn fmt_cost(c: Option<f64>) -> String {
@@ -364,8 +384,18 @@ fn run_init(global: bool, force: bool, json: bool) -> Result<u8> {
 }
 
 async fn run(cli: Cli) -> Result<u8> {
-    if let Command::Init { global, force } = cli.command {
-        return run_init(global, force, cli.global.json);
+    match cli.command {
+        Command::Init { global, force } => return run_init(global, force, cli.global.json),
+        Command::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "mercury",
+                &mut std::io::stdout(),
+            );
+            return Ok(exit::OK);
+        }
+        _ => {}
     }
 
     let cfg = Config::load(cli.global.config.as_deref())?;
@@ -379,6 +409,7 @@ async fn run(cli: Cli) -> Result<u8> {
             code,
             max_tokens,
             stream,
+            output,
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin()?,
@@ -431,8 +462,36 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 tasks::generate(&client, &req).await?
             };
+            let mut output_meta: Option<(String, bool)> = None;
+            if let Some(output_path) = output {
+                let display = output_path.display().to_string();
+                let mut written = false;
+                if !r.truncated {
+                    if r.output.trim().is_empty() {
+                        bail!("{display}: model returned empty output; refusing to write");
+                    }
+                    ops::write_atomic(&output_path, &r.output).await?;
+                    written = true;
+                }
+                output_meta = Some((display, written));
+            }
             if ctx.g.json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                let (output_path, written) = match &output_meta {
+                    Some((path, written)) => (Some(path.clone()), Some(*written)),
+                    None => (None, None),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&GenJsonOutput {
+                        result: &r,
+                        output_path,
+                        written,
+                    })?
+                );
+            } else if let Some((path, written)) = &output_meta {
+                if *written {
+                    ctx.stats(&format!("wrote {path}"));
+                }
             } else if !stream {
                 println!("{}", r.output);
             }
@@ -450,7 +509,13 @@ async fn run(cli: Cli) -> Result<u8> {
                 fmt_cost(r.meta.usage.cost_usd),
             ));
             if r.truncated {
-                ctx.stats("warning: output hit max_tokens and was cut off");
+                if let Some((path, _)) = &output_meta {
+                    ctx.stats(&format!(
+                        "warning: output hit max_tokens and was cut off; {path} not written"
+                    ));
+                } else {
+                    ctx.stats("warning: output hit max_tokens and was cut off");
+                }
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
@@ -646,7 +711,9 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(exit::OK)
         }
         Command::Doctor => doctor(&ctx).await,
-        Command::Init { .. } => unreachable!("handled before config load"),
+        Command::Init { .. } | Command::Completions { .. } => {
+            unreachable!("handled before config load")
+        }
     }
 }
 
@@ -856,6 +923,9 @@ fn check_usage(
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
+        Command::Completions { .. } if json => {
+            "completions prints a shell script; it cannot be combined with --json"
+        }
         Command::Gen { prompt, .. }
             if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
         {
@@ -957,6 +1027,7 @@ mod tests {
                 code: false,
                 max_tokens: None,
                 stream: false,
+                output: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -979,6 +1050,7 @@ mod tests {
                 code: false,
                 max_tokens: None,
                 stream: false,
+                output: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -1001,6 +1073,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
@@ -1009,6 +1082,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
@@ -1017,6 +1091,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1049,6 +1124,7 @@ mod tests {
             code: false,
             max_tokens: None,
             stream: false,
+            output: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -1340,5 +1416,38 @@ mod tests {
             ),
             exit::ERROR
         );
+    }
+
+    #[test]
+    fn completions_rejects_json_and_allows_plain_mode() {
+        let cmd = Command::Completions {
+            shell: clap_complete::Shell::Bash,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(
+            v["error"],
+            "completions prints a shell script; it cannot be combined with --json"
+        );
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert_eq!(
+            check_usage(&cmd, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 }
