@@ -166,6 +166,8 @@ pub enum FileTask {
         regex: Option<String>,
         #[serde(default)]
         symbol: Option<String>,
+        #[serde(default)]
+        skip_safety_guards: bool,
     },
     Fill {
         #[serde(default)]
@@ -190,6 +192,7 @@ pub struct RunOptions {
     pub context: Vec<(String, String)>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub skip_safety_guards: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +273,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             lines,
             regex,
             symbol,
+            skip_safety_guards,
         } => {
             let range = match tasks::resolve_edit_range(
                 &original,
@@ -290,6 +294,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     context: &opts.context,
                     temperature: opts.temperature,
                     max_tokens: opts.max_tokens,
+                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
                 },
             )
             .await
@@ -1735,6 +1740,7 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             });
         }
@@ -1772,6 +1778,7 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             });
         }
@@ -1867,6 +1874,7 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    skip_safety_guards: false,
                 },
             });
         }
@@ -1909,6 +1917,7 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        skip_safety_guards: false,
                     },
                 });
             }
@@ -1968,6 +1977,7 @@ mod tests {
                 lines: None,
                 regex: None,
                 symbol: None,
+                skip_safety_guards: false,
             },
         };
         let opts = RunOptions {
