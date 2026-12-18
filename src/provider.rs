@@ -93,8 +93,12 @@ pub enum ProviderError {
         base_url: String,
         detail: String,
     },
-    #[error("spend limit reached: ${spent:.4} of ${limit:.4} used. Raise --max-cost or max_cost_usd to continue.")]
-    Budget { spent: f64, limit: f64 },
+    #[error("{}", fmt_budget(*spent, *limit, *estimated))]
+    Budget {
+        spent: f64,
+        limit: f64,
+        estimated: Option<f64>,
+    },
     #[error("cannot enforce spend limit for provider `{provider}`: token pricing or usage cost is unavailable")]
     UnpricedBudget { provider: String },
     #[error("{}", fmt_all_failed(attempts))]
@@ -205,6 +209,17 @@ fn fmt_malformed(base_url: &str, detail: &str) -> String {
     )
 }
 
+fn fmt_budget(spent: f64, limit: f64, estimated: Option<f64>) -> String {
+    match estimated {
+        Some(est) => format!(
+            "spend limit exceeded: estimated request cost ${est:.4} plus ${spent:.4} used exceeds ${limit:.4} limit. Raise --max-cost or max_cost_usd, or lower --max-tokens."
+        ),
+        None => format!(
+            "spend limit reached: ${spent:.4} of ${limit:.4} used. Raise --max-cost or max_cost_usd to continue."
+        ),
+    }
+}
+
 fn fmt_all_failed(attempts: &[(String, ProviderError)]) -> String {
     let mut out = format!("all {} providers failed:", attempts.len());
     for (name, err) in attempts {
@@ -271,7 +286,26 @@ impl ProviderError {
 }
 
 /// Receives text deltas as a streamed completion arrives.
-pub type DeltaSink<'a> = &'a mut (dyn FnMut(&str) + Send);
+///
+/// `push` returns `true` when the delta produced visible output to the caller;
+/// once visible output has been emitted, provider fallback is disabled so
+/// output is never duplicated. `reset` clears any buffered filter state before
+/// retrying with a fallback provider.
+pub trait StreamSink: Send {
+    fn push(&mut self, delta: &str) -> bool;
+
+    fn reset(&mut self) {}
+}
+
+impl<F> StreamSink for F
+where
+    F: FnMut(&str) + Send,
+{
+    fn push(&mut self, delta: &str) -> bool {
+        self(delta);
+        !delta.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
@@ -453,6 +487,7 @@ impl Ledger {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
+                estimated: None,
             });
         }
         Ok(())
@@ -484,6 +519,7 @@ impl Ledger {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
+                estimated: Some(estimated_usd),
             });
         }
         s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
@@ -506,6 +542,7 @@ pub struct Client {
     pub max_retries: u32,
     pub base_backoff_ms: u64,
     pub extra: serde_json::Map<String, Value>,
+    profile: Option<String>,
     pub cooldown: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
 }
@@ -678,6 +715,7 @@ impl Client {
             max_retries: 2,
             base_backoff_ms: 400,
             extra: serde_json::Map::new(),
+            profile: None,
             cooldown: DEFAULT_COOLDOWN,
             cooldowns,
         }
@@ -685,6 +723,27 @@ impl Client {
 
     pub fn candidates(&self) -> &[(String, Provider)] {
         &self.candidates
+    }
+
+    fn estimate_prompt_tokens(messages: &[Message]) -> u64 {
+        let input_bytes: usize = messages
+            .iter()
+            .map(|m| m.role.len() + m.content.len())
+            .sum();
+        ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    /// Return a scoped clone of this client that applies `profile` per request,
+    /// sharing the HTTP pool, spend ledger, and provider cooldowns.
+    pub fn with_profile(&self, profile: &str) -> anyhow::Result<Self> {
+        crate::config::validate_profile(&self.candidates, profile)?;
+        let mut next = self.clone();
+        next.profile = Some(profile.to_string());
+        Ok(next)
     }
 
     /// Estimate worst-case USD cost for a request before dispatch.
@@ -698,13 +757,46 @@ impl Client {
             .iter()
             .map(|m| m.role.len() + m.content.len())
             .sum();
-        let prompt_tokens = ((input_bytes as f64 / 3.5).ceil() as u64) + messages.len() as u64 * 4;
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
         let completion_tokens = opts.max_tokens.unwrap_or_else(|| {
             // Match `tasks::completion_budget` when no explicit max_tokens cap is provided.
             let est = (input_bytes as f64 / 3.5 * 1.5) as u32 + 256;
             est.clamp(1024, 32_000)
         }) as u64;
         provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    /// Estimate USD cost for a completed response when the server omitted `usage`.
+    /// Returns `None` when the provider has no configured token prices.
+    fn estimate_completion_cost(
+        provider: &Provider,
+        messages: &[Message],
+        text: &str,
+    ) -> Option<f64> {
+        let prompt_tokens = Self::estimate_prompt_tokens(messages);
+        let completion_tokens = (text.len() as f64 / 3.5).ceil() as u64;
+        provider.estimate_cost(prompt_tokens, completion_tokens)
+    }
+
+    /// Mark `body` as streaming. Asks for usage in the final chunk unless the
+    /// caller set `stream_options` themselves; `null` or `false` drops the field
+    /// so it is never sent as a literal. Returns whether it was injected here.
+    fn apply_stream_body(body: &mut Value) -> bool {
+        let Some(obj) = body.as_object_mut() else {
+            return false;
+        };
+        obj.insert("stream".into(), json!(true));
+        match obj.get("stream_options") {
+            None => {
+                obj.insert("stream_options".into(), json!({ "include_usage": true }));
+                true
+            }
+            Some(Value::Null) | Some(Value::Bool(false)) => {
+                obj.remove("stream_options");
+                false
+            }
+            Some(_) => false,
+        }
     }
 
     /// Clone this client with a fresh spend ledger preserving `limit_usd`.
@@ -716,6 +808,7 @@ impl Client {
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
             extra: self.extra.clone(),
+            profile: self.profile.clone(),
             cooldown: self.cooldown,
             cooldowns: self.cooldowns.clone(),
         }
@@ -764,15 +857,15 @@ impl Client {
 
     /// Like [`Client::chat`], but streams the reply (`stream: true`) and hands
     /// each text delta to `sink` as it arrives. Fallback to the next provider
-    /// only happens before the first delta; once text has been emitted, a
-    /// failure is returned as-is so output is never duplicated. Providers that
-    /// ignore `stream` and answer with plain JSON are handled: the whole text
-    /// is delivered to `sink` at once.
+    /// only happens before the first visible delta; once visible text has been
+    /// emitted, a failure is returned as-is so output is never duplicated.
+    /// Providers that ignore `stream` and answer with plain JSON are handled:
+    /// the whole text is delivered to `sink` at once.
     pub async fn chat_stream(
         &self,
         messages: &[Message],
         opts: &ChatOptions,
-        sink: DeltaSink<'_>,
+        sink: &mut dyn StreamSink,
     ) -> Result<Completion, ProviderError> {
         self.chat_inner(messages, opts, Some(sink)).await
     }
@@ -781,7 +874,7 @@ impl Client {
         &self,
         messages: &[Message],
         opts: &ChatOptions,
-        mut sink: Option<DeltaSink<'_>>,
+        mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let skip = self.cooldown_skip_mask();
         let mut passed_over: Vec<String> = Vec::new();
@@ -791,22 +884,48 @@ impl Client {
                 passed_over.push(name.clone());
                 continue;
             }
-            let reservation =
-                if self.ledger.limit_usd.is_some() {
-                    let estimated = Self::estimate_request_cost(provider, messages, opts)
-                        .ok_or_else(|| ProviderError::UnpricedBudget {
-                            provider: name.clone(),
-                        })?;
-                    Some(self.ledger.reserve(estimated)?)
+            let preflight = if self.ledger.limit_usd.is_some() {
+                if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
+                    self.ledger.reserve(estimated).map(Some)
+                } else if provider.request_usage_cost {
+                    self.ledger.check().map(|()| None)
                 } else {
-                    None
-                };
+                    Err(ProviderError::UnpricedBudget {
+                        provider: name.clone(),
+                    })
+                }
+            } else {
+                Ok(None)
+            };
+            let reservation = match preflight {
+                Ok(res) => res,
+                Err(e) => {
+                    passed_over.push(name.clone());
+                    failed.push((name.clone(), e));
+                    continue;
+                }
+            };
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
-                    let mut track = |delta: &str| {
-                        emitted = true;
-                        outer(delta);
+                    struct TrackingSink<'a> {
+                        inner: &'a mut dyn StreamSink,
+                        emitted: &'a mut bool,
+                    }
+                    impl StreamSink for TrackingSink<'_> {
+                        fn push(&mut self, delta: &str) -> bool {
+                            let visible = self.inner.push(delta);
+                            *self.emitted |= visible;
+                            visible
+                        }
+
+                        fn reset(&mut self) {
+                            self.inner.reset();
+                        }
+                    }
+                    let mut track = TrackingSink {
+                        inner: outer,
+                        emitted: &mut emitted,
                     };
                     self.chat_one(
                         name,
@@ -830,6 +949,9 @@ impl Client {
                     return Ok(c);
                 }
                 Err(e) if e.is_transport() && !emitted => {
+                    if let Some(outer) = sink.as_deref_mut() {
+                        outer.reset();
+                    }
                     self.record_cooldown(idx);
                     passed_over.push(name.clone());
                     failed.push((name.clone(), e));
@@ -879,25 +1001,34 @@ impl Client {
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
-        mut sink: Option<DeltaSink<'_>>,
+        mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let url = format!(
             "{}/chat/completions",
             provider.base_url.trim_end_matches('/')
         );
-        let body = if self.extra.is_empty() {
+        let profile_fields = self
+            .profile
+            .as_deref()
+            .and_then(|name| provider.profiles.get(name));
+        let mut body = if profile_fields.is_none() && self.extra.is_empty() {
             Self::build_body(provider, messages, opts)
         } else {
             let mut merged = opts.clone();
-            let mut extra = self.extra.clone();
+            let mut extra = serde_json::Map::new();
+            if let Some(fields) = profile_fields {
+                for (k, v) in fields {
+                    extra.insert(k.clone(), toml_to_json(v));
+                }
+            }
+            extra.extend(self.extra.clone());
             extra.extend(opts.extra.clone());
             merged.extra = extra;
             Self::build_body(provider, messages, &merged)
         };
-        let mut body = body;
+        let mut injected_stream_options = false;
         if sink.is_some() {
-            body["stream"] = json!(true);
-            body["stream_options"] = json!({ "include_usage": true });
+            injected_stream_options = Self::apply_stream_body(&mut body);
         }
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
@@ -935,7 +1066,15 @@ impl Client {
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
                             return self
-                                .read_stream(name, provider, resp, started, reservation, sink)
+                                .read_stream(
+                                    name,
+                                    provider,
+                                    messages,
+                                    resp,
+                                    started,
+                                    reservation,
+                                    sink,
+                                )
                                 .await;
                         }
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
@@ -947,10 +1086,17 @@ impl Client {
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
                         if let Some(sink) = sink.as_deref_mut() {
                             if !c.text.is_empty() {
-                                sink(&c.text);
+                                sink.push(&c.text);
                             }
                         }
                         return Ok(c);
+                    }
+                    if status == 400 && injected_stream_options {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("stream_options");
+                        }
+                        injected_stream_options = false;
+                        continue;
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
@@ -1015,18 +1161,20 @@ impl Client {
             usage: wire.usage,
             model: wire.model,
         };
-        self.finish(name, provider, parsed, latency_ms, reservation)
+        self.finish(name, provider, None, parsed, latency_ms, reservation)
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
+    #[allow(clippy::too_many_arguments)]
     async fn read_stream(
         &self,
         name: &str,
         provider: &Provider,
+        messages: &[Message],
         mut resp: reqwest::Response,
         started: Instant,
         reservation: Option<Reservation<'_>>,
-        sink: DeltaSink<'_>,
+        sink: &mut dyn StreamSink,
     ) -> Result<Completion, ProviderError> {
         let malformed = |detail: String| ProviderError::Malformed {
             provider: name.into(),
@@ -1036,6 +1184,7 @@ impl Client {
         let mut buf: Vec<u8> = Vec::new();
         let mut parsed = ParsedResponse::default();
         let mut done = false;
+        let mut saw_done = false;
         while !done {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
@@ -1059,6 +1208,7 @@ impl Client {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
+                    saw_done = true;
                     done = true;
                     break;
                 }
@@ -1091,7 +1241,7 @@ impl Client {
                 for choice in ev.choices {
                     let delta = choice.delta.and_then(|d| d.content).or(choice.text);
                     if let Some(delta) = delta.filter(|d| !d.is_empty()) {
-                        sink(&delta);
+                        sink.push(&delta);
                         parsed.text.push_str(&delta);
                     }
                     if choice.finish_reason.is_some() {
@@ -1106,14 +1256,27 @@ impl Client {
             }
             done |= at_eof;
         }
+        if !saw_done && parsed.finish_reason.is_none() {
+            return Err(malformed(
+                "stream ended prematurely without [DONE] or finish_reason".into(),
+            ));
+        }
         let latency_ms = started.elapsed().as_millis() as u64;
-        self.finish(name, provider, parsed, latency_ms, reservation)
+        self.finish(
+            name,
+            provider,
+            Some(messages),
+            parsed,
+            latency_ms,
+            reservation,
+        )
     }
 
     fn finish(
         &self,
         name: &str,
         provider: &Provider,
+        messages: Option<&[Message]>,
         parsed: ParsedResponse,
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
@@ -1126,7 +1289,13 @@ impl Client {
                     .cost
                     .or_else(|| provider.estimate_cost(u.prompt_tokens, u.completion_tokens)),
             },
-            None => Usage::default(),
+            None => Usage {
+                cost_usd: messages
+                    .and_then(|msgs| Self::estimate_completion_cost(provider, msgs, &parsed.text))
+                    // A provider priced at zero costs nothing even when it omits usage.
+                    .or_else(|| (provider.estimate_cost(1, 1) == Some(0.0)).then_some(0.0)),
+                ..Usage::default()
+            },
         };
         match (reservation, usage.cost_usd) {
             (Some(res), Some(c)) => res.commit(c),
@@ -1136,6 +1305,11 @@ impl Client {
                 });
             }
             (None, Some(c)) => self.ledger.record(c),
+            (None, None) if self.ledger.limit_usd.is_some() => {
+                return Err(ProviderError::UnpricedBudget {
+                    provider: name.into(),
+                });
+            }
             (None, None) => {}
         }
         Ok(Completion {
@@ -1162,6 +1336,65 @@ mod tests {
         p.extra.insert("steps".into(), toml::Value::Integer(32));
         p.request_usage_cost = true;
         p
+    }
+
+    #[test]
+    fn stream_body_respects_stream_options_overrides() {
+        let msgs = [Message::user("hi")];
+
+        let mut body = Client::build_body(&provider(), &msgs, &ChatOptions::default());
+        assert!(Client::apply_stream_body(&mut body));
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"], json!({ "include_usage": true }));
+
+        let mut opts = ChatOptions::default();
+        opts.extra.insert("stream_options".into(), Value::Null);
+        let mut body = Client::build_body(&provider(), &msgs, &opts);
+        assert!(!Client::apply_stream_body(&mut body));
+        assert_eq!(body["stream"], true);
+        assert!(body.get("stream_options").is_none());
+
+        let mut p = provider();
+        p.extra
+            .insert("stream_options".into(), toml::Value::Boolean(false));
+        let mut body = Client::build_body(&p, &msgs, &ChatOptions::default());
+        assert!(!Client::apply_stream_body(&mut body));
+        assert!(body.get("stream_options").is_none());
+
+        let mut opts = ChatOptions::default();
+        opts.extra
+            .insert("stream_options".into(), json!({ "include_usage": false }));
+        let mut body = Client::build_body(&p, &msgs, &opts);
+        assert!(!Client::apply_stream_body(&mut body));
+        assert_eq!(body["stream_options"], json!({ "include_usage": false }));
+    }
+
+    #[test]
+    fn zero_priced_finish_without_usage_commits_zero() {
+        let mut p = provider();
+        p.price_in_per_mtok = Some(0.0);
+        p.price_out_per_mtok = Some(0.0);
+        let ledger = Ledger::new(Some(0.01));
+        let res = ledger.reserve(0.0).unwrap();
+        let client = Client::new(vec![("local".into(), p.clone())], ledger.clone());
+        let c = client
+            .finish(
+                "local",
+                &p,
+                None,
+                ParsedResponse {
+                    text: "hi".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                    model: None,
+                },
+                10,
+                Some(res),
+            )
+            .unwrap();
+        assert_eq!(c.usage.cost_usd, Some(0.0));
+        assert!(ledger.reserved().abs() < 1e-9);
+        assert!(ledger.spent().abs() < 1e-9);
     }
 
     #[test]
@@ -1250,7 +1483,9 @@ mod tests {
 
     #[tokio::test]
     async fn unpriced_provider_rejected_under_budget_cap() {
-        let client = Client::new(vec![("custom".into(), provider())], Ledger::new(Some(1.0)));
+        let mut p = provider();
+        p.request_usage_cost = false;
+        let client = Client::new(vec![("custom".into(), p)], Ledger::new(Some(1.0)));
         let err = client
             .chat(&[Message::user("hi")], &ChatOptions::default())
             .await
@@ -1309,18 +1544,59 @@ mod tests {
     fn client_with_fresh_ledger_resets_spend_and_preserves_limit() {
         let ledger = Ledger::new(Some(0.05));
         ledger.record(0.04);
-        let client = Client::new(vec![("p".into(), provider())], ledger);
+        let mut p = provider();
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+        let client = Client::new(vec![("p".into(), p)], ledger)
+            .with_profile("fast")
+            .unwrap();
         let fresh = client.with_fresh_ledger();
         assert_eq!(fresh.ledger.limit_usd, Some(0.05));
         assert_eq!(fresh.ledger.spent(), 0.0);
         assert!(fresh.ledger.check().is_ok());
         assert_eq!(fresh.candidates().len(), 1);
+        assert_eq!(fresh.profile(), Some("fast"));
         assert_eq!(fresh.max_retries, client.max_retries);
         assert_eq!(fresh.base_backoff_ms, client.base_backoff_ms);
         // Recording on the fresh ledger does not affect the original.
         fresh.ledger.record(0.02);
         assert!((client.ledger.spent() - 0.04).abs() < 1e-9);
         assert!((fresh.ledger.spent() - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn client_with_profile_validates_and_shares_ledger_without_mutating_candidates() {
+        let mut p = provider();
+        p.extra.insert("steps".into(), toml::Value::Integer(32));
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+        let mut careful = std::collections::BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        p.profiles.insert("careful".into(), careful);
+
+        let base = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+        assert_eq!(base.profile(), None);
+
+        let fast_client = base.with_profile("fast").unwrap();
+        assert_eq!(fast_client.profile(), Some("fast"));
+        // Base candidate extra remains unmutated.
+        assert_eq!(
+            fast_client.candidates()[0].1.extra.get("steps"),
+            Some(&toml::Value::Integer(32))
+        );
+        // Switching from one profile to another shares the ledger and replaces the profile.
+        let careful_client = fast_client.with_profile("careful").unwrap();
+        assert_eq!(careful_client.profile(), Some("careful"));
+        assert_eq!(base.profile(), None);
+        careful_client.ledger.record(0.10);
+        assert!((base.ledger.spent() - 0.10).abs() < 1e-9);
+
+        let err = base.with_profile("turbo").err().unwrap().to_string();
+        assert!(err.contains("unknown profile `turbo`"), "got: {err}");
+        assert!(err.contains("p.careful"), "got: {err}");
+        assert!(err.contains("p.fast"), "got: {err}");
     }
 
     #[test]
@@ -1627,11 +1903,25 @@ mod tests {
         let budget = ProviderError::Budget {
             spent: 0.50,
             limit: 0.50,
+            estimated: None,
         }
         .to_string();
         assert!(budget.contains("spend limit"));
         assert!(budget.contains("--max-cost"));
         assert!(budget.contains("max_cost_usd"));
+
+        let preflight_budget = ProviderError::Budget {
+            spent: 0.0,
+            limit: 0.01,
+            estimated: Some(0.0117),
+        }
+        .to_string();
+        assert!(preflight_budget.contains("$0.0117"));
+        assert!(preflight_budget.contains("$0.0000"));
+        assert!(preflight_budget.contains("$0.0100"));
+        assert!(preflight_budget.contains("--max-cost"));
+        assert!(preflight_budget.contains("max_cost_usd"));
+        assert!(preflight_budget.contains("--max-tokens"));
     }
 
     #[test]
@@ -1719,6 +2009,173 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn request_usage_cost_provider_succeeds_and_enforces_cap_post_response() {
+        let stub = MockServer::start(|_| {
+            (
+                200,
+                json!({
+                    "model": "m",
+                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "cost": 0.006 }
+                }),
+            )
+        });
+        let mut p = stub_provider(&stub.url);
+        p.request_usage_cost = true;
+        let ledger = Ledger::new(Some(0.01));
+        let client = Client::new(vec![("fast".into(), p)], ledger.clone());
+
+        let c1 = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(c1.text, "ok");
+        assert_eq!(c1.usage.cost_usd, Some(0.006));
+        assert!((ledger.spent() - 0.006).abs() < 1e-9);
+
+        // Second call still under 0.01 pre-flight, succeeds and brings spent to 0.012.
+        let c2 = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(c2.usage.cost_usd, Some(0.006));
+        assert!((ledger.spent() - 0.012).abs() < 1e-9);
+
+        // Third call is blocked pre-flight by Ledger::check.
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::Budget {
+                estimated: None,
+                ..
+            }
+        ));
+        assert_eq!(stub.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_usage_cost_provider_rejects_missing_cost_under_budget_cap() {
+        let stub = MockServer::start_ok("no cost");
+        let mut p = stub_provider(&stub.url);
+        p.request_usage_cost = true;
+        let client = Client::new(vec![("fast".into(), p)], Ledger::new(Some(0.50)));
+
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::UnpricedBudget { ref provider } if provider == "fast"
+        ));
+        assert_eq!(stub.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn budget_fallback_skips_expensive_provider_without_cooldown() {
+        let expensive_stub = MockServer::start_ok("from expensive");
+        let cheap_stub = MockServer::start_ok("from cheap");
+
+        let mut expensive = stub_provider(&expensive_stub.url);
+        expensive.price_in_per_mtok = Some(0.28);
+        expensive.price_out_per_mtok = Some(2.85);
+
+        let mut cheap = stub_provider(&cheap_stub.url);
+        cheap.price_in_per_mtok = Some(0.09);
+        cheap.price_out_per_mtok = Some(0.18);
+
+        let mut client = Client::new(
+            vec![("zenmux".into(), expensive), ("openrouter".into(), cheap)],
+            Ledger::new(Some(0.01)),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hello")];
+        // With max_tokens = 4096, zenmux estimates ~$0.0117 (> $0.01), openrouter ~$0.0007 (<= $0.01).
+        let big_opts = ChatOptions {
+            max_tokens: Some(4096),
+            ..Default::default()
+        };
+        let c1 = client.chat(&msgs, &big_opts).await.unwrap();
+        assert_eq!(c1.provider, "openrouter");
+        assert_eq!(c1.fell_back_from, vec!["zenmux"]);
+        assert_eq!(expensive_stub.count(), 0);
+        assert_eq!(cheap_stub.count(), 1);
+
+        // Smaller max_tokens fits within the remaining budget on zenmux — proves no cooldown was set.
+        let small_opts = ChatOptions {
+            max_tokens: Some(256),
+            ..Default::default()
+        };
+        let c2 = client.chat(&msgs, &small_opts).await.unwrap();
+        assert_eq!(c2.provider, "zenmux");
+        assert!(c2.fell_back_from.is_empty());
+        assert_eq!(expensive_stub.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn unpriced_candidate_is_skipped_in_auto_mode_and_all_budget_failures_list_estimates() {
+        let cheap_stub = MockServer::start_ok("from cheap");
+
+        let mut unpriced = stub_provider("http://127.0.0.1:9/v1");
+        unpriced.request_usage_cost = false;
+
+        let mut cheap = stub_provider(&cheap_stub.url);
+        cheap.price_in_per_mtok = Some(0.09);
+        cheap.price_out_per_mtok = Some(0.18);
+
+        let client = Client::new(
+            vec![
+                ("unpriced".into(), unpriced),
+                ("cheap".into(), cheap.clone()),
+            ],
+            Ledger::new(Some(0.01)),
+        );
+        let c = client
+            .chat(
+                &[Message::user("hi")],
+                &ChatOptions {
+                    max_tokens: Some(1024),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c.provider, "cheap");
+        assert_eq!(c.fell_back_from, vec!["unpriced"]);
+
+        // When every candidate exceeds the budget, AllFailed lists each candidate's estimated cost.
+        let mut expensive = stub_provider("http://127.0.0.1:9/v1");
+        expensive.price_in_per_mtok = Some(0.28);
+        expensive.price_out_per_mtok = Some(2.85);
+        let all_over = Client::new(
+            vec![("zenmux".into(), expensive), ("openrouter".into(), cheap)],
+            Ledger::new(Some(0.0001)),
+        );
+        let err = all_over
+            .chat(
+                &[Message::user("hello")],
+                &ChatOptions {
+                    max_tokens: Some(4096),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::AllFailed { attempts } if attempts.len() == 2));
+        assert!(msg.contains("- zenmux: spend limit exceeded:"));
+        assert!(msg.contains("- openrouter: spend limit exceeded:"));
+        assert!(msg.contains("$0.0117"));
+        assert!(msg.contains("$0.0007"));
+        assert!(msg.contains("$0.0001"));
+    }
+
     async fn serve_sse_chunks(chunks: Vec<Vec<u8>>) -> (Client, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1776,9 +2233,13 @@ mod tests {
         let (client, server) = serve_sse_chunks(chunks).await;
         let mut deltas = Vec::new();
         let completion = client
-            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
-                deltas.push(d.to_string());
-            })
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
             .await
             .unwrap();
         server.await.unwrap();
@@ -1811,9 +2272,13 @@ mod tests {
         let (client, server) = serve_sse_chunks(chunks).await;
         let mut deltas = Vec::new();
         let completion = client
-            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
-                deltas.push(d.to_string());
-            })
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
             .await
             .unwrap();
         server.await.unwrap();
@@ -1835,9 +2300,13 @@ mod tests {
         let (client, server) = serve_sse_chunks(chunks).await;
         let mut deltas = Vec::new();
         let completion = client
-            .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut |d| {
-                deltas.push(d.to_string());
-            })
+            .chat_stream(
+                &[Message::user("hi")],
+                &ChatOptions::default(),
+                &mut |d: &str| {
+                    deltas.push(d.to_string());
+                },
+            )
             .await
             .unwrap();
         server.await.unwrap();

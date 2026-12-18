@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use similar::TextDiff;
 
-use crate::provider::{ChatOptions, Client, Completion, Message, Usage};
+use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 
 pub const DEFAULT_FILL_MARKER: &str = "MERCURY:FILL";
 
@@ -156,6 +156,264 @@ impl std::str::FromStr for LineRange {
     }
 }
 
+/// Resolve an optional `lines`, `regex`, or `symbol` selector into a 1-based
+/// inclusive [`LineRange`]. Rejects conflicting selectors, invalid patterns,
+/// and zero or ambiguous matches before any model call.
+pub fn resolve_edit_range(
+    original: &str,
+    lines: Option<&str>,
+    regex: Option<&str>,
+    symbol: Option<&str>,
+) -> Result<Option<LineRange>> {
+    if usize::from(lines.is_some()) + usize::from(regex.is_some()) + usize::from(symbol.is_some())
+        > 1
+    {
+        bail!("specify at most one of `lines`, `regex`, or `symbol`");
+    }
+    if let Some(spec) = lines {
+        return Ok(Some(
+            spec.parse::<LineRange>()
+                .map_err(|e| anyhow!("bad line range: {e}"))?,
+        ));
+    }
+    if let Some(pattern) = regex {
+        return Ok(Some(resolve_regex_range(original, pattern)?));
+    }
+    if let Some(name) = symbol {
+        return Ok(Some(resolve_symbol_range(original, name)?));
+    }
+    Ok(None)
+}
+
+fn byte_to_line(text: &str, byte_idx: usize) -> usize {
+    text[..byte_idx].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn resolve_regex_range(original: &str, pattern: &str) -> Result<LineRange> {
+    if pattern.is_empty() {
+        bail!("regex pattern cannot be empty");
+    }
+    let re =
+        regex_lite::Regex::new(pattern).map_err(|e| anyhow!("invalid regex `{pattern}`: {e}"))?;
+    let matches: Vec<LineRange> = if original.is_empty() {
+        Vec::new()
+    } else {
+        re.find_iter(original)
+            .map(|m| {
+                let start = byte_to_line(original, m.start());
+                let end = if m.end() > m.start() {
+                    byte_to_line(original, m.end() - 1)
+                } else {
+                    start
+                };
+                LineRange { start, end }
+            })
+            .collect()
+    };
+    match matches.as_slice() {
+        [] => bail!("regex `{pattern}` matched 0 times"),
+        [r] => Ok(*r),
+        many => {
+            let lines = many
+                .iter()
+                .map(|r| match r.start == r.end {
+                    true => r.start.to_string(),
+                    false => format!("{}:{}", r.start, r.end),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "regex `{pattern}` matched {} times (lines {lines}); narrow the pattern or use --lines",
+                many.len()
+            )
+        }
+    }
+}
+
+fn resolve_symbol_range(original: &str, name: &str) -> Result<LineRange> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("symbol name cannot be empty");
+    }
+    let escaped = regex_lite::escape(name);
+    let pat = format!(
+        r#"^\s*(?:(?:pub(?:\([^)]*\))?|export|default|declare|async|unsafe|abstract|static|readonly|extern(?:\s+"[^"]*")?)\s+)*(?:(?:fn|def|function|class|struct|enum|trait|type|interface|const|let|var)\s+|func\s+(?:\([^)]*\)\s+)?|impl(?:<[^>]*>)?\s+){escaped}(?:$|[^A-Za-z0-9_])"#
+    );
+    let re = regex_lite::Regex::new(&pat)?;
+    let lines: Vec<&str> = original.lines().collect();
+    let hits: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| re.is_match(l).then_some(i))
+        .collect();
+    match hits.as_slice() {
+        [] => bail!("symbol `{name}` matched 0 declarations"),
+        [start] => Ok(LineRange {
+            start: start + 1,
+            end: expand_symbol_block(&lines, *start) + 1,
+        }),
+        many => {
+            let nums = many
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "symbol `{name}` matched {} declarations (lines {nums}); use --regex or --lines to disambiguate",
+                many.len()
+            )
+        }
+    }
+}
+
+/// Scan one line for brace/paren deltas and trailing `;` or `:`, skipping
+/// quoted strings, `//` line comments, and `/* ... */` block comments.
+fn scan_code_line(line: &str, in_block_comment: &mut bool) -> (usize, usize, isize, bool, bool) {
+    let bytes = line.as_bytes();
+    let (mut i, mut quote) = (0, None);
+    let (mut open_b, mut close_b, mut paren_d) = (0usize, 0usize, 0isize);
+    let (mut last, mut last_py, mut prev_py, mut seen_hash) = (None, None, None, false);
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'`' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            if bytes.get(i + 1) == Some(&b'\\') {
+                quote = Some(b'\'');
+            } else if bytes.get(i + 2) == Some(&b'\'') {
+                i += 3;
+                continue;
+            } else if !matches!(prev, Some(b'<') | Some(b'&')) {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                    } else if bytes[j] == b'\'' {
+                        quote = Some(b'\'');
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        seen_hash |= b == b'#';
+        match b {
+            b'{' => open_b += 1,
+            b'}' => close_b += 1,
+            b'(' | b'[' => paren_d += 1,
+            b')' | b']' => paren_d -= 1,
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            last = Some(b);
+            if !seen_hash {
+                prev_py = last_py;
+                last_py = Some(b);
+            }
+        }
+        i += 1;
+    }
+
+    (
+        open_b,
+        close_b,
+        paren_d,
+        last == Some(b';'),
+        last_py == Some(b':') && prev_py != Some(b':'),
+    )
+}
+
+fn indent_width(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn expand_symbol_block(lines: &[&str], start_idx: usize) -> usize {
+    let (mut in_comment, mut seen_brace, mut in_where) = (false, false, false);
+    let (mut brace_depth, mut paren_depth) = (0isize, 0isize);
+
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
+        let (open_b, close_b, paren_d, ends_semi, ends_colon) =
+            scan_code_line(line, &mut in_comment);
+        brace_depth += open_b as isize - close_b as isize;
+        paren_depth += paren_d;
+        if open_b > 0 {
+            seen_brace = true;
+            in_where = false;
+        }
+        if seen_brace {
+            if brace_depth <= 0 {
+                return idx;
+            }
+            continue;
+        }
+        in_where |= line.trim_start().starts_with("where");
+        if paren_depth <= 0 {
+            if ends_colon {
+                let base = indent_width(lines[start_idx]);
+                let mut last = idx;
+                for (j, body) in lines.iter().enumerate().skip(idx + 1) {
+                    if !body.trim().is_empty() {
+                        if indent_width(body) > base {
+                            last = j;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                return last;
+            }
+            if ends_semi {
+                return idx;
+            }
+            let next = lines.get(idx + 1).map(|l| l.trim()).unwrap_or("");
+            if in_where || next.starts_with('{') || next.starts_with("where") {
+                continue;
+            }
+            return idx;
+        }
+    }
+    lines.len().saturating_sub(1)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Meta {
     pub provider: String,
@@ -271,25 +529,42 @@ pub async fn generate_stream(
         .map(|(p, b)| (p.as_str(), b.as_str()))
         .collect();
     let (messages, opts) = gen_messages(req, &context);
-    let mut filter = ThinkFilter::default();
-    let mut output = String::new();
-    let c = {
-        let mut forward = |delta: &str| {
-            let visible = filter.push(delta);
-            if !visible.is_empty() {
-                output.push_str(&visible);
-                sink(&visible);
+    struct ThinkSink<'a> {
+        filter: ThinkFilter,
+        output: String,
+        sink: &'a mut (dyn FnMut(&str) + Send),
+    }
+    impl StreamSink for ThinkSink<'_> {
+        fn push(&mut self, delta: &str) -> bool {
+            let visible = self.filter.push(delta);
+            if visible.is_empty() {
+                false
+            } else {
+                self.output.push_str(&visible);
+                (self.sink)(&visible);
+                true
             }
-        };
-        client.chat_stream(&messages, &opts, &mut forward).await?
+        }
+
+        fn reset(&mut self) {
+            self.filter.reset();
+        }
+    }
+    let mut think_sink = ThinkSink {
+        filter: ThinkFilter::default(),
+        output: String::new(),
+        sink,
     };
-    let rest = filter.finish();
+    let c = client
+        .chat_stream(&messages, &opts, &mut think_sink)
+        .await?;
+    let rest = think_sink.filter.finish();
     if !rest.is_empty() {
-        output.push_str(&rest);
-        sink(&rest);
+        think_sink.output.push_str(&rest);
+        (think_sink.sink)(&rest);
     }
     Ok(GenResult {
-        output,
+        output: think_sink.output,
         truncated: c.truncated(),
         meta: Meta::from(&c),
     })
@@ -342,6 +617,13 @@ impl ThinkFilter {
         self.visible(out)
     }
 
+    /// Clear all buffered state before retrying with a fallback provider.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.in_think = false;
+        self.started = false;
+    }
+
     /// Flush whatever is held back at the end of the stream.
     pub fn finish(&mut self) -> String {
         let rest = std::mem::take(&mut self.pending);
@@ -373,6 +655,8 @@ pub struct EditRequest<'a> {
     pub range: Option<LineRange>,
     pub context: &'a [(String, String)],
     pub temperature: Option<f32>,
+    /// Completion cap; defaults to a budget sized from the region being rewritten.
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -412,7 +696,7 @@ pub(crate) async fn edit_with_context(
     let lang = fence_lang(req.path);
     let ctx = context_block(context);
 
-    let (user, splice, max_tokens): (String, Option<Splice>, u32) = match req.range {
+    let (user, splice, budget): (String, Option<Splice>, u32) = match req.range {
         None => (
             format!(
                 "{ctx}File `{display}`:\n```{lang}\n{}\n```\n\nInstruction: {}\n\n\
@@ -456,7 +740,7 @@ pub(crate) async fn edit_with_context(
     };
 
     let opts = ChatOptions {
-        max_tokens: Some(max_tokens),
+        max_tokens: Some(req.max_tokens.unwrap_or(budget)),
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
@@ -464,7 +748,7 @@ pub(crate) async fn edit_with_context(
         .chat(&[Message::system(EDIT_SYSTEM), Message::user(user)], &opts)
         .await?;
     if c.truncated() {
-        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try a --lines range.");
+        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol.");
     }
     let body = extract_code(&c.text);
     if body.trim().is_empty() && !req.original.trim().is_empty() && splice.is_none() {
@@ -772,6 +1056,7 @@ mod tests {
                 range: None,
                 context: &[],
                 temperature: None,
+                max_tokens: None,
             },
         )
         .await
@@ -796,6 +1081,7 @@ mod tests {
                 range: Some(LineRange { start: 2, end: 2 }),
                 context: &[],
                 temperature: None,
+                max_tokens: None,
             },
         )
         .await
@@ -825,5 +1111,169 @@ mod tests {
             "fn f() {\r\n    let a = 1;\r\n    let b = 2;\r\n}\r\n"
         );
         assert_eq!(out.filled, "    let a = 1;\r\n    let b = 2;");
+    }
+
+    #[test]
+    fn resolve_edit_range_handles_regex_and_errors() {
+        let src = "line 1\nalpha = 1\nbeta = 2\ngamma = 3\n";
+        assert_eq!(
+            resolve_edit_range(src, None, Some(r"beta = \d+"), None).unwrap(),
+            Some(LineRange { start: 3, end: 3 })
+        );
+        assert_eq!(
+            resolve_edit_range(src, None, Some(r"alpha = 1\nbeta = 2"), None).unwrap(),
+            Some(LineRange { start: 2, end: 3 })
+        );
+        // CRLF multi-line regex match.
+        let crlf = "line 1\r\nalpha = 1\r\nbeta = 2\r\ngamma = 3\r\n";
+        assert_eq!(
+            resolve_edit_range(crlf, None, Some(r"alpha = 1\r\nbeta = 2"), None).unwrap(),
+            Some(LineRange { start: 2, end: 3 })
+        );
+        // Invalid regex.
+        let err = resolve_edit_range(src, None, Some("[unclosed"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid regex"), "got: {err}");
+        // Zero matches.
+        let err = resolve_edit_range(src, None, Some("missing"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("matched 0 times"), "got: {err}");
+        // Multiple matches report count and 1-based line numbers.
+        let err = resolve_edit_range(src, None, Some(r"= \d+"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matched 3 times") && err.contains("2, 3, 4"),
+            "got: {err}"
+        );
+        // Conflicting selectors.
+        assert!(resolve_edit_range(src, Some("1:2"), Some("alpha"), None).is_err());
+        assert!(resolve_edit_range(src, None, Some("alpha"), Some("foo")).is_err());
+        assert!(resolve_edit_range(src, Some("1:2"), None, Some("foo")).is_err());
+    }
+
+    #[test]
+    fn resolve_symbol_handles_rust_braces_strings_comments_and_lifetimes() {
+        let rust_src = r#"// fn parse_config() should not match in a comment
+struct Header;
+
+pub(crate) async fn parse_config<'a>(
+    input: &'a str,
+) -> Result<&'a str, ()>
+where
+    'a: 'static,
+{
+    let fake_open = "{ not a brace";
+    let fake_close = '}'; // } in comment
+    /* { block comment } */
+    if input.is_empty() {
+        return Err(());
+    }
+    Ok(input)
+}
+
+fn parse_config_v2() {}
+"#;
+        assert_eq!(
+            resolve_edit_range(rust_src, None, None, Some("parse_config")).unwrap(),
+            Some(LineRange { start: 4, end: 17 })
+        );
+        assert_eq!(
+            resolve_edit_range(rust_src, None, None, Some("Header")).unwrap(),
+            Some(LineRange { start: 2, end: 2 })
+        );
+        assert_eq!(
+            resolve_edit_range(rust_src, None, None, Some("parse_config_v2")).unwrap(),
+            Some(LineRange { start: 19, end: 19 })
+        );
+    }
+
+    #[test]
+    fn resolve_symbol_handles_go_ts_and_python_blocks() {
+        let go_src = r#"package main
+
+type Config struct {
+	Host string
+}
+
+func (c *Config) Load(path string) error {
+	if path == "}" {
+		return nil
+	}
+	return nil
+}
+"#;
+        assert_eq!(
+            resolve_edit_range(go_src, None, None, Some("Config")).unwrap(),
+            Some(LineRange { start: 3, end: 5 })
+        );
+        assert_eq!(
+            resolve_edit_range(go_src, None, None, Some("Load")).unwrap(),
+            Some(LineRange { start: 7, end: 12 })
+        );
+
+        let ts_src = r#"export interface Config {
+  host: string;
+}
+
+export const parseConfig = (raw: string): Config => {
+  const note = `ignore } inside template`;
+  return { host: raw };
+};
+"#;
+        assert_eq!(
+            resolve_edit_range(ts_src, None, None, Some("Config")).unwrap(),
+            Some(LineRange { start: 1, end: 3 })
+        );
+        assert_eq!(
+            resolve_edit_range(ts_src, None, None, Some("parseConfig")).unwrap(),
+            Some(LineRange { start: 5, end: 8 })
+        );
+
+        let py_src = r#"# def parse_config(): comment
+def parse_config(
+    path: str,
+    strict: bool = False,
+) -> dict:  # load config
+    if not path:
+        return {}
+
+    return {"path": path}
+
+class Loader:
+    def run(self):
+        return 1
+"#;
+        assert_eq!(
+            resolve_edit_range(py_src, None, None, Some("parse_config")).unwrap(),
+            Some(LineRange { start: 2, end: 9 })
+        );
+        assert_eq!(
+            resolve_edit_range(py_src, None, None, Some("Loader")).unwrap(),
+            Some(LineRange { start: 11, end: 13 })
+        );
+        assert_eq!(
+            resolve_edit_range(py_src, None, None, Some("run")).unwrap(),
+            Some(LineRange { start: 12, end: 13 })
+        );
+    }
+
+    #[test]
+    fn resolve_symbol_reports_zero_and_ambiguous_matches() {
+        let src = "struct A {}\nimpl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}\n";
+        let zero = resolve_edit_range(src, None, None, Some("missing"))
+            .unwrap_err()
+            .to_string();
+        assert!(zero.contains("matched 0 declarations"), "got: {zero}");
+
+        let many = resolve_edit_range(src, None, None, Some("new"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            many.contains("matched 2 declarations") && many.contains("3, 6"),
+            "got: {many}"
+        );
     }
 }

@@ -21,32 +21,62 @@ use crate::provider::Client;
 use crate::tasks::{self, GenRequest};
 
 #[derive(Debug, Deserialize)]
-struct RawJob {
-    #[serde(default)]
-    id: Option<Value>,
-    op: String,
-    #[serde(default)]
-    file: Option<PathBuf>,
-    #[serde(default)]
-    instruction: Option<String>,
-    #[serde(default)]
-    lines: Option<String>,
-    #[serde(default)]
-    marker: Option<String>,
-    #[serde(default)]
-    hint: Option<String>,
-    #[serde(default)]
-    prompt: Option<String>,
-    #[serde(default)]
-    system: Option<String>,
-    #[serde(default)]
-    code: bool,
-    #[serde(default, alias = "context_files")]
-    context: Vec<PathBuf>,
-    #[serde(default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    temperature: Option<f32>,
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum RawJob {
+    Edit {
+        #[serde(default)]
+        id: Option<Value>,
+        file: PathBuf,
+        instruction: String,
+        #[serde(default)]
+        lines: Option<String>,
+        #[serde(default)]
+        regex: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
+        #[serde(default, alias = "context_files")]
+        context: Vec<PathBuf>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    Fill {
+        #[serde(default)]
+        id: Option<Value>,
+        file: PathBuf,
+        #[serde(default)]
+        marker: Option<String>,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default, alias = "context_files")]
+        context: Vec<PathBuf>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    Gen {
+        #[serde(default)]
+        id: Option<Value>,
+        prompt: String,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default, alias = "code_only")]
+        code: bool,
+        #[serde(default, alias = "context_files")]
+        context: Vec<PathBuf>,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+        #[serde(default)]
+        profile: Option<String>,
+    },
 }
 
 pub enum Job {
@@ -56,11 +86,13 @@ pub enum Job {
         context: Vec<PathBuf>,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
+        profile: Option<String>,
     },
     Gen {
         id: Value,
         req: GenRequest,
         context: Vec<PathBuf>,
+        profile: Option<String>,
     },
 }
 
@@ -69,7 +101,7 @@ pub struct BatchReport {
     pub verify: Option<VerifyReport>,
 }
 
-pub fn parse(input: &str) -> Result<Vec<Job>> {
+pub async fn parse(input: &str) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     for (n, line) in input.lines().enumerate() {
         let line = line.trim();
@@ -78,60 +110,89 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
         }
         let raw: RawJob =
             serde_json::from_str(line).with_context(|| format!("batch line {}", n + 1))?;
-        let id = raw.id.unwrap_or_else(|| json!(jobs.len()));
-        let need_file = || {
-            raw.file
-                .clone()
-                .with_context(|| format!("batch line {}: `{}` needs `file`", n + 1, raw.op))
-        };
-        let job = match raw.op.as_str() {
-            "edit" => Job::File {
+        let default_id = || json!(jobs.len());
+        let job = match raw {
+            RawJob::Edit {
                 id,
-                job: FileJob {
-                    path: need_file()?,
-                    task: FileTask::Edit {
-                        instruction: raw.instruction.clone().with_context(|| {
-                            format!("batch line {}: edit needs `instruction`", n + 1)
-                        })?,
-                        lines: raw.lines.clone(),
+                file,
+                instruction,
+                lines,
+                regex,
+                symbol,
+                context,
+                max_tokens,
+                temperature,
+                profile,
+            } => {
+                if usize::from(lines.is_some())
+                    + usize::from(regex.is_some())
+                    + usize::from(symbol.is_some())
+                    > 1
+                {
+                    bail!(
+                        "batch line {}: specify at most one of `lines`, `regex`, or `symbol`",
+                        n + 1
+                    );
+                }
+                Job::File {
+                    id: id.unwrap_or_else(default_id),
+                    job: FileJob {
+                        path: file,
+                        task: FileTask::Edit {
+                            instruction,
+                            lines,
+                            regex,
+                            symbol,
+                        },
                     },
-                },
-                context: raw.context,
-                max_tokens: raw.max_tokens,
-                temperature: raw.temperature,
-            },
-            "fill" => Job::File {
+                    context,
+                    max_tokens,
+                    temperature,
+                    profile,
+                }
+            }
+            RawJob::Fill {
                 id,
+                file,
+                marker,
+                hint,
+                context,
+                max_tokens,
+                temperature,
+                profile,
+            } => Job::File {
+                id: id.unwrap_or_else(default_id),
                 job: FileJob {
-                    path: need_file()?,
-                    task: FileTask::Fill {
-                        marker: raw.marker.clone(),
-                        hint: raw.hint.clone(),
-                    },
+                    path: file,
+                    task: FileTask::Fill { marker, hint },
                 },
-                context: raw.context,
-                max_tokens: raw.max_tokens,
-                temperature: raw.temperature,
+                context,
+                max_tokens,
+                temperature,
+                profile,
             },
-            "gen" => Job::Gen {
+            RawJob::Gen {
                 id,
+                prompt,
+                system,
+                code,
+                context,
+                max_tokens,
+                temperature,
+                profile,
+            } => Job::Gen {
+                id: id.unwrap_or_else(default_id),
                 req: GenRequest {
-                    prompt: raw
-                        .prompt
-                        .clone()
-                        .with_context(|| format!("batch line {}: gen needs `prompt`", n + 1))?,
-                    system: raw.system.clone(),
+                    prompt,
+                    system,
                     context: Vec::new(),
-                    code_only: raw.code,
-                    max_tokens: raw.max_tokens,
-                    temperature: raw.temperature,
+                    code_only: code,
+                    max_tokens,
+                    temperature,
                 },
-                context: raw.context,
+                context,
+                profile,
             },
-            other => bail!(
-                "batch line {}: unknown op `{other}` (expected edit, fill or gen)",
-                n + 1
-            ),
         };
         jobs.push(job);
     }
@@ -199,6 +260,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
             Job::File { job, .. } => Some(job.path.as_path()),
             Job::Gen { .. } => None,
         }))
+        .await
     } else {
         Vec::new()
     }
@@ -227,7 +289,21 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                     context,
                     max_tokens,
                     temperature,
+                    profile,
                 } => {
+                    let scoped = match profile.as_deref().filter(|p| !p.is_empty()) {
+                        Some(p) => match client.with_profile(p) {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                    None,
+                                );
+                            }
+                        },
+                        None => None,
+                    };
+                    let job_client = scoped.as_ref().unwrap_or(client);
                     let mut ctx = Vec::with_capacity(opts.context.len() + context.len());
                     ctx.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
                     if let Err(err) = push_cached_context(&mut ctx, &context, context_cache) {
@@ -235,7 +311,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                     }
                     let path = job.path.clone();
                     let file = ops::run_job_with_context(
-                        client,
+                        job_client,
                         &job,
                         &ctx,
                         opts.write,
@@ -256,7 +332,21 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                     id,
                     mut req,
                     context,
+                    profile,
                 } => {
+                    let scoped = match profile.as_deref().filter(|p| !p.is_empty()) {
+                        Some(p) => match client.with_profile(p) {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                return (
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                    None,
+                                );
+                            }
+                        },
+                        None => None,
+                    };
+                    let job_client = scoped.as_ref().unwrap_or(client);
                     let mut ctx =
                         Vec::with_capacity(req.context.len() + context.len() + opts.context.len());
                     ctx.extend(req.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
@@ -270,7 +360,7 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
                     if req.max_tokens.is_none() {
                         req.max_tokens = opts.max_tokens;
                     }
-                    let v = match tasks::generate_with_context(client, &req, &ctx).await {
+                    let v = match tasks::generate_with_context(job_client, &req, &ctx).await {
                         Ok(r) => json!({
                             "id": id, "ok": !r.truncated, "output": r.output,
                             "truncated": r.truncated, "meta": r.meta
@@ -285,41 +375,38 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     .await;
 
     let mut results = Vec::with_capacity(outcomes.len());
-    let mut originals: HashMap<PathBuf, String> = HashMap::new();
+    let mut written_originals: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut written_indices: Vec<(usize, PathBuf)> = Vec::new();
     for (idx, (val, orig)) in outcomes.into_iter().enumerate() {
         results.push(val);
         if let Some((path, content)) = orig {
-            originals.entry(path.clone()).or_insert(content);
+            if seen_paths.insert(path.clone()) {
+                written_originals.push((path.clone(), content));
+            }
             written_indices.push((idx, path));
         }
     }
 
-    let mut verify = None;
-    if opts.write {
-        if let Some(cmd) = &opts.verify {
-            if !written_indices.is_empty() {
-                let report = ops::run_verify(cmd, opts.verify_timeout).await;
-                if !report.passed {
-                    let mut reverted_paths = HashSet::new();
-                    for (path, original) in &originals {
-                        if ops::write_atomic(path, original).await.is_ok() {
-                            reverted_paths.insert(path.clone());
-                        }
-                    }
-                    for (idx, path) in &written_indices {
-                        if reverted_paths.contains(path) {
-                            if let Some(obj) = results[*idx].as_object_mut() {
-                                obj.insert("written".into(), json!(false));
-                                obj.insert("reverted".into(), json!(true));
-                            }
+    let verify = {
+        let written: Vec<(&Path, &str)> = written_originals
+            .iter()
+            .map(|(p, c)| (p.as_path(), c.as_str()))
+            .collect();
+        ops::verify_and_rollback(opts, &written)
+            .await
+            .map(|(report, reverted)| {
+                for (idx, path) in &written_indices {
+                    if reverted.contains(path) {
+                        if let Some(obj) = results[*idx].as_object_mut() {
+                            obj.insert("written".into(), json!(false));
+                            obj.insert("reverted".into(), json!(true));
                         }
                     }
                 }
-                verify = Some(report);
-            }
-        }
-    }
+                report
+            })
+    };
 
     BatchReport { results, verify }
 }
@@ -335,25 +422,26 @@ pub async fn run(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> Vec<Valu
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_mixed_jobs() {
+    #[tokio::test]
+    async fn parses_mixed_jobs() {
         let jobs = parse(
             "# comment\n{\"op\":\"edit\",\"file\":\"a\",\"instruction\":\"x\"}\n\n\
              {\"id\":\"g\",\"op\":\"gen\",\"prompt\":\"p\"}\n{\"op\":\"fill\",\"file\":\"b\"}",
         )
+        .await
         .unwrap();
         assert_eq!(jobs.len(), 3);
         assert!(matches!(&jobs[1], Job::Gen { id, .. } if id == "g"));
     }
 
-    #[test]
-    fn rejects_missing_fields() {
-        assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").is_err());
-        assert!(parse("{\"op\":\"nope\"}").is_err());
+    #[tokio::test]
+    async fn rejects_missing_fields() {
+        assert!(parse("{\"op\":\"edit\",\"file\":\"a\"}").await.is_err());
+        assert!(parse("{\"op\":\"nope\"}").await.is_err());
     }
 
-    #[test]
-    fn parses_gen_options_and_context() {
+    #[tokio::test]
+    async fn parses_gen_options_and_context() {
         let missing_first = PathBuf::from("/nonexistent/batch-parse-test/first.txt");
         let missing_second = PathBuf::from("/nonexistent/batch-parse-test/second.txt");
         let line = json!({
@@ -366,15 +454,21 @@ mod tests {
         })
         .to_string();
         // parse must not read context files from disk; nonexistent paths succeed here.
-        let jobs = parse(&line).unwrap();
+        let jobs = parse(&line).await.unwrap();
         assert_eq!(jobs.len(), 1);
         match &jobs[0] {
-            Job::Gen { id, req, context } => {
+            Job::Gen {
+                id,
+                req,
+                context,
+                profile,
+            } => {
                 assert_eq!(id, "g1");
                 assert!(req.context.is_empty());
                 assert_eq!(context, &vec![missing_first, missing_second]);
                 assert_eq!(req.max_tokens, Some(512));
                 assert_eq!(req.temperature, Some(0.25));
+                assert_eq!(profile.as_deref(), None);
             }
             _ => panic!("expected Job::Gen"),
         }
@@ -401,7 +495,7 @@ mod tests {
             "context": [missing]
         })
         .to_string();
-        let jobs = parse(&line).unwrap();
+        let jobs = parse(&line).await.unwrap();
         let (client, recorded) = crate::test_support::mock_client("ok");
         let results = run(&client, jobs, &RunOptions::default()).await;
         assert_eq!(results.len(), 1);
@@ -414,6 +508,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_unknown_keys_with_line_number() {
+        let cases = [
+            (
+                "\n{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"line\":\"1:5\"}",
+                "batch line 2",
+                "line",
+            ),
+            (
+                "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"write\":true}",
+                "batch line 1",
+                "write",
+            ),
+            (
+                "{\"op\":\"fill\",\"file\":\"a.rs\",\"unknown_key\":1}",
+                "batch line 1",
+                "unknown_key",
+            ),
+        ];
+        for (input, expected_line, expected_key) in cases {
+            let err = parse(input).await.err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_line), "got: {msg}");
+            assert!(msg.contains(expected_key), "got: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_op_mismatched_keys_with_line_number() {
+        let cases = [
+            (
+                "{\"op\":\"gen\",\"prompt\":\"p\",\"lines\":\"1:5\"}",
+                "batch line 1",
+                "lines",
+            ),
+            (
+                "# comment\n{\"op\":\"fill\",\"file\":\"a.rs\",\"lines\":\"1:5\"}",
+                "batch line 2",
+                "lines",
+            ),
+            (
+                "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"prompt\":\"p\"}",
+                "batch line 1",
+                "prompt",
+            ),
+            (
+                "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"code_only\":true}",
+                "batch line 1",
+                "code_only",
+            ),
+        ];
+        for (input, expected_line, expected_key) in cases {
+            let err = parse(input).await.err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(expected_line), "got: {msg}");
+            assert!(msg.contains(expected_key), "got: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_mistyped_values_with_line_number() {
+        let cases = [
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"code\":\"true\"}",
+            "{\"op\":\"gen\",\"prompt\":\"p\",\"max_tokens\":\"512\"}",
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":[1,2]}",
+            "{\"op\":\"fill\",\"file\":\"a.rs\",\"context\":\"ref.rs\"}",
+        ];
+        for input in cases {
+            let err = parse(input).await.err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("batch line 1"), "got: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_code_only_and_context_files_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx_path = dir.path().join("ctx.txt");
+        std::fs::write(&ctx_path, "ctx").unwrap();
+        let input = [
+            json!({"op": "edit", "file": "a.rs", "instruction": "x", "context_files": [&ctx_path]}),
+            json!({"op": "fill", "file": "b.rs", "context_files": [&ctx_path]}),
+            json!({"op": "gen", "prompt": "p", "code_only": true, "context_files": [&ctx_path]}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let jobs = parse(&input).await.unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(
+            matches!(&jobs[0], Job::File { context, .. } if context == std::slice::from_ref(&ctx_path))
+        );
+        assert!(
+            matches!(&jobs[1], Job::File { context, .. } if context == std::slice::from_ref(&ctx_path))
+        );
+        assert!(matches!(
+            &jobs[2],
+            Job::Gen { req, context, .. }
+                if req.code_only && req.context.is_empty() && context == std::slice::from_ref(&ctx_path)
+        ));
+    }
+
+    #[tokio::test]
     async fn run_merges_opts_fallbacks_for_gen_jobs() {
         let (client, recorded) = crate::test_support::mock_client("ok");
 
@@ -421,6 +618,7 @@ mod tests {
             "{\"id\":\"fallback\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
              {\"id\":\"override\",\"op\":\"gen\",\"prompt\":\"p2\",\"temperature\":0.9,\"max_tokens\":128}",
         )
+        .await
         .unwrap();
         let opts = RunOptions {
             concurrency: 1,
@@ -490,7 +688,7 @@ mod tests {
         .join("\n");
 
         // Verify load_context_cache reads each unique non-duplicate path exactly once.
-        let jobs_for_cache = parse(&input).unwrap();
+        let jobs_for_cache = parse(&input).await.unwrap();
         let dups = vec![
             None,
             Some(ops::DuplicateTargetError {
@@ -513,7 +711,7 @@ mod tests {
         assert_eq!(cache.len(), 2);
 
         // Verify end-to-end prompts preserve exact context ordering for edit, fill, and gen.
-        let jobs = parse(&input).unwrap();
+        let jobs = parse(&input).await.unwrap();
         let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
         let opts = RunOptions {
             write: true,
@@ -609,7 +807,7 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
 
-        let jobs = parse(&input).unwrap();
+        let jobs = parse(&input).await.unwrap();
         let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
         let opts = RunOptions {
             concurrency: 4,
@@ -628,5 +826,301 @@ mod tests {
         assert_eq!(results[4]["id"], "good_edit");
         assert_eq!(results[4]["ok"], true);
         assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_with_report_reverts_all_written_files_concurrently_on_failed_verify() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let resp = json!({
+                "model": "stub",
+                "choices": [{ "message": { "role": "assistant", "content": "updated\n" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+            })
+            .to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http = http.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body).await;
+                    let _ = stream.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            timeout_secs: Some(30),
+            request_usage_cost: false,
+        };
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut jobs = Vec::new();
+        for i in 0..12 {
+            let p = dir.path().join(format!("batch-{i:02}.txt"));
+            std::fs::write(&p, format!("original-{i}\n")).unwrap();
+            paths.push(p.clone());
+            jobs.push(Job::File {
+                id: json!(format!("job-{i}")),
+                job: FileJob {
+                    path: p,
+                    task: FileTask::Edit {
+                        instruction: "update".into(),
+                        lines: None,
+                        regex: None,
+                        symbol: None,
+                    },
+                },
+                context: Vec::new(),
+                max_tokens: None,
+                temperature: None,
+                profile: None,
+            });
+        }
+
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 4,
+            ..Default::default()
+        };
+
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert!(!report.verify.as_ref().unwrap().passed);
+        assert_eq!(report.results.len(), 12);
+        for (i, (p, val)) in paths.iter().zip(report.results.iter()).enumerate() {
+            assert_eq!(val["id"], format!("job-{i}"));
+            assert_eq!(val["ok"], true);
+            assert_eq!(val["written"], false);
+            assert_eq!(val["reverted"], true);
+            assert_eq!(
+                std::fs::read_to_string(p).unwrap(),
+                format!("original-{i}\n")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn parses_profile_for_all_ops() {
+        let jobs = parse(
+            "{\"id\":\"e\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"profile\":\"fast\"}\n\
+             {\"id\":\"f\",\"op\":\"fill\",\"file\":\"b.rs\",\"profile\":\"careful\"}\n\
+             {\"id\":\"g\",\"op\":\"gen\",\"prompt\":\"p\",\"profile\":\"fast\"}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert!(matches!(&jobs[0], Job::File { profile: Some(p), .. } if p == "fast"));
+        assert!(matches!(&jobs[1], Job::File { profile: Some(p), .. } if p == "careful"));
+        assert!(matches!(&jobs[2], Job::Gen { profile: Some(p), .. } if p == "fast"));
+    }
+
+    #[tokio::test]
+    async fn run_resolves_per_job_profiles_and_isolates_unknown_profile() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::config::Provider;
+        use crate::provider::Ledger;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = recorded.clone();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                recorded_srv.lock().unwrap().push(req);
+                let resp = json!({
+                    "model": "stub",
+                    "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                stream.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut extra = BTreeMap::new();
+        extra.insert("steps".into(), toml::Value::Integer(32));
+        extra.insert("threshold".into(), toml::Value::Float(0.9));
+        let mut fast = BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        fast.insert("block_length".into(), toml::Value::Integer(4));
+        let mut careful = BTreeMap::new();
+        careful.insert("steps".into(), toml::Value::Integer(64));
+        let mut profiles = BTreeMap::new();
+        profiles.insert("fast".into(), fast);
+        profiles.insert("careful".into(), careful);
+
+        let provider = Provider {
+            base_url: url,
+            model: "stub".into(),
+            api_key_env: None,
+            diffusion: true,
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            extra,
+            profiles,
+            timeout_secs: None,
+            request_usage_cost: false,
+        };
+        let client = Client::new(vec![("stub".into(), provider)], Ledger::new(None))
+            .with_profile("fast")
+            .unwrap();
+
+        let jobs = parse(
+            "{\"id\":\"inherited\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
+             {\"id\":\"careful\",\"op\":\"gen\",\"prompt\":\"p2\",\"profile\":\"careful\"}\n\
+             {\"id\":\"bad\",\"op\":\"gen\",\"prompt\":\"p3\",\"profile\":\"turbo\"}\n\
+             {\"id\":\"empty\",\"op\":\"gen\",\"prompt\":\"p4\",\"profile\":\"\"}",
+        )
+        .await
+        .unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            ..Default::default()
+        };
+
+        let results = run(&client, jobs, &opts).await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["ok"], true);
+        assert_eq!(results[2]["ok"], false);
+        assert!(results[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown profile `turbo`"));
+        assert_eq!(results[3]["ok"], true);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        // Job 0 inherits startup `fast`.
+        assert_eq!(reqs[0]["steps"], 8);
+        assert_eq!(reqs[0]["block_length"], 4);
+        assert_eq!(reqs[0]["threshold"], 0.9);
+        // Job 1 switches to `careful` without leaking `block_length` from `fast`.
+        assert_eq!(reqs[1]["steps"], 64);
+        assert!(reqs[1].get("block_length").is_none());
+        assert_eq!(reqs[1]["threshold"], 0.9);
+        // Job 3 has empty profile -> falls back to startup `fast`.
+        assert_eq!(reqs[2]["steps"], 8);
+        assert_eq!(reqs[2]["block_length"], 4);
+    }
+
+    #[tokio::test]
+    async fn parses_regex_and_symbol_and_rejects_conflicting_selectors() {
+        let jobs = parse(
+            "{\"id\":\"r\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"regex\":\"foo\"}\n\
+             {\"id\":\"s\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"y\",\"symbol\":\"bar\"}",
+        )
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            &jobs[0],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: Some(r),
+                        symbol: None,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if r == "foo"
+        ));
+        assert!(matches!(
+            &jobs[1],
+            Job::File {
+                job: FileJob {
+                    task: FileTask::Edit {
+                        lines: None,
+                        regex: None,
+                        symbol: Some(s),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            } if s == "bar"
+        ));
+        let err = parse(
+            "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\",\"lines\":\"1:2\",\"regex\":\"foo\"}",
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.contains("batch line 1") && err.contains("at most one"),
+            "got: {err}"
+        );
     }
 }
