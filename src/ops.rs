@@ -204,6 +204,21 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
 }
 
 async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+    let context: Vec<(&str, &str)> = opts
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    run_one_with_context(client, job, &context, opts.temperature, opts.max_tokens).await
+}
+
+async fn run_one_with_context(
+    client: &Client,
+    job: &FileJob,
+    context: &[(&str, &str)],
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
@@ -214,31 +229,33 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 Ok(r) => r,
                 Err(e) => return failed(&job.path, format!("bad line range: {e}")),
             };
-            tasks::edit(
+            tasks::edit_with_context(
                 client,
                 &EditRequest {
                     path: &job.path,
                     original: &original,
                     instruction,
                     range,
-                    context: &opts.context,
-                    temperature: opts.temperature,
+                    context: &[],
+                    temperature,
                 },
+                context,
             )
             .await
             .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill { marker, hint } => tasks::fill(
+        FileTask::Fill { marker, hint } => tasks::fill_with_context(
             client,
             &FillRequest {
                 path: &job.path,
                 original: &original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
-                context: &opts.context,
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
+                context: &[],
+                temperature,
+                max_tokens,
             },
+            context,
         )
         .await
         .map(|o| (o.new_content, o.meta)),
@@ -266,6 +283,28 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             }
         }
     }
+}
+
+pub(crate) async fn run_job_with_context(
+    client: &Client,
+    job: &FileJob,
+    context: &[(&str, &str)],
+    write: bool,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+) -> FileReport {
+    let mut file = run_one_with_context(client, job, context, temperature, max_tokens).await;
+    if write && file.ok && file.changed {
+        let content = file.new_content.as_deref().unwrap_or_default();
+        match write_atomic(Path::new(&file.path), content).await {
+            Ok(()) => file.written = true,
+            Err(e) => {
+                file.ok = false;
+                file.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+    file
 }
 
 struct TempFileGuard {

@@ -207,9 +207,9 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
-fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
+fn gen_messages(req: &GenRequest, context: &[(&str, &str)]) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
-    for (path, body) in &req.context {
+    for (path, body) in context {
         user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
     }
     user.push_str(&req.prompt);
@@ -230,7 +230,20 @@ fn gen_messages(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
-    let (messages, opts) = gen_messages(req);
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    generate_with_context(client, req, &context).await
+}
+
+pub(crate) async fn generate_with_context(
+    client: &Client,
+    req: &GenRequest,
+    context: &[(&str, &str)],
+) -> Result<GenResult> {
+    let (messages, opts) = gen_messages(req, context);
     let c = client.chat(&messages, &opts).await?;
     let output = if req.code_only {
         extract_code(&c.text)
@@ -252,7 +265,12 @@ pub async fn generate_stream(
     req: &GenRequest,
     sink: &mut (dyn FnMut(&str) + Send),
 ) -> Result<GenResult> {
-    let (messages, opts) = gen_messages(req);
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    let (messages, opts) = gen_messages(req, &context);
     let mut filter = ThinkFilter::default();
     let mut output = String::new();
     let c = {
@@ -363,7 +381,7 @@ pub struct EditOutcome {
     pub meta: Meta,
 }
 
-fn context_block(context: &[(String, String)]) -> String {
+fn context_block(context: &[(&str, &str)]) -> String {
     let mut s = String::new();
     for (path, body) in context {
         s.push_str(&format!(
@@ -377,9 +395,22 @@ fn context_block(context: &[(String, String)]) -> String {
 type Splice<'a> = (Vec<&'a str>, Vec<&'a str>);
 
 pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    edit_with_context(client, req, &context).await
+}
+
+pub(crate) async fn edit_with_context(
+    client: &Client,
+    req: &EditRequest<'_>,
+    context: &[(&str, &str)],
+) -> Result<EditOutcome> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
-    let ctx = context_block(req.context);
+    let ctx = context_block(context);
 
     let (user, splice, max_tokens): (String, Option<Splice>, u32) = match req.range {
         None => (
@@ -479,6 +510,19 @@ pub struct FillOutcome {
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
+    let context: Vec<(&str, &str)> = req
+        .context
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    fill_with_context(client, req, &context).await
+}
+
+pub(crate) async fn fill_with_context(
+    client: &Client,
+    req: &FillRequest<'_>,
+    context: &[(&str, &str)],
+) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
@@ -508,7 +552,7 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
     let hint = req.hint.or(inline_hint);
 
     let lang = fence_lang(req.path);
-    let ctx = context_block(req.context);
+    let ctx = context_block(context);
     let prefix = lines[..idx].join("\n");
     let suffix = lines[idx + 1..].join("\n");
     let mut user = format!(
