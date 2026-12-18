@@ -56,7 +56,7 @@ mercury doctor
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a region
-mercury edit src/*.rs -i "..." --verify "cargo test -q"             # auto-rollback on failure
+mercury edit src/*.rs -i "..." --verify "cargo test -q"             # auto-rollback on failure (--verify-timeout SECS, default 600)
 mercury edit handler.go -i "..." -c types.go -c errors.go           # read-only context files
 
 # Fill: put `MERCURY:FILL <hint>` on a line and let the model write it.
@@ -77,7 +77,7 @@ mercury batch jobs.jsonl --verify "cargo check"
 mercury mcp
 ```
 
-Global flags work with every command: `--provider`, `--model`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`).
+Global flags work with every command: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json`, `-q`, `-j/--concurrency`, `-t/--temperature`, `--max-cost`, and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -108,7 +108,34 @@ claude mcp add mercury -- mercury mcp
 
 **Any agent with a shell**: add [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) to its instructions (or drop [skills/mercury/SKILL.md](skills/mercury/SKILL.md) into `~/.claude/skills/`). The short version: plan the change yourself, hand mercury a precise instruction, use `--verify`, and review the diff.
 
-**Codex / Cursor / others**: register `mercury mcp` as a stdio MCP server.
+**Codex** (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.mercury]
+command = "mercury"
+args = ["mcp"]
+
+[mcp_servers.mercury.env]
+ZENMUX_API_KEY = "your-zenmux-key"
+```
+
+**Cursor** (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "mercury": {
+      "command": "mercury",
+      "args": ["mcp"],
+      "env": {
+        "ZENMUX_API_KEY": "your-zenmux-key"
+      }
+    }
+  }
+}
+```
+
+Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas, global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
 
 ## Configuration
 
@@ -135,14 +162,14 @@ steps = 64
 base_url = "https://openrouter.ai/api/v1"
 model = "qwen/qwen3.7-flash"
 api_key_env = "OPENROUTER_API_KEY"
-request_usage_cost = true                 # ask OpenRouter to report the real cost
+request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
 Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
-`auto` skips providers whose API key isn't set, and only includes `local` once you've configured it or set `MERCURY_LOCAL_URL`. If a provider is unreachable, returns 5xx/429, or rejects the key, the request moves on to the next one, and the JSON output records it in `fell_back_from`.
+Under `max_cost_usd` / `--max-cost`, providers with static `price_in_per_mtok` / `price_out_per_mtok` reserve an estimated worst-case cost pre-flight, while providers with `request_usage_cost = true` enforce the spend cap after each response using the server-reported cost. `auto` skips providers whose API key isn't set, and only includes `local` once you've configured it or set `MERCURY_LOCAL_URL`. If a provider is unreachable, returns 5xx/429, rejects the key, or exceeds the remaining budget pre-flight, the request moves on to the next one, and the JSON output records it in `fell_back_from`.
 
 ## What mercury is not
 
