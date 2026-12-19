@@ -177,11 +177,11 @@ fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
 instructions = "Use anyhow::Context for IO errors."  # optional inline project rules
-instructions_file = "CONVENTIONS.md"                 # optional file resolved relative to this config
+instructions_file = "CONVENTIONS.md"                 # optional file (`~/` or resolved relative to this config)
 
 [logging]
 enabled = true                            # append-only JSONL log inspected via `mercury logs`
-# path = "~/.local/state/mercury/logs.jsonl"
+# path = "~/.local/state/mercury/logs.jsonl" # `~/` expands via HOME/USERPROFILE; relative paths resolve against this config
 content = "none"                          # default: metadata only; "preview" | "full" also store text
 max_chars = 512                           # preview cap when content = "preview"
 
