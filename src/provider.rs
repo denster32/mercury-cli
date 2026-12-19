@@ -750,14 +750,21 @@ pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
 /// `--verbose` mode on stderr.
 const VERBOSE_BODY_MAX_BYTES: usize = 4096;
 
-/// Redact any echoed API key from a raw upstream HTTP error body and cap its
-/// byte length for `--verbose` stderr diagnostics.
+/// Redact URL userinfo, secret query parameters, and any configured API key
+/// before emitting a request URL in verbose traces or connection errors.
+fn redact_trace_url(url: &str, secret: Option<&str>) -> String {
+    redact_secret(crate::config::redact_url(url), secret)
+}
+
+/// Redact any echoed API key or secret token patterns from a raw upstream HTTP
+/// error body and cap its byte length for `--verbose` stderr diagnostics.
 fn verbose_http_body(raw: &str, secret: Option<&str>) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let redacted = redact_secret(trimmed.to_string(), secret);
+    let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+    let redacted = crate::logs::redact_text(trimmed, &secrets);
     truncate(&redacted, VERBOSE_BODY_MAX_BYTES)
 }
 
@@ -1565,8 +1572,8 @@ impl Client {
         loop {
             let started = Instant::now();
             let api_key = provider.api_key();
+            let safe_url = redact_trace_url(&url, api_key.as_deref());
             if self.verbose {
-                let safe_url = redact_secret(url.clone(), api_key.as_deref());
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
                     provider.model,
@@ -1583,7 +1590,7 @@ impl Client {
                     let fast_fail = e.is_connect();
                     let err = ProviderError::Connect {
                         provider: name.into(),
-                        url: url.clone(),
+                        url: safe_url,
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
                         kind: ConnectKind::from_reqwest(&e),
@@ -2494,6 +2501,52 @@ mod tests {
         let utf8_out = verbose_http_body(&utf8_body, None);
         assert!(utf8_out.ends_with('…'));
         assert!(utf8_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn verbose_http_body_redacts_token_patterns_before_truncation() {
+        let bearer = "bearer_echoed_secret_987654321";
+        let sk_key = "sk-proj-echoedSecretKey1234567890";
+        let header_key = "header_api_key_secret_12345";
+        let raw = format!(
+            "Authorization: Bearer {bearer}; key={sk_key}; x-api-key: {header_key}; api_key={header_key}"
+        );
+        let out = verbose_http_body(&raw, None);
+        assert!(!out.contains(bearer), "Bearer token leaked: {out}");
+        assert!(!out.contains(sk_key), "sk- key leaked: {out}");
+        assert!(!out.contains(header_key), "x-api-key leaked: {out}");
+        assert!(out.contains("Bearer [REDACTED]"), "{out}");
+        assert!(out.contains("x-api-key: [REDACTED]"), "{out}");
+        assert!(out.contains("api_key=[REDACTED]"), "{out}");
+
+        // A token straddling the 4096-byte boundary must be redacted before truncation.
+        let boundary_token = "sk-boundarySecretToken1234567890";
+        let boundary_raw = format!("{}{boundary_token}", "a".repeat(VERBOSE_BODY_MAX_BYTES - 8));
+        let boundary_out = verbose_http_body(&boundary_raw, None);
+        assert!(
+            !boundary_out.contains("sk-boundary"),
+            "partial boundary token leaked: {boundary_out}"
+        );
+        assert!(boundary_out.ends_with('…'));
+        assert!(boundary_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn redact_trace_url_strips_userinfo_query_secrets_and_api_key() {
+        assert_eq!(
+            redact_trace_url(
+                "https://alice:topsecret@api.example.com:8443/v1/chat/completions?api_key=querysecret&model=foo#frag",
+                None,
+            ),
+            "https://[REDACTED]@api.example.com:8443/v1/chat/completions?api_key=[REDACTED]&model=foo#frag"
+        );
+        assert_eq!(
+            redact_trace_url(
+                "https://alice:topsecret@api.example.com/v1/my-configured-secret/chat/completions?token=qtok&model=foo",
+                Some("my-configured-secret"),
+            ),
+            "https://[REDACTED]@api.example.com/v1/[REDACTED]/chat/completions?token=[REDACTED]&model=foo"
+        );
     }
 
     #[test]

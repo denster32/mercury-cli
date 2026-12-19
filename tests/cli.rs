@@ -13431,3 +13431,233 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .collect();
     assert_eq!(lines.len(), 12);
 }
+
+#[test]
+fn providers_redacts_urls_extra_and_profiles_across_plain_verbose_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"
+default = "secretprov"
+fallback = ["secretprov"]
+
+[providers.secretprov]
+base_url = "https://alice:supersecretpass@api.example.invalid:8443/v1?api_key=query-secret-val&model=foo#frag"
+model = "secret-model"
+
+[providers.secretprov.extra]
+steps = 32
+api_key = "extra-secret-val"
+auth_token = "extra-token-val"
+
+[providers.secretprov.extra.headers]
+Authorization = "Bearer nested-secret-val"
+X-Region = "us-east"
+
+[providers.secretprov.profiles.fast]
+steps = 16
+client_secret = "profile-secret-val"
+"#,
+    );
+
+    let expected_url =
+        "https://[REDACTED]@api.example.invalid:8443/v1?api_key=[REDACTED]&model=foo#frag";
+    let leaked_values = [
+        "alice:supersecretpass",
+        "supersecretpass",
+        "query-secret-val",
+        "extra-secret-val",
+        "extra-token-val",
+        "nested-secret-val",
+        "profile-secret-val",
+    ];
+
+    // Plain output redacts base_url while preserving non-secret query params and fragment.
+    let plain_out = mercury(dir.path(), &cfg)
+        .args(["providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain = String::from_utf8(plain_out.stdout).unwrap();
+    assert!(
+        plain.contains(expected_url),
+        "expected redacted URL: {plain}"
+    );
+    for secret in leaked_values {
+        assert!(
+            !plain.contains(secret),
+            "plain providers leaked {secret}: {plain}"
+        );
+    }
+
+    // Verbose text output redacts base_url, extra, nested tables, and profile maps.
+    let verbose_out = mercury(dir.path(), &cfg)
+        .args(["providers", "--verbose"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let verbose = String::from_utf8(verbose_out.stdout).unwrap();
+    assert!(
+        verbose.contains(expected_url),
+        "expected redacted URL in verbose output: {verbose}"
+    );
+    assert!(verbose.contains("steps=32"), "{verbose}");
+    assert!(verbose.contains("steps=16"), "{verbose}");
+    assert!(verbose.contains("api_key=\"[REDACTED]\""), "{verbose}");
+    assert!(verbose.contains("auth_token=\"[REDACTED]\""), "{verbose}");
+    assert!(
+        verbose.contains("client_secret=\"[REDACTED]\""),
+        "{verbose}"
+    );
+    assert!(verbose.contains("\"X-Region\":\"us-east\""), "{verbose}");
+    for secret in leaked_values {
+        assert!(
+            !verbose.contains(secret),
+            "verbose providers leaked {secret}: {verbose}"
+        );
+    }
+
+    // JSON output preserves schema keys and non-secret values while redacting secrets.
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json_raw = String::from_utf8(json_out.stdout).unwrap();
+    for secret in leaked_values {
+        assert!(
+            !json_raw.contains(secret),
+            "json providers leaked {secret}: {json_raw}"
+        );
+    }
+    let parsed: Value = serde_json::from_str(&json_raw).unwrap();
+    let prov = parsed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "secretprov")
+        .unwrap();
+    assert_eq!(prov["base_url"], expected_url);
+    assert_eq!(prov["extra"]["steps"], 32);
+    assert_eq!(prov["extra"]["api_key"], "[REDACTED]");
+    assert_eq!(prov["extra"]["auth_token"], "[REDACTED]");
+    assert_eq!(prov["extra"]["headers"]["Authorization"], "[REDACTED]");
+    assert_eq!(prov["extra"]["headers"]["X-Region"], "us-east");
+    assert_eq!(prov["profile_params"]["fast"]["steps"], 16);
+    assert_eq!(
+        prov["profile_params"]["fast"]["client_secret"],
+        "[REDACTED]"
+    );
+}
+
+#[test]
+fn verbose_http_traces_redact_url_credentials_and_echoed_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let echoed_bearer = "echoed_bearer_token_9999";
+    let echoed_sk = "sk-proj-echoedSecretKey123456";
+    let echoed_header = "echoed_header_key_8888";
+    let body_msg = format!(
+        "upstream rejected Authorization: Bearer {echoed_bearer}, key {echoed_sk}, x-api-key: {echoed_header}"
+    );
+    let stub = Stub::start(move |_, _| (422, json!({"error": {"message": body_msg}})));
+    let authed_url = format!(
+        "{}?api_key=url-query-secret&model=foo",
+        stub.url
+            .replacen("http://", "http://traceuser:tracepass@", 1)
+    );
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{authed_url}"
+model = "stub-dllm"
+"#
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-v", "--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("mercury: verbose: POST http://[REDACTED]@127.0.0.1:"),
+        "POST trace should redact URL userinfo: {stderr}"
+    );
+    assert!(
+        stderr.contains("api_key=[REDACTED]&model=foo"),
+        "POST trace should redact secret query param and preserve model=foo: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 422 body from `stub`:"),
+        "missing verbose HTTP body trace: {stderr}"
+    );
+    assert!(
+        stderr.contains("Bearer [REDACTED]"),
+        "verbose body should redact Bearer token: {stderr}"
+    );
+    assert!(
+        stderr.contains("x-api-key: [REDACTED]"),
+        "verbose body should redact x-api-key header: {stderr}"
+    );
+    for secret in [
+        "traceuser",
+        "tracepass",
+        "url-query-secret",
+        echoed_bearer,
+        echoed_sk,
+        echoed_header,
+    ] {
+        assert!(
+            !stderr.contains(secret),
+            "verbose stderr leaked {secret}: {stderr}"
+        );
+    }
+
+    // Connection error traces must also redact URL userinfo and secret query params.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let down_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "down"
+fallback = ["down"]
+[providers.down]
+base_url = "http://connuser:connpass@127.0.0.1:{closed_port}/v1?api_key=conn-query-secret&model=bar"
+model = "down-model"
+"#
+        ),
+    );
+    let down_out = mercury(dir.path(), &down_cfg)
+        .args(["-v", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let down_stderr = String::from_utf8(down_out.stderr).unwrap();
+    assert!(
+        down_stderr.contains(&format!(
+            "mercury: verbose: POST http://[REDACTED]@127.0.0.1:{closed_port}/v1?api_key=[REDACTED]&model=bar/chat/completions"
+        )),
+        "POST trace for connect error missing redacted URL: {down_stderr}"
+    );
+    assert!(
+        down_stderr.contains("mercury: verbose: request to `down` failed:"),
+        "missing verbose connect failure trace: {down_stderr}"
+    );
+    for secret in ["connuser", "connpass", "conn-query-secret"] {
+        assert!(
+            !down_stderr.contains(secret),
+            "connect error stderr leaked {secret}: {down_stderr}"
+        );
+    }
+}
