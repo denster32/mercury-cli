@@ -1426,7 +1426,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             let mut row = json!({
                 "name": name,
                 "model": provider.model,
-                "base_url": provider.base_url,
+                "base_url": config::redact_url(&provider.base_url),
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
