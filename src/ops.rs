@@ -609,17 +609,24 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::fs::File)> {
+async fn create_unique_temp(
+    dir: &Path,
+    name: &str,
+    private: bool,
+) -> Result<(PathBuf, tokio::fs::File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let suffix: u64 = rand::random();
         let tmp = dir.join(format!(".{name}.mercury-tmp.{pid}.{suffix:016x}"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await
-        {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match opts.open(&tmp).await {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -717,6 +724,16 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
 /// write to a unique exclusive temp file in the resolved target directory,
 /// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, false).await
+}
+
+/// Like [`write_atomic`], but on Unix creates new files with mode `0o600`
+/// before writing any bytes so secret-bearing configs are never world-readable.
+pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, true).await
+}
+
+async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -740,7 +757,7 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .await
         .with_context(|| format!("creating parent directory {}", dir.display()))?;
 
-    let (tmp_path, file) = create_unique_temp(dir, &name).await?;
+    let (tmp_path, file) = create_unique_temp(dir, &name, private).await?;
     let mut guard = TempFileGuard::new(tmp_path);
 
     let write_result = async {
