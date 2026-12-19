@@ -713,10 +713,27 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Snapshot an existing file's bytes before overwriting so failed `--verify`
+/// can restore it, or return `Ok(None)` when the file does not yet exist
+/// (so rollback deletes the newly created file instead).
+pub(crate) async fn snapshot_prior_content(path: &Path) -> Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading existing {}", path.display())),
+    }
+}
+
 /// Write atomically: resolve symlinks, create missing parent directories,
 /// write to a unique exclusive temp file in the resolved target directory,
 /// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write_atomic_bytes(path, content.as_bytes()).await
+}
+
+/// Byte-slice variant of [`write_atomic`], used when restoring pre-existing
+/// file contents verbatim during rollback.
+pub async fn write_atomic_bytes(path: &Path, content: &[u8]) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -745,7 +762,7 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
 
     let write_result = async {
         let mut file = file;
-        file.write_all(content.as_bytes()).await?;
+        file.write_all(content).await?;
         file.flush().await?;
         file.sync_all().await?;
         Ok::<(), std::io::Error>(())
@@ -1130,6 +1147,20 @@ where
     .await
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RollbackEntry<'a> {
+    Restore(&'a Path, &'a [u8]),
+    Delete(&'a Path),
+}
+
+impl<'a> RollbackEntry<'a> {
+    fn path(self) -> &'a Path {
+        match self {
+            Self::Restore(path, _) | Self::Delete(path) => path,
+        }
+    }
+}
+
 pub(crate) struct VerifyRollbackOutcome {
     pub report: VerifyReport,
     pub reverted: HashSet<PathBuf>,
@@ -1138,13 +1169,14 @@ pub(crate) struct VerifyRollbackOutcome {
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
-/// written file atomically (bounded by `opts.concurrency`), record any failed
-/// restores on `report.revert_errors`, and return the outcome.
+/// overwritten file atomically and delete every newly created file without
+/// removing parent directories (bounded by `opts.concurrency`), record any
+/// failed rollbacks on `report.revert_errors`, and return the outcome.
 pub(crate) async fn verify_and_rollback(
     opts: &RunOptions,
-    written: &[(&Path, &str)],
+    entries: &[RollbackEntry<'_>],
 ) -> Option<VerifyRollbackOutcome> {
-    if !opts.write || written.is_empty() {
+    if !opts.write || entries.is_empty() {
         return None;
     }
     let cmd = opts.verify.as_deref()?;
@@ -1152,8 +1184,22 @@ pub(crate) async fn verify_and_rollback(
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
     if !report.passed {
-        let results = write_atomic_many(written, opts.concurrency).await;
-        for ((path, _), res) in written.iter().zip(results) {
+        let results = run_unordered_in_order(0..entries.len(), opts.concurrency, |i| {
+            let entry = entries[i];
+            async move {
+                match entry {
+                    RollbackEntry::Restore(path, bytes) => write_atomic_bytes(path, bytes).await,
+                    RollbackEntry::Delete(path) => match tokio::fs::remove_file(path).await {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+                    },
+                }
+            }
+        })
+        .await;
+        for (entry, res) in entries.iter().zip(results) {
+            let path = entry.path();
             match res {
                 Ok(()) => {
                     reverted.insert(path.to_path_buf());
@@ -1285,13 +1331,13 @@ where
             }
         }
         let verify_outcome = {
-            let written: Vec<(&Path, &str)> = files
+            let written: Vec<RollbackEntry<'_>> = files
                 .iter()
                 .filter(|f| f.written)
                 .map(|f| {
-                    (
+                    RollbackEntry::Restore(
                         Path::new(&f.path),
-                        f.original.as_deref().unwrap_or_default(),
+                        f.original.as_deref().unwrap_or_default().as_bytes(),
                     )
                 })
                 .collect();
@@ -2386,9 +2432,11 @@ mod tests {
             verify_timeout: Duration::from_secs(10),
             ..Default::default()
         };
-        assert!(verify_and_rollback(&no_write, &[(p.as_path(), "orig")])
-            .await
-            .is_none());
+        assert!(
+            verify_and_rollback(&no_write, &[RollbackEntry::Restore(p.as_path(), b"orig")])
+                .await
+                .is_none()
+        );
 
         let no_verify = RunOptions {
             write: true,
@@ -2396,9 +2444,11 @@ mod tests {
             verify_timeout: Duration::from_secs(10),
             ..Default::default()
         };
-        assert!(verify_and_rollback(&no_verify, &[(p.as_path(), "orig")])
-            .await
-            .is_none());
+        assert!(
+            verify_and_rollback(&no_verify, &[RollbackEntry::Restore(p.as_path(), b"orig")])
+                .await
+                .is_none()
+        );
 
         let with_verify = RunOptions {
             write: true,
@@ -2422,9 +2472,10 @@ mod tests {
             ..Default::default()
         };
 
-        let outcome = verify_and_rollback(&opts, &[(p.as_path(), "original")])
-            .await
-            .expect("verify should run");
+        let outcome =
+            verify_and_rollback(&opts, &[RollbackEntry::Restore(p.as_path(), b"original")])
+                .await
+                .expect("verify should run");
         assert!(outcome.report.passed);
         assert!(outcome.report.revert_errors.is_empty());
         assert!(outcome.reverted.is_empty());
@@ -2453,10 +2504,15 @@ mod tests {
             ..Default::default()
         };
 
-        let outcome =
-            verify_and_rollback(&opts, &[(a.as_path(), "orig-a"), (b.as_path(), "orig-b")])
-                .await
-                .expect("verify should run");
+        let outcome = verify_and_rollback(
+            &opts,
+            &[
+                RollbackEntry::Restore(a.as_path(), b"orig-a"),
+                RollbackEntry::Restore(b.as_path(), b"orig-b"),
+            ],
+        )
+        .await
+        .expect("verify should run");
         assert!(!outcome.report.passed);
         assert_eq!(outcome.report.exit_code, Some(2));
         assert!(outcome.report.revert_errors.is_empty());
@@ -2466,6 +2522,49 @@ mod tests {
         assert!(outcome.reverted.contains(&b));
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b");
+    }
+
+    #[tokio::test]
+    async fn verify_and_rollback_deletes_created_file_and_restores_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_parent = dir.path().join("existing_dir");
+        std::fs::create_dir(&existing_parent).unwrap();
+        let created = existing_parent.join("new.txt");
+        let overwritten = dir.path().join("overwritten.txt");
+        std::fs::write(&created, "generated").unwrap();
+        std::fs::write(&overwritten, "new-content").unwrap();
+
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let outcome = verify_and_rollback(
+            &opts,
+            &[
+                RollbackEntry::Delete(created.as_path()),
+                RollbackEntry::Restore(overwritten.as_path(), b"old-content"),
+            ],
+        )
+        .await
+        .expect("verify should run");
+        assert!(!outcome.report.passed);
+        assert!(outcome.report.revert_errors.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.reverted.len(), 2);
+        assert!(outcome.reverted.contains(&created));
+        assert!(outcome.reverted.contains(&overwritten));
+        assert!(!created.exists(), "newly created file must be deleted");
+        assert!(
+            existing_parent.is_dir(),
+            "pre-existing parent directory must not be removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&overwritten).unwrap(),
+            "old-content"
+        );
     }
 
     #[tokio::test]
@@ -2486,8 +2585,8 @@ mod tests {
         let outcome = verify_and_rollback(
             &opts,
             &[
-                (missing.as_path(), "orig-bad"),
-                (good.as_path(), "orig-good"),
+                RollbackEntry::Restore(missing.as_path(), b"orig-bad"),
+                RollbackEntry::Restore(good.as_path(), b"orig-good"),
             ],
         )
         .await

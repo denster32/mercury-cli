@@ -3705,7 +3705,7 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         // Mistyped max_tokens on mercury_fill
         json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.txt","max_tokens":"512"}}}),
         // Unknown key on mercury_generate
-        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi","write":true}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hi","unknown_key":true}}}),
         // Unknown key on mercury_batch
         json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[],"extra":1}}}),
         // Op-mismatched key inside mercury_batch job
@@ -3753,7 +3753,7 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
             .to_string()
     };
     assert!(text_of(1).contains("unknown field `line`"));
-    assert!(text_of(7).contains("unknown field `write`"));
+    assert!(text_of(7).contains("unknown field `unknown_key`"));
     assert!(text_of(8).contains("unknown field `extra`"));
     assert!(text_of(9).contains("batch line 1"));
     assert!(text_of(9).contains("unknown field `lines`"));
@@ -5192,14 +5192,15 @@ fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
             .find(|t| t["name"] == name)
             .unwrap_or_else(|| panic!("tool {name}"))
     };
-    for name in ["mercury_edit", "mercury_fill", "mercury_batch"] {
+    for name in [
+        "mercury_edit",
+        "mercury_fill",
+        "mercury_generate",
+        "mercury_batch",
+    ] {
         assert_eq!(tool(name)["annotations"]["readOnlyHint"], false, "{name}");
         assert_eq!(tool(name)["annotations"]["destructiveHint"], true, "{name}");
     }
-    assert_eq!(
-        tool("mercury_generate")["annotations"]["readOnlyHint"],
-        true
-    );
     for t in tools {
         assert_eq!(t["outputSchema"]["type"], "object", "{}", t["name"]);
         assert_eq!(t["annotations"]["openWorldHint"], true, "{}", t["name"]);
@@ -13430,4 +13431,311 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .map(|l| serde_json::from_str::<Value>(l).expect("intact JSONL line"))
         .collect();
     assert_eq!(lines.len(), 12);
+}
+
+#[test]
+fn batch_gen_output_writes_atomically_checks_duplicates_and_rolls_back_on_verify_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing.rs");
+    let overwrite = dir.path().join("overwrite.rs");
+    let created_dir = dir.path().join("generated");
+    std::fs::create_dir(&created_dir).unwrap();
+    let created = created_dir.join("new_test.rs");
+    std::fs::write(&existing, "fn old() {}\n").unwrap();
+    std::fs::write(&overwrite, "old overwrite\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let body = req.to_string();
+        if body.contains("truncated-prompt") {
+            let mut r = reply("partial output");
+            r["choices"][0]["finish_reason"] = json!("length");
+            (200, r)
+        } else if body.contains("empty-prompt") {
+            (200, reply("   \n\t  "))
+        } else if body.contains("make new_test") {
+            (200, reply("fn test_new() {}\n"))
+        } else if body.contains("make overwrite") {
+            (200, reply("new overwrite\n"))
+        } else {
+            (200, reply("```\nfn edited() {}\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Preview mode (no --write): validates output, returns inline body with written: false, touches nothing.
+    let preview_jsonl = format!(
+        "{}\n{}\n",
+        json!({"id": "g_preview", "op": "gen", "prompt": "make new_test", "output": created}),
+        json!({"id": "g_inline", "op": "gen", "prompt": "make new_test"}),
+    );
+    let preview_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(preview_jsonl)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let preview_json: Value = serde_json::from_slice(&preview_out.stdout).unwrap();
+    assert_eq!(preview_json["ok"], true);
+    assert_eq!(preview_json["results"][0]["written"], false);
+    assert_eq!(
+        preview_json["results"][0]["output_path"],
+        created.display().to_string()
+    );
+    assert_eq!(preview_json["results"][0]["output"], "fn test_new() {}");
+    assert!(preview_json["results"][1].get("output_path").is_none());
+    assert!(preview_json["results"][1].get("written").is_none());
+    assert_eq!(preview_json["results"][1]["output"], "fn test_new() {}");
+    assert!(!created.exists(), "preview mode must not create files");
+
+    // 2. Mixed batch with --verify passing: writes edit + new gen + overwrite gen atomically and omits inline output.
+    let pass_jsonl = format!(
+        "{}\n{}\n{}\n",
+        json!({"id": "e1", "op": "edit", "file": existing, "instruction": "rename to edited"}),
+        json!({"id": "g_new", "op": "gen", "prompt": "make new_test", "output": created}),
+        json!({"id": "g_over", "op": "gen", "prompt": "make overwrite", "output": overwrite}),
+    );
+    let pass_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "exit 0"])
+        .write_stdin(pass_jsonl.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pass_json: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_json["ok"], true, "{pass_json}");
+    assert_eq!(pass_json["verify"]["passed"], true);
+    assert_eq!(pass_json["results"][0]["written"], true);
+    assert_eq!(pass_json["results"][1]["written"], true);
+    assert!(
+        pass_json["results"][1].get("output").is_none(),
+        "successful gen disk write must omit inline output: {}",
+        pass_json["results"][1]
+    );
+    assert_eq!(pass_json["results"][2]["written"], true);
+    assert!(pass_json["results"][2].get("output").is_none());
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "fn edited() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&created).unwrap(),
+        "fn test_new() {}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&overwrite).unwrap(),
+        "new overwrite"
+    );
+
+    // Reset files so we can test verify failure rollback on newly created + overwritten + edited files.
+    std::fs::remove_file(&created).unwrap();
+    std::fs::write(&existing, "fn old() {}\n").unwrap();
+    std::fs::write(&overwrite, "old overwrite\n").unwrap();
+
+    let fail_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--verify", "exit 1"])
+        .write_stdin(pass_jsonl)
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_json["ok"], false, "{fail_json}");
+    assert_eq!(fail_json["verify"]["passed"], false);
+    for idx in 0..3 {
+        assert_eq!(fail_json["results"][idx]["written"], false);
+        assert_eq!(fail_json["results"][idx]["reverted"], true);
+    }
+    assert!(fail_json["results"][1].get("output").is_none());
+    assert!(
+        !created.exists(),
+        "newly created file must be deleted on rollback"
+    );
+    assert!(
+        created_dir.is_dir(),
+        "pre-existing parent directory must not be removed on rollback"
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "fn old() {}\n");
+    assert_eq!(
+        std::fs::read_to_string(&overwrite).unwrap(),
+        "old overwrite\n"
+    );
+
+    // 3. Refuse empty and truncated generation outputs and duplicate targets across mixed jobs.
+    let empty_target = dir.path().join("empty.rs");
+    let trunc_target = dir.path().join("trunc.rs");
+    let guard_jsonl = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"id": "g_empty", "op": "gen", "prompt": "empty-prompt", "output": empty_target}),
+        json!({"id": "g_trunc", "op": "gen", "prompt": "truncated-prompt", "output": trunc_target}),
+        json!({"id": "e_orig", "op": "edit", "file": existing, "instruction": "rename to edited"}),
+        json!({"id": "g_dup", "op": "gen", "prompt": "make new_test", "output": existing}),
+    );
+    let guard_out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "--write"])
+        .write_stdin(guard_jsonl)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let guard_json: Value = serde_json::from_slice(&guard_out.stdout).unwrap();
+    assert_eq!(guard_json["results"][0]["ok"], false);
+    assert_eq!(guard_json["results"][0]["written"], false);
+    assert!(guard_json["results"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("empty output"));
+    assert_eq!(guard_json["results"][1]["ok"], false);
+    assert_eq!(guard_json["results"][1]["written"], false);
+    assert_eq!(guard_json["results"][1]["truncated"], true);
+    assert_eq!(guard_json["results"][2]["ok"], true);
+    assert_eq!(guard_json["results"][3]["ok"], false);
+    assert!(guard_json["results"][3]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("duplicate target path"));
+    assert!(!empty_target.exists(), "empty output must not be written");
+    assert!(
+        !trunc_target.exists(),
+        "truncated output must not be written"
+    );
+}
+
+#[test]
+fn mcp_generate_output_atomic_write_verify_rollback_and_schema_compliance() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_dir = dir.path().join("out_dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    let new_file = existing_dir.join("created.rs");
+    let overwrite_file = dir.path().join("overwritten.rs");
+    std::fs::write(&overwrite_file, "original body\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let body = req.to_string();
+        if body.contains("make empty") {
+            (200, reply("   "))
+        } else if body.contains("make trunc") {
+            let mut r = reply("cut off");
+            r["choices"][0]["finish_reason"] = json!("length");
+            (200, r)
+        } else if body.contains("make overwrite") {
+            (200, reply("replaced body\n"))
+        } else {
+            (200, reply("fn fresh() {}\n"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        // Preview without write: returns inline output and written: false
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make fresh","output":new_file,"write":false}}}),
+        // Write + passing verify: writes atomically and omits inline output
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make fresh","output":new_file,"verify":"exit 0"}}}),
+        // Overwrite + failing verify: restores original body
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make overwrite","output":overwrite_file,"verify":"exit 1"}}}),
+        // Newly created + failing verify: deletes created file without removing parent dir
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make fresh","output":existing_dir.join("rolled_back.rs"),"verify":"exit 1"}}}),
+        // Empty output refused
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make empty","output":existing_dir.join("empty.rs"),"write":true}}}),
+        // Truncated output refused
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make trunc","output":existing_dir.join("trunc.rs"),"write":true}}}),
+        // Backward-compatible call without output
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"make fresh"}}}),
+    ];
+    let stdin = requests
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply id {id}"))
+    };
+
+    let gen_schema = &by_id(1)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_generate")
+        .unwrap()["outputSchema"];
+
+    // id 2: preview with output + write: false
+    let r2 = &by_id(2)["result"];
+    assert_eq!(r2["isError"], false);
+    assert_eq!(r2["structuredContent"]["written"], false);
+    assert_eq!(r2["structuredContent"]["output"], "fn fresh() {}");
+    assert_matches_schema(&r2["structuredContent"], gen_schema, "gen_preview");
+
+    // id 3: write + verify pass
+    let r3 = &by_id(3)["result"];
+    assert_eq!(r3["isError"], false, "{r3}");
+    assert_eq!(r3["structuredContent"]["ok"], true);
+    assert_eq!(r3["structuredContent"]["written"], true);
+    assert!(r3["structuredContent"].get("output").is_none());
+    assert_eq!(r3["structuredContent"]["verify"]["passed"], true);
+    assert_matches_schema(&r3["structuredContent"], gen_schema, "gen_write_pass");
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "fn fresh() {}");
+
+    // id 4: overwrite + verify fail -> restored
+    let r4 = &by_id(4)["result"];
+    assert_eq!(r4["isError"], true, "{r4}");
+    assert_eq!(r4["structuredContent"]["ok"], false);
+    assert_eq!(r4["structuredContent"]["written"], false);
+    assert_eq!(r4["structuredContent"]["reverted"], true);
+    assert!(r4["structuredContent"].get("output").is_none());
+    assert_eq!(r4["structuredContent"]["verify"]["passed"], false);
+    assert_matches_schema(&r4["structuredContent"], gen_schema, "gen_overwrite_fail");
+    assert_eq!(
+        std::fs::read_to_string(&overwrite_file).unwrap(),
+        "original body\n"
+    );
+
+    // id 5: newly created + verify fail -> deleted, parent dir kept
+    let r5 = &by_id(5)["result"];
+    assert_eq!(r5["isError"], true, "{r5}");
+    assert_eq!(r5["structuredContent"]["ok"], false);
+    assert_eq!(r5["structuredContent"]["written"], false);
+    assert_eq!(r5["structuredContent"]["reverted"], true);
+    assert!(r5["structuredContent"].get("output").is_none());
+    assert_matches_schema(&r5["structuredContent"], gen_schema, "gen_created_fail");
+    assert!(!existing_dir.join("rolled_back.rs").exists());
+    assert!(existing_dir.is_dir());
+
+    // id 6: empty output refused
+    let r6 = &by_id(6)["result"];
+    assert_eq!(r6["isError"], true, "{r6}");
+    assert!(!existing_dir.join("empty.rs").exists());
+
+    // id 7: truncated output refused
+    let r7 = &by_id(7)["result"];
+    assert_eq!(r7["isError"], true, "{r7}");
+    assert_eq!(r7["structuredContent"]["ok"], false);
+    assert_eq!(r7["structuredContent"]["written"], false);
+    assert_eq!(r7["structuredContent"]["truncated"], true);
+    assert_matches_schema(&r7["structuredContent"], gen_schema, "gen_truncated");
+    assert!(!existing_dir.join("trunc.rs").exists());
+
+    // id 8: backward-compatible inline call without output
+    let r8 = &by_id(8)["result"];
+    assert_eq!(r8["isError"], false, "{r8}");
+    assert_eq!(r8["structuredContent"]["output"], "fn fresh() {}");
+    assert!(r8["structuredContent"].get("output_path").is_none());
+    assert!(r8["structuredContent"].get("written").is_none());
+    assert_matches_schema(&r8["structuredContent"], gen_schema, "gen_inline");
 }

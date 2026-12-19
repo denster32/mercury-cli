@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
+    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RollbackEntry, RunOptions,
+    VerifyReport,
 };
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
@@ -72,6 +73,8 @@ enum RawJob {
         id: Option<Value>,
         prompt: String,
         #[serde(default)]
+        output: Option<PathBuf>,
+        #[serde(default)]
         system: Option<String>,
         #[serde(default)]
         no_instructions: bool,
@@ -121,6 +124,7 @@ const GEN_JOB_KEYS: &[&str] = &[
     "op",
     "id",
     "prompt",
+    "output",
     "system",
     "no_instructions",
     "code",
@@ -165,6 +169,7 @@ pub enum Job {
     Gen {
         id: Value,
         req: GenRequest,
+        output: Option<PathBuf>,
         no_instructions: bool,
         profile: Option<String>,
         raw_line: String,
@@ -181,6 +186,13 @@ impl Job {
     pub fn raw_line(&self) -> &str {
         match self {
             Self::File { raw_line, .. } | Self::Gen { raw_line, .. } => raw_line,
+        }
+    }
+
+    pub(crate) fn target_path(&self) -> Option<&Path> {
+        match self {
+            Self::File { job, .. } => Some(job.path.as_path()),
+            Self::Gen { output, .. } => output.as_deref(),
         }
     }
 }
@@ -323,6 +335,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
             RawJob::Gen {
                 id,
                 prompt,
+                output,
                 system,
                 no_instructions,
                 code,
@@ -342,6 +355,10 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                         n + 1
                     ))
                     .into());
+                }
+                if let Some(output_path) = &output {
+                    ops::validate_output_path(output_path)
+                        .with_context(|| format!("batch line {}", n + 1))?;
                 }
                 let schema = schema
                     .map(|s| resolve_cached_schema(s, &mut schema_cache))
@@ -364,6 +381,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                         max_tokens: overrides.max_tokens,
                         temperature: overrides.temperature,
                     },
+                    output,
                     no_instructions,
                     profile: overrides.profile,
                     raw_line: line.to_string(),
@@ -380,12 +398,26 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
     run_with_report_and_normalized(client, jobs, opts, None).await
 }
 
+struct GenWriteOutcome {
+    id: Value,
+    output_path: PathBuf,
+    ok: bool,
+    written: bool,
+    reverted: bool,
+    truncated: bool,
+    output: String,
+    meta: tasks::Meta,
+    error: Option<String>,
+    prior_content: Option<Vec<u8>>,
+}
+
 enum JobOutcome {
     File {
         id: Value,
         path: PathBuf,
         report: Box<FileReport>,
     },
+    Gen(Box<GenWriteOutcome>),
     Json(Value),
 }
 
@@ -393,6 +425,7 @@ impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
             JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::Gen(g) => g.ok,
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
@@ -412,18 +445,15 @@ pub(crate) async fn run_with_report_and_normalized(
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
     let mut dup_iter = if opts.write {
-        let file_paths: Vec<PathBuf> = jobs
+        let target_paths: Vec<PathBuf> = jobs
             .iter()
-            .filter_map(|j| match j {
-                Job::File { job, .. } => Some(job.path.clone()),
-                Job::Gen { .. } => None,
-            })
+            .filter_map(|j| j.target_path().map(Path::to_path_buf))
             .collect();
         match normalized_file_paths {
-            Some(normalized) if normalized.len() == file_paths.len() => {
-                ops::duplicate_targets_from_normalized(&file_paths, normalized)
+            Some(normalized) if normalized.len() == target_paths.len() => {
+                ops::duplicate_targets_from_normalized(&target_paths, normalized)
             }
-            _ => ops::duplicate_targets(file_paths.iter().map(PathBuf::as_path)).await,
+            _ => ops::duplicate_targets(target_paths.iter().map(PathBuf::as_path)).await,
         }
     } else {
         Vec::new()
@@ -431,9 +461,12 @@ pub(crate) async fn run_with_report_and_normalized(
     .into_iter();
     let dups: Vec<Option<ops::DuplicateTargetError>> = jobs
         .iter()
-        .map(|j| match j {
-            Job::File { .. } => dup_iter.next().flatten(),
-            Job::Gen { .. } => None,
+        .map(|j| {
+            if j.target_path().is_some() {
+                dup_iter.next().flatten()
+            } else {
+                None
+            }
         })
         .collect();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
@@ -448,7 +481,7 @@ pub(crate) async fn run_with_report_and_normalized(
             let stop = &stop;
             async move {
                 let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
+                    Job::File { id, .. } | Job::Gen { id, .. } if dup.is_some() => JobOutcome::Json(
                         json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
                     ),
                     Job::File {
@@ -508,6 +541,7 @@ pub(crate) async fn run_with_report_and_normalized(
                     Job::Gen {
                         id,
                         mut req,
+                        output,
                         no_instructions,
                         profile,
                         ..
@@ -539,35 +573,93 @@ pub(crate) async fn run_with_report_and_normalized(
                         );
                         req.temperature = merged.temperature;
                         req.max_tokens = merged.max_tokens;
-                        let v = if opts.dry_run {
+                        if opts.dry_run {
                             let (messages, chat_opts) = tasks::prepare_gen(&req);
-                            match job_client.dry_run_charge(&messages, &chat_opts) {
-                                Ok(estimate) => json!({
-                                    "id": id,
-                                    "ok": true,
-                                    "dry_run": DryRunPreview {
-                                        estimate,
-                                        lines: None,
-                                        line: None,
-                                        messages,
-                                    },
-                                }),
+                            let v = match job_client.dry_run_charge(&messages, &chat_opts) {
+                                Ok(estimate) => {
+                                    let mut v = json!({
+                                        "id": id,
+                                        "ok": true,
+                                        "dry_run": DryRunPreview {
+                                            estimate,
+                                            lines: None,
+                                            line: None,
+                                            messages,
+                                        },
+                                    });
+                                    if let Some(output_path) = output {
+                                        v["output_path"] = json!(output_path.display().to_string());
+                                        v["written"] = json!(false);
+                                    }
+                                    v
+                                }
                                 Err(e) => {
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") })
                                 }
-                            }
+                            };
+                            JobOutcome::Json(v)
                         } else {
                             match tasks::generate(&job_client, &req).await {
-                                Ok(r) => json!({
-                                    "id": id, "ok": !r.truncated, "output": r.output,
-                                    "truncated": r.truncated, "meta": r.meta
-                                }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
+                                Ok(r) => match output {
+                                    Some(output_path) if opts.write => {
+                                        let display = output_path.display().to_string();
+                                        if r.truncated {
+                                            JobOutcome::Json(json!({
+                                                "id": id,
+                                                "ok": false,
+                                                "output": r.output,
+                                                "output_path": display,
+                                                "written": false,
+                                                "truncated": true,
+                                                "meta": r.meta,
+                                            }))
+                                        } else if r.output.trim().is_empty() {
+                                            JobOutcome::Json(json!({
+                                                "id": id,
+                                                "ok": false,
+                                                "output_path": display,
+                                                "written": false,
+                                                "truncated": false,
+                                                "error": format!("{display}: model returned empty output; refusing to write"),
+                                                "meta": r.meta,
+                                            }))
+                                        } else {
+                                            JobOutcome::Gen(Box::new(GenWriteOutcome {
+                                                id,
+                                                output_path,
+                                                ok: true,
+                                                written: false,
+                                                reverted: false,
+                                                truncated: false,
+                                                output: r.output,
+                                                meta: r.meta,
+                                                error: None,
+                                                prior_content: None,
+                                            }))
+                                        }
+                                    }
+                                    Some(output_path) => JobOutcome::Json(json!({
+                                        "id": id,
+                                        "ok": !r.truncated,
+                                        "output": r.output,
+                                        "output_path": output_path.display().to_string(),
+                                        "written": false,
+                                        "truncated": r.truncated,
+                                        "meta": r.meta,
+                                    })),
+                                    None => JobOutcome::Json(json!({
+                                        "id": id,
+                                        "ok": !r.truncated,
+                                        "output": r.output,
+                                        "truncated": r.truncated,
+                                        "meta": r.meta,
+                                    })),
+                                },
+                                Err(e) => JobOutcome::Json(
+                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                                ),
                             }
-                        };
-                        JobOutcome::Json(v)
+                        }
                     }
                 };
                 if fail_fast && !outcome.is_ok() {
@@ -588,11 +680,27 @@ pub(crate) async fn run_with_report_and_normalized(
 
     let mut verify = None;
     if opts.write && !opts.dry_run {
+        if opts.verify.is_some() {
+            for outcome in &mut outcomes {
+                if let JobOutcome::Gen(g) = outcome {
+                    if g.ok {
+                        match ops::snapshot_prior_content(&g.output_path).await {
+                            Ok(prior) => g.prior_content = prior,
+                            Err(e) => {
+                                g.ok = false;
+                                g.error = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let to_write: Vec<usize> = outcomes
             .iter()
             .enumerate()
             .filter_map(|(i, outcome)| match outcome {
                 JobOutcome::File { report, .. } if report.ok && report.changed => Some(i),
+                JobOutcome::Gen(g) if g.ok => Some(i),
                 _ => None,
             })
             .collect();
@@ -604,32 +712,53 @@ pub(crate) async fn run_with_report_and_normalized(
                         path.as_path(),
                         report.new_content.as_deref().unwrap_or_default(),
                     ),
-                    JobOutcome::Json(_) => unreachable!("to_write only indexes File outcomes"),
+                    JobOutcome::Gen(g) => (g.output_path.as_path(), g.output.as_str()),
+                    JobOutcome::Json(_) => unreachable!("to_write only indexes writable outcomes"),
                 })
                 .collect();
             ops::write_atomic_many(&items, opts.concurrency).await
         };
         for (i, res) in to_write.into_iter().zip(write_results) {
-            if let JobOutcome::File { report, .. } = &mut outcomes[i] {
-                match res {
+            match &mut outcomes[i] {
+                JobOutcome::File { report, .. } => match res {
                     Ok(()) => report.written = true,
                     Err(e) => {
                         report.ok = false;
                         report.error = Some(format!("{e:#}"));
                     }
-                }
+                },
+                JobOutcome::Gen(g) => match res {
+                    Ok(()) => g.written = true,
+                    Err(e) => {
+                        g.ok = false;
+                        g.error = Some(format!("{e:#}"));
+                    }
+                },
+                JobOutcome::Json(_) => {}
             }
         }
 
         let verify_outcome = {
             let mut seen_paths: HashSet<&Path> = HashSet::new();
-            let written: Vec<(&Path, &str)> = outcomes
+            let written: Vec<RollbackEntry<'_>> = outcomes
                 .iter()
                 .filter_map(|outcome| match outcome {
                     JobOutcome::File { path, report, .. } if report.written => {
                         let orig = report.original()?;
                         if seen_paths.insert(path.as_path()) {
-                            Some((path.as_path(), orig))
+                            Some(RollbackEntry::Restore(path.as_path(), orig.as_bytes()))
+                        } else {
+                            None
+                        }
+                    }
+                    JobOutcome::Gen(g) if g.written => {
+                        if seen_paths.insert(g.output_path.as_path()) {
+                            Some(match g.prior_content.as_deref() {
+                                Some(prior) => {
+                                    RollbackEntry::Restore(g.output_path.as_path(), prior)
+                                }
+                                None => RollbackEntry::Delete(g.output_path.as_path()),
+                            })
                         } else {
                             None
                         }
@@ -641,8 +770,8 @@ pub(crate) async fn run_with_report_and_normalized(
         };
         if let Some(verify_outcome) = verify_outcome {
             for outcome in &mut outcomes {
-                if let JobOutcome::File { path, report, .. } = outcome {
-                    if report.written {
+                match outcome {
+                    JobOutcome::File { path, report, .. } if report.written => {
                         if verify_outcome.reverted.contains(path) {
                             report.written = false;
                             report.reverted = true;
@@ -651,6 +780,16 @@ pub(crate) async fn run_with_report_and_normalized(
                             report.error = Some(format!("rollback failed: {err}"));
                         }
                     }
+                    JobOutcome::Gen(g) if g.written => {
+                        if verify_outcome.reverted.contains(&g.output_path) {
+                            g.written = false;
+                            g.reverted = true;
+                        } else if let Some(err) = verify_outcome.failed.get(&g.output_path) {
+                            g.ok = false;
+                            g.error = Some(format!("rollback failed: {err}"));
+                        }
+                    }
+                    _ => {}
                 }
             }
             verify = Some(verify_outcome.report);
@@ -663,6 +802,26 @@ pub(crate) async fn run_with_report_and_normalized(
             JobOutcome::File { id, report, .. } => {
                 let mut v = serde_json::to_value(&*report).unwrap_or_default();
                 v["id"] = id;
+                v
+            }
+            JobOutcome::Gen(g) => {
+                let mut v = json!({
+                    "id": g.id,
+                    "ok": g.ok,
+                    "output_path": g.output_path.display().to_string(),
+                    "written": g.written,
+                    "truncated": g.truncated,
+                    "meta": g.meta,
+                });
+                if g.reverted {
+                    v["reverted"] = json!(true);
+                }
+                if !g.written && !g.reverted {
+                    v["output"] = json!(g.output);
+                }
+                if let Some(err) = g.error {
+                    v["error"] = json!(err);
+                }
                 v
             }
             JobOutcome::Json(v) => v,
@@ -1222,6 +1381,7 @@ mod tests {
                 RawJob::Gen {
                     id: Some(json!("g1")),
                     prompt: "hi".into(),
+                    output: Some(PathBuf::from("out.rs")),
                     system: Some("sys".into()),
                     no_instructions: false,
                     code: false,
@@ -1685,6 +1845,76 @@ mod tests {
             before_val.as_secs_f64() * 1000.0,
             after_val.as_secs_f64() * 1000.0,
             (before_val.as_secs_f64() - after_val.as_secs_f64()) * 1000.0,
+        );
+    }
+
+    #[tokio::test]
+    async fn parses_gen_output_and_rejects_invalid_output_path_with_line_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("nested").join("gen.rs");
+        let ok_line = json!({
+            "id": "g1",
+            "op": "gen",
+            "prompt": "write code",
+            "output": out_file,
+        })
+        .to_string();
+        let jobs = parse(&ok_line).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_path(), Some(out_file.as_path()));
+
+        // Existing directory must fail pre-flight with UsageError and line number.
+        let bad_dir = dir.path().join("existing_dir");
+        std::fs::create_dir(&bad_dir).unwrap();
+        let bad_line = format!(
+            "\n{}",
+            json!({
+                "id": "g2",
+                "op": "gen",
+                "prompt": "write code",
+                "output": bad_dir,
+            })
+        );
+        let err = parse(&bad_line).await.err().unwrap();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError for directory output path, got: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("batch line 2"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_targets_across_edit_and_gen_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared.rs");
+        std::fs::write(&shared, "fn old() {}\n").unwrap();
+        let (client, _) = crate::test_support::mock_client("fn new() {}\n");
+
+        let input = format!(
+            "{}\n{}\n",
+            json!({"id": "e1", "op": "edit", "file": shared, "instruction": "update"}),
+            json!({"id": "g1", "op": "gen", "prompt": "generate", "output": shared}),
+        );
+        let jobs = parse(&input).await.unwrap();
+        let opts = RunOptions {
+            write: true,
+            concurrency: 2,
+            ..Default::default()
+        };
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0]["id"], "e1");
+        assert_eq!(report.results[0]["ok"], true);
+        assert_eq!(report.results[1]["id"], "g1");
+        assert_eq!(report.results[1]["ok"], false);
+        assert!(
+            report.results[1]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("duplicate target path"),
+            "expected duplicate target error, got: {}",
+            report.results[1]
         );
     }
 }

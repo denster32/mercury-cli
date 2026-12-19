@@ -192,11 +192,12 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 
 #### `mercury_generate`
 
-Generate free-form text or code. When the `tools/call` request includes `_meta.progressToken`, deltas are streamed via `notifications/progress`.
+Generate free-form text or code, optionally writing validated output atomically to `output` (with rollback on failed `verify`). When `write=true` (or `verify` is set) and the write succeeds, the inline `output` body is omitted from the response and `output_path`, `written`, and optional `reverted`/`verify` metadata are returned. When the `tools/call` request includes `_meta.progressToken`, deltas are streamed via `notifications/progress`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `prompt` | `string` | yes | — | Generation prompt. |
+| `output` | `string` | no | — | Optional file path to write the generated output to (relative to the server's working directory). |
 | `system` | `string` | no | — | System prompt. |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
@@ -205,8 +206,11 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
+| `write` | `boolean` | no | `false` | Write generated output atomically to `output` (requires `output`). |
+| `verify` | `string` | no | — | Shell command run after writing `output`; non-zero exit reverts the file (deletes newly created files or restores overwritten files). Implies `write=true` and requires `output`. |
+| `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
-| `dry_run` | `boolean` | no | `false` | Preview assembled prompt and estimated worst-case USD cost without calling a model (CLI: `--dry-run`). |
+| `dry_run` | `boolean` | no | `false` | Preview assembled prompt and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_batch`
 
@@ -214,7 +218,7 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
+| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"...","output":"out.rs"}`. Supports per-job `output` (on `gen`), `profile`, `schema`, `regex`, `symbol`, `context`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
