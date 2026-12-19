@@ -84,7 +84,7 @@ mercury providers --verbose
 mercury config                                                     # show merged settings, sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
-mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
+mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json with logging_enabled/exists/total_entries/skipped_lines/empty_reason, path, clear)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
 # Agents: run as an MCP tool server (add --dry-run for read-only preview mode).
@@ -181,7 +181,7 @@ instructions_file = "CONVENTIONS.md"                 # optional file resolved re
 
 [logging]
 enabled = true                            # append-only JSONL log inspected via `mercury logs`
-# path = "~/.local/state/mercury/logs.jsonl"
+# path = "~/.local/state/mercury/logs.jsonl"  # supports `~/` (`HOME`/`USERPROFILE`) and config-relative paths
 content = "none"                          # default: metadata only; "preview" | "full" also store text
 max_chars = 512                           # preview cap when content = "preview"
 

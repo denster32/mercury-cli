@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
-use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
+use mercury::logs::{self, LogDiagnostics, LogEmptyReason, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
@@ -348,18 +348,24 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
-        if self.g.no_log || no_log_env() || !self.cfg.logging.enabled {
-            return None;
+    fn logging_enabled(&self) -> bool {
+        self.cfg.logging.enabled && !self.g.no_log && !no_log_env()
+    }
+
+    fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
+        if !self.logging_enabled() {
+            return Ok(None);
         }
-        let path = self.cfg.resolve_log_path()?;
-        Some(Arc::new(RequestLogger::new(
+        let Some(path) = self.cfg.resolve_log_path()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(RequestLogger::new(
             path,
             source,
             self.cfg.logging.content,
             self.cfg.logging.max_chars,
             self.g.quiet,
-        )))
+        ))))
     }
 
     fn client(&self) -> Result<Client> {
@@ -373,7 +379,7 @@ impl Ctx {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
+        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source)?);
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -1549,7 +1555,7 @@ fn run_logs(
 ) -> Result<u8> {
     let path = ctx
         .cfg
-        .resolve_log_path()
+        .resolve_log_path()?
         .context("cannot resolve request log path (set MERCURY_LOG_FILE or HOME)")?;
 
     match action {
@@ -1599,14 +1605,15 @@ fn run_logs(
         Some(raw) => Some(logs::parse_since(raw, logs::now_epoch_ms())?),
         None => None,
     };
-    let entries = logs::read_entries(&path)?;
+    let read = logs::read_entries_with_report(&path)?;
+    let total_entries = read.entries.len();
     let effective_limit = if stats {
         limit
     } else {
         Some(limit.unwrap_or(logs::DEFAULT_LIMIT))
     };
     let filtered = logs::filter_entries(
-        entries,
+        read.entries,
         &LogFilter {
             provider: ctx.g.provider.as_deref(),
             model: ctx.g.model.as_deref(),
@@ -1614,31 +1621,87 @@ fn run_logs(
             limit: effective_limit,
         },
     );
+    let diag = LogDiagnostics {
+        path: path.clone(),
+        logging_enabled: ctx.logging_enabled(),
+        exists: read.exists,
+        total_entries,
+        matched_entries: filtered.len(),
+        skipped_lines: read.skipped_lines,
+    };
+    let empty_reason = diag.empty_reason();
+
+    if !ctx.g.json && !ctx.g.quiet && total_entries > 0 && read.skipped_lines > 0 {
+        eprintln!(
+            "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+            read.skipped_lines,
+            path.display()
+        );
+    }
 
     if stats {
         let report = logs::compute_stats(&filtered);
         if ctx.g.json {
+            #[derive(Serialize)]
+            struct StatsJson<'a> {
+                ok: bool,
+                path: String,
+                logging_enabled: bool,
+                exists: bool,
+                total_entries: usize,
+                skipped_lines: usize,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                empty_reason: Option<LogEmptyReason>,
+                total: &'a logs::AggregateStats,
+                providers: &'a [logs::ProviderStats],
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "path": path.display().to_string(),
-                    "total": report.total,
-                    "providers": report.providers,
-                }))?
+                serde_json::to_string_pretty(&StatsJson {
+                    ok: true,
+                    path: path.display().to_string(),
+                    logging_enabled: diag.logging_enabled,
+                    exists: diag.exists,
+                    total_entries: diag.total_entries,
+                    skipped_lines: diag.skipped_lines,
+                    empty_reason,
+                    total: &report.total,
+                    providers: &report.providers,
+                })?
             );
+        } else if filtered.is_empty() {
+            print!("{}", diag.format_empty());
         } else {
             print!("{}", logs::format_stats(&report));
         }
     } else if ctx.g.json {
+        #[derive(Serialize)]
+        struct EntriesJson<'a> {
+            ok: bool,
+            path: String,
+            logging_enabled: bool,
+            exists: bool,
+            total_entries: usize,
+            skipped_lines: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            empty_reason: Option<LogEmptyReason>,
+            entries: &'a [logs::LogEntry],
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "path": path.display().to_string(),
-                "entries": filtered,
-            }))?
+            serde_json::to_string_pretty(&EntriesJson {
+                ok: true,
+                path: path.display().to_string(),
+                logging_enabled: diag.logging_enabled,
+                exists: diag.exists,
+                total_entries: diag.total_entries,
+                skipped_lines: diag.skipped_lines,
+                empty_reason,
+                entries: &filtered,
+            })?
         );
+    } else if filtered.is_empty() {
+        print!("{}", diag.format_empty());
     } else {
         print!("{}", logs::format_entries(&filtered));
     }

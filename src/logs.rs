@@ -357,27 +357,120 @@ pub fn now_epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
-/// Read all valid JSONL entries from `path`. Missing file returns an empty vec;
-/// malformed lines are skipped so one corrupt line cannot break `mercury logs`.
-pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let file =
-        fs::File::open(path).with_context(|| format!("reading log file {}", path.display()))?;
+/// Result of reading a JSONL request log file, including file existence and
+/// the count of malformed lines that were skipped without modifying the file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LogReadReport {
+    pub exists: bool,
+    pub entries: Vec<LogEntry>,
+    pub skipped_lines: usize,
+}
+
+/// Read all valid JSONL entries from `path` along with file existence and
+/// skipped-line diagnostics. Missing files return `exists: false` and an empty
+/// vec; malformed lines are counted and skipped without altering the file.
+pub fn read_entries_with_report(path: &Path) -> Result<LogReadReport> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogReadReport::default());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading log file {}", path.display()));
+        }
+    };
     let reader = BufReader::new(file);
     let mut entries = Vec::new();
+    let mut skipped_lines = 0;
     for line in reader.lines() {
         let line = line.with_context(|| format!("reading line from {}", path.display()))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
-            entries.push(entry);
+        match serde_json::from_str::<LogEntry>(trimmed) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => skipped_lines += 1,
         }
     }
-    Ok(entries)
+    Ok(LogReadReport {
+        exists: true,
+        entries,
+        skipped_lines,
+    })
+}
+
+/// Read all valid JSONL entries from `path`. Missing file returns an empty vec;
+/// malformed lines are skipped so one corrupt line cannot break `mercury logs`.
+pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>> {
+    Ok(read_entries_with_report(path)?.entries)
+}
+
+/// Machine-readable reason why `mercury logs` returned zero entries.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LogEmptyReason {
+    NoMatchingEntries,
+    AllLinesCorrupt,
+    LoggingDisabled,
+    FileNotFound,
+    FileEmpty,
+}
+
+/// Diagnostic context for `mercury logs` and `mercury logs --stats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogDiagnostics {
+    pub path: PathBuf,
+    pub logging_enabled: bool,
+    pub exists: bool,
+    pub total_entries: usize,
+    pub matched_entries: usize,
+    pub skipped_lines: usize,
+}
+
+impl LogDiagnostics {
+    /// Classify why no entries matched, or `None` when at least one entry matched.
+    pub fn empty_reason(&self) -> Option<LogEmptyReason> {
+        if self.matched_entries > 0 {
+            return None;
+        }
+        if self.total_entries > 0 {
+            Some(LogEmptyReason::NoMatchingEntries)
+        } else if self.skipped_lines > 0 {
+            Some(LogEmptyReason::AllLinesCorrupt)
+        } else if !self.logging_enabled {
+            Some(LogEmptyReason::LoggingDisabled)
+        } else if !self.exists {
+            Some(LogEmptyReason::FileNotFound)
+        } else {
+            Some(LogEmptyReason::FileEmpty)
+        }
+    }
+
+    /// Format an actionable human-readable explanation for an empty log view.
+    pub fn format_empty(&self) -> String {
+        let path = self.path.display();
+        match self.empty_reason() {
+            Some(LogEmptyReason::NoMatchingEntries) => format!(
+                "no matching log entries (0 of {} matched active filters in {path}; widen or remove --provider/--model/--since/-n)\n",
+                self.total_entries
+            ),
+            Some(LogEmptyReason::AllLinesCorrupt) => format!(
+                "no valid log entries in {path} ({} malformed JSONL line(s) skipped; inspect the file or run `mercury logs clear`)\n",
+                self.skipped_lines
+            ),
+            Some(LogEmptyReason::LoggingDisabled) => format!(
+                "no log entries: request logging is disabled (set [logging].enabled = true and unset MERCURY_NO_LOG / --no-log; log path: {path})\n"
+            ),
+            Some(LogEmptyReason::FileNotFound) => format!(
+                "no log entries: log file does not exist at {path} (run a mercury command to record requests, or check MERCURY_LOG_FILE / [logging].path)\n"
+            ),
+            Some(LogEmptyReason::FileEmpty) => format!(
+                "no log entries: log file is empty at {path} (run a mercury command to record requests)\n"
+            ),
+            None => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -762,5 +855,109 @@ mod tests {
         // Must not panic or return error.
         logger.record(&entry);
         logger.record(&entry);
+    }
+
+    #[test]
+    fn read_entries_with_report_tracks_missing_empty_mixed_and_corrupt_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file
+        let missing = dir.path().join("missing.jsonl");
+        let rep = read_entries_with_report(&missing).unwrap();
+        assert!(!rep.exists);
+        assert!(rep.entries.is_empty());
+        assert_eq!(rep.skipped_lines, 0);
+
+        // Empty / whitespace-only file
+        let empty = dir.path().join("empty.jsonl");
+        fs::write(&empty, "\n   \n").unwrap();
+        let rep = read_entries_with_report(&empty).unwrap();
+        assert!(rep.exists);
+        assert!(rep.entries.is_empty());
+        assert_eq!(rep.skipped_lines, 0);
+
+        // Mixed valid + corrupt lines (must remain strictly read-only)
+        let mixed = dir.path().join("mixed.jsonl");
+        let valid_line = serde_json::to_string(&sample_entry(
+            "zenmux",
+            "llada",
+            "2026-12-18T12:00:00.000Z",
+            true,
+        ))
+        .unwrap();
+        let original = format!("not-json\n{valid_line}\n{{\"partial\":true}}\n");
+        fs::write(&mixed, &original).unwrap();
+        let rep = read_entries_with_report(&mixed).unwrap();
+        assert!(rep.exists);
+        assert_eq!(rep.entries.len(), 1);
+        assert_eq!(rep.skipped_lines, 2);
+        assert_eq!(fs::read_to_string(&mixed).unwrap(), original);
+    }
+
+    #[test]
+    fn log_diagnostics_classifies_and_formats_all_empty_states() {
+        let base = LogDiagnostics {
+            path: PathBuf::from("/tmp/logs.jsonl"),
+            logging_enabled: true,
+            exists: true,
+            total_entries: 0,
+            matched_entries: 0,
+            skipped_lines: 0,
+        };
+
+        // Empty file
+        assert_eq!(base.empty_reason(), Some(LogEmptyReason::FileEmpty));
+        assert!(base.format_empty().contains("empty"));
+
+        // Missing file
+        let missing = LogDiagnostics {
+            exists: false,
+            ..base.clone()
+        };
+        assert_eq!(missing.empty_reason(), Some(LogEmptyReason::FileNotFound));
+        assert!(missing.format_empty().contains("does not exist"));
+
+        // Disabled logging
+        let disabled = LogDiagnostics {
+            logging_enabled: false,
+            exists: false,
+            ..base.clone()
+        };
+        assert_eq!(
+            disabled.empty_reason(),
+            Some(LogEmptyReason::LoggingDisabled)
+        );
+        assert!(disabled.format_empty().contains("disabled"));
+
+        // All lines corrupt
+        let corrupt = LogDiagnostics {
+            skipped_lines: 3,
+            ..base.clone()
+        };
+        assert_eq!(
+            corrupt.empty_reason(),
+            Some(LogEmptyReason::AllLinesCorrupt)
+        );
+        assert!(corrupt.format_empty().contains("3 malformed JSONL line(s)"));
+
+        // Filter miss
+        let filtered_out = LogDiagnostics {
+            total_entries: 5,
+            ..base.clone()
+        };
+        assert_eq!(
+            filtered_out.empty_reason(),
+            Some(LogEmptyReason::NoMatchingEntries)
+        );
+        assert!(filtered_out.format_empty().contains("0 of 5"));
+
+        // Non-empty
+        let populated = LogDiagnostics {
+            total_entries: 5,
+            matched_entries: 2,
+            ..base
+        };
+        assert_eq!(populated.empty_reason(), None);
+        assert!(populated.format_empty().is_empty());
     }
 }
