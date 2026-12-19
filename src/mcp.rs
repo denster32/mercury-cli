@@ -766,6 +766,9 @@ async fn call_tool(
                     )));
                 }
             };
+            if let Some(m) = parsed.marker.as_deref() {
+                tasks::validate_fill_marker(m).map_err(McpError::InvalidParams)?;
+            }
             let client = client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
                 .map_err(McpError::ToolExecution)?;
@@ -2601,5 +2604,57 @@ mod tests {
             allowed["result"]["structuredContent"]["results"][0]["changed"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn mercury_fill_rejects_empty_and_whitespace_markers_as_invalid_params() {
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::config::Provider {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "m".into(),
+                    diffusion: false,
+                    api_key_env: None,
+                    price_in_per_mtok: None,
+                    price_out_per_mtok: None,
+                    extra: Default::default(),
+                    profiles: Default::default(),
+                    timeout_secs: Some(1),
+                    request_usage_cost: false,
+                },
+            )],
+            Ledger::new(None),
+        );
+        let base = default_options(1);
+
+        for marker in ["", "   ", "\t"] {
+            let reply = handle(
+                &client,
+                &base,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_fill",
+                        "arguments": {
+                            "file": "a.rs",
+                            "marker": marker
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "reply: {reply}");
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("marker"),
+                "reply: {reply}"
+            );
+        }
     }
 }

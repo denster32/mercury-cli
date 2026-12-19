@@ -303,6 +303,15 @@ pub fn validate_edit_selectors(
     Ok(())
 }
 
+/// Validate that a fill marker is not empty or whitespace-only, returning
+/// [`UsageError`] on deterministic input errors.
+pub fn validate_fill_marker(marker: &str) -> Result<()> {
+    if marker.trim().is_empty() {
+        return Err(UsageError::new("marker cannot be empty or whitespace-only").into());
+    }
+    Ok(())
+}
+
 /// Resolve an optional `lines`, `regex`, or `symbol` selector into a 1-based
 /// inclusive [`LineRange`]. Rejects conflicting selectors, invalid patterns,
 /// and zero or ambiguous matches before any model call.
@@ -1600,9 +1609,7 @@ pub struct PreparedFill<'a> {
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
-    if req.marker.trim().is_empty() {
-        bail!("{display}: marker cannot be empty or whitespace-only");
-    }
+    validate_fill_marker(req.marker).map_err(|e| UsageError::new(format!("{display}: {e}")))?;
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -3291,6 +3298,35 @@ export function target() {
             .expect("empty/whitespace marker should fail")
             .to_string();
             assert!(err.contains("empty"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_fill_marker_checks_empty_and_preserves_usage_error() {
+        assert!(validate_fill_marker(DEFAULT_FILL_MARKER).is_ok());
+        assert!(validate_fill_marker("TODO:FILL").is_ok());
+        for bad in ["", " ", "\t\n"] {
+            let err = validate_fill_marker(bad).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()), "got: {err:#}");
+            assert!(err.to_string().contains("empty"), "got: {err}");
+
+            let prep_err = prepare_fill(&FillRequest {
+                path: Path::new("a.rs"),
+                original: "fn main() {}\n",
+                marker: bad,
+                hint: None,
+                context: &[],
+                instructions: None,
+                system: None,
+                temperature: None,
+                max_tokens: None,
+            })
+            .err()
+            .expect("empty/whitespace marker should fail");
+            assert!(
+                prep_err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain, got: {prep_err:#}"
+            );
         }
     }
 
