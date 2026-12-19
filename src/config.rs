@@ -613,12 +613,14 @@ fn expand_tilde_with_home(raw: &str, home: Option<&Path>, field: &str) -> Result
             "cannot expand `~` in {field} (`{raw}`): neither HOME nor USERPROFILE is set; set HOME/USERPROFILE or use an absolute path"
         );
     };
-    let rest = rest.trim_start_matches(['/', '\\']);
-    if rest.is_empty() {
-        Ok(home.to_path_buf())
-    } else {
-        Ok(home.join(rest))
+    let mut out = home.to_path_buf();
+    for segment in rest.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        out.push(segment);
     }
+    Ok(out)
 }
 
 fn resolve_config_path_with_home(
@@ -2534,13 +2536,25 @@ fallback = []
                 Some(home),
                 "[logging].path"
             )
-            .unwrap(),
-            PathBuf::from("/tmp/test-home/.local/state/mercury/logs.jsonl")
+            .unwrap()
+            .display()
+            .to_string(),
+            home.join(".local")
+                .join("state")
+                .join("mercury")
+                .join("logs.jsonl")
+                .display()
+                .to_string()
         );
         assert_eq!(
             expand_tilde_with_home(r"~\mercury\logs.jsonl", Some(home), "MERCURY_LOG_FILE")
-                .unwrap(),
-            home.join(r"mercury\logs.jsonl")
+                .unwrap()
+                .display()
+                .to_string(),
+            home.join("mercury")
+                .join("logs.jsonl")
+                .display()
+                .to_string()
         );
         // `~user/` syntax must not be expanded for other system accounts.
         assert_eq!(
