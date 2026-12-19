@@ -196,7 +196,7 @@ pub struct FileJob {
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
 
-/// Per-call sampling, token, and profile overrides shared across batch and MCP.
+/// Per-call sampling, routing, budget, token, and profile overrides shared across batch and MCP.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExecOverrides {
     #[serde(default)]
@@ -205,10 +205,23 @@ pub struct ExecOverrides {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_cost: Option<f64>,
 }
 
 impl ExecOverrides {
-    pub const KEYS: &'static [&'static str] = &["max_tokens", "temperature", "profile"];
+    pub const KEYS: &'static [&'static str] = &[
+        "max_tokens",
+        "temperature",
+        "profile",
+        "provider",
+        "model",
+        "max_cost",
+    ];
 }
 
 /// Per-call write and verification settings shared across CLI and MCP.
@@ -3772,6 +3785,7 @@ mod order_tests {
             max_tokens: Some(128),
             temperature: Some(0.8),
             profile: Some("fast".into()),
+            ..Default::default()
         };
         let verify_default_timeout = VerifyOptions {
             write: false,

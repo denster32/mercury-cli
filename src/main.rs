@@ -373,7 +373,9 @@ impl Ctx {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
+        let mut client = Client::new(candidates, ledger)
+            .with_config(Arc::new(self.cfg.clone()))
+            .with_logger(self.logger(source));
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -1057,12 +1059,13 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Mcp { timeout } => {
             let client = ctx.client_with_source(LogSource::Mcp)?;
+            let config = Arc::new(ctx.cfg.clone());
             let mut base = mcp::default_options(ctx.concurrency());
             base.dry_run = ctx.g.dry_run;
             base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
-            mcp::serve(client, base).await?;
+            mcp::serve(client, base, config).await?;
             Ok(exit::OK)
         }
         Command::Providers => {

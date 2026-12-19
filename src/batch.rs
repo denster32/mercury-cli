@@ -160,6 +160,9 @@ pub enum Job {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         profile: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        max_cost: Option<f64>,
         raw_line: String,
     },
     Gen {
@@ -167,6 +170,9 @@ pub enum Job {
         req: GenRequest,
         no_instructions: bool,
         profile: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        max_cost: Option<f64>,
         raw_line: String,
     },
 }
@@ -241,6 +247,22 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
         validate_raw_job_keys(n + 1, &value)?;
         let raw: RawJob = serde_json::from_value(value)
             .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
+        let validate_job_overrides = |overrides: &ExecOverrides| -> Result<()> {
+            if let Some(limit) = overrides.max_cost {
+                Client::validate_max_cost(limit, None)
+                    .map_err(|e| UsageError::new(format!("batch line {}: {e:#}", n + 1)))?;
+            }
+            if let Some(model) = overrides.model.as_deref() {
+                if model.trim().is_empty() {
+                    return Err(UsageError::new(format!(
+                        "batch line {}: `model` must not be empty",
+                        n + 1
+                    ))
+                    .into());
+                }
+            }
+            Ok(())
+        };
         let default_id = || json!(jobs.len());
         let job = match raw {
             RawJob::Edit {
@@ -257,6 +279,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 overrides,
                 skip_safety_guards,
             } => {
+                validate_job_overrides(&overrides)?;
                 if instruction.trim().is_empty() {
                     return Err(UsageError::new(format!(
                         "batch line {}: empty instruction",
@@ -289,6 +312,9 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     max_tokens: overrides.max_tokens,
                     temperature: overrides.temperature,
                     profile: overrides.profile,
+                    provider: overrides.provider,
+                    model: overrides.model,
+                    max_cost: overrides.max_cost,
                     raw_line: line.to_string(),
                 }
             }
@@ -302,24 +328,30 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 system,
                 no_instructions,
                 overrides,
-            } => Job::File {
-                id: id.unwrap_or_else(default_id),
-                job: FileJob {
-                    path: file,
-                    task: FileTask::Fill {
-                        marker,
-                        hint,
-                        system,
-                        no_instructions,
+            } => {
+                validate_job_overrides(&overrides)?;
+                Job::File {
+                    id: id.unwrap_or_else(default_id),
+                    job: FileJob {
+                        path: file,
+                        task: FileTask::Fill {
+                            marker,
+                            hint,
+                            system,
+                            no_instructions,
+                        },
                     },
-                },
-                context,
-                include_ignored,
-                max_tokens: overrides.max_tokens,
-                temperature: overrides.temperature,
-                profile: overrides.profile,
-                raw_line: line.to_string(),
-            },
+                    context,
+                    include_ignored,
+                    max_tokens: overrides.max_tokens,
+                    temperature: overrides.temperature,
+                    profile: overrides.profile,
+                    provider: overrides.provider,
+                    model: overrides.model,
+                    max_cost: overrides.max_cost,
+                    raw_line: line.to_string(),
+                }
+            }
             RawJob::Gen {
                 id,
                 prompt,
@@ -331,6 +363,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 include_ignored,
                 overrides,
             } => {
+                validate_job_overrides(&overrides)?;
                 if prompt.trim().is_empty() {
                     return Err(
                         UsageError::new(format!("batch line {}: empty prompt", n + 1)).into(),
@@ -366,6 +399,9 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                     },
                     no_instructions,
                     profile: overrides.profile,
+                    provider: overrides.provider,
+                    model: overrides.model,
+                    max_cost: overrides.max_cost,
                     raw_line: line.to_string(),
                 }
             }
@@ -459,9 +495,20 @@ pub(crate) async fn run_with_report_and_normalized(
                         max_tokens,
                         temperature,
                         profile,
+                        provider,
+                        model,
+                        max_cost,
                         ..
                     } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
+                        let job_overrides = ExecOverrides {
+                            max_tokens,
+                            temperature,
+                            profile,
+                            provider,
+                            model,
+                            max_cost,
+                        };
+                        let job_client = match client.with_job_overrides(&job_overrides) {
                             Ok(c) => c,
                             Err(e) => {
                                 if fail_fast {
@@ -490,12 +537,7 @@ pub(crate) async fn run_with_report_and_normalized(
                                 }
                             }
                         }
-                        let overrides = ExecOverrides {
-                            max_tokens,
-                            temperature,
-                            profile: None,
-                        };
-                        per_job = per_job.with_overrides(&overrides, None);
+                        per_job = per_job.with_overrides(&job_overrides, None);
                         let path = job.path.clone();
                         let mut report = ops::run_jobs(&job_client, &[job], &per_job).await;
                         let file = report.files.remove(0);
@@ -510,9 +552,20 @@ pub(crate) async fn run_with_report_and_normalized(
                         mut req,
                         no_instructions,
                         profile,
+                        provider,
+                        model,
+                        max_cost,
                         ..
                     } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
+                        let job_overrides = ExecOverrides {
+                            max_tokens: req.max_tokens,
+                            temperature: req.temperature,
+                            profile,
+                            provider,
+                            model,
+                            max_cost,
+                        };
+                        let job_client = match client.with_job_overrides(&job_overrides) {
                             Ok(c) => c,
                             Err(e) => {
                                 if fail_fast {
@@ -529,14 +582,7 @@ pub(crate) async fn run_with_report_and_normalized(
                         if !opts.context.is_empty() {
                             req.context.extend(opts.context.iter().cloned());
                         }
-                        let merged = opts.with_overrides(
-                            &ExecOverrides {
-                                max_tokens: req.max_tokens,
-                                temperature: req.temperature,
-                                profile: None,
-                            },
-                            None,
-                        );
+                        let merged = opts.with_overrides(&job_overrides, None);
                         req.temperature = merged.temperature;
                         req.max_tokens = merged.max_tokens;
                         let v = if opts.dry_run {
@@ -910,6 +956,9 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 profile: None,
+                provider: None,
+                model: None,
+                max_cost: None,
                 raw_line: String::new(),
             });
         }
@@ -1182,6 +1231,9 @@ mod tests {
             max_tokens: Some(64),
             temperature: Some(0.3),
             profile: Some("fast".into()),
+            provider: Some("openrouter".into()),
+            model: Some("qwen/qwen3-coder".into()),
+            max_cost: Some(0.05),
         };
         let samples: [(&str, RawJob, &[&str]); 3] = [
             (
