@@ -137,7 +137,7 @@ enum Command {
         schema: Option<String>,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, or --output.
+        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, --output, or --dry-run.
         #[arg(long, conflicts_with_all = ["code", "schema"])]
         stream: bool,
         /// Write generated output atomically to this file (refuses truncated or empty output).
@@ -587,6 +587,116 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandCapabilities {
+    name: &'static str,
+    dry_run: bool,
+    json: bool,
+}
+
+const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
+    CommandCapabilities {
+        name: "gen",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "edit",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "fill",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "batch",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "mcp",
+        dry_run: true,
+        json: false,
+    },
+    CommandCapabilities {
+        name: "doctor",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "bench",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "providers",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "config",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "init",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "logs",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "completions",
+        dry_run: false,
+        json: false,
+    },
+];
+
+fn command_capabilities(name: &str) -> Option<&'static CommandCapabilities> {
+    COMMAND_CAPABILITIES.iter().find(|cap| cap.name == name)
+}
+
+impl Command {
+    fn subcommand_name(&self) -> &'static str {
+        match self {
+            Command::Gen { .. } => "gen",
+            Command::Edit { .. } => "edit",
+            Command::Fill { .. } => "fill",
+            Command::Batch { .. } => "batch",
+            Command::Mcp { .. } => "mcp",
+            Command::Doctor => "doctor",
+            Command::Bench { .. } => "bench",
+            Command::Providers => "providers",
+            Command::Config { .. } => "config",
+            Command::Init { .. } => "init",
+            Command::Logs { .. } => "logs",
+            Command::Completions { .. } => "completions",
+        }
+    }
+
+    fn capabilities(&self) -> &'static CommandCapabilities {
+        command_capabilities(self.subcommand_name())
+            .expect("every Command variant must have an entry in COMMAND_CAPABILITIES")
+    }
+}
+
+fn add_arg_recursive(mut cmd: clap::Command, arg: &clap::Arg) -> clap::Command {
+    cmd = cmd.arg(arg.clone());
+    let sub_names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for sub_name in sub_names {
+        cmd = cmd.mut_subcommand(&sub_name, |sub| add_arg_recursive(sub, arg));
+    }
+    cmd
+}
+
 fn cli_command() -> clap::Command {
     let mut cmd = Cli::command();
     let hidden_dry_run = cmd
@@ -601,10 +711,42 @@ fn cli_command() -> clap::Command {
         .expect("global --json arg must exist")
         .clone()
         .hide(true);
-    for name in ["providers", "doctor", "mcp", "completions", "bench"] {
-        cmd = cmd.mut_subcommand(name, |sub| sub.arg(hidden_dry_run.clone()));
+    for cap in COMMAND_CAPABILITIES {
+        if !cap.dry_run {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_dry_run));
+        }
+        if !cap.json {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_json));
+        }
     }
-    cmd.mut_subcommand("completions", |sub| sub.arg(hidden_json.clone()))
+    cmd
+}
+
+/// Build a command tree for `clap_complete` where `--dry-run` and `--json` are only attached to
+/// subcommands whose `COMMAND_CAPABILITIES` entry allows them (`clap_complete` ignores `hide(true)`).
+fn completions_command() -> clap::Command {
+    let mut cmd = Cli::command()
+        .mut_arg("dry_run", |a| a.global(false))
+        .mut_arg("json", |a| a.global(false));
+    let sub_dry_run = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "dry_run")
+        .expect("global --dry-run arg must exist")
+        .clone();
+    let sub_json = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "json")
+        .expect("global --json arg must exist")
+        .clone();
+    for cap in COMMAND_CAPABILITIES {
+        if cap.dry_run {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_dry_run));
+        }
+        if cap.json {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_json));
+        }
+    }
+    cmd
 }
 
 async fn run_init(
@@ -702,7 +844,12 @@ async fn run(cli: Cli) -> Result<u8> {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut cli_command(), "mercury", &mut std::io::stdout());
+            clap_complete::generate(
+                shell,
+                &mut completions_command(),
+                "mercury",
+                &mut std::io::stdout(),
+            );
             return Ok(exit::OK);
         }
         _ => {}
@@ -1668,6 +1815,59 @@ where
     false
 }
 
+fn is_mcp_invocation<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "mcp" {
+            return true;
+        }
+        if matches!(
+            arg.to_str(),
+            Some(
+                "-p" | "--provider"
+                    | "-m"
+                    | "--model"
+                    | "--config"
+                    | "--max-cost"
+                    | "-j"
+                    | "--concurrency"
+                    | "-t"
+                    | "--temperature"
+                    | "--extra"
+                    | "--profile"
+                    | "--color"
+            )
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if !arg.to_string_lossy().starts_with('-') {
+            return false;
+        }
+    }
+    false
+}
+
+fn should_emit_json_parse_error<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let collected: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    has_json_flag(&collected) && !is_mcp_invocation(&collected)
+}
+
 fn non_empty_marker(s: &str) -> Result<String, &'static str> {
     if s.trim().is_empty() {
         Err("marker cannot be empty or whitespace-only")
@@ -1695,19 +1895,14 @@ fn check_dry_run(
     if !dry_run {
         return None;
     }
-    let msg = match command {
-        Command::Init { mcp: None, .. }
-        | Command::Providers
-        | Command::Config { .. }
-        | Command::Doctor
-        | Command::Completions { .. }
-        | Command::Bench { .. }
-        | Command::Logs { .. } => {
+    let msg =
+        if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
             "--dry-run is only supported for gen, edit, fill, batch, mcp, and init --mcp"
-        }
-        Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
-        _ => return None,
-    };
+        } else if matches!(command, Command::Gen { stream: true, .. }) {
+            "--dry-run cannot be combined with --stream"
+        } else {
+            return None;
+        };
     Some(emit_usage_error(msg, json, stdout, stderr))
 }
 
@@ -1719,6 +1914,20 @@ fn check_usage(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
+    if json && !command.capabilities().json {
+        let (msg, emit_json) = match command {
+            Command::Mcp { .. } => (
+                "mcp serves JSON-RPC 2.0 on stdout; it cannot be combined with --json",
+                false,
+            ),
+            Command::Completions { .. } => (
+                "completions prints a shell script; it cannot be combined with --json",
+                true,
+            ),
+            _ => ("--json is not supported for this command", true),
+        };
+        return Some(emit_usage_error(msg, emit_json, stdout, stderr));
+    }
     let msg = match command {
         Command::Init { global: true, .. } if has_config => {
             "init cannot combine --config with --global"
@@ -1728,9 +1937,6 @@ fn check_usage(
         }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
-        }
-        Command::Completions { .. } if json => {
-            "completions prints a shell script; it cannot be combined with --json"
         }
         Command::Gen { prompt, .. }
             if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
@@ -1759,6 +1965,15 @@ fn check_usage(
             "batch needs a JSONL file or jobs on stdin"
         }
         Command::Bench { runs: 0 } => "--runs must be at least 1",
+        Command::Logs {
+            action: Some(action),
+            limit,
+            since,
+            stats,
+        } if limit.is_some() || since.is_some() || *stats => match action {
+            LogsAction::Path => "logs path cannot be combined with --limit, --since, or --stats",
+            LogsAction::Clear => "logs clear cannot be combined with --limit, --since, or --stats",
+        },
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -1797,7 +2012,7 @@ async fn main() -> ExitCode {
             if !err.use_stderr() {
                 err.exit();
             }
-            if has_json_flag(std::env::args_os()) {
+            if should_emit_json_parse_error(std::env::args_os()) {
                 return ExitCode::from(emit_usage_error(
                     err.to_string().trim(),
                     true,
@@ -2379,11 +2594,27 @@ mod tests {
                 mcp: None,
             },
             Command::Providers,
+            Command::Config { action: None },
+            Command::Config {
+                action: Some(ConfigCommand::Path),
+            },
             Command::Doctor,
             Command::Completions {
                 shell: clap_complete::Shell::Bash,
             },
             Command::Bench { runs: 1 },
+            Command::Logs {
+                action: None,
+                limit: None,
+                since: None,
+                stats: false,
+            },
+            Command::Logs {
+                action: Some(LogsAction::Clear),
+                limit: None,
+                since: None,
+                stats: false,
+            },
         ];
         for cmd in &disallowed {
             let mut stdout = Vec::new();
@@ -2475,6 +2706,182 @@ mod tests {
             check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
             None
         );
+    }
+
+    #[test]
+    fn command_capabilities_table_covers_all_subcommands_and_cli_command_is_valid() {
+        let cmd = cli_command();
+        cmd.clone().debug_assert();
+        let comp_cmd = completions_command();
+        comp_cmd.clone().debug_assert();
+
+        let mut clap_names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
+        let mut table_names: Vec<&str> = COMMAND_CAPABILITIES.iter().map(|c| c.name).collect();
+        clap_names.sort_unstable();
+        table_names.sort_unstable();
+        assert_eq!(
+            clap_names, table_names,
+            "COMMAND_CAPABILITIES must match every top-level clap subcommand 1-to-1"
+        );
+
+        fn assert_flag_visibility_recursive(
+            sub: &clap::Command,
+            cap: &CommandCapabilities,
+            path: &str,
+        ) {
+            let dry_run_hidden = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "dry_run")
+                .is_some_and(|a| a.is_hide_set());
+            assert_eq!(
+                dry_run_hidden, !cap.dry_run,
+                "{path}: --dry-run hidden={dry_run_hidden}, expected {}",
+                !cap.dry_run
+            );
+            let json_hidden = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "json")
+                .is_some_and(|a| a.is_hide_set());
+            assert_eq!(
+                json_hidden, !cap.json,
+                "{path}: --json hidden={json_hidden}, expected {}",
+                !cap.json
+            );
+            for nested in sub.get_subcommands() {
+                let nested_path = format!("{path} {}", nested.get_name());
+                assert_flag_visibility_recursive(nested, cap, &nested_path);
+            }
+        }
+
+        for cap in COMMAND_CAPABILITIES {
+            let sub = cmd
+                .find_subcommand(cap.name)
+                .unwrap_or_else(|| panic!("missing subcommand {}", cap.name));
+            assert_flag_visibility_recursive(sub, cap, cap.name);
+        }
+    }
+
+    #[test]
+    fn mcp_rejects_json_on_stderr_without_touching_stdout() {
+        let cmd = Command::Mcp {
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(
+            stdout.is_empty(),
+            "mcp --json must never write to stdout, got: {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let err = std::str::from_utf8(&stderr).unwrap();
+        assert!(
+            err.contains("JSON-RPC") && err.contains("--json"),
+            "unexpected stderr: {err}"
+        );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn should_emit_json_parse_error_suppresses_mcp_stdout() {
+        assert!(!should_emit_json_parse_error([
+            "mercury", "mcp", "--json", "--bogus"
+        ]));
+        assert!(!should_emit_json_parse_error([
+            "mercury", "--json", "mcp", "--bogus"
+        ]));
+        assert!(should_emit_json_parse_error([
+            "mercury",
+            "--provider",
+            "mcp",
+            "--json",
+            "gen",
+            "--bogus"
+        ]));
+        assert!(should_emit_json_parse_error([
+            "mercury",
+            "--json",
+            "completions",
+            "bogus"
+        ]));
+    }
+
+    #[test]
+    fn logs_path_and_clear_reject_filter_flags() {
+        for action in [LogsAction::Path, LogsAction::Clear] {
+            let ok_cmd = Command::Logs {
+                action: Some(action.clone()),
+                limit: None,
+                since: None,
+                stats: false,
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+
+            let bad_cases = [
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: Some(5),
+                    since: None,
+                    stats: false,
+                },
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: None,
+                    since: Some("24h".into()),
+                    stats: false,
+                },
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: None,
+                    since: None,
+                    stats: true,
+                },
+            ];
+            for bad in &bad_cases {
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(bad, false, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stdout.is_empty());
+                assert!(std::str::from_utf8(&stderr)
+                    .unwrap()
+                    .contains("cannot be combined with --limit, --since, or --stats"));
+
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(bad, false, true, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stderr.is_empty());
+                let v: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(v["ok"], false);
+                assert!(v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot be combined with --limit, --since, or --stats"));
+            }
+        }
     }
 
     #[test]
