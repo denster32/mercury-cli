@@ -845,22 +845,11 @@ async fn call_tool(
                 temperature: opts.temperature,
             };
             if dry_run {
-                let (messages, chat_opts) = tasks::prepare_gen(&req);
-                let estimate = client
-                    .dry_run_charge(&messages, &chat_opts)
-                    .map_err(|e| McpError::ToolExecution(e.into()))?;
-                let preview = ops::DryRunPreview {
-                    estimate,
-                    lines: None,
-                    line: None,
-                    messages,
-                };
-                let mut val = serde_json::to_value(&preview)
-                    .map_err(|e| McpError::ToolExecution(e.into()))?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("ok".into(), json!(true));
-                    obj.insert("dry_run".into(), json!(true));
-                }
+                let preview =
+                    ops::DryRunPreview::for_gen(&client, &req).map_err(McpError::ToolExecution)?;
+                let val = preview
+                    .to_json_envelope()
+                    .map_err(McpError::ToolExecution)?;
                 return Ok((val, true));
             }
             let r = match progress {
@@ -923,21 +912,9 @@ async fn call_tool(
                 normalized_paths.as_deref(),
             )
             .await;
-            let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
-            let ok = verify_ok
-                && report
-                    .results
-                    .iter()
-                    .all(|r| r["ok"].as_bool().unwrap_or(false));
-            let mut body = json!({ "ok": ok, "results": report.results });
-            if dry_run {
-                body["dry_run"] = json!(true);
-            }
-            if let Some(v) = report.verify {
-                body["verify"] =
-                    serde_json::to_value(v).map_err(|e| McpError::ToolExecution(e.into()))?;
-            }
-            Ok((body, ok))
+            report
+                .to_json_envelope(dry_run)
+                .map_err(McpError::ToolExecution)
         }
         other => Err(McpError::InvalidParams(anyhow::anyhow!(
             "unknown tool `{other}`"
