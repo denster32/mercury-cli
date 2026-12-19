@@ -13431,3 +13431,205 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .collect();
     assert_eq!(lines.len(), 12);
 }
+
+#[test]
+fn preflight_validators_reject_invalid_max_cost_extra_batch_marker_and_provider_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a.rs");
+    std::fs::write(&target, "fn main() {\n    // MERCURY:FILL\n}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Invalid --max-cost values exit 2 before provider calls (plain + --json, gen + bench).
+    for bad in ["inf", "-inf", "nan", "0", "-1"] {
+        for sub in [["gen", "hi"].as_slice(), ["bench"].as_slice()] {
+            let mut plain_args = vec!["--max-cost", bad];
+            plain_args.extend_from_slice(sub);
+            let plain = mercury(dir.path(), &cfg)
+                .args(&plain_args)
+                .assert()
+                .code(2)
+                .get_output()
+                .clone();
+            let stderr = String::from_utf8(plain.stderr).unwrap();
+            assert!(
+                stderr.contains("finite number greater than 0"),
+                "plain {plain_args:?}: {stderr}"
+            );
+
+            let mut json_args = vec!["--json", "--max-cost", bad];
+            json_args.extend_from_slice(sub);
+            let json_out = mercury(dir.path(), &cfg)
+                .args(&json_args)
+                .assert()
+                .code(2)
+                .get_output()
+                .clone();
+            assert!(json_out.stderr.is_empty(), "json {json_args:?}");
+            let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("finite number greater than 0"),
+                "json {json_args:?}: {v}"
+            );
+        }
+    }
+
+    // 2. Empty or whitespace-only batch fill marker fails during parsing with exit 2 and 0 peer calls.
+    for marker in ["", "   "] {
+        let batch_input = format!(
+            "{}\n{}\n",
+            json!({"id": "peer", "op": "gen", "prompt": "do not run"}),
+            json!({"id": "bad_fill", "op": "fill", "file": target, "marker": marker})
+        );
+        let plain = mercury(dir.path(), &cfg)
+            .args(["batch"])
+            .write_stdin(batch_input.clone())
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(plain.stderr).unwrap();
+        assert!(stderr.contains("batch line 2"), "got: {stderr}");
+        assert!(stderr.contains("marker"), "got: {stderr}");
+
+        let json_out = mercury(dir.path(), &cfg)
+            .args(["--json", "batch"])
+            .write_stdin(batch_input)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(json_out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        let err_msg = v["error"].as_str().unwrap();
+        assert!(err_msg.contains("batch line 2"), "got: {v}");
+        assert!(err_msg.contains("marker"), "got: {v}");
+    }
+
+    // 3. Empty --extra keys exit 2 with usage error naming --extra.
+    for bad in ["=1", " =1"] {
+        let plain = mercury(dir.path(), &cfg)
+            .args(["--extra", bad, "gen", "hi"])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(plain.stderr).unwrap();
+        assert!(stderr.contains("--extra"), "got: {stderr}");
+
+        let json_out = mercury(dir.path(), &cfg)
+            .args(["--json", "--extra", bad, "gen", "hi"])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(json_out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("--extra"), "got: {v}");
+    }
+
+    // Confirm zero HTTP requests were ever sent to the stub across all invalid CLI/batch inputs.
+    assert_eq!(stub.requests.lock().unwrap().len(), 0);
+
+    // 4. Provider config timeout_secs = 0 and negative/non-finite prices fail at Config::load (exit 1).
+    let bad_configs = [
+        (
+            "zero_timeout",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\ntimeout_secs = 0\n",
+            "timeout_secs",
+        ),
+        (
+            "neg_price_in",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_in_per_mtok = -0.5\n",
+            "price_in_per_mtok",
+        ),
+        (
+            "nan_price_in",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_in_per_mtok = nan\n",
+            "price_in_per_mtok",
+        ),
+        (
+            "inf_price_in",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_in_per_mtok = inf\n",
+            "price_in_per_mtok",
+        ),
+        (
+            "neg_price_out",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_out_per_mtok = -1.0\n",
+            "price_out_per_mtok",
+        ),
+        (
+            "nan_price_out",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_out_per_mtok = nan\n",
+            "price_out_per_mtok",
+        ),
+        (
+            "inf_price_out",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_out_per_mtok = inf\n",
+            "price_out_per_mtok",
+        ),
+    ];
+
+    for (name, body, field) in bad_configs {
+        let cfg_path = dir.path().join(format!("{name}.toml"));
+        std::fs::write(&cfg_path, body).unwrap();
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .args([
+                "--json",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "config",
+                "show",
+            ])
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        assert!(out.stderr.is_empty(), "{name}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false, "{name}: {v}");
+        let msg = v["error"].as_str().unwrap();
+        assert!(msg.contains("custom"), "{name}: {msg}");
+        assert!(msg.contains(field), "{name}: {msg}");
+    }
+
+    // Valid boundary: 0.0 pricing and timeout_secs = 1 load cleanly.
+    let ok_cfg = dir.path().join("free_local.toml");
+    std::fs::write(
+        &ok_cfg,
+        "[providers.custom]\nbase_url = \"http://127.0.0.1:30000/v1\"\nmodel = \"m\"\ntimeout_secs = 1\nprice_in_per_mtok = 0.0\nprice_out_per_mtok = 0.0\n",
+    )
+    .unwrap();
+    let ok_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args([
+            "--json",
+            "--config",
+            ok_cfg.to_str().unwrap(),
+            "config",
+            "show",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(v["providers"]["custom"]["timeout_secs"], 1);
+    assert_eq!(v["providers"]["custom"]["price_in_per_mtok"], 0.0);
+    assert_eq!(v["providers"]["custom"]["price_out_per_mtok"], 0.0);
+}
