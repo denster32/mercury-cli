@@ -13460,7 +13460,11 @@ model = "stub-dllm"
             stub.url
         ),
     );
-    let expected_log = fake_home.join(".local/state/mercury/logs.jsonl");
+    let expected_log = fake_home
+        .join(".local")
+        .join("state")
+        .join("mercury")
+        .join("logs.jsonl");
 
     // Run from two different working directories; both should write to the same home log file.
     for wd in [&work_a, &work_b] {
@@ -13538,7 +13542,22 @@ model = "stub-dllm"
 #[test]
 fn logs_relative_config_path_resolves_against_config_dir_from_subdirectory() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
+    let repo = {
+        let dir = dir.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
     let subdir = repo.join("src").join("nested");
     std::fs::create_dir_all(&subdir).unwrap();
 
@@ -13560,13 +13579,14 @@ model = "stub-dllm"
     )
     .unwrap();
 
-    let expected_log = repo.join(".mercury/logs.jsonl");
+    let expected_log = repo.join(".mercury").join("logs.jsonl");
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
     cmd.current_dir(&subdir)
         .env_remove("MERCURY_LOG_FILE")
         .env_remove("MERCURY_CONFIG")
         .env_remove("MERCURY_NO_LOG")
         .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("empty-xdg"))
         .args(["gen", "from subdir"])
         .assert()
@@ -13585,6 +13605,7 @@ model = "stub-dllm"
         .env_remove("MERCURY_LOG_FILE")
         .env_remove("MERCURY_CONFIG")
         .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join("empty-xdg"))
         .args(["logs", "path"])
         .assert()
