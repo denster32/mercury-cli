@@ -3755,7 +3755,8 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
     assert!(text_of(1).contains("unknown field `line`"));
     assert!(text_of(7).contains("unknown field `write`"));
     assert!(text_of(8).contains("unknown field `extra`"));
-    assert!(text_of(9).contains("batch line 1"));
+    assert!(text_of(9).contains("jobs[0]"));
+    assert!(!text_of(9).contains("batch line"));
     assert!(text_of(9).contains("unknown field `lines`"));
     assert!(text_of(10).contains("JSON object"));
     assert!(text_of(11).contains("JSON object"));
@@ -3765,6 +3766,109 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "orig\n"
     );
+}
+
+#[test]
+fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|body, _| {
+        if body.to_string().contains("FAIL_TRIGGER") {
+            (400, json!({"error": {"message": "bad request"}}))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "default = \"stub\"\ninstructions = \"GLOBAL_INSTR_TOKEN\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"m\"\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        // Batch with no_instructions: true -> omits GLOBAL_INSTR_TOKEN
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"no_instructions":true,"jobs":[{"id":"g1","op":"gen","prompt":"NO_INSTR_CHECK"}]}}}),
+        // Batch with fail_fast: true -> job 0 fails (HTTP 400), jobs 1 and 2 skipped with MCP wording
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"fail_fast":true,"jobs":[{"id":"f0","op":"gen","prompt":"FAIL_TRIGGER"},{"id":"f1","op":"gen","prompt":"SKIPPED_1"},{"id":"f2","op":"gen","prompt":"SKIPPED_2"}]}}}),
+        // Invalid field in jobs[1] -> JSON-RPC -32602 referencing jobs[1] without "batch line"
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"op":"gen","prompt":"ok"},{"op":"gen","prompt":"bad","lines":"1:2"}]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    let reply_of = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply id {id} in {replies:?}"))
+    };
+
+    // 1. tools/list exposes fail_fast, no_instructions, and jobs.items.oneOf
+    let batch_tool = reply_of(1)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_batch")
+        .unwrap();
+    let props = &batch_tool["inputSchema"]["properties"];
+    assert_eq!(props["fail_fast"]["type"], "boolean");
+    assert_eq!(props["no_instructions"]["type"], "boolean");
+    assert_eq!(props["jobs"]["items"]["type"], "object");
+    assert_eq!(props["jobs"]["items"]["oneOf"].as_array().unwrap().len(), 3);
+
+    // 2. no_instructions: true omitted GLOBAL_INSTR_TOKEN
+    assert_eq!(reply_of(2)["result"]["isError"], false);
+    let recorded = stub.requests.lock().unwrap().clone();
+    let no_instr_req = recorded
+        .iter()
+        .find(|r| r.to_string().contains("NO_INSTR_CHECK"))
+        .expect("missing NO_INSTR_CHECK request");
+    assert!(
+        !no_instr_req.to_string().contains("GLOBAL_INSTR_TOKEN"),
+        "expected no_instructions=true to omit config instructions: {no_instr_req}"
+    );
+
+    // 3. fail_fast: true stopped after job 0 and marked remaining jobs with MCP skip wording
+    assert_eq!(
+        stub.count(),
+        2,
+        "fail_fast should not dispatch skipped jobs"
+    );
+    assert_eq!(reply_of(3)["result"]["isError"], true);
+    let results = reply_of(3)["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[1]["error"], "skipped due to fail_fast");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["error"], "skipped due to fail_fast");
+
+    // 4. Invalid field in jobs[1] returns -32602 referencing jobs[1]
+    assert_eq!(reply_of(4)["error"]["code"], -32602);
+    let err_msg = reply_of(4)["error"]["message"].as_str().unwrap();
+    assert!(err_msg.contains("jobs[1]"), "got: {err_msg}");
+    assert!(!err_msg.contains("batch line"), "got: {err_msg}");
 }
 
 #[test]
