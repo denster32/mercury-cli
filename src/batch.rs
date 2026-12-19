@@ -88,7 +88,7 @@ enum RawJob {
     },
 }
 
-const EDIT_JOB_KEYS: &[&str] = &[
+pub(crate) const EDIT_JOB_KEYS: &[&str] = &[
     "op",
     "id",
     "file",
@@ -104,7 +104,7 @@ const EDIT_JOB_KEYS: &[&str] = &[
     "skip_safety_guards",
 ];
 
-const FILL_JOB_KEYS: &[&str] = &[
+pub(crate) const FILL_JOB_KEYS: &[&str] = &[
     "op",
     "id",
     "file",
@@ -117,7 +117,7 @@ const FILL_JOB_KEYS: &[&str] = &[
     "no_instructions",
 ];
 
-const GEN_JOB_KEYS: &[&str] = &[
+pub(crate) const GEN_JOB_KEYS: &[&str] = &[
     "op",
     "id",
     "prompt",
@@ -131,7 +131,7 @@ const GEN_JOB_KEYS: &[&str] = &[
     "include_ignored",
 ];
 
-fn validate_raw_job_keys(line_no: usize, value: &Value) -> Result<()> {
+fn validate_raw_job_keys(label: &str, value: &Value) -> Result<()> {
     let Some(obj) = value.as_object() else {
         return Ok(());
     };
@@ -143,9 +143,7 @@ fn validate_raw_job_keys(line_no: usize, value: &Value) -> Result<()> {
     };
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) && !ExecOverrides::KEYS.contains(&key.as_str()) {
-            return Err(
-                UsageError::new(format!("batch line {line_no}: unknown field `{key}`")).into(),
-            );
+            return Err(UsageError::new(format!("{label}: unknown field `{key}`")).into());
         }
     }
     Ok(())
@@ -228,6 +226,137 @@ fn resolve_cached_schema(
     Ok(compiled)
 }
 
+async fn parse_job_value(
+    label: &str,
+    value: Value,
+    default_index: usize,
+    raw_line: String,
+    schema_cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
+) -> Result<Job> {
+    validate_raw_job_keys(label, &value)?;
+    let raw: RawJob =
+        serde_json::from_value(value).map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+    let default_id = || json!(default_index);
+    let job = match raw {
+        RawJob::Edit {
+            id,
+            file,
+            instruction,
+            lines,
+            regex,
+            symbol,
+            context,
+            include_ignored,
+            system,
+            no_instructions,
+            overrides,
+            skip_safety_guards,
+        } => {
+            if instruction.trim().is_empty() {
+                return Err(UsageError::new(format!("{label}: empty instruction")).into());
+            }
+            tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())
+                .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+            Job::File {
+                id: id.unwrap_or_else(default_id),
+                job: FileJob {
+                    path: file,
+                    task: FileTask::Edit {
+                        instruction,
+                        lines,
+                        regex,
+                        symbol,
+                        system,
+                        no_instructions,
+                        skip_safety_guards,
+                    },
+                },
+                context,
+                include_ignored,
+                max_tokens: overrides.max_tokens,
+                temperature: overrides.temperature,
+                profile: overrides.profile,
+                raw_line,
+            }
+        }
+        RawJob::Fill {
+            id,
+            file,
+            marker,
+            hint,
+            context,
+            include_ignored,
+            system,
+            no_instructions,
+            overrides,
+        } => Job::File {
+            id: id.unwrap_or_else(default_id),
+            job: FileJob {
+                path: file,
+                task: FileTask::Fill {
+                    marker,
+                    hint,
+                    system,
+                    no_instructions,
+                },
+            },
+            context,
+            include_ignored,
+            max_tokens: overrides.max_tokens,
+            temperature: overrides.temperature,
+            profile: overrides.profile,
+            raw_line,
+        },
+        RawJob::Gen {
+            id,
+            prompt,
+            system,
+            no_instructions,
+            code,
+            schema,
+            context,
+            include_ignored,
+            overrides,
+        } => {
+            if prompt.trim().is_empty() {
+                return Err(UsageError::new(format!("{label}: empty prompt")).into());
+            }
+            if code && schema.is_some() {
+                return Err(UsageError::new(format!(
+                    "{label}: `schema` cannot be combined with `code`"
+                ))
+                .into());
+            }
+            let schema = schema
+                .map(|s| resolve_cached_schema(s, schema_cache))
+                .transpose()
+                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            Job::Gen {
+                id: id.unwrap_or_else(default_id),
+                req: GenRequest {
+                    prompt,
+                    system,
+                    instructions: None,
+                    context: ops::read_context_with_options(
+                        &context,
+                        ops::ContextOptions { include_ignored },
+                    )
+                    .await
+                    .with_context(|| label.to_string())?,
+                    code_only: code,
+                    schema,
+                    max_tokens: overrides.max_tokens,
+                    temperature: overrides.temperature,
+                },
+                no_instructions,
+                profile: overrides.profile,
+                raw_line,
+            }
+        }
+    };
+    Ok(job)
+}
+
 pub async fn parse(input: &str) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
@@ -236,140 +365,28 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let value: Value = serde_json::from_str(line)
-            .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
-        validate_raw_job_keys(n + 1, &value)?;
-        let raw: RawJob = serde_json::from_value(value)
-            .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
-        let default_id = || json!(jobs.len());
-        let job = match raw {
-            RawJob::Edit {
-                id,
-                file,
-                instruction,
-                lines,
-                regex,
-                symbol,
-                context,
-                include_ignored,
-                system,
-                no_instructions,
-                overrides,
-                skip_safety_guards,
-            } => {
-                if instruction.trim().is_empty() {
-                    return Err(UsageError::new(format!(
-                        "batch line {}: empty instruction",
-                        n + 1
-                    ))
-                    .into());
-                }
-                tasks::validate_edit_selectors(
-                    lines.as_deref(),
-                    regex.as_deref(),
-                    symbol.as_deref(),
-                )
-                .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
-                Job::File {
-                    id: id.unwrap_or_else(default_id),
-                    job: FileJob {
-                        path: file,
-                        task: FileTask::Edit {
-                            instruction,
-                            lines,
-                            regex,
-                            symbol,
-                            system,
-                            no_instructions,
-                            skip_safety_guards,
-                        },
-                    },
-                    context,
-                    include_ignored,
-                    max_tokens: overrides.max_tokens,
-                    temperature: overrides.temperature,
-                    profile: overrides.profile,
-                    raw_line: line.to_string(),
-                }
-            }
-            RawJob::Fill {
-                id,
-                file,
-                marker,
-                hint,
-                context,
-                include_ignored,
-                system,
-                no_instructions,
-                overrides,
-            } => Job::File {
-                id: id.unwrap_or_else(default_id),
-                job: FileJob {
-                    path: file,
-                    task: FileTask::Fill {
-                        marker,
-                        hint,
-                        system,
-                        no_instructions,
-                    },
-                },
-                context,
-                include_ignored,
-                max_tokens: overrides.max_tokens,
-                temperature: overrides.temperature,
-                profile: overrides.profile,
-                raw_line: line.to_string(),
-            },
-            RawJob::Gen {
-                id,
-                prompt,
-                system,
-                no_instructions,
-                code,
-                schema,
-                context,
-                include_ignored,
-                overrides,
-            } => {
-                if prompt.trim().is_empty() {
-                    return Err(
-                        UsageError::new(format!("batch line {}: empty prompt", n + 1)).into(),
-                    );
-                }
-                if code && schema.is_some() {
-                    return Err(UsageError::new(format!(
-                        "batch line {}: `schema` cannot be combined with `code`",
-                        n + 1
-                    ))
-                    .into());
-                }
-                let schema = schema
-                    .map(|s| resolve_cached_schema(s, &mut schema_cache))
-                    .transpose()
-                    .map_err(|e| UsageError::new(format!("batch line {}: {e:#}", n + 1)))?;
-                Job::Gen {
-                    id: id.unwrap_or_else(default_id),
-                    req: GenRequest {
-                        prompt,
-                        system,
-                        instructions: None,
-                        context: ops::read_context_with_options(
-                            &context,
-                            ops::ContextOptions { include_ignored },
-                        )
-                        .await
-                        .with_context(|| format!("batch line {}", n + 1))?,
-                        code_only: code,
-                        schema,
-                        max_tokens: overrides.max_tokens,
-                        temperature: overrides.temperature,
-                    },
-                    no_instructions,
-                    profile: overrides.profile,
-                    raw_line: line.to_string(),
-                }
-            }
-        };
+        let label = format!("batch line {}", n + 1);
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+        let job = parse_job_value(
+            &label,
+            value,
+            jobs.len(),
+            line.to_string(),
+            &mut schema_cache,
+        )
+        .await?;
+        jobs.push(job);
+    }
+    Ok(jobs)
+}
+
+pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
+    let mut jobs = Vec::with_capacity(values.len());
+    let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
+    for (idx, value) in values.into_iter().enumerate() {
+        let label = format!("jobs[{idx}]");
+        let job = parse_job_value(&label, value, idx, String::new(), &mut schema_cache).await?;
         jobs.push(job);
     }
     Ok(jobs)
@@ -377,7 +394,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
 
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
-    run_with_report_and_normalized(client, jobs, opts, None).await
+    run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast").await
 }
 
 enum JobOutcome {
@@ -403,6 +420,7 @@ pub(crate) async fn run_with_report_and_normalized(
     jobs: Vec<Job>,
     opts: &RunOptions,
     normalized_file_paths: Option<&[PathBuf]>,
+    fail_fast_reason: &str,
 ) -> BatchReport {
     let base_per_job = RunOptions {
         write: false,
@@ -580,7 +598,7 @@ pub(crate) async fn run_with_report_and_normalized(
             JobOutcome::Json(json!({
                 "id": job.id().clone(),
                 "ok": false,
-                "error": "skipped due to --fail-fast"
+                "error": fail_fast_reason
             }))
         },
     )
