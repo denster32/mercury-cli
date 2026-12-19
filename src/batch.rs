@@ -206,6 +206,25 @@ pub struct BatchReport {
     pub verify: Option<VerifyReport>,
 }
 
+impl BatchReport {
+    pub fn to_json_envelope(&self, dry_run: bool) -> Result<(Value, bool)> {
+        let verify_ok = self.verify.as_ref().is_none_or(|v| v.passed);
+        let ok = verify_ok
+            && self
+                .results
+                .iter()
+                .all(|r| r["ok"].as_bool().unwrap_or(false));
+        let mut body = json!({ "ok": ok, "results": self.results });
+        if dry_run {
+            body["dry_run"] = json!(true);
+        }
+        if let Some(v) = &self.verify {
+            body["verify"] = serde_json::to_value(v)?;
+        }
+        Ok((body, ok))
+    }
+}
+
 #[derive(Hash, PartialEq, Eq)]
 enum SchemaCacheKey {
     String(String),
@@ -540,17 +559,11 @@ pub(crate) async fn run_with_report_and_normalized(
                         req.temperature = merged.temperature;
                         req.max_tokens = merged.max_tokens;
                         let v = if opts.dry_run {
-                            let (messages, chat_opts) = tasks::prepare_gen(&req);
-                            match job_client.dry_run_charge(&messages, &chat_opts) {
-                                Ok(estimate) => json!({
+                            match DryRunPreview::for_gen(&job_client, &req) {
+                                Ok(preview) => json!({
                                     "id": id,
                                     "ok": true,
-                                    "dry_run": DryRunPreview {
-                                        estimate,
-                                        lines: None,
-                                        line: None,
-                                        messages,
-                                    },
+                                    "dry_run": preview,
                                 }),
                                 Err(e) => {
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") })
@@ -1686,5 +1699,77 @@ mod tests {
             after_val.as_secs_f64() * 1000.0,
             (before_val.as_secs_f64() - after_val.as_secs_f64()) * 1000.0,
         );
+    }
+
+    #[test]
+    fn batch_report_to_json_envelope_handles_dry_run_failures_and_verify() {
+        let passing = BatchReport {
+            results: vec![
+                json!({ "id": 0, "ok": true }),
+                json!({ "id": 1, "ok": true }),
+            ],
+            verify: None,
+        };
+        let (body, ok) = passing.to_json_envelope(false).unwrap();
+        assert!(ok);
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert!(body.get("dry_run").is_none());
+        assert!(body.get("verify").is_none());
+
+        let (dry_body, dry_ok) = passing.to_json_envelope(true).unwrap();
+        assert!(dry_ok);
+        assert_eq!(dry_body["ok"], json!(true));
+        assert_eq!(dry_body["dry_run"], json!(true));
+        assert!(dry_body.get("verify").is_none());
+
+        let with_failure = BatchReport {
+            results: vec![
+                json!({ "id": 0, "ok": true }),
+                json!({ "id": 1, "ok": false, "error": "boom" }),
+            ],
+            verify: None,
+        };
+        let (fail_body, fail_ok) = with_failure.to_json_envelope(false).unwrap();
+        assert!(!fail_ok);
+        assert_eq!(fail_body["ok"], json!(false));
+        assert!(fail_body.get("dry_run").is_none());
+        assert!(fail_body.get("verify").is_none());
+
+        let verify_pass = BatchReport {
+            results: vec![json!({ "id": 0, "ok": true })],
+            verify: Some(VerifyReport {
+                command: "cargo check".into(),
+                passed: true,
+                exit_code: Some(0),
+                duration_ms: 12,
+                output_tail: String::new(),
+                revert_errors: vec![],
+            }),
+        };
+        let (vp_body, vp_ok) = verify_pass.to_json_envelope(false).unwrap();
+        assert!(vp_ok);
+        assert_eq!(vp_body["ok"], json!(true));
+        assert_eq!(vp_body["verify"]["command"], json!("cargo check"));
+        assert_eq!(vp_body["verify"]["passed"], json!(true));
+        assert!(vp_body.get("dry_run").is_none());
+
+        let verify_fail = BatchReport {
+            results: vec![json!({ "id": 0, "ok": true })],
+            verify: Some(VerifyReport {
+                command: "cargo test".into(),
+                passed: false,
+                exit_code: Some(1),
+                duration_ms: 34,
+                output_tail: "failed".into(),
+                revert_errors: vec![],
+            }),
+        };
+        let (vf_body, vf_ok) = verify_fail.to_json_envelope(false).unwrap();
+        assert!(!vf_ok);
+        assert_eq!(vf_body["ok"], json!(false));
+        assert_eq!(vf_body["verify"]["command"], json!("cargo test"));
+        assert_eq!(vf_body["verify"]["passed"], json!(false));
+        assert_eq!(vf_body["verify"]["exit_code"], json!(1));
     }
 }
