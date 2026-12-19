@@ -349,7 +349,7 @@ struct Ctx {
 
 impl Ctx {
     fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
-        if self.g.no_log || no_log_env() || !self.cfg.logging.enabled {
+        if self.g.no_log || config::no_log_env() || !self.cfg.logging.enabled {
             return None;
         }
         let path = self.cfg.resolve_log_path()?;
@@ -472,15 +472,6 @@ fn classify_exit(
 
 fn no_color_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
-}
-
-fn no_log_env() -> bool {
-    std::env::var("MERCURY_NO_LOG").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
@@ -1332,6 +1323,61 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 .unwrap_or_else(|| "none".to_string()),
             src("max_cost_usd")
         );
+        let log_src = |k: &str| {
+            report
+                .logging
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\nlogging:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.logging.enabled,
+            log_src("enabled")
+        );
+        println!(
+            "  path:        {}  [{}]",
+            report.logging.path.as_deref().unwrap_or("(unavailable)"),
+            log_src("path")
+        );
+        println!(
+            "  content:     {}  [{}]",
+            report.logging.content,
+            log_src("content")
+        );
+        println!(
+            "  max_chars:   {}  [{}]",
+            report.logging.max_chars,
+            log_src("max_chars")
+        );
+        if report.instructions.configured {
+            let source_tag = report
+                .instructions
+                .source
+                .map(|s| format!("  [{s}]"))
+                .unwrap_or_default();
+            println!(
+                "\ninstructions:{}  ({} chars)",
+                source_tag, report.instructions.char_count
+            );
+            if let Some(file) = &report.instructions.file {
+                println!("  file:        {file}");
+            }
+            if ctx.g.verbose {
+                if let Some(text) = &report.instructions.text {
+                    println!("  text:");
+                    for line in text.lines() {
+                        println!("    {line}");
+                    }
+                }
+            } else if let Some(preview) = &report.instructions.preview {
+                println!("  preview:     {preview}");
+            }
+        } else {
+            println!("\ninstructions:  none");
+        }
         println!("\nproviders:");
         for p in report.providers.values() {
             let status = if p.ready {

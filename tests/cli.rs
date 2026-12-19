@@ -11382,6 +11382,277 @@ auth_token = "profilesecret"
 }
 
 #[test]
+fn config_show_reports_default_logging_and_no_instructions() {
+    let root = tempfile::tempdir().unwrap();
+    let empty_xdg = root.path().join("xdg");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let run = |args: &[&str]| {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(&project_dir)
+            .env("XDG_CONFIG_HOME", &empty_xdg)
+            .env("XDG_STATE_HOME", &empty_xdg)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_LOG_FILE")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone()
+    };
+
+    let plain = String::from_utf8(run(&["config"]).stdout).unwrap();
+    let logging_pos = plain.find("\nlogging:\n").expect("missing logging section");
+    let instructions_pos = plain
+        .find("\ninstructions:  none\n")
+        .expect("missing instructions: none");
+    let providers_pos = plain
+        .find("\nproviders:\n")
+        .expect("missing providers section");
+    assert!(logging_pos < instructions_pos && instructions_pos < providers_pos);
+    assert!(plain.contains("  enabled:     true  [preset]"), "{plain}");
+    assert!(plain.contains("  content:     none  [preset]"), "{plain}");
+    assert!(plain.contains("  max_chars:   512  [preset]"), "{plain}");
+    assert!(plain.contains("[preset]"), "{plain}");
+
+    let raw_json = String::from_utf8(run(&["config", "show", "--json"]).stdout).unwrap();
+    let v: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["logging"]["enabled"], true);
+    assert_eq!(v["logging"]["content"], "none");
+    assert_eq!(v["logging"]["max_chars"], 512);
+    assert_eq!(v["logging"]["field_sources"]["enabled"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["path"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["content"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["max_chars"], "preset");
+    assert_eq!(v["instructions"]["configured"], false);
+    assert!(v["instructions"]["file"].is_null());
+    assert_eq!(v["instructions"]["char_count"], 0);
+    assert!(v["instructions"]["preview"].is_null());
+    assert!(v["instructions"]["text"].is_null());
+    assert!(v["instructions"]["source"].is_null());
+}
+
+#[test]
+fn config_show_reports_logging_instructions_layers_verbose_and_env_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let global_dir = root.path().join("global");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let global_path = global_dir.join("config.toml");
+    let project_path = project_dir.join(".mercury.toml");
+    let project_log = root.path().join("project-requests.jsonl");
+    let env_log = root.path().join("env-requests.jsonl");
+    let global_rules = global_dir.join("GLOBAL_RULES.md");
+    let project_rules = project_dir.join("CONVENTIONS.md");
+
+    std::fs::write(&global_rules, "Global rule should be replaced.").unwrap();
+    let long_instructions = format!(
+        "Always use anyhow::Context for IO errors.\n\nKeep helpers focused and pure. {} END_SENTINEL",
+        "detail ".repeat(25)
+    );
+    std::fs::write(&project_rules, &long_instructions).unwrap();
+
+    std::fs::write(
+        &global_path,
+        r#"
+instructions_file = "GLOBAL_RULES.md"
+instructions = "Global inline rule."
+
+[logging]
+content = "preview"
+max_chars = 1024
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        format!(
+            r#"
+instructions_file = "CONVENTIONS.md"
+
+[logging]
+path = "{}"
+max_chars = 256
+"#,
+            project_log.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let base_cmd = |args: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(&project_dir)
+            .env("MERCURY_CONFIG", &global_path)
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_LOG_FILE")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .args(args);
+        cmd
+    };
+
+    // Default plain text shows merged logging layers and truncated single-line instructions preview.
+    let plain = String::from_utf8(
+        base_cmd(&["config", "show"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(plain.contains("  enabled:     true  [preset]"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "  path:        {}  [project]",
+            project_log.display()
+        )),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("  content:     preview  [global]"),
+        "{plain}"
+    );
+    assert!(plain.contains("  max_chars:   256  [project]"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "\ninstructions:  [project]  ({} chars)\n",
+            long_instructions.trim().chars().count()
+        )),
+        "{plain}"
+    );
+    assert!(
+        plain.contains(&format!("  file:        {}", project_rules.display())),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("  preview:     Always use anyhow::Context for IO errors. Keep helpers focused and pure."),
+        "{plain}"
+    );
+    assert!(plain.contains('…'), "{plain}");
+    assert!(
+        !plain.contains("END_SENTINEL"),
+        "default config show should truncate long instructions:\n{plain}"
+    );
+    assert!(!plain.contains("Global rule"), "{plain}");
+    assert!(!plain.contains("Global inline"), "{plain}");
+
+    // `--verbose` prints the full merged instructions text.
+    let verbose_plain = String::from_utf8(
+        base_cmd(&["config", "show", "--verbose"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(verbose_plain.contains("  text:\n"), "{verbose_plain}");
+    assert!(
+        verbose_plain.contains("    Always use anyhow::Context for IO errors."),
+        "{verbose_plain}"
+    );
+    assert!(
+        verbose_plain.contains("END_SENTINEL"),
+        "verbose config show should print full instructions:\n{verbose_plain}"
+    );
+
+    // `--json` emits full structured logging and instructions objects.
+    let raw_json = String::from_utf8(
+        base_cmd(&["config", "show", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["logging"]["enabled"], true);
+    assert_eq!(v["logging"]["path"], project_log.display().to_string());
+    assert_eq!(v["logging"]["content"], "preview");
+    assert_eq!(v["logging"]["max_chars"], 256);
+    assert_eq!(v["logging"]["field_sources"]["enabled"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["path"], "project");
+    assert_eq!(v["logging"]["field_sources"]["content"], "global");
+    assert_eq!(v["logging"]["field_sources"]["max_chars"], "project");
+    assert_eq!(v["instructions"]["configured"], true);
+    assert_eq!(
+        v["instructions"]["file"],
+        project_rules.display().to_string()
+    );
+    assert_eq!(
+        v["instructions"]["char_count"],
+        long_instructions.trim().chars().count()
+    );
+    assert_eq!(v["instructions"]["text"], long_instructions.trim());
+    assert!(v["instructions"]["preview"]
+        .as_str()
+        .unwrap()
+        .ends_with('…'));
+    assert_eq!(v["instructions"]["source"], "project");
+
+    // `MERCURY_NO_LOG=1` and `MERCURY_LOG_FILE` override with `env` attribution in text and JSON.
+    let env_plain = String::from_utf8(
+        base_cmd(&["config", "show"])
+            .env("MERCURY_NO_LOG", "1")
+            .env("MERCURY_LOG_FILE", &env_log)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        env_plain.contains("  enabled:     false  [env]"),
+        "{env_plain}"
+    );
+    assert!(
+        env_plain.contains(&format!("  path:        {}  [env]", env_log.display())),
+        "{env_plain}"
+    );
+    assert!(
+        env_plain.contains("  content:     preview  [global]"),
+        "{env_plain}"
+    );
+    assert!(
+        env_plain.contains("  max_chars:   256  [project]"),
+        "{env_plain}"
+    );
+
+    let env_json = String::from_utf8(
+        base_cmd(&["config", "show", "--json"])
+            .env("MERCURY_NO_LOG", "1")
+            .env("MERCURY_LOG_FILE", &env_log)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let ev: Value = serde_json::from_str(&env_json).unwrap();
+    assert_eq!(ev["logging"]["enabled"], false);
+    assert_eq!(ev["logging"]["path"], env_log.display().to_string());
+    assert_eq!(ev["logging"]["field_sources"]["enabled"], "env");
+    assert_eq!(ev["logging"]["field_sources"]["path"], "env");
+    assert_eq!(ev["logging"]["field_sources"]["content"], "global");
+    assert_eq!(ev["logging"]["field_sources"]["max_chars"], "project");
+}
+
+#[test]
 fn dry_run_fill_multi_marker_reports_all_lines_and_summed_estimates() {
     let stub = Stub::start(|_, _| (200, reply("should never be called")));
     let dir = tempfile::tempdir().unwrap();
