@@ -13431,3 +13431,447 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .collect();
     assert_eq!(lines.len(), 12);
 }
+
+#[test]
+fn logs_tilde_and_relative_path_expansion_and_missing_home_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("fake-home");
+    let project_root = dir.path().join("project");
+    let nested = project_root.join("sub").join("deep");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+
+    // 1. Uncommented starter `[logging].path = "~/.local/state/mercury/logs.jsonl"`
+    //    resolves under HOME from any subdirectory and never creates `./~/`.
+    let tilde_cfg = project_root.join(".mercury.toml");
+    std::fs::write(
+        &tilde_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+enabled = true
+path = "~/.local/state/mercury/logs.jsonl"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    mercury(&nested, &tilde_cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env("HOME", &fake_home)
+        .args(["gen", "hello from nested"])
+        .assert()
+        .success();
+
+    let expected_home_log = fake_home
+        .join(".local")
+        .join("state")
+        .join("mercury")
+        .join("logs.jsonl");
+    assert!(
+        expected_home_log.is_file(),
+        "expected expanded home log at {}",
+        expected_home_log.display()
+    );
+    assert!(!nested.join("~").exists(), "must not create ./~/ in cwd");
+    assert!(
+        !project_root.join("~").exists(),
+        "must not create ./~/ in project root"
+    );
+
+    let path_out = mercury(&nested, &tilde_cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env("HOME", &fake_home)
+        .args(["logs", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(path_out.stdout).unwrap().trim(),
+        expected_home_log.display().to_string()
+    );
+
+    // 2. MERCURY_LOG_FILE="~/custom.jsonl" expands via USERPROFILE when HOME is unset.
+    mercury(&nested, &tilde_cfg)
+        .env_remove("HOME")
+        .env("USERPROFILE", &fake_home)
+        .env("MERCURY_LOG_FILE", "~/custom.jsonl")
+        .args(["gen", "hello via userprofile"])
+        .assert()
+        .success();
+    let expected_custom = fake_home.join("custom.jsonl");
+    assert!(expected_custom.is_file());
+    assert!(!nested.join("~").exists());
+
+    // `mercury logs clear` uses the expanded path.
+    mercury(&nested, &tilde_cfg)
+        .env_remove("HOME")
+        .env("USERPROFILE", &fake_home)
+        .env("MERCURY_LOG_FILE", "~/custom.jsonl")
+        .args(["logs", "clear"])
+        .assert()
+        .success();
+    assert!(!expected_custom.exists());
+
+    // 3. Relative `[logging].path` resolves against the declaring `.mercury.toml` directory.
+    let rel_cfg = project_root.join("relative.toml");
+    std::fs::write(
+        &rel_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+path = ".mercury/logs.jsonl"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    mercury(&nested, &rel_cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .args(["gen", "relative log test"])
+        .assert()
+        .success();
+    let expected_rel = project_root.join(".mercury").join("logs.jsonl");
+    assert!(
+        expected_rel.is_file(),
+        "expected project-relative log at {}",
+        expected_rel.display()
+    );
+    assert!(!nested.join(".mercury").exists());
+
+    // 4. Tilde `instructions_file` resolves under HOME.
+    std::fs::write(fake_home.join("rules.md"), "Follow strict rules.").unwrap();
+    let instr_cfg = project_root.join("instr.toml");
+    std::fs::write(
+        &instr_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+instructions_file = "~/rules.md"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    mercury(&nested, &instr_cfg)
+        .env("HOME", &fake_home)
+        .args(["gen", "with tilde instructions"])
+        .assert()
+        .success();
+
+    // 5. Tilde `[logging].path` with HOME and USERPROFILE unset returns a clear error and never creates `./~/`.
+    let missing_home_cfg_out = mercury(&nested, &tilde_cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .args(["logs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(missing_home_cfg_out.stderr).unwrap();
+    assert!(
+        stderr.contains("HOME") && stderr.contains("USERPROFILE"),
+        "expected clear missing-home error, got: {stderr}"
+    );
+    assert!(!nested.join("~").exists());
+
+    // 6. Tilde `MERCURY_LOG_FILE` with HOME and USERPROFILE unset returns a clear error.
+    let missing_home_env_out = mercury(&nested, &rel_cfg)
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .env("MERCURY_LOG_FILE", "~/env-custom.jsonl")
+        .args(["logs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let env_stderr = String::from_utf8(missing_home_env_out.stderr).unwrap();
+    assert!(
+        env_stderr.contains("MERCURY_LOG_FILE") && env_stderr.contains("HOME"),
+        "expected clear missing-home error for MERCURY_LOG_FILE, got: {env_stderr}"
+    );
+    assert!(!nested.join("~").exists());
+}
+
+#[test]
+fn logs_diagnostics_for_disabled_missing_empty_filtered_and_corrupt_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("diag.jsonl");
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let disabled_cfg = dir.path().join("disabled.toml");
+    std::fs::write(
+        &disabled_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+enabled = false
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    // 1. Disabled logging (via config)
+    let out = mercury(dir.path(), &disabled_cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("disabled"), "got: {text}");
+
+    let json_out = mercury(dir.path(), &disabled_cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["logging_enabled"], false);
+    assert_eq!(j["exists"], false);
+    assert_eq!(j["total_entries"], 0);
+    assert_eq!(j["skipped_lines"], 0);
+    assert_eq!(j["empty_reason"], "logging_disabled");
+    assert_eq!(j["entries"], json!([]));
+
+    // Disabled via MERCURY_NO_LOG=1 on `--stats --json`
+    let stats_disabled = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env("MERCURY_NO_LOG", "1")
+        .args(["logs", "--stats", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let sd: Value = serde_json::from_slice(&stats_disabled.stdout).unwrap();
+    assert_eq!(sd["logging_enabled"], false);
+    assert_eq!(sd["empty_reason"], "logging_disabled");
+
+    // 2. Missing log file (logging enabled)
+    let missing_text = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        missing_text.contains("does not exist"),
+        "got: {missing_text}"
+    );
+
+    let missing_stats_text = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        missing_stats_text.contains("does not exist"),
+        "got: {missing_stats_text}"
+    );
+
+    let missing_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(missing_json["logging_enabled"], true);
+    assert_eq!(missing_json["exists"], false);
+    assert_eq!(missing_json["total_entries"], 0);
+    assert_eq!(missing_json["skipped_lines"], 0);
+    assert_eq!(missing_json["empty_reason"], "file_not_found");
+
+    // 3. Empty log file
+    std::fs::write(&log_file, "").unwrap();
+    let empty_text = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(empty_text.contains("empty"), "got: {empty_text}");
+
+    let empty_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--stats", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(empty_json["exists"], true);
+    assert_eq!(empty_json["total_entries"], 0);
+    assert_eq!(empty_json["skipped_lines"], 0);
+    assert_eq!(empty_json["empty_reason"], "file_empty");
+
+    // 4. All-corrupt log file (must remain read-only)
+    let corrupt_content = "{broken json\nnot valid at all\n";
+    std::fs::write(&log_file, corrupt_content).unwrap();
+    let corrupt_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let corrupt_stdout = String::from_utf8(corrupt_out.stdout).unwrap();
+    assert!(
+        corrupt_stdout.contains("2 malformed JSONL line(s)"),
+        "got: {corrupt_stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(&log_file).unwrap(), corrupt_content);
+
+    let corrupt_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(corrupt_json["exists"], true);
+    assert_eq!(corrupt_json["total_entries"], 0);
+    assert_eq!(corrupt_json["skipped_lines"], 2);
+    assert_eq!(corrupt_json["empty_reason"], "all_lines_corrupt");
+
+    // 5. Mixed valid + corrupt lines: stderr warning unless --quiet or --json
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["gen", "record one valid line"])
+        .assert()
+        .success();
+
+    let mixed_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let mixed_stdout = String::from_utf8(mixed_out.stdout).unwrap();
+    let mixed_stderr = String::from_utf8(mixed_out.stderr).unwrap();
+    assert!(
+        mixed_stdout.contains("stub/stub-dllm"),
+        "got: {mixed_stdout}"
+    );
+    assert!(
+        mixed_stderr.contains("skipped 2 malformed JSONL line(s)"),
+        "expected stderr warning, got: {mixed_stderr}"
+    );
+
+    // --quiet suppresses stderr warning
+    let quiet_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["--quiet", "logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8(quiet_out.stderr)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "expected no stderr warning under --quiet"
+    );
+
+    // --json suppresses stderr warning, omits empty_reason, reports skipped_lines & total_entries
+    let mixed_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8(mixed_json_out.stderr)
+            .unwrap()
+            .trim()
+            .is_empty(),
+        "expected no stderr warning under --json"
+    );
+    let mj: Value = serde_json::from_slice(&mixed_json_out.stdout).unwrap();
+    assert_eq!(mj["ok"], true);
+    assert_eq!(mj["logging_enabled"], true);
+    assert_eq!(mj["exists"], true);
+    assert_eq!(mj["total_entries"], 1);
+    assert_eq!(mj["skipped_lines"], 2);
+    assert!(mj.get("empty_reason").is_none(), "got: {mj}");
+    assert_eq!(mj["entries"].as_array().unwrap().len(), 1);
+
+    // 6. Filter miss shows matched/total counts and empty_reason = no_matching_entries
+    let miss_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--provider", "other"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let miss_stdout = String::from_utf8(miss_out.stdout).unwrap();
+    assert!(miss_stdout.contains("0 of 1"), "got: {miss_stdout}");
+
+    let miss_stats_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--stats", "--provider", "other", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(miss_stats_json["ok"], true);
+    assert_eq!(miss_stats_json["total_entries"], 1);
+    assert_eq!(miss_stats_json["skipped_lines"], 2);
+    assert_eq!(miss_stats_json["empty_reason"], "no_matching_entries");
+    assert_eq!(miss_stats_json["total"]["calls"], 0);
+}

@@ -571,26 +571,68 @@ pub fn global_config_path() -> Option<PathBuf> {
 /// Default JSONL request log path following `MERCURY_LOG_FILE`, `XDG_STATE_HOME`,
 /// or `$HOME/.local/state/mercury/logs.jsonl` (`%USERPROFILE%` on Windows).
 pub fn default_log_path() -> Option<PathBuf> {
-    if let Ok(p) = env::var("MERCURY_LOG_FILE") {
-        if !p.trim().is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    if let Some(p) = non_empty_env("MERCURY_LOG_FILE") {
+        return expand_tilde_with_home(&p, home_dir().as_deref(), "MERCURY_LOG_FILE").ok();
     }
-    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury").join("logs.jsonl"));
-        }
+    default_state_log_path(
+        non_empty_env("XDG_STATE_HOME").as_deref(),
+        home_dir().as_deref(),
+    )
+}
+
+fn default_state_log_path(xdg_state_home: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("mercury").join("logs.jsonl"));
     }
-    let home = env::var("HOME")
-        .ok()
-        .or_else(|| env::var("USERPROFILE").ok())?;
     Some(
-        PathBuf::from(home)
+        home?
             .join(".local")
             .join("state")
             .join("mercury")
             .join("logs.jsonl"),
     )
+}
+
+fn home_dir() -> Option<PathBuf> {
+    non_empty_env("HOME")
+        .or_else(|| non_empty_env("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn expand_tilde_with_home(raw: &str, home: Option<&Path>, field: &str) -> Result<PathBuf> {
+    let rest = if raw == "~" {
+        Some("")
+    } else {
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    };
+    let Some(rest) = rest else {
+        return Ok(PathBuf::from(raw));
+    };
+    let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) else {
+        bail!(
+            "cannot expand `~` in {field} (`{raw}`): neither HOME nor USERPROFILE is set; set HOME/USERPROFILE or use an absolute path"
+        );
+    };
+    let mut out = home.to_path_buf();
+    for segment in rest.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        out.push(segment);
+    }
+    Ok(out)
+}
+
+fn resolve_config_path_with_home(
+    raw: &str,
+    base_dir: Option<&Path>,
+    home: Option<&Path>,
+    field: &str,
+) -> Result<PathBuf> {
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        return expand_tilde_with_home(raw, home, field);
+    }
+    Ok(resolve_relative_path(raw, base_dir))
 }
 
 pub fn find_project_config(start: &Path) -> Option<PathBuf> {
@@ -628,11 +670,32 @@ fn read_file(path: &Path) -> Result<ConfigFile> {
         .with_context(|| format!("reading config {}", path.display()))?;
     let mut cfg: ConfigFile =
         toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
+    let home = home_dir();
     if let Some(raw) = cfg.instructions_file.as_deref() {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let resolved = resolve_relative_path(trimmed, path.parent());
+            let resolved = resolve_config_path_with_home(
+                trimmed,
+                path.parent(),
+                home.as_deref(),
+                "instructions_file",
+            )?;
             cfg.instructions_file = Some(resolved.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(logging) = cfg.logging.as_mut() {
+        if let Some(raw) = logging.path.as_deref().and_then(|p| p.to_str()) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                logging.path = None;
+            } else {
+                logging.path = Some(resolve_config_path_with_home(
+                    trimmed,
+                    path.parent(),
+                    home.as_deref(),
+                    "[logging].path",
+                )?);
+            }
         }
     }
     Ok(cfg)
@@ -778,15 +841,35 @@ impl Config {
 
         let mut merged = ConfigFile::default();
         let mut sources = Vec::new();
+        let home = home_dir();
         for (layer_source, path, mut layer_file) in layers {
-            // Resolve a relative `instructions_file` against the config file that declares it.
-            if let (Some(raw), Some(dir)) = (
-                layer_file.instructions_file.as_deref().map(str::trim),
-                path.as_deref().and_then(Path::parent),
-            ) {
+            let base_dir = path.as_deref().and_then(Path::parent);
+            // Resolve `~` and relative `instructions_file` against the config file that declares it.
+            if let Some(raw) = layer_file.instructions_file.as_deref().map(str::trim) {
                 if !raw.is_empty() {
-                    let resolved = resolve_relative_path(raw, Some(dir));
+                    let resolved = resolve_config_path_with_home(
+                        raw,
+                        base_dir,
+                        home.as_deref(),
+                        "instructions_file",
+                    )?;
                     layer_file.instructions_file = Some(resolved.to_string_lossy().into_owned());
+                }
+            }
+            // Resolve `~` and relative `[logging].path` against the config file that declares it.
+            if let Some(logging) = layer_file.logging.as_mut() {
+                if let Some(raw) = logging.path.as_deref().and_then(|p| p.to_str()) {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        logging.path = None;
+                    } else {
+                        logging.path = Some(resolve_config_path_with_home(
+                            trimmed,
+                            base_dir,
+                            home.as_deref(),
+                            "[logging].path",
+                        )?);
+                    }
                 }
             }
             record_layer_sources(&mut setting_sources, &layer_file, layer_source);
@@ -885,16 +968,34 @@ impl Config {
     }
 
     /// Resolve the effective JSONL log path: `MERCURY_LOG_FILE` > `[logging].path` > default state path.
-    pub fn resolve_log_path(&self) -> Option<PathBuf> {
-        if let Ok(p) = env::var("MERCURY_LOG_FILE") {
-            if !p.trim().is_empty() {
-                return Some(PathBuf::from(p));
-            }
+    pub fn resolve_log_path(&self) -> Result<Option<PathBuf>> {
+        self.resolve_log_path_with_env(
+            non_empty_env("MERCURY_LOG_FILE").as_deref(),
+            non_empty_env("XDG_STATE_HOME").as_deref(),
+            home_dir().as_deref(),
+        )
+    }
+
+    fn resolve_log_path_with_env(
+        &self,
+        env_log_file: Option<&str>,
+        xdg_state_home: Option<&str>,
+        home: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
+        if let Some(p) = env_log_file.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some(expand_tilde_with_home(p, home, "MERCURY_LOG_FILE")?));
         }
         if let Some(p) = &self.logging.path {
-            return Some(p.clone());
+            if let Some(raw) = p.to_str() {
+                return Ok(Some(expand_tilde_with_home(
+                    raw.trim(),
+                    home,
+                    "[logging].path",
+                )?));
+            }
+            return Ok(Some(p.clone()));
         }
-        default_log_path()
+        Ok(default_state_log_path(xdg_state_home, home))
     }
 
     pub fn is_local_configured(&self) -> bool {
@@ -2420,5 +2521,166 @@ fallback = []
         assert!(!cfg.is_provider_ready_for("needs_key", false));
         assert!(!cfg.is_provider_ready_for("needs_key", true));
         assert!(!cfg.is_provider_ready_for("nonexistent", true));
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_bare_tilde_backslash_and_leaves_tilde_user_alone() {
+        let home = Path::new("/tmp/test-home");
+        assert_eq!(
+            expand_tilde_with_home("~", Some(home), "[logging].path").unwrap(),
+            PathBuf::from("/tmp/test-home")
+        );
+        assert_eq!(
+            expand_tilde_with_home(
+                "~/.local/state/mercury/logs.jsonl",
+                Some(home),
+                "[logging].path"
+            )
+            .unwrap()
+            .display()
+            .to_string(),
+            home.join(".local")
+                .join("state")
+                .join("mercury")
+                .join("logs.jsonl")
+                .display()
+                .to_string()
+        );
+        assert_eq!(
+            expand_tilde_with_home(r"~\mercury\logs.jsonl", Some(home), "MERCURY_LOG_FILE")
+                .unwrap()
+                .display()
+                .to_string(),
+            home.join("mercury")
+                .join("logs.jsonl")
+                .display()
+                .to_string()
+        );
+        // `~user/` syntax must not be expanded for other system accounts.
+        assert_eq!(
+            expand_tilde_with_home("~other/logs.jsonl", Some(home), "[logging].path").unwrap(),
+            PathBuf::from("~other/logs.jsonl")
+        );
+    }
+
+    #[test]
+    fn expand_tilde_errors_when_home_missing() {
+        let err =
+            expand_tilde_with_home("~/.local/state/mercury/logs.jsonl", None, "[logging].path")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("[logging].path"), "got: {err}");
+        assert!(err.contains("HOME"), "got: {err}");
+        assert!(err.contains("USERPROFILE"), "got: {err}");
+        assert!(err.contains("absolute path"), "got: {err}");
+
+        let err_bare = expand_tilde_with_home("~", None, "MERCURY_LOG_FILE")
+            .unwrap_err()
+            .to_string();
+        assert!(err_bare.contains("MERCURY_LOG_FILE"), "got: {err_bare}");
+    }
+
+    #[test]
+    fn resolve_log_path_expands_tilde_in_env_and_config_and_errors_without_home() {
+        let home = Path::new("/tmp/mercury-home");
+        let cfg = Config::from_file(ConfigFile::default(), vec![]).unwrap();
+
+        assert_eq!(
+            cfg.resolve_log_path_with_env(Some("~/custom.jsonl"), None, Some(home))
+                .unwrap(),
+            Some(home.join("custom.jsonl"))
+        );
+        assert!(cfg
+            .resolve_log_path_with_env(Some("~/custom.jsonl"), None, None)
+            .is_err());
+
+        // When neither MERCURY_LOG_FILE nor [logging].path nor HOME/XDG is set, returns Ok(None).
+        assert_eq!(
+            cfg.resolve_log_path_with_env(None, None, None).unwrap(),
+            None
+        );
+
+        let mut cfg_with_tilde = cfg;
+        cfg_with_tilde.logging.path = Some(PathBuf::from("~/.local/state/mercury/logs.jsonl"));
+        assert_eq!(
+            cfg_with_tilde
+                .resolve_log_path_with_env(None, None, Some(home))
+                .unwrap(),
+            Some(home.join(".local/state/mercury/logs.jsonl"))
+        );
+        assert!(cfg_with_tilde
+            .resolve_log_path_with_env(None, None, None)
+            .is_err());
+    }
+
+    #[test]
+    fn layered_logging_path_resolves_relative_to_declaring_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_dir = dir.path().join("global");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let global: ConfigFile = toml::from_str(
+            r#"
+[logging]
+path = "state/global.jsonl"
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str("concurrency = 4").unwrap();
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    global,
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project,
+                ),
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.logging.path,
+            Some(global_dir.join("state").join("global.jsonl"))
+        );
+
+        // Project-relative [logging].path overrides global and resolves against project dir.
+        let project_override: ConfigFile = toml::from_str(
+            r#"
+[logging]
+path = ".mercury/logs.jsonl"
+"#,
+        )
+        .unwrap();
+        let cfg2 = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    ConfigFile::default(),
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project_override,
+                ),
+            ],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg2.logging.path,
+            Some(project_dir.join(".mercury").join("logs.jsonl"))
+        );
     }
 }
