@@ -11443,9 +11443,23 @@ fn config_show_reports_default_logging_and_no_instructions() {
 fn config_show_reports_logging_instructions_layers_verbose_and_env_overrides() {
     let root = tempfile::tempdir().unwrap();
     let global_dir = root.path().join("global");
-    let project_dir = root.path().join("project");
     std::fs::create_dir_all(&global_dir).unwrap();
-    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir = {
+        let dir = root.path().join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
 
     let global_path = global_dir.join("config.toml");
     let project_path = project_dir.join(".mercury.toml");
