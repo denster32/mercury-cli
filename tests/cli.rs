@@ -13431,3 +13431,268 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .collect();
     assert_eq!(lines.len(), 12);
 }
+
+#[test]
+fn init_mcp_discovers_custom_provider_keys_and_runtime_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let project_cfg = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &project_cfg,
+        r#"default = "custom"
+
+[providers.custom]
+base_url = "https://custom.example.com/v1"
+model = "custom-model"
+api_key_env = "CUSTOM_PROVIDER_API_KEY"
+
+[providers.gateway]
+base_url = "https://gateway.example.com/v1"
+model = "gateway-model"
+api_key_env = "CORP_AUTH_TOKEN"
+"#,
+    )
+    .unwrap();
+
+    let custom_key = "sk-custom-provider-secret-value";
+    let corp_token = "tok-corp-auth-secret-value";
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZENMUX_API_KEY")
+            .env("OPENROUTER_API_KEY", "")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG")
+            .env("CUSTOM_PROVIDER_API_KEY", custom_key)
+            .env("CORP_AUTH_TOKEN", corp_token)
+            .env("MERCURY_PROVIDER", "custom")
+            .env("MERCURY_MODEL", "override-model")
+            .env("MERCURY_PROFILE", "fast");
+        cmd
+    };
+
+    // 1. --dry-run --json includes custom provider keys and MERCURY_* overrides,
+    //    omits empty variables, and never leaks secret values.
+    let dry_json_out = make_cmd()
+        .args(["init", "--mcp", "claude", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_json_text = String::from_utf8(dry_json_out.stdout).unwrap();
+    assert!(!dry_json_text.contains(custom_key));
+    assert!(!dry_json_text.contains(corp_token));
+    let dry_json: Value = serde_json::from_str(&dry_json_text).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(
+        dry_json["env_keys"],
+        json!([
+            "CORP_AUTH_TOKEN",
+            "CUSTOM_PROVIDER_API_KEY",
+            "MERCURY_MODEL",
+            "MERCURY_PROFILE",
+            "MERCURY_PROVIDER",
+        ])
+    );
+
+    // 2. Project-scoped Claude (.mcp.json) references non-_API_KEY secrets as ${NAME}
+    //    and keeps MERCURY_* overrides literal.
+    make_cmd()
+        .args(["init", "--mcp", "claude"])
+        .assert()
+        .success();
+    let claude_local = dir.path().join(".mcp.json");
+    let claude_raw = std::fs::read_to_string(&claude_local).unwrap();
+    assert!(!claude_raw.contains(custom_key));
+    assert!(!claude_raw.contains(corp_token));
+    let claude_json: Value = serde_json::from_str(&claude_raw).unwrap();
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"],
+        "${CUSTOM_PROVIDER_API_KEY}"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["CORP_AUTH_TOKEN"],
+        "${CORP_AUTH_TOKEN}"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["MERCURY_PROVIDER"],
+        "custom"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["MERCURY_MODEL"],
+        "override-model"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["MERCURY_PROFILE"],
+        "fast"
+    );
+
+    // 3. Project-scoped Cursor (.cursor/mcp.json) references non-_API_KEY secrets as ${env:NAME}.
+    make_cmd()
+        .args(["init", "--mcp", "cursor"])
+        .assert()
+        .success();
+    let cursor_local = dir.path().join(".cursor").join("mcp.json");
+    let cursor_raw = std::fs::read_to_string(&cursor_local).unwrap();
+    assert!(!cursor_raw.contains(custom_key));
+    assert!(!cursor_raw.contains(corp_token));
+    let cursor_json: Value = serde_json::from_str(&cursor_raw).unwrap();
+    assert_eq!(
+        cursor_json["mcpServers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"],
+        "${env:CUSTOM_PROVIDER_API_KEY}"
+    );
+    assert_eq!(
+        cursor_json["mcpServers"]["mercury"]["env"]["CORP_AUTH_TOKEN"],
+        "${env:CORP_AUTH_TOKEN}"
+    );
+    assert_eq!(
+        cursor_json["mcpServers"]["mercury"]["env"]["MERCURY_PROVIDER"],
+        "custom"
+    );
+
+    // 4. Codex (~/.codex/config.toml) redacts custom secrets in --dry-run diffs
+    //    and writes literal values on apply.
+    let codex_dry = make_cmd()
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let codex_dry_stdout = String::from_utf8(codex_dry.stdout).unwrap();
+    assert!(!codex_dry_stdout.contains(custom_key));
+    assert!(!codex_dry_stdout.contains(corp_token));
+    assert!(codex_dry_stdout.contains("CORP_AUTH_TOKEN"));
+    assert!(codex_dry_stdout.contains("<redacted>"));
+
+    make_cmd()
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let codex_parsed: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+    assert_eq!(
+        codex_parsed["mcp_servers"]["mercury"]["env"]["CORP_AUTH_TOKEN"].as_str(),
+        Some(corp_token)
+    );
+    assert_eq!(
+        codex_parsed["mcp_servers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"].as_str(),
+        Some(custom_key)
+    );
+    assert_eq!(
+        codex_parsed["mcp_servers"]["mercury"]["env"]["MERCURY_PROVIDER"].as_str(),
+        Some("custom")
+    );
+
+    // 5. Claude --global (~/.claude.json) redacts custom secrets in --dry-run diffs
+    //    and writes literal values on apply.
+    let global_dry = make_cmd()
+        .args(["init", "--mcp", "claude", "--global", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let global_dry_stdout = String::from_utf8(global_dry.stdout).unwrap();
+    assert!(!global_dry_stdout.contains(custom_key));
+    assert!(!global_dry_stdout.contains(corp_token));
+    assert!(global_dry_stdout.contains("<redacted>"));
+
+    make_cmd()
+        .args(["init", "--mcp", "claude", "--global"])
+        .assert()
+        .success();
+    let claude_global: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["CORP_AUTH_TOKEN"],
+        corp_token
+    );
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"],
+        custom_key
+    );
+
+    // 6. MERCURY_CONFIG is forwarded along with providers loaded from that file.
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_cfg = external_dir.path().join("custom.toml");
+    std::fs::write(
+        &external_cfg,
+        r#"[providers.ext]
+base_url = "https://ext.example.com/v1"
+model = "ext-model"
+api_key_env = "EXT_SERVICE_TOKEN"
+"#,
+    )
+    .unwrap();
+    let ext_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(external_dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_PROFILE")
+        .env("MERCURY_CONFIG", &external_cfg)
+        .env("EXT_SERVICE_TOKEN", "ext-secret-value")
+        .args(["init", "--mcp", "claude", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ext_json: Value = serde_json::from_slice(&ext_out.stdout).unwrap();
+    assert_eq!(
+        ext_json["env_keys"],
+        json!(["EXT_SERVICE_TOKEN", "MERCURY_CONFIG"])
+    );
+}
+
+#[test]
+fn init_mcp_fails_on_invalid_config_while_plain_init_still_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let cfg_path = dir.path().join(".mercury.toml");
+    std::fs::write(&cfg_path, "this is not valid = [ toml\n").unwrap();
+
+    let mcp_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("MERCURY_CONFIG")
+        .args(["init", "--mcp", "claude", "--dry-run"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(mcp_out.stderr).unwrap();
+    assert!(
+        stderr.contains(".mercury.toml"),
+        "expected parse error referencing config file, got: {stderr}"
+    );
+
+    // Plain `mercury init --force` without `--mcp` bypasses Config::load and succeeds.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("MERCURY_CONFIG")
+        .args(["init", "--force"])
+        .assert()
+        .success();
+    let starter = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(starter.contains("default = \"auto\""));
+}

@@ -1,6 +1,6 @@
 //! Programmatic MCP host configuration for `mercury init --mcp <HOST>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -9,14 +9,23 @@ use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::config::Config;
 use crate::{ops, tasks};
 
-/// Provider environment variables forwarded into generated MCP server configs.
+/// Built-in provider environment variables forwarded into generated MCP server configs.
 pub const FORWARDED_ENV_VARS: &[&str] = &[
     "ZENMUX_API_KEY",
     "OPENROUTER_API_KEY",
     "MERCURY_LOCAL_URL",
     "MERCURY_LOCAL_MODEL",
+];
+
+const LOCAL_ENV_VARS: &[&str] = &["MERCURY_LOCAL_URL", "MERCURY_LOCAL_MODEL"];
+const RUNTIME_OVERRIDE_ENV_VARS: &[&str] = &[
+    "MERCURY_PROVIDER",
+    "MERCURY_MODEL",
+    "MERCURY_PROFILE",
+    "MERCURY_CONFIG",
 ];
 
 const REDACTED_VALUE: &str = "<redacted>";
@@ -59,17 +68,44 @@ fn home_dir() -> Result<PathBuf> {
         .context("cannot locate a home directory")
 }
 
-/// Collect non-empty provider environment variables from the current environment.
-pub fn collect_forwarded_env() -> BTreeMap<String, String> {
-    FORWARDED_ENV_VARS
-        .iter()
-        .filter_map(|&name| {
-            env::var(name)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(|v| (name.to_string(), v))
-        })
+/// Return the set of configured provider API key environment variable names.
+pub fn configured_secret_env_vars(config: &Config) -> BTreeSet<String> {
+    config
+        .providers
+        .values()
+        .filter_map(|p| p.api_key_env.as_deref())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
         .collect()
+}
+
+/// Collect non-empty provider API key, local, and runtime override environment
+/// variables from the current environment based on the merged Mercury config.
+pub fn collect_forwarded_env(config: &Config) -> BTreeMap<String, String> {
+    collect_forwarded_env_with(config, |name| env::var(name).ok())
+}
+
+fn collect_forwarded_env_with<F>(config: &Config, mut get_var: F) -> BTreeMap<String, String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut forwarded = BTreeMap::new();
+    let names = config
+        .providers
+        .values()
+        .filter_map(|p| p.api_key_env.as_deref())
+        .filter(|name| !name.is_empty())
+        .chain(LOCAL_ENV_VARS.iter().copied())
+        .chain(RUNTIME_OVERRIDE_ENV_VARS.iter().copied());
+    for name in names {
+        if forwarded.contains_key(name) {
+            continue;
+        }
+        if let Some(value) = get_var(name).filter(|v| !v.is_empty()) {
+            forwarded.insert(name.to_string(), value);
+        }
+    }
+    forwarded
 }
 
 /// Project-scoped host files (`.mcp.json`, `.cursor/mcp.json`) are often committed,
@@ -80,6 +116,7 @@ pub fn scope_forwarded_env(
     host: McpHost,
     global: bool,
     env_vars: BTreeMap<String, String>,
+    secret_vars: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
     if global || host == McpHost::Codex {
         return env_vars;
@@ -87,7 +124,7 @@ pub fn scope_forwarded_env(
     env_vars
         .into_iter()
         .map(|(name, value)| {
-            if !is_secret_var(&name) {
+            if !is_secret_var(&name, secret_vars) {
                 return (name, value);
             }
             let reference = match host {
@@ -99,8 +136,8 @@ pub fn scope_forwarded_env(
         .collect()
 }
 
-fn is_secret_var(name: &str) -> bool {
-    name.ends_with("_API_KEY")
+fn is_secret_var(name: &str, secret_vars: &BTreeSet<String>) -> bool {
+    secret_vars.contains(name) || name.ends_with("_API_KEY")
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -138,13 +175,16 @@ pub async fn run_mcp_setup(
     global: bool,
     force: bool,
     dry_run: bool,
+    config: &Config,
 ) -> Result<(McpSetupReport, String)> {
     let path = host.config_path(global)?;
     let command = env::current_exe()
         .context("cannot determine path to mercury executable")?
         .to_string_lossy()
         .into_owned();
-    let forwarded_env = scope_forwarded_env(host, global, collect_forwarded_env());
+    let secret_vars = configured_secret_env_vars(config);
+    let forwarded_env =
+        scope_forwarded_env(host, global, collect_forwarded_env(config), &secret_vars);
 
     let existing = match tokio::fs::read_to_string(&path).await {
         Ok(text) => Some(text),
@@ -488,27 +528,109 @@ args = ["serve"]
     fn project_scoped_configs_reference_api_keys_instead_of_storing_them() {
         let env: BTreeMap<String, String> = [
             ("OPENROUTER_API_KEY", "or-secret"),
+            ("CORP_AUTH_TOKEN", "corp-token-secret"),
             ("MERCURY_LOCAL_URL", "http://127.0.0.1:30000/v1"),
+            ("MERCURY_PROVIDER", "custom"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+        let secret_vars: BTreeSet<String> = ["CORP_AUTH_TOKEN".to_string()].into_iter().collect();
 
-        let claude = scope_forwarded_env(McpHost::Claude, false, env.clone());
+        let claude = scope_forwarded_env(McpHost::Claude, false, env.clone(), &secret_vars);
         assert_eq!(claude["OPENROUTER_API_KEY"], "${OPENROUTER_API_KEY}");
+        assert_eq!(claude["CORP_AUTH_TOKEN"], "${CORP_AUTH_TOKEN}");
         assert_eq!(claude["MERCURY_LOCAL_URL"], "http://127.0.0.1:30000/v1");
+        assert_eq!(claude["MERCURY_PROVIDER"], "custom");
 
-        let cursor = scope_forwarded_env(McpHost::Cursor, false, env.clone());
+        let cursor = scope_forwarded_env(McpHost::Cursor, false, env.clone(), &secret_vars);
         assert_eq!(cursor["OPENROUTER_API_KEY"], "${env:OPENROUTER_API_KEY}");
+        assert_eq!(cursor["CORP_AUTH_TOKEN"], "${env:CORP_AUTH_TOKEN}");
+        assert_eq!(cursor["MERCURY_PROVIDER"], "custom");
 
         for (host, global) in [
             (McpHost::Claude, true),
             (McpHost::Cursor, true),
             (McpHost::Codex, false),
         ] {
-            let scoped = scope_forwarded_env(host, global, env.clone());
+            let scoped = scope_forwarded_env(host, global, env.clone(), &secret_vars);
             assert_eq!(scoped["OPENROUTER_API_KEY"], "or-secret");
+            assert_eq!(scoped["CORP_AUTH_TOKEN"], "corp-token-secret");
         }
+    }
+
+    #[test]
+    fn collect_forwarded_env_discovers_custom_provider_keys_and_runtime_overrides() {
+        let mut cfg = Config::from_file(crate::config::ConfigFile::default(), vec![]).unwrap();
+        cfg.providers.insert(
+            "custom".into(),
+            crate::config::Provider {
+                base_url: "https://gateway.example.com/v1".into(),
+                model: "custom-model".into(),
+                api_key_env: Some("CORP_GATEWAY_TOKEN".into()),
+                diffusion: false,
+                price_in_per_mtok: None,
+                price_out_per_mtok: None,
+                extra: BTreeMap::new(),
+                profiles: BTreeMap::new(),
+                timeout_secs: None,
+                request_usage_cost: false,
+            },
+        );
+        cfg.providers.insert(
+            "empty_key_name".into(),
+            crate::config::Provider {
+                base_url: "https://noop.example.com/v1".into(),
+                model: "noop-model".into(),
+                api_key_env: Some(String::new()),
+                diffusion: false,
+                price_in_per_mtok: None,
+                price_out_per_mtok: None,
+                extra: BTreeMap::new(),
+                profiles: BTreeMap::new(),
+                timeout_secs: None,
+                request_usage_cost: false,
+            },
+        );
+
+        let fake_env: BTreeMap<&str, &str> = [
+            ("CORP_GATEWAY_TOKEN", "gw-secret-123"),
+            ("ZENMUX_API_KEY", ""),
+            ("MERCURY_LOCAL_URL", "http://127.0.0.1:30000/v1"),
+            ("MERCURY_LOCAL_MODEL", "llada"),
+            ("MERCURY_PROVIDER", "custom"),
+            ("MERCURY_MODEL", "override-model"),
+            ("MERCURY_PROFILE", "fast"),
+            ("MERCURY_CONFIG", "/tmp/mercury.toml"),
+            ("UNRELATED_SECRET", "do-not-forward"),
+        ]
+        .into_iter()
+        .collect();
+
+        let collected =
+            collect_forwarded_env_with(&cfg, |name| fake_env.get(name).map(|v| (*v).to_string()));
+        assert_eq!(
+            collected.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "CORP_GATEWAY_TOKEN",
+                "MERCURY_CONFIG",
+                "MERCURY_LOCAL_MODEL",
+                "MERCURY_LOCAL_URL",
+                "MERCURY_MODEL",
+                "MERCURY_PROFILE",
+                "MERCURY_PROVIDER",
+            ]
+        );
+        assert_eq!(collected["CORP_GATEWAY_TOKEN"], "gw-secret-123");
+        assert_eq!(collected["MERCURY_PROVIDER"], "custom");
+        assert!(!collected.contains_key("ZENMUX_API_KEY"));
+        assert!(!collected.contains_key("UNRELATED_SECRET"));
+
+        let secrets = configured_secret_env_vars(&cfg);
+        assert!(secrets.contains("CORP_GATEWAY_TOKEN"));
+        assert!(secrets.contains("ZENMUX_API_KEY"));
+        assert!(secrets.contains("OPENROUTER_API_KEY"));
+        assert!(!secrets.contains(""));
     }
 
     #[test]
