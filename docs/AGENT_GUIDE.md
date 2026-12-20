@@ -68,7 +68,7 @@ Useful flags:
 - `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
-- `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed (skipped in `--dry-run`).
+- `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed. `PATH` is validated pre-flight (including under `--dry-run`, exiting with code `2` on invalid targets without modifying disk; writes are skipped in `--dry-run`). If writing `PATH` fails after batch execution, all batch results and verification status are still emitted while exiting with code `1` (under `--json`, the single report sets `ok: false` and includes an additive top-level `error` field).
 - `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
@@ -186,7 +186,7 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
-| `dry_run` | `boolean` | no | `false` | Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 | `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 

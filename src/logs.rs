@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -169,31 +169,42 @@ impl RequestLogger {
     }
 }
 
-/// Redact configured provider API keys and common secret token patterns.
+/// Redact configured provider API keys, URL credentials, and common secret token patterns.
 pub fn redact_text(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         out = redact_secret(out, Some(secret.as_str()));
     }
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    let bearer = BEARER_RE.get_or_init(|| {
+
+    static URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"'`]+"#).expect("valid url regex"));
+    out = URL_RE
+        .replace_all(&out, |caps: &regex_lite::Captures<'_>| {
+            let matched = caps.get(0).map_or("", |m| m.as_str());
+            let trimmed = matched.trim_end_matches(['.', ',', ';', ':', '!', ')', ']', '}']);
+            let suffix = &matched[trimmed.len()..];
+            format!("{}{}", crate::config::redact_url(trimmed), suffix)
+        })
+        .into_owned();
+
+    static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
     });
-    out = bearer.replace_all(&out, "${1}[REDACTED]").into_owned();
+    out = BEARER_RE.replace_all(&out, "${1}[REDACTED]").into_owned();
 
-    static KEY_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let key_prefix = KEY_PREFIX_RE.get_or_init(|| {
+    static KEY_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:sk|rk|pk)-(?:or-v1-|proj-|ant-)?[A-Za-z0-9_-]{12,}\b")
             .expect("valid key prefix regex")
     });
-    out = key_prefix.replace_all(&out, "[REDACTED]").into_owned();
+    out = KEY_PREFIX_RE.replace_all(&out, "[REDACTED]").into_owned();
 
-    static HEADER_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let header_key = HEADER_KEY_RE.get_or_init(|| {
+    static HEADER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)((?:x-api-key|api[_-]?key)\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}")
             .expect("valid header key regex")
     });
-    header_key.replace_all(&out, "${1}[REDACTED]").into_owned()
+    HEADER_KEY_RE
+        .replace_all(&out, "${1}[REDACTED]")
+        .into_owned()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -679,6 +690,23 @@ mod tests {
         assert!(!out.contains("sk-or-v1-abcdef1234567890"));
         assert!(!out.contains("my-custom-provider-key-9999"));
         assert!(out.contains("Bearer [REDACTED]"));
+    }
+
+    #[test]
+    fn redact_text_redacts_url_userinfo_and_secret_query_params() {
+        let input = "Check base_url `https://alice:pass123@api.example.com/v1?token=tok999&api_key=key888&model=llada`. Also see (http://bob:pw@[::1]:30000/v1?access_token=abc&v=1) and https://example.com/v1?model=ok.";
+        let out = redact_text(input, &[]);
+        assert!(!out.contains("alice"));
+        assert!(!out.contains("pass123"));
+        assert!(!out.contains("tok999"));
+        assert!(!out.contains("key888"));
+        assert!(!out.contains("bob"));
+        assert!(!out.contains("pw@"));
+        assert!(!out.contains("access_token=abc"));
+        assert_eq!(
+            out,
+            "Check base_url `https://[REDACTED]@api.example.com/v1?token=[REDACTED]&api_key=[REDACTED]&model=llada`. Also see (http://[REDACTED]@[::1]:30000/v1?access_token=[REDACTED]&v=1) and https://example.com/v1?model=ok."
+        );
     }
 
     #[test]
