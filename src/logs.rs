@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -175,11 +175,9 @@ pub fn redact_text(text: &str, secrets: &[String]) -> String {
     for secret in secrets {
         out = redact_secret(out, Some(secret.as_str()));
     }
-
-    static URL_RE: OnceLock<Regex> = OnceLock::new();
-    let url_re =
-        URL_RE.get_or_init(|| Regex::new(r#"(?i)https?://[^\s<>"'`]+"#).expect("valid url regex"));
-    out = url_re
+    static URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"'`]+"#).expect("valid url regex"));
+    out = URL_RE
         .replace_all(&out, |caps: &regex_lite::Captures<'_>| {
             let matched = caps.get(0).map_or("", |m| m.as_str());
             let trimmed = matched.trim_end_matches(['.', ',', ';', ':', '!', ')', ']', '}']);
@@ -188,25 +186,24 @@ pub fn redact_text(text: &str, secrets: &[String]) -> String {
         })
         .into_owned();
 
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    let bearer = BEARER_RE.get_or_init(|| {
+    static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
     });
-    out = bearer.replace_all(&out, "${1}[REDACTED]").into_owned();
+    out = BEARER_RE.replace_all(&out, "${1}[REDACTED]").into_owned();
 
-    static KEY_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let key_prefix = KEY_PREFIX_RE.get_or_init(|| {
+    static KEY_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:sk|rk|pk)-(?:or-v1-|proj-|ant-)?[A-Za-z0-9_-]{12,}\b")
             .expect("valid key prefix regex")
     });
-    out = key_prefix.replace_all(&out, "[REDACTED]").into_owned();
+    out = KEY_PREFIX_RE.replace_all(&out, "[REDACTED]").into_owned();
 
-    static HEADER_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let header_key = HEADER_KEY_RE.get_or_init(|| {
+    static HEADER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)((?:x-api-key|api[_-]?key)\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}")
             .expect("valid header key regex")
     });
-    header_key.replace_all(&out, "${1}[REDACTED]").into_owned()
+    HEADER_KEY_RE
+        .replace_all(&out, "${1}[REDACTED]")
+        .into_owned()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
