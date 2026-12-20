@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -437,25 +437,24 @@ pub fn redact_text(text: &str, secrets: &[String]) -> String {
     for secret in secrets {
         out = redact_secret(out, Some(secret.as_str()));
     }
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    let bearer = BEARER_RE.get_or_init(|| {
+    static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
     });
-    out = bearer.replace_all(&out, "${1}[REDACTED]").into_owned();
+    out = BEARER_RE.replace_all(&out, "${1}[REDACTED]").into_owned();
 
-    static KEY_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    let key_prefix = KEY_PREFIX_RE.get_or_init(|| {
+    static KEY_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:sk|rk|pk)-(?:or-v1-|proj-|ant-)?[A-Za-z0-9_-]{12,}\b")
             .expect("valid key prefix regex")
     });
-    out = key_prefix.replace_all(&out, "[REDACTED]").into_owned();
+    out = KEY_PREFIX_RE.replace_all(&out, "[REDACTED]").into_owned();
 
-    static HEADER_KEY_RE: OnceLock<Regex> = OnceLock::new();
-    let header_key = HEADER_KEY_RE.get_or_init(|| {
+    static HEADER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)((?:x-api-key|api[_-]?key)\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}")
             .expect("valid header key regex")
     });
-    header_key.replace_all(&out, "${1}[REDACTED]").into_owned()
+    HEADER_KEY_RE
+        .replace_all(&out, "${1}[REDACTED]")
+        .into_owned()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
