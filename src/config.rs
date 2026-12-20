@@ -1382,7 +1382,7 @@ fn redact_toml_value(val: &toml::Value) -> serde_json::Value {
     }
 }
 
-fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
+pub fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
     map.iter()
         .map(|(k, v)| {
             let rv = if is_secret_key(k) {

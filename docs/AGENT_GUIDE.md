@@ -186,7 +186,7 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
-| `dry_run` | `boolean` | no | `false` | Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 | `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 
