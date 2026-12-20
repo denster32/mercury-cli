@@ -210,18 +210,20 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 
 #### `mercury_batch`
 
-Run many independent `edit`, `fill`, or `gen` jobs concurrently.
+Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` exposes a discriminated `oneOf` schema for `jobs` (`op: "edit" | "fill" | "gen"`, with `additionalProperties: false` and aliases `context_files` / `code_only`), and invalid job entries return JSON-RPC `-32602` errors referencing `jobs[index]`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Job objects such as `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `profile`, `schema`, `regex`, `symbol`, `context`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, and `skip_safety_guards`. |
+| `jobs` | `object[]` | yes | — | Discriminated `oneOf` job objects: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `id`, `lines`/`regex`/`symbol` (`edit`), `marker`/`hint` (`fill`), `code`/`code_only`/`schema` (`gen`), `context`/`context_files`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, `profile`, and `skip_safety_guards` (`edit`). |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by a per-job `profile`). |
+| `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for all jobs in this batch (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: `--no-edit-guards`). |
+| `fail_fast` | `boolean` | no | `false` | Stop launching new queued jobs after the first failure or truncation; in-flight jobs finish and unstarted jobs report `skipped due to fail_fast` (CLI: `--fail-fast`). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 ## Writing good instructions

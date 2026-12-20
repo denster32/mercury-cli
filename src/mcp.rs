@@ -317,6 +317,87 @@ fn tool_list() -> Value {
         "idempotentHint": false,
         "openWorldHint": true
     });
+    let batch_jobs_items_schema = {
+        let id = json!({"description": "Optional caller-defined job identifier echoed in the result (defaults to the 0-based job index)."});
+        let context = json!({"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context_files)."});
+        let context_files = json!({"type": "array", "items": {"type": "string"}, "description": "Alias for context: read-only reference files, directories, or glob patterns to include."});
+        let include_ignored = json!({"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context directories or globs."});
+        let system =
+            json!({"type": "string", "description": "Optional extra system prompt for this job."});
+        let no_instructions = json!({"type": "boolean", "default": false, "description": "Skip project and global config instructions for this job."});
+        let max_tokens = json!({"type": "integer", "description": "Optional per-job maximum completion tokens (overrides batch max_tokens)."});
+        let temperature = json!({"type": "number", "description": "Optional per-job sampling temperature override (overrides batch temperature)."});
+        let profile = json!({"type": "string", "description": "Optional per-job sampler profile name (overrides batch profile)."});
+        json!({
+            "type": "object",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "op": {"type": "string", "const": "edit"},
+                        "id": id,
+                        "file": {"type": "string", "description": "File path to edit (relative to the server's working directory)."},
+                        "instruction": {"type": "string", "description": "Precise description of the change."},
+                        "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range (conflicts with regex and symbol)."},
+                        "regex": {"type": "string", "description": "Optional regular expression matching the unique region to rewrite (conflicts with lines and symbol)."},
+                        "symbol": {"type": "string", "description": "Optional symbol name whose declaration block to rewrite (conflicts with lines and regex)."},
+                        "context": context,
+                        "context_files": context_files,
+                        "include_ignored": include_ignored,
+                        "system": system,
+                        "no_instructions": no_instructions,
+                        "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for this job."},
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                        "profile": profile
+                    },
+                    "required": ["op", "file", "instruction"]
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "op": {"type": "string", "const": "fill"},
+                        "id": id,
+                        "file": {"type": "string", "description": "File path to fill (relative to the server's working directory)."},
+                        "marker": {"type": "string", "default": "MERCURY:FILL", "description": "Marker text to locate and replace."},
+                        "hint": {"type": "string", "description": "Optional hint for what belongs in each hole."},
+                        "context": context,
+                        "context_files": context_files,
+                        "include_ignored": include_ignored,
+                        "system": system,
+                        "no_instructions": no_instructions,
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                        "profile": profile
+                    },
+                    "required": ["op", "file"]
+                },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "op": {"type": "string", "const": "gen"},
+                        "id": id,
+                        "prompt": {"type": "string", "description": "Generation prompt."},
+                        "system": system,
+                        "no_instructions": no_instructions,
+                        "code": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code_only)."},
+                        "code_only": {"type": "boolean", "default": false, "description": "Alias for code: return only the code from the first fenced block (conflicts with schema)."},
+                        "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code / code_only)."},
+                        "context": context,
+                        "context_files": context_files,
+                        "include_ignored": include_ignored,
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                        "profile": profile
+                    },
+                    "required": ["op", "prompt"]
+                }
+            ]
+        })
+    };
     json!([
         {
             "name": "mercury_edit",
@@ -421,14 +502,16 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "jobs": {"type": "array", "items": {"type": "object"}},
+                    "jobs": {"type": "array", "items": batch_jobs_items_schema},
                     "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
                     "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
                     "write": {"type": "boolean", "default": false},
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
+                    "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
                 },
                 "required": ["jobs"]
@@ -519,7 +602,11 @@ struct BatchArgs {
     #[serde(flatten)]
     verify: VerifyOptions,
     #[serde(default)]
+    no_instructions: bool,
+    #[serde(default)]
     skip_safety_guards: bool,
+    #[serde(default)]
+    fail_fast: bool,
     #[serde(default)]
     dry_run: bool,
 }
@@ -586,7 +673,13 @@ impl ToolArgs for GenerateArgs {
 }
 
 impl ToolArgs for BatchArgs {
-    const OWN_KEYS: &'static [&'static str] = &["jobs", "skip_safety_guards", "dry_run"];
+    const OWN_KEYS: &'static [&'static str] = &[
+        "jobs",
+        "no_instructions",
+        "skip_safety_guards",
+        "fail_fast",
+        "dry_run",
+    ];
     const HAS_VERIFY: bool = true;
 }
 
@@ -877,13 +970,7 @@ async fn call_tool(
                 .map_err(McpError::ToolExecution)?;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
-            let jsonl = parsed
-                .jobs
-                .iter()
-                .map(|j| j.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let jobs = batch::parse(&jsonl).await.map_err(|e| {
+            let jobs = batch::parse_values(parsed.jobs).await.map_err(|e| {
                 if e.chain().any(|c| c.is::<crate::UsageError>()) {
                     McpError::InvalidParams(e)
                 } else {
@@ -906,12 +993,17 @@ async fn call_tool(
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
+            if parsed.no_instructions {
+                opts.instructions = None;
+            }
             opts.skip_safety_guards = parsed.skip_safety_guards;
+            opts.fail_fast = base.fail_fast || parsed.fail_fast;
             let report = batch::run_with_report_and_normalized(
                 &client,
                 jobs,
                 &opts,
                 normalized_paths.as_deref(),
+                "skipped due to fail_fast",
             )
             .await;
             report
@@ -1841,11 +1933,65 @@ mod tests {
                 jobs: vec![json!({"op": "gen", "prompt": "hi"})],
                 overrides,
                 verify,
+                no_instructions: true,
                 skip_safety_guards: true,
+                fail_fast: true,
                 dry_run: true,
             },
             &[],
         );
+
+        // Verify mercury_batch jobs.items oneOf variants stay in sync with batch.rs allowlists.
+        let batch_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mercury_batch")
+            .expect("mercury_batch in tool_list()");
+        let items = &batch_tool["inputSchema"]["properties"]["jobs"]["items"];
+        assert_eq!(items["type"], "object");
+        let variants = items["oneOf"]
+            .as_array()
+            .expect("mercury_batch jobs.items must declare oneOf");
+        assert_eq!(variants.len(), 3, "expected edit, fill, gen variants");
+
+        let expected: [(&str, &[&str], &[&str]); 3] = [
+            ("edit", batch::EDIT_JOB_KEYS, &["op", "file", "instruction"]),
+            ("fill", batch::FILL_JOB_KEYS, &["op", "file"]),
+            ("gen", batch::GEN_JOB_KEYS, &["op", "prompt"]),
+        ];
+        for (op, op_keys, req_keys) in expected {
+            let variant = variants
+                .iter()
+                .find(|v| v["properties"]["op"]["const"] == op)
+                .unwrap_or_else(|| panic!("missing mercury_batch jobs oneOf variant for `{op}`"));
+            assert_eq!(variant["type"], "object");
+            assert_eq!(variant["additionalProperties"], false);
+            assert_eq!(variant["properties"]["op"]["type"], "string");
+            let schema_keys: std::collections::BTreeSet<&str> = variant["properties"]
+                .as_object()
+                .expect("variant.properties must be an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let parser_keys: std::collections::BTreeSet<&str> = op_keys
+                .iter()
+                .chain(ExecOverrides::KEYS.iter())
+                .copied()
+                .collect();
+            assert_eq!(
+                schema_keys, parser_keys,
+                "mercury_batch `{op}` oneOf schema keys drifted from batch.rs parser allowlist"
+            );
+            let required: Vec<&str> = variant["required"]
+                .as_array()
+                .expect("variant.required must be an array")
+                .iter()
+                .map(|v| v.as_str().expect("required entries must be strings"))
+                .collect();
+            assert_eq!(
+                required, req_keys,
+                "mercury_batch `{op}` required fields mismatch"
+            );
+        }
     }
 
     #[test]
@@ -2238,7 +2384,8 @@ mod tests {
         let text = batch_io_err["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("");
-        assert!(text.contains("batch line 1"), "got: {text}");
+        assert!(text.contains("jobs[0]"), "got: {text}");
+        assert!(!text.contains("batch line"), "got: {text}");
     }
 
     #[tokio::test]
@@ -2624,6 +2771,204 @@ mod tests {
             allowed["result"]["structuredContent"]["results"][0]["changed"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn mercury_batch_applies_batch_level_no_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_file = dir.path().join("edit.txt");
+        let fill_file = dir.path().join("fill.txt");
+        std::fs::write(&edit_file, "old\n").unwrap();
+        std::fs::write(&fill_file, "before\n// MERCURY:FILL\nafter\n").unwrap();
+
+        let (client, recorded) = crate::test_support::mock_client("```\nnew\n```");
+        let mut base = default_options(1);
+        base.instructions = Some("PROJECT_RULE_SENTINEL".into());
+
+        let make_req = |id: i64, no_instructions: bool| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "no_instructions": no_instructions,
+                        "jobs": [
+                            {"id": "e1", "op": "edit", "file": edit_file.to_string_lossy(), "instruction": "update"},
+                            {"id": "f1", "op": "fill", "file": fill_file.to_string_lossy()},
+                            {"id": "g1", "op": "gen", "prompt": "say hi"}
+                        ]
+                    }
+                }
+            })
+        };
+
+        let with_instr = handle(&client, &base, &make_req(1, false)).await.unwrap();
+        assert_eq!(with_instr["result"]["isError"], false, "got: {with_instr}");
+        let recorded_with: Vec<Value> = recorded.lock().unwrap().drain(..).collect();
+        assert_eq!(recorded_with.len(), 3);
+        for req in &recorded_with {
+            assert!(
+                req.to_string().contains("PROJECT_RULE_SENTINEL"),
+                "expected config instructions when no_instructions=false: {req}"
+            );
+        }
+
+        let without_instr = handle(&client, &base, &make_req(2, true)).await.unwrap();
+        assert_eq!(
+            without_instr["result"]["isError"], false,
+            "got: {without_instr}"
+        );
+        let recorded_without: Vec<Value> = recorded.lock().unwrap().drain(..).collect();
+        assert_eq!(recorded_without.len(), 3);
+        for req in &recorded_without {
+            assert!(
+                !req.to_string().contains("PROJECT_RULE_SENTINEL"),
+                "expected no config instructions when no_instructions=true: {req}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mercury_batch_fail_fast_stops_queued_jobs_with_mcp_skip_reason() {
+        let server = crate::test_support::MockServer::start(|hit| {
+            if hit == 1 {
+                // First job returns truncated output -> ok: false.
+                (
+                    200,
+                    json!({
+                        "model": "stub",
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "partial" },
+                            "finish_reason": "length"
+                        }],
+                        "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                    }),
+                )
+            } else {
+                (200, crate::test_support::ok_completion_body("ok"))
+            }
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let base = default_options(1);
+
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "fail_fast": true,
+                        "jobs": [
+                            {"id": "j0", "op": "gen", "prompt": "first"},
+                            {"id": "j1", "op": "gen", "prompt": "second"},
+                            {"id": "j2", "op": "gen", "prompt": "third"}
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(server.count(), 1, "fail_fast must not launch queued jobs");
+        assert_eq!(reply["result"]["isError"], true);
+        let results = reply["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["id"], "j0");
+        assert_eq!(results[0]["ok"], false);
+        assert_eq!(results[0]["truncated"], true);
+        for (i, expected_id) in [(1, "j1"), (2, "j2")] {
+            assert_eq!(results[i]["id"], expected_id);
+            assert_eq!(results[i]["ok"], false);
+            assert_eq!(results[i]["error"], "skipped due to fail_fast");
+        }
+    }
+
+    #[tokio::test]
+    async fn mercury_batch_reports_jobs_index_paths_on_invalid_params() {
+        let client = test_client();
+        let base = default_options(1);
+
+        let cases = [
+            // Unknown key in jobs[1]
+            (
+                json!([
+                    {"op": "gen", "prompt": "ok"},
+                    {"op": "gen", "prompt": "bad", "lines": "1:5"}
+                ]),
+                "unknown field `lines`",
+            ),
+            // Invalid type in jobs[1]
+            (
+                json!([
+                    {"op": "gen", "prompt": "ok"},
+                    {"op": "gen", "prompt": 123}
+                ]),
+                "invalid type",
+            ),
+            // Invalid selector in jobs[1]
+            (
+                json!([
+                    {"op": "gen", "prompt": "ok"},
+                    {"op": "edit", "file": "a.rs", "instruction": "x", "lines": "1:2", "symbol": "foo"}
+                ]),
+                "at most one",
+            ),
+            // Non-object element in jobs[1]
+            (
+                json!([
+                    {"op": "gen", "prompt": "ok"},
+                    "not-an-object"
+                ]),
+                "invalid type",
+            ),
+        ];
+
+        for (idx, (jobs, expected_detail)) in cases.into_iter().enumerate() {
+            let reply = handle(
+                &client,
+                &base,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_batch",
+                        "arguments": { "jobs": jobs }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "case {idx} reply: {reply}");
+            let msg = reply["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("jobs[1]"),
+                "case {idx} expected jobs[1] in error: {msg}"
+            );
+            assert!(
+                !msg.contains("batch line"),
+                "case {idx} must not mention batch line: {msg}"
+            );
+            assert!(
+                msg.contains(expected_detail),
+                "case {idx} expected `{expected_detail}` in error: {msg}"
+            );
+        }
     }
 
     #[tokio::test]
