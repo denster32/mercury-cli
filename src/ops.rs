@@ -13,11 +13,12 @@ use anyhow::{bail, Context, Result};
 use futures::future::{BoxFuture, Either};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
-use crate::tasks::{self, EditRequest, FillRequest, Meta};
+use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -279,6 +280,28 @@ pub struct DryRunPreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     pub messages: Vec<Message>,
+}
+
+impl DryRunPreview {
+    pub fn for_gen(client: &Client, req: &GenRequest) -> Result<Self> {
+        let (messages, chat_opts) = tasks::prepare_gen(req);
+        let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+        Ok(Self {
+            estimate,
+            lines: None,
+            line: None,
+            messages,
+        })
+    }
+
+    pub fn to_json_envelope(&self) -> Result<Value> {
+        let mut val = serde_json::to_value(self)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("dry_run".into(), json!(true));
+        }
+        Ok(val)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4072,5 +4095,69 @@ mod order_tests {
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
         assert_eq!(merged_timeout.temperature, Some(0.2));
+    }
+
+    #[test]
+    fn dry_run_preview_to_json_envelope_inserts_ok_and_dry_run() {
+        let preview = DryRunPreview {
+            estimate: RequestEstimate {
+                provider: "stub".into(),
+                model: "stub-model".into(),
+                diffusion: true,
+                prompt_tokens: 42,
+                max_completion_tokens: 128,
+                cost_usd: Some(0.0015),
+            },
+            lines: None,
+            line: None,
+            messages: vec![Message::user("hello")],
+        };
+
+        let val = preview.to_json_envelope().unwrap();
+        assert_eq!(val["ok"], json!(true));
+        assert_eq!(val["dry_run"], json!(true));
+        assert_eq!(val["provider"], json!("stub"));
+        assert_eq!(val["model"], json!("stub-model"));
+        assert_eq!(val["diffusion"], json!(true));
+        assert_eq!(val["prompt_tokens"], json!(42));
+        assert_eq!(val["max_completion_tokens"], json!(128));
+        assert_eq!(val["cost_usd"], json!(0.0015));
+        assert_eq!(val["messages"].as_array().unwrap().len(), 1);
+        assert!(val.get("lines").is_none());
+        assert!(val.get("line").is_none());
+    }
+
+    #[test]
+    fn dry_run_preview_for_gen_prepares_messages_and_charges_estimate() {
+        let mut provider = crate::test_support::stub_provider("http://127.0.0.1:1/v1");
+        provider.price_in_per_mtok = Some(1.0);
+        provider.price_out_per_mtok = Some(2.0);
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(Some(1.0)),
+        );
+        let req = GenRequest {
+            prompt: "Write a helper".into(),
+            system: None,
+            instructions: None,
+            context: vec![],
+            code_only: false,
+            schema: None,
+            max_tokens: Some(64),
+            temperature: None,
+        };
+
+        let preview = DryRunPreview::for_gen(&client, &req).unwrap();
+        assert_eq!(preview.estimate.provider, "stub");
+        assert_eq!(preview.estimate.max_completion_tokens, 64);
+        assert!(preview.lines.is_none());
+        assert!(preview.line.is_none());
+        assert!(!preview.messages.is_empty());
+        assert!(client.ledger.spent() > 0.0);
+
+        let envelope = preview.to_json_envelope().unwrap();
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["dry_run"], json!(true));
+        assert_eq!(envelope["provider"], json!("stub"));
     }
 }
