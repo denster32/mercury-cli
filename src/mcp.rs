@@ -207,8 +207,14 @@ fn tool_list() -> Value {
             "prompt_tokens": {"type": "integer"},
             "max_completion_tokens": {"type": "integer"},
             "cost_usd": {"type": ["number", "null"]},
-            "lines": {"type": "string"},
-            "line": {"type": "integer"},
+            "lines": {
+                "type": "string",
+                "description": "Resolved 1-based inclusive START:END line range for edits, or comma-separated 1-based line numbers for multi-marker fills."
+            },
+            "line": {
+                "type": "integer",
+                "description": "Resolved 1-based line number for a single-marker fill."
+            },
             "messages": {"type": "array", "items": message_schema}
         },
         "required": [
@@ -374,13 +380,9 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
-                "required": [],
-                "oneOf": [
-                    {"required": ["file"]},
-                    {"required": ["files"]}
-                ]
+                "required": []
             },
             "outputSchema": run_report_schema
         },
@@ -668,6 +670,55 @@ async fn generate_with_progress(
     Ok(r)
 }
 
+struct FileToolExec<'a> {
+    context_files: &'a [PathBuf],
+    include_ignored: bool,
+    overrides: &'a ExecOverrides,
+    verify: &'a VerifyOptions,
+    dry_run: bool,
+}
+
+async fn run_file_tool(
+    client: &Client,
+    base: &RunOptions,
+    locks: &WorkspaceLocks,
+    files: Vec<PathBuf>,
+    exec: FileToolExec<'_>,
+    task: FileTask,
+) -> std::result::Result<(Value, bool), McpError> {
+    let client = client
+        .with_optional_profile(exec.overrides.profile.as_deref())
+        .map_err(McpError::ToolExecution)?;
+    let dry_run = base.dry_run || exec.dry_run;
+    let write = exec.verify.effective_write();
+    let (_guard, normalized_paths) = if write && !dry_run {
+        locks.acquire(exec.verify.verify.is_some(), &files).await
+    } else {
+        (None, None)
+    };
+    let jobs: Vec<FileJob> = files
+        .into_iter()
+        .map(|path| FileJob {
+            path,
+            task: task.clone(),
+        })
+        .collect();
+    let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
+    opts.dry_run = dry_run;
+    opts.context = ops::read_context_with_options(
+        exec.context_files,
+        ops::ContextOptions {
+            include_ignored: exec.include_ignored,
+        },
+    )
+    .await
+    .map_err(McpError::ToolExecution)?;
+    let report =
+        ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref()).await;
+    let value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+    Ok((value, report.ok))
+}
+
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
@@ -695,53 +746,25 @@ async fn call_tool(
                 parsed.symbol.as_deref(),
             )
             .map_err(McpError::InvalidParams)?;
-            let client = client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(McpError::ToolExecution)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
                 .map_err(McpError::InvalidParams)?;
-            let dry_run = base.dry_run || parsed.dry_run;
-            let write = parsed.verify.effective_write();
-            let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(parsed.verify.verify.is_some(), &parsed.files)
-                    .await
-            } else {
-                (None, None)
+            let exec = FileToolExec {
+                context_files: &parsed.context_files,
+                include_ignored: parsed.include_ignored,
+                overrides: &parsed.overrides,
+                verify: &parsed.verify,
+                dry_run: parsed.dry_run,
             };
-            let jobs: Vec<FileJob> = parsed
-                .files
-                .iter()
-                .cloned()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: parsed.instruction.clone(),
-                        lines: parsed.lines.clone(),
-                        regex: parsed.regex.clone(),
-                        symbol: parsed.symbol.clone(),
-                        system: parsed.system.clone(),
-                        no_instructions: parsed.no_instructions,
-                        skip_safety_guards: parsed.skip_safety_guards,
-                    },
-                })
-                .collect();
-            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-            opts.dry_run = dry_run;
-            opts.context = ops::read_context_with_options(
-                &parsed.context_files,
-                ops::ContextOptions {
-                    include_ignored: parsed.include_ignored,
-                },
-            )
-            .await
-            .map_err(McpError::ToolExecution)?;
-            let report =
-                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
-                    .await;
-            let value =
-                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            let task = FileTask::Edit {
+                instruction: parsed.instruction,
+                lines: parsed.lines,
+                regex: parsed.regex,
+                symbol: parsed.symbol,
+                system: parsed.system,
+                no_instructions: parsed.no_instructions,
+                skip_safety_guards: parsed.skip_safety_guards,
+            };
+            run_file_tool(client, base, locks, parsed.files, exec, task).await
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -766,44 +789,23 @@ async fn call_tool(
                     )));
                 }
             };
-            let client = client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(McpError::ToolExecution)?;
-            let dry_run = base.dry_run || parsed.dry_run;
-            let write = parsed.verify.effective_write();
-            let (_guard, normalized_paths) = if write && !dry_run {
-                locks.acquire(parsed.verify.verify.is_some(), &files).await
-            } else {
-                (None, None)
+            if let Some(m) = parsed.marker.as_deref() {
+                tasks::validate_fill_marker(m).map_err(McpError::InvalidParams)?;
+            }
+            let exec = FileToolExec {
+                context_files: &parsed.context_files,
+                include_ignored: parsed.include_ignored,
+                overrides: &parsed.overrides,
+                verify: &parsed.verify,
+                dry_run: parsed.dry_run,
             };
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Fill {
-                        marker: parsed.marker.clone(),
-                        hint: parsed.hint.clone(),
-                        system: parsed.system.clone(),
-                        no_instructions: parsed.no_instructions,
-                    },
-                })
-                .collect();
-            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-            opts.dry_run = dry_run;
-            opts.context = ops::read_context_with_options(
-                &parsed.context_files,
-                ops::ContextOptions {
-                    include_ignored: parsed.include_ignored,
-                },
-            )
-            .await
-            .map_err(McpError::ToolExecution)?;
-            let report =
-                ops::run_jobs_with_normalized(&client, &jobs, &opts, normalized_paths.as_deref())
-                    .await;
-            let value =
-                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            let task = FileTask::Fill {
+                marker: parsed.marker,
+                hint: parsed.hint,
+                system: parsed.system,
+                no_instructions: parsed.no_instructions,
+            };
+            run_file_tool(client, base, locks, files, exec, task).await
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -845,22 +847,11 @@ async fn call_tool(
                 temperature: opts.temperature,
             };
             if dry_run {
-                let (messages, chat_opts) = tasks::prepare_gen(&req);
-                let estimate = client
-                    .dry_run_charge(&messages, &chat_opts)
-                    .map_err(|e| McpError::ToolExecution(e.into()))?;
-                let preview = ops::DryRunPreview {
-                    estimate,
-                    lines: None,
-                    line: None,
-                    messages,
-                };
-                let mut val = serde_json::to_value(&preview)
-                    .map_err(|e| McpError::ToolExecution(e.into()))?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("ok".into(), json!(true));
-                    obj.insert("dry_run".into(), json!(true));
-                }
+                let preview =
+                    ops::DryRunPreview::for_gen(&client, &req).map_err(McpError::ToolExecution)?;
+                let val = preview
+                    .to_json_envelope()
+                    .map_err(McpError::ToolExecution)?;
                 return Ok((val, true));
             }
             let r = match progress {
@@ -923,21 +914,9 @@ async fn call_tool(
                 normalized_paths.as_deref(),
             )
             .await;
-            let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
-            let ok = verify_ok
-                && report
-                    .results
-                    .iter()
-                    .all(|r| r["ok"].as_bool().unwrap_or(false));
-            let mut body = json!({ "ok": ok, "results": report.results });
-            if dry_run {
-                body["dry_run"] = json!(true);
-            }
-            if let Some(v) = report.verify {
-                body["verify"] =
-                    serde_json::to_value(v).map_err(|e| McpError::ToolExecution(e.into()))?;
-            }
-            Ok((body, ok))
+            report
+                .to_json_envelope(dry_run)
+                .map_err(McpError::ToolExecution)
         }
         other => Err(McpError::InvalidParams(anyhow::anyhow!(
             "unknown tool `{other}`"
@@ -1869,6 +1848,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mcp_tool_schemas_avoid_top_level_one_of_and_document_dry_run_preview() {
+        let tools_val = tool_list();
+        let tools = tools_val.as_array().unwrap();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let input_schema = &tool["inputSchema"];
+            assert!(
+                input_schema.get("oneOf").is_none(),
+                "tool `{name}` must not use top-level `oneOf` in inputSchema"
+            );
+        }
+
+        let fill_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mercury_fill")
+            .expect("mercury_fill tool missing");
+        let fill_dry_run_desc = fill_tool["inputSchema"]["properties"]["dry_run"]["description"]
+            .as_str()
+            .expect("mercury_fill dry_run description missing");
+        assert!(
+            fill_dry_run_desc.contains("resolved marker lines")
+                && fill_dry_run_desc.contains("assembled prompts"),
+            "unexpected mercury_fill dry_run description: {fill_dry_run_desc}"
+        );
+
+        let dry_run_props = &fill_tool["outputSchema"]["properties"]["files"]["items"]
+            ["properties"]["dry_run"]["properties"];
+        let line_desc = dry_run_props["line"]["description"]
+            .as_str()
+            .expect("dry_run_preview_schema.line missing description");
+        assert!(
+            line_desc.contains("1-based") && line_desc.contains("single-marker"),
+            "unexpected dry_run_preview_schema.line description: {line_desc}"
+        );
+        let lines_desc = dry_run_props["lines"]["description"]
+            .as_str()
+            .expect("dry_run_preview_schema.lines missing description");
+        assert!(
+            lines_desc.contains("START:END") && lines_desc.contains("comma-separated"),
+            "unexpected dry_run_preview_schema.lines description: {lines_desc}"
+        );
+    }
+
     #[tokio::test]
     async fn mcp_tools_apply_per_call_temperature_and_schema_file_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2601,5 +2624,57 @@ mod tests {
             allowed["result"]["structuredContent"]["results"][0]["changed"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn mercury_fill_rejects_empty_and_whitespace_markers_as_invalid_params() {
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::config::Provider {
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    model: "m".into(),
+                    diffusion: false,
+                    api_key_env: None,
+                    price_in_per_mtok: None,
+                    price_out_per_mtok: None,
+                    extra: Default::default(),
+                    profiles: Default::default(),
+                    timeout_secs: Some(1),
+                    request_usage_cost: false,
+                },
+            )],
+            Ledger::new(None),
+        );
+        let base = default_options(1);
+
+        for marker in ["", "   ", "\t"] {
+            let reply = handle(
+                &client,
+                &base,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_fill",
+                        "arguments": {
+                            "file": "a.rs",
+                            "marker": marker
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "reply: {reply}");
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("marker"),
+                "reply: {reply}"
+            );
+        }
     }
 }

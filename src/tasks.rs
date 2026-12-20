@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -299,6 +299,15 @@ pub fn validate_edit_selectors(
         if name.trim().is_empty() {
             return Err(UsageError::new("symbol name cannot be empty").into());
         }
+    }
+    Ok(())
+}
+
+/// Validate that a fill marker is not empty or whitespace-only, returning
+/// [`UsageError`] on deterministic input errors.
+pub fn validate_fill_marker(marker: &str) -> Result<()> {
+    if marker.trim().is_empty() {
+        return Err(UsageError::new("marker cannot be empty or whitespace-only").into());
     }
     Ok(())
 }
@@ -1314,21 +1323,19 @@ const GUARD_HINT: &str =
      (skip_safety_guards: true) to override.";
 
 fn is_placeholder_comment(line: &str) -> bool {
-    static RE_ELLIPSIS_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_KEYWORD_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let re_a = RE_ELLIPSIS_FIRST.get_or_init(|| {
+    static RE_ELLIPSIS_FIRST: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)^\s*(?://|#|/\*|--|<!--)\s*(?:\.{3}|…)\s*[(\[]?\s*(?:existing|rest|remaining|unchanged|omitted|elided|other|more|previous|original|same|keep|snip|truncated|code|file|content|methods|functions|imports|implementation)\b",
         )
         .expect("valid placeholder regex")
     });
-    let re_b = RE_KEYWORD_FIRST.get_or_init(|| {
+    static RE_KEYWORD_FIRST: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)^\s*(?://|#|/\*|--|<!--)\s*[(\[]?\s*(?:existing\s+code|rest\s+of\s+(?:the\s+)?(?:file|code)|remaining\s+(?:code|file|lines|methods|functions)|unchanged\s+(?:code|lines)|code\s+(?:omitted|unchanged|elided|truncated))\s*[)\]]?\s*(?:\.{3}|…|\*/|-->|$)",
         )
         .expect("valid placeholder regex")
     });
-    re_a.is_match(line) || re_b.is_match(line)
+    RE_ELLIPSIS_FIRST.is_match(line) || RE_KEYWORD_FIRST.is_match(line)
 }
 
 fn introduced_placeholder_marker(original: &str, new_content: &str) -> Option<String> {
@@ -1351,53 +1358,50 @@ fn introduced_placeholder_marker(original: &str, new_content: &str) -> Option<St
 }
 
 fn top_level_import_count(path: &Path, content: &str) -> Option<usize> {
-    static RE_RS: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_JS: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_PY: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_GO: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_JAVA: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_RS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+")
+            .expect("valid rs import regex")
+    });
+    static RE_JS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(?:import\s+|(?:const|let|var)\s+.+=\s*require\s*\()")
+            .expect("valid js import regex")
+    });
+    static RE_PY: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(?:import\s+|from\s+\S+\s+import\s+)")
+            .expect("valid py import regex")
+    });
+    static RE_GO: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^import(?:\s+|\()").expect("valid go import regex")
+    });
+    static RE_JAVA: LazyLock<regex_lite::Regex> =
+        LazyLock::new(|| regex_lite::Regex::new(r"^import\s+").expect("valid java import regex"));
 
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let re = match ext.as_str() {
-        "rs" => RE_RS.get_or_init(|| {
-            regex_lite::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+")
-                .expect("valid rs import regex")
-        }),
-        "ts" | "tsx" | "js" | "jsx" => RE_JS.get_or_init(|| {
-            regex_lite::Regex::new(r"^(?:import\s+|(?:const|let|var)\s+.+=\s*require\s*\()")
-                .expect("valid js import regex")
-        }),
-        "py" => RE_PY.get_or_init(|| {
-            regex_lite::Regex::new(r"^(?:import\s+|from\s+\S+\s+import\s+)")
-                .expect("valid py import regex")
-        }),
-        "go" => RE_GO.get_or_init(|| {
-            regex_lite::Regex::new(r"^import(?:\s+|\()").expect("valid go import regex")
-        }),
-        "java" => RE_JAVA.get_or_init(|| {
-            regex_lite::Regex::new(r"^import\s+").expect("valid java import regex")
-        }),
+        "rs" => &*RE_RS,
+        "ts" | "tsx" | "js" | "jsx" => &*RE_JS,
+        "py" => &*RE_PY,
+        "go" => &*RE_GO,
+        "java" => &*RE_JAVA,
         _ => return None,
     };
     Some(content.lines().filter(|l| re.is_match(l)).count())
 }
 
 fn instruction_mentions_removing_imports(instruction: &str) -> bool {
-    static RE_IMPORT: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_REMOVE: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let re_import = RE_IMPORT.get_or_init(|| {
+    static RE_IMPORT: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)\b(?:imports?|use\s+(?:statements?|declarations?|items?|lines?)|unused\s+uses?|extern\s+crate|requires?|dependenc(?:y|ies))\b",
         )
         .expect("valid import intent regex")
     });
-    let re_remove = RE_REMOVE.get_or_init(|| {
+    static RE_REMOVE: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)\b(?:remov\w*|delet\w*|drop\w*|strip\w*|clean\w*|prun\w*|unused|clear\w*|eliminat\w*)\b",
         )
         .expect("valid removal intent regex")
     });
-    re_import.is_match(instruction) && re_remove.is_match(instruction)
+    RE_IMPORT.is_match(instruction) && RE_REMOVE.is_match(instruction)
 }
 
 fn check_edit_guards(req: &EditRequest<'_>, new_content: &str) -> Result<()> {
@@ -1600,9 +1604,7 @@ pub struct PreparedFill<'a> {
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
-    if req.marker.trim().is_empty() {
-        bail!("{display}: marker cannot be empty or whitespace-only");
-    }
+    validate_fill_marker(req.marker).map_err(|e| UsageError::new(format!("{display}: {e}")))?;
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -3291,6 +3293,35 @@ export function target() {
             .expect("empty/whitespace marker should fail")
             .to_string();
             assert!(err.contains("empty"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_fill_marker_checks_empty_and_preserves_usage_error() {
+        assert!(validate_fill_marker(DEFAULT_FILL_MARKER).is_ok());
+        assert!(validate_fill_marker("TODO:FILL").is_ok());
+        for bad in ["", " ", "\t\n"] {
+            let err = validate_fill_marker(bad).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()), "got: {err:#}");
+            assert!(err.to_string().contains("empty"), "got: {err}");
+
+            let prep_err = prepare_fill(&FillRequest {
+                path: Path::new("a.rs"),
+                original: "fn main() {}\n",
+                marker: bad,
+                hint: None,
+                context: &[],
+                instructions: None,
+                system: None,
+                temperature: None,
+                max_tokens: None,
+            })
+            .err()
+            .expect("empty/whitespace marker should fail");
+            assert!(
+                prep_err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain, got: {prep_err:#}"
+            );
         }
     }
 

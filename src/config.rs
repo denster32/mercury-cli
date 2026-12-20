@@ -441,6 +441,30 @@ fn log_file_env() -> Option<String> {
     non_empty_env("MERCURY_LOG_FILE")
 }
 
+/// Returns true when a USD budget limit is a finite number strictly greater than 0.
+pub fn is_valid_positive_usd(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+/// Validate that a USD budget limit is a finite number strictly greater than 0.
+pub fn validate_positive_usd(value: f64, label: &str) -> Result<f64> {
+    if !is_valid_positive_usd(value) {
+        bail!("{label} must be a finite number greater than 0");
+    }
+    Ok(value)
+}
+
+fn validate_non_negative_price(name: &str, field: &str, value: Option<f64>) -> Result<()> {
+    if let Some(price) = value {
+        if !price.is_finite() || price < 0.0 {
+            bail!(
+                "provider `{name}` has invalid `{field}`: must be a finite number greater than or equal to 0"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     let base_url = provider.base_url.trim();
     if base_url.is_empty() {
@@ -454,6 +478,11 @@ fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     if provider.model.trim().is_empty() {
         bail!("provider `{name}` has empty `model`");
     }
+    if provider.timeout_secs == Some(0) {
+        bail!("provider `{name}` has invalid `timeout_secs`: must be greater than 0");
+    }
+    validate_non_negative_price(name, "price_in_per_mtok", provider.price_in_per_mtok)?;
+    validate_non_negative_price(name, "price_out_per_mtok", provider.price_out_per_mtok)?;
     Ok(())
 }
 
@@ -870,9 +899,7 @@ impl Config {
         }
 
         if let Some(limit) = merged.max_cost_usd {
-            if !limit.is_finite() || limit <= 0.0 {
-                bail!("config field `max_cost_usd` must be a finite number greater than 0");
-            }
+            validate_positive_usd(limit, "config field `max_cost_usd`")?;
         }
 
         let local_configured = merged.providers.contains_key("local");
@@ -1450,7 +1477,7 @@ fn redact_toml_value(val: &toml::Value) -> serde_json::Value {
     }
 }
 
-fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
+pub fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
     map.iter()
         .map(|(k, v)| {
             let rv = if is_secret_key(k) {
@@ -2833,5 +2860,64 @@ instructions = "Global inline rule"
             report_file.instructions.char_count,
             "Project file rule".chars().count()
         );
+    }
+
+    #[test]
+    fn validate_positive_usd_accepts_positive_and_rejects_invalid() {
+        assert_eq!(validate_positive_usd(0.0001, "--max-cost").unwrap(), 0.0001);
+        assert_eq!(validate_positive_usd(1.5, "--max-cost").unwrap(), 1.5);
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_positive_usd(bad, "--max-cost")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--max-cost"), "got: {err}");
+            assert!(err.contains("finite number greater than 0"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_provider_checks_timeout_and_price_bounds() {
+        let make_provider = |timeout_secs, price_in, price_out| {
+            let mut file = ConfigFile::default();
+            file.providers.insert(
+                "custom".into(),
+                ProviderOverride {
+                    base_url: Some("https://example.com/v1".into()),
+                    model: Some("m".into()),
+                    timeout_secs,
+                    price_in_per_mtok: price_in,
+                    price_out_per_mtok: price_out,
+                    ..ProviderOverride::default()
+                },
+            );
+            Config::from_file(file, vec![])
+        };
+
+        // Zero pricing and positive timeout are valid (matches local preset).
+        assert!(make_provider(Some(1), Some(0.0), Some(0.0)).is_ok());
+
+        let err = make_provider(Some(0), None, None).unwrap_err().to_string();
+        assert!(
+            err.contains("custom") && err.contains("timeout_secs"),
+            "got: {err}"
+        );
+
+        for bad in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err_in = make_provider(Some(10), Some(bad), Some(0.0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_in.contains("custom") && err_in.contains("price_in_per_mtok"),
+                "got: {err_in}"
+            );
+
+            let err_out = make_provider(Some(10), Some(0.0), Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_out.contains("custom") && err_out.contains("price_out_per_mtok"),
+                "got: {err_out}"
+            );
+        }
     }
 }
