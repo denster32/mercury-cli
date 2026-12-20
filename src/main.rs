@@ -1072,9 +1072,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 .providers
                 .iter()
                 .map(|(name, p)| {
+                    let profile_params: std::collections::BTreeMap<_, _> = p
+                        .profiles
+                        .iter()
+                        .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                        .collect();
                     json!({
                         "name": name,
-                        "base_url": p.base_url,
+                        "base_url": config::redact_url(&p.base_url),
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
@@ -1084,8 +1089,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         "price_out_per_mtok": p.price_out_per_mtok,
                         "request_usage_cost": p.request_usage_cost,
                         "timeout_secs": p.timeout_secs,
-                        "extra": p.extra,
-                        "profile_params": p.profiles,
+                        "extra": config::redact_toml_map(&p.extra),
+                        "profile_params": profile_params,
                     })
                 })
                 .collect();
@@ -1143,7 +1148,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         status,
                         if p.diffusion { "diffusion" } else { "autoreg" },
                         p.model,
-                        p.base_url,
+                        config::redact_url(&p.base_url),
                         meta.join("  "),
                     );
                     if !p.profiles.is_empty() {
@@ -1152,14 +1157,16 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                     if verbose {
                         if !p.extra.is_empty() {
-                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
+                            let redacted_extra = config::redact_toml_map(&p.extra);
+                            println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
                         }
                         for (prof_name, fields) in &p.profiles {
                             if !fields.is_empty() {
+                                let redacted_fields = config::redact_toml_map(fields);
                                 println!(
                                     "{:<12} profile {prof_name}: {}",
                                     "",
-                                    format_toml_map(fields)
+                                    format_toml_map(&redacted_fields)
                                 );
                             }
                         }
@@ -1195,7 +1202,7 @@ fn format_provider_pricing(p: &config::Provider) -> String {
     }
 }
 
-fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
     map.iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
