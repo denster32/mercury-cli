@@ -81,7 +81,7 @@ mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop d
 # Inspect, benchmark, request logs, and shell completions.
 mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)
 mercury providers --verbose
-mercury config                                                     # show merged settings, sources, and redacted provider config (alias: mercury config show)
+mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
