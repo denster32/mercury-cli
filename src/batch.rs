@@ -321,24 +321,30 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
                 system,
                 no_instructions,
                 overrides,
-            } => Job::File {
-                id: id.unwrap_or_else(default_id),
-                job: FileJob {
-                    path: file,
-                    task: FileTask::Fill {
-                        marker,
-                        hint,
-                        system,
-                        no_instructions,
+            } => {
+                if let Some(m) = marker.as_deref() {
+                    tasks::validate_fill_marker(m)
+                        .map_err(|e| UsageError::new(format!("batch line {}: {e}", n + 1)))?;
+                }
+                Job::File {
+                    id: id.unwrap_or_else(default_id),
+                    job: FileJob {
+                        path: file,
+                        task: FileTask::Fill {
+                            marker,
+                            hint,
+                            system,
+                            no_instructions,
+                        },
                     },
-                },
-                context,
-                include_ignored,
-                max_tokens: overrides.max_tokens,
-                temperature: overrides.temperature,
-                profile: overrides.profile,
-                raw_line: line.to_string(),
-            },
+                    context,
+                    include_ignored,
+                    max_tokens: overrides.max_tokens,
+                    temperature: overrides.temperature,
+                    profile: overrides.profile,
+                    raw_line: line.to_string(),
+                }
+            }
             RawJob::Gen {
                 id,
                 prompt,
@@ -1711,5 +1717,36 @@ mod tests {
         assert_eq!(vf_body["verify"]["command"], json!("cargo test"));
         assert_eq!(vf_body["verify"]["passed"], json!(false));
         assert_eq!(vf_body["verify"]["exit_code"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn parse_rejects_empty_and_whitespace_fill_markers() {
+        for marker in ["", "   ", "\t\n"] {
+            let input = format!(
+                "{}\n{}\n",
+                json!({"id": "g1", "op": "gen", "prompt": "ok"}),
+                json!({"id": "f1", "op": "fill", "file": "a.rs", "marker": marker})
+            );
+            let err = parse(&input)
+                .await
+                .err()
+                .expect("invalid fill marker must fail");
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError, got: {err:#}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("batch line 2"), "got: {msg}");
+            assert!(msg.contains("marker"), "got: {msg}");
+        }
+
+        // Omitted marker and non-empty marker parse cleanly.
+        let valid = format!(
+            "{}\n{}\n",
+            json!({"id": "f1", "op": "fill", "file": "a.rs"}),
+            json!({"id": "f2", "op": "fill", "file": "b.rs", "marker": "CUSTOM:HOLE"})
+        );
+        let jobs = parse(&valid).await.unwrap();
+        assert_eq!(jobs.len(), 2);
     }
 }
