@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -443,6 +443,20 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
 
 fn print_verify_status(verify: Option<&VerifyReport>) {
     write_verify_status(verify, &mut std::io::stderr());
+}
+
+async fn write_failed_out(
+    path: Option<&Path>,
+    dry_run: bool,
+    raw_lines: &[String],
+    results: &[Value],
+) -> Option<anyhow::Error> {
+    let path = path.filter(|_| !dry_run)?;
+    let content = batch::failed_jsonl(raw_lines, results);
+    ops::write_atomic(path, &content)
+        .await
+        .with_context(|| format!("writing --failed-out {}", path.display()))
+        .err()
 }
 
 fn is_length_truncation_error(err: Option<&str>) -> bool {
@@ -963,6 +977,9 @@ async fn run(cli: Cli) -> Result<u8> {
             fail_fast,
             apply,
         } => {
+            if let Some(path) = failed_out.as_deref() {
+                ops::validate_output_path(path)?;
+            }
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -991,27 +1008,40 @@ async fn run(cli: Cli) -> Result<u8> {
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
-            if let Some(path) = failed_out.as_deref().filter(|_| !ctx.g.dry_run) {
-                let content = batch::failed_jsonl(&raw_lines, &report.results);
-                ops::write_atomic(path, &content)
-                    .await
-                    .with_context(|| format!("writing --failed-out {}", path.display()))?;
-            }
             let failed = report
                 .results
                 .iter()
                 .filter(|r| !r["ok"].as_bool().unwrap_or(false))
                 .count();
-            if ctx.g.json {
-                // One object, like `edit --json`: verify lands in the payload, not on stderr.
-                let (body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+            let failed_out_err = if ctx.g.json {
+                let err = write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await;
+                // One object, like `edit --json`: verify and any --failed-out error land in the payload, not on stderr.
+                let (mut body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+                if let Some(e) = &err {
+                    body["ok"] = json!(false);
+                    body["error"] = json!(format!("{e:#}"));
+                }
                 println!("{}", serde_json::to_string_pretty(&body)?);
+                err
             } else {
                 for r in &report.results {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref());
-            }
+                write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await
+            };
             if ctx.g.dry_run {
                 let est_cost = report
                     .results
@@ -1028,6 +1058,12 @@ async fn run(cli: Cli) -> Result<u8> {
                     started.elapsed().as_secs_f64(),
                     client.ledger.spent()
                 ));
+            }
+            if let Some(err) = failed_out_err {
+                if !ctx.g.json {
+                    eprintln!("mercury: error: {err:#}");
+                }
+                return Ok(exit::ERROR);
             }
             let any_ok = report
                 .results
