@@ -361,12 +361,16 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
     }
 }
 
-fn dry_run_one(
-    client: &Client,
-    job: &FileJob,
-    original: &str,
-    opts: &RunOptions,
-) -> Result<DryRunPreview> {
+enum FileRequest<'a> {
+    Edit(EditRequest<'a>),
+    Fill(FillRequest<'a>),
+}
+
+fn build_file_request<'a>(
+    job: &'a FileJob,
+    original: &'a str,
+    opts: &'a RunOptions,
+) -> Result<FileRequest<'a>> {
     match &job.task {
         FileTask::Edit {
             instruction,
@@ -387,7 +391,7 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_edit(&EditRequest {
+            Ok(FileRequest::Edit(EditRequest {
                 path: &job.path,
                 original,
                 instruction,
@@ -398,14 +402,7 @@ fn dry_run_one(
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-            })?;
-            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
-            Ok(DryRunPreview {
-                estimate,
-                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
-                line: None,
-                messages: prepared.messages,
-            })
+            }))
         }
         FileTask::Fill {
             marker,
@@ -416,7 +413,7 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_fill(&FillRequest {
+            Ok(FileRequest::Fill(FillRequest {
                 path: &job.path,
                 original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
@@ -426,7 +423,25 @@ fn dry_run_one(
                 system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
-            })?;
+            }))
+        }
+    }
+}
+
+fn dry_run_one(client: &Client, request: &FileRequest<'_>) -> Result<DryRunPreview> {
+    match request {
+        FileRequest::Edit(req) => {
+            let prepared = tasks::prepare_edit(req)?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
+                line: None,
+                messages: prepared.messages,
+            })
+        }
+        FileRequest::Fill(req) => {
+            let prepared = tasks::prepare_fill(req)?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -477,8 +492,12 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
+    let request = match build_file_request(job, &original, opts) {
+        Ok(req) => req,
+        Err(e) => return failed(&job.path, format!("{e:#}")),
+    };
     if opts.dry_run {
-        return match dry_run_one(client, job, &original, opts) {
+        return match dry_run_one(client, &request) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
@@ -488,74 +507,13 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             Err(e) => failed(&job.path, format!("{e:#}")),
         };
     }
-    let result = match &job.task {
-        FileTask::Edit {
-            instruction,
-            lines,
-            regex,
-            symbol,
-            system,
-            no_instructions,
-            skip_safety_guards,
-        } => {
-            let range = match tasks::resolve_edit_range_for_path(
-                Some(&job.path),
-                &original,
-                lines.as_deref(),
-                regex.as_deref(),
-                symbol.as_deref(),
-            ) {
-                Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("{e:#}")),
-            };
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::edit(
-                client,
-                &EditRequest {
-                    path: &job.path,
-                    original: &original,
-                    instruction,
-                    range,
-                    context: &opts.context,
-                    instructions,
-                    system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
-                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-                },
-            )
+    let result = match request {
+        FileRequest::Edit(req) => tasks::edit(client, &req)
             .await
-            .map(|o| (o.new_content, o.meta))
-        }
-        FileTask::Fill {
-            marker,
-            hint,
-            system,
-            no_instructions,
-        } => {
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::fill_with_concurrency(
-                client,
-                &FillRequest {
-                    path: &job.path,
-                    original: &original,
-                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                    hint: hint.as_deref(),
-                    context: &opts.context,
-                    instructions,
-                    system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
-                },
-                opts.concurrency,
-            )
+            .map(|o| (o.new_content, o.meta)),
+        FileRequest::Fill(req) => tasks::fill_with_concurrency(client, &req, opts.concurrency)
             .await
-            .map(|o| (o.new_content, o.meta))
-        }
+            .map(|o| (o.new_content, o.meta)),
     };
     match result {
         Err(e) => failed(&job.path, format!("{e:#}")),
@@ -3665,6 +3623,173 @@ mod tests {
         let got = read_context(&[root.join("**/*.toml")]).await.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, "linked-toml");
+    }
+
+    #[test]
+    fn build_file_request_edit_gates_instructions_and_merges_safety_guards() {
+        let original = "fn one() {}\nfn two() {}\n";
+        let base_opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// context".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.3),
+            max_tokens: Some(256),
+            skip_safety_guards: false,
+            ..Default::default()
+        };
+
+        // Instructions enabled, job-level and opts-level guards both false.
+        let job = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: Some("1:1".into()),
+                regex: None,
+                symbol: None,
+                system: Some("custom system".into()),
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        match build_file_request(&job, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.path, Path::new("src/demo.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.instruction, "rename fn");
+                assert_eq!(req.range.map(|r| (r.start, r.end)), Some((1, 1)));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("custom system"));
+                assert_eq!(req.temperature, Some(0.3));
+                assert_eq!(req.max_tokens, Some(256));
+                assert!(!req.skip_safety_guards);
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `no_instructions: true` suppresses `opts.instructions`, and job-level `skip_safety_guards` wins.
+        let job_suppressed = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: true,
+                skip_safety_guards: true,
+            },
+        };
+        match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.instructions, None);
+                assert!(req.skip_safety_guards);
+                assert!(req.range.is_none());
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `opts.skip_safety_guards: true` also enables guard bypass when job-level is false.
+        let opts_skip = RunOptions {
+            skip_safety_guards: true,
+            ..base_opts
+        };
+        match build_file_request(&job, original, &opts_skip).unwrap() {
+            FileRequest::Edit(req) => assert!(req.skip_safety_guards),
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_fill_applies_default_marker_and_gates_instructions() {
+        let original = "fn main() {\n    // TODO: fill\n}\n";
+        let opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// ctx".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.4),
+            max_tokens: Some(128),
+            ..Default::default()
+        };
+
+        // Default marker fallback + instructions forwarded.
+        let default_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: None,
+                hint: Some("print hi".into()),
+                system: Some("fill system".into()),
+                no_instructions: false,
+            },
+        };
+        match build_file_request(&default_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.path, Path::new("src/main.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.marker, tasks::DEFAULT_FILL_MARKER);
+                assert_eq!(req.hint, Some("print hi"));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("fill system"));
+                assert_eq!(req.temperature, Some(0.4));
+                assert_eq!(req.max_tokens, Some(128));
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+
+        // Custom marker preserved + `no_instructions: true` suppresses `opts.instructions`.
+        let custom_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: Some("CUSTOM_MARKER".into()),
+                hint: None,
+                system: None,
+                no_instructions: true,
+            },
+        };
+        match build_file_request(&custom_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.marker, "CUSTOM_MARKER");
+                assert_eq!(req.hint, None);
+                assert_eq!(req.instructions, None);
+                assert_eq!(req.system, None);
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_edit_rejects_invalid_range() {
+        let original = "line 1\nline 2\n";
+        let opts = RunOptions::default();
+
+        // Inverted line range fails.
+        let bad_lines = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("2:1".into()),
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&bad_lines, original, &opts).is_err());
+
+        // Conflicting selectors fail.
+        let conflicting = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("1:1".into()),
+                regex: Some("line 1".into()),
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&conflicting, original, &opts).is_err());
     }
 }
 
