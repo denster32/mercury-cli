@@ -2,11 +2,13 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, LazyLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -79,7 +81,204 @@ pub struct LogEntry {
     pub response: Option<String>,
 }
 
+const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
+const WRITER_BUF_CAPACITY: usize = 64 * 1024;
+const MAX_BATCH_SIZE: usize = 256;
+
+enum WriterMsg {
+    Line(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+struct OpenLogFile {
+    writer: BufWriter<File>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn warn_once(path: &Path, quiet: bool, warned: &AtomicBool, msg: std::fmt::Arguments<'_>) {
+    if !quiet && !warned.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "mercury: warning: failed to write request log {}: {msg}",
+            path.display()
+        );
+    }
+}
+
+struct LogWriter {
+    path: PathBuf,
+    quiet: bool,
+    warned: Arc<AtomicBool>,
+    open: Option<OpenLogFile>,
+}
+
+impl LogWriter {
+    fn new(path: PathBuf, quiet: bool, warned: Arc<AtomicBool>) -> Self {
+        Self {
+            path,
+            quiet,
+            warned,
+            open: None,
+        }
+    }
+
+    fn warn(&self, err: &anyhow::Error) {
+        warn_once(
+            &self.path,
+            self.quiet,
+            &self.warned,
+            format_args!("{err:#}"),
+        );
+    }
+
+    /// Detect if the target file was removed or replaced (e.g. `mercury logs clear`
+    /// or log rotation) and drop the stale handle so the next write reopens cleanly.
+    fn validate_open_handle(&mut self) {
+        let Some(handle) = &self.open else {
+            return;
+        };
+        let still_same = match fs::metadata(&self.path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.is_file() && meta.dev() == handle.dev && meta.ino() == handle.ino
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = handle;
+                    meta.is_file()
+                }
+            }
+            Err(_) => false,
+        };
+        if !still_same {
+            self.open = None;
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<()> {
+        if self.open.is_none() {
+            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating log directory {}", parent.display()))?;
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts
+                .open(&self.path)
+                .with_context(|| format!("opening log file {}", self.path.display()))?;
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("reading metadata for {}", self.path.display()))?;
+                (meta.dev(), meta.ino())
+            };
+            self.open = Some(OpenLogFile {
+                writer: BufWriter::with_capacity(WRITER_BUF_CAPACITY, file),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            });
+        }
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &[u8]) {
+        let res = self.ensure_open().and_then(|()| {
+            self.open
+                .as_mut()
+                .expect("opened")
+                .writer
+                .write_all(line)
+                .with_context(|| format!("appending to log file {}", self.path.display()))
+        });
+        if let Err(err) = res {
+            self.open = None;
+            self.warn(&err);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(handle) = &mut self.open {
+            if let Err(err) = handle
+                .writer
+                .flush()
+                .with_context(|| format!("flushing log file {}", self.path.display()))
+            {
+                self.open = None;
+                self.warn(&err);
+            }
+        }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<WriterMsg>) {
+        while let Ok(first) = rx.recv() {
+            let mut checked = false;
+            let mut dirty = false;
+            let mut acks: Vec<SyncSender<()>> = Vec::new();
+            let mut count = 0usize;
+            let mut disconnected = false;
+            let mut next = Some(first);
+
+            while let Some(msg) = next.take() {
+                match msg {
+                    WriterMsg::Line(line) => {
+                        if !checked {
+                            self.validate_open_handle();
+                            checked = true;
+                        }
+                        self.write_line(&line);
+                        dirty = true;
+                    }
+                    WriterMsg::Flush(ack) => {
+                        acks.push(ack);
+                        break;
+                    }
+                }
+                count += 1;
+                if count >= MAX_BATCH_SIZE {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(m) => next = Some(m),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+
+            if dirty || !acks.is_empty() {
+                self.flush();
+            }
+            for ack in acks {
+                let _ = ack.send(());
+            }
+            if disconnected {
+                break;
+            }
+        }
+        self.flush();
+    }
+}
+
 /// Thread-safe append-only JSONL logger shared across CLI commands and MCP calls.
+///
+/// Entries are serialized on the calling thread and handed off over a bounded
+/// channel to a dedicated background writer thread so callers never block on
+/// filesystem I/O.
 #[derive(Debug)]
 pub struct RequestLogger {
     path: PathBuf,
@@ -87,8 +286,9 @@ pub struct RequestLogger {
     content_mode: LogContentMode,
     max_chars: usize,
     quiet: bool,
-    write_lock: Mutex<()>,
-    warned: AtomicBool,
+    tx: Option<SyncSender<WriterMsg>>,
+    worker: Option<JoinHandle<()>>,
+    warned: Arc<AtomicBool>,
 }
 
 impl RequestLogger {
@@ -99,14 +299,51 @@ impl RequestLogger {
         max_chars: usize,
         quiet: bool,
     ) -> Self {
+        Self::with_capacity(
+            path,
+            source,
+            content_mode,
+            max_chars,
+            quiet,
+            DEFAULT_CHANNEL_CAPACITY,
+        )
+    }
+
+    fn with_capacity(
+        path: PathBuf,
+        source: LogSource,
+        content_mode: LogContentMode,
+        max_chars: usize,
+        quiet: bool,
+        capacity: usize,
+    ) -> Self {
+        let warned = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let writer = LogWriter::new(path.clone(), quiet, Arc::clone(&warned));
+        let spawn_res = thread::Builder::new()
+            .name("mercury-log-writer".into())
+            .spawn(move || writer.run(rx));
+        let (tx, worker) = match spawn_res {
+            Ok(handle) => (Some(tx), Some(handle)),
+            Err(err) => {
+                warn_once(
+                    &path,
+                    quiet,
+                    &warned,
+                    format_args!("spawning log writer thread: {err}"),
+                );
+                (None, None)
+            }
+        };
         Self {
             path,
             source,
             content_mode,
             max_chars,
             quiet,
-            write_lock: Mutex::new(()),
-            warned: AtomicBool::new(false),
+            tx,
+            worker,
+            warned,
         }
     }
 
@@ -161,41 +398,66 @@ impl RequestLogger {
         }
     }
 
-    /// Append one JSONL record atomically. Fails open: on I/O error, prints at
-    /// most one warning to stderr (unless `--quiet`) and never returns an error.
+    /// Enqueue one JSONL record for background writing. Fails open: never runs
+    /// filesystem syscalls on the calling thread, never blocks on a full queue,
+    /// and prints at most one warning to stderr (unless `--quiet`).
     pub fn record(&self, entry: &LogEntry) {
-        if let Err(e) = self.append_entry(entry) {
-            if !self.quiet && !self.warned.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "mercury: warning: failed to write request log {}: {e:#}",
-                    self.path.display()
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let mut line = match serde_json::to_vec(entry) {
+            Ok(v) => v,
+            Err(err) => {
+                warn_once(
+                    &self.path,
+                    self.quiet,
+                    &self.warned,
+                    format_args!("serializing log entry: {err}"),
+                );
+                return;
+            }
+        };
+        line.push(b'\n');
+        match tx.try_send(WriterMsg::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                warn_once(
+                    &self.path,
+                    self.quiet,
+                    &self.warned,
+                    format_args!("request log queue full; dropping entries"),
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                warn_once(
+                    &self.path,
+                    self.quiet,
+                    &self.warned,
+                    format_args!("request log writer disconnected"),
                 );
             }
         }
     }
 
-    fn append_entry(&self, entry: &LogEntry) -> Result<()> {
-        let mut line = serde_json::to_vec(entry).context("serializing log entry")?;
-        line.push(b'\n');
+    /// Wait until all previously enqueued entries have been written and flushed
+    /// to the OS.
+    pub fn flush(&self) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
 
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating log directory {}", parent.display()))?;
+impl Drop for RequestLogger {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&self.path)
-            .with_context(|| format!("opening log file {}", self.path.display()))?;
-        file.write_all(&line)
-            .with_context(|| format!("appending to log file {}", self.path.display()))?;
-        Ok(())
     }
 }
 
@@ -812,9 +1074,77 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        logger.flush();
 
         let entries = read_entries(&path).unwrap();
         assert_eq!(entries.len(), 16);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn logger_drop_flushes_all_entries_and_unused_logger_is_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let unused_path = dir.path().join("never-created").join("logs.jsonl");
+        {
+            let _unused = RequestLogger::new(
+                unused_path.clone(),
+                LogSource::Cli,
+                LogContentMode::None,
+                0,
+                true,
+            );
+        }
+        assert!(
+            !unused_path.exists(),
+            "unused logger should not create log file"
+        );
+
+        let path = dir.path().join("drop-flush").join("logs.jsonl");
+        {
+            let logger =
+                RequestLogger::new(path.clone(), LogSource::Mcp, LogContentMode::None, 0, true);
+            for i in 0..32 {
+                let mut e = sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true);
+                e.latency_ms = i;
+                logger.record(&e);
+            }
+            // No explicit flush(); Drop must drain and flush all entries.
+        }
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 32);
+    }
+
+    #[test]
+    fn logger_recreates_file_after_removal_with_0600_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.jsonl");
+        let logger =
+            RequestLogger::new(path.clone(), LogSource::Mcp, LogContentMode::None, 0, true);
+
+        let mut e1 = sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true);
+        e1.latency_ms = 11;
+        logger.record(&e1);
+        logger.flush();
+        assert_eq!(read_entries(&path).unwrap().len(), 1);
+
+        // Simulate `mercury logs clear` unlinking the file while logger is active.
+        fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+
+        let mut e2 = sample_entry("stub", "m", "2026-12-18T12:00:01.000Z", true);
+        e2.latency_ms = 22;
+        logger.record(&e2);
+        logger.flush();
+
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].latency_ms, 22);
 
         #[cfg(unix)]
         {
@@ -838,6 +1168,38 @@ mod tests {
         // Must not panic or return error.
         logger.record(&entry);
         logger.record(&entry);
+        logger.flush();
+    }
+
+    #[test]
+    fn logger_fails_open_when_channel_saturates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saturated.jsonl");
+        let (tx, _rx) = mpsc::sync_channel(2);
+        let warned = Arc::new(AtomicBool::new(false));
+        let logger = RequestLogger {
+            path,
+            source: LogSource::Cli,
+            content_mode: LogContentMode::None,
+            max_chars: 0,
+            quiet: false,
+            tx: Some(tx),
+            worker: None,
+            warned: Arc::clone(&warned),
+        };
+        let entry = sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true);
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            logger.record(&entry);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "record() must not block when the bounded channel is saturated"
+        );
+        assert!(
+            warned.load(Ordering::Relaxed),
+            "saturating the channel should record a warning once"
+        );
     }
 
     #[test]
