@@ -183,9 +183,12 @@ fn fmt_http(
         402 => format!(
             "account lacks credits or billing access (HTTP 402){suffix}. Top up your {provider} account or switch providers."
         ),
-        404 => format!(
-            "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
-        ),
+        404 => {
+            let base_url = crate::config::redact_url(base_url);
+            format!(
+                "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
+            )
+        }
         429 => format!(
             "rate-limited the request (HTTP 429){suffix}. Retry shortly, lower -j, or add a fallback provider."
         ),
@@ -205,6 +208,7 @@ fn fmt_http(
 }
 
 fn fmt_malformed(base_url: &str, detail: &str) -> String {
+    let base_url = crate::config::redact_url(base_url);
     let d = detail.trim().trim_end_matches('.');
     format!(
         "returned an unreadable response ({d}). Check base_url `{base_url}` or run `mercury doctor`."
@@ -758,14 +762,21 @@ pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
 /// `--verbose` mode on stderr.
 const VERBOSE_BODY_MAX_BYTES: usize = 4096;
 
-/// Redact any echoed API key from a raw upstream HTTP error body and cap its
-/// byte length for `--verbose` stderr diagnostics.
+/// Redact URL userinfo, secret query parameters, and any configured API key
+/// before emitting a request URL in verbose traces or connection errors.
+fn redact_trace_url(url: &str, secret: Option<&str>) -> String {
+    redact_secret(crate::config::redact_url(url), secret)
+}
+
+/// Redact any echoed API key or secret token patterns from a raw upstream HTTP
+/// error body and cap its byte length for `--verbose` stderr diagnostics.
 fn verbose_http_body(raw: &str, secret: Option<&str>) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let redacted = redact_secret(trimmed.to_string(), secret);
+    let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+    let redacted = crate::logs::redact_text(trimmed, &secrets);
     truncate(&redacted, VERBOSE_BODY_MAX_BYTES)
 }
 
@@ -797,17 +808,20 @@ const STRUCTURED_OUTPUT_SIGNALS: &[&str] = &[
     "grammar",
 ];
 
-fn contains_structured_output_signal(text: &str) -> bool {
+const STREAM_OPTIONS_SIGNALS: &[&str] = &[
+    "stream_options",
+    "stream options",
+    "include_usage",
+    "include usage",
+];
+
+fn contains_any_signal(text: &str, signals: &[&str]) -> bool {
     let lower = text.to_ascii_lowercase();
-    STRUCTURED_OUTPUT_SIGNALS
-        .iter()
-        .any(|signal| lower.contains(signal))
+    signals.iter().any(|signal| lower.contains(signal))
 }
 
-/// Classify whether a redacted HTTP 400 error body indicates a `response_format`
-/// or structured-output incompatibility (as opposed to an unrelated client error).
-fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
-    if contains_structured_output_signal(summary) {
+fn http_400_matches_signals(redacted_raw: &str, summary: &str, signals: &[&str]) -> bool {
+    if contains_any_signal(summary, signals) {
         return true;
     }
     let trimmed = redacted_raw.trim();
@@ -846,12 +860,26 @@ fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
                 }
             }
         }
-        return fields.into_iter().any(contains_structured_output_signal);
+        return fields
+            .into_iter()
+            .any(|field| contains_any_signal(field, signals));
     }
     if !looks_like_html(trimmed) {
-        return contains_structured_output_signal(trimmed);
+        return contains_any_signal(trimmed, signals);
     }
     false
+}
+
+/// Classify whether a redacted HTTP 400 error body indicates a `response_format`
+/// or structured-output incompatibility (as opposed to an unrelated client error).
+fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
+    http_400_matches_signals(redacted_raw, summary, STRUCTURED_OUTPUT_SIGNALS)
+}
+
+/// Classify whether a redacted HTTP 400 error body indicates a `stream_options`
+/// or `include_usage` incompatibility (as opposed to an unrelated client error).
+fn is_stream_options_http_400(redacted_raw: &str, summary: &str) -> bool {
+    http_400_matches_signals(redacted_raw, summary, STREAM_OPTIONS_SIGNALS)
 }
 
 impl Client {
@@ -1567,8 +1595,8 @@ impl Client {
         loop {
             let started = Instant::now();
             let api_key = provider.api_key();
+            let safe_url = redact_trace_url(&url, api_key.as_deref());
             if self.verbose {
-                let safe_url = redact_secret(url.clone(), api_key.as_deref());
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
                     provider.model,
@@ -1585,7 +1613,7 @@ impl Client {
                     let fast_fail = e.is_connect();
                     let err = ProviderError::Connect {
                         provider: name.into(),
-                        url: url.clone(),
+                        url: safe_url,
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
                         kind: ConnectKind::from_reqwest(&e),
@@ -1625,7 +1653,7 @@ impl Client {
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
                             base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.to_string()),
+                            detail: collapse_whitespace(&e.without_url().to_string()),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1636,7 +1664,14 @@ impl Client {
                         }
                         return Ok(c);
                     }
-                    if status == 400 && injected_stream_options {
+                    let wait = retry_after(&resp);
+                    let text = resp.text().await.unwrap_or_default();
+                    let redacted_raw = redact_secret(text, api_key.as_deref());
+                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+                    if status == 400
+                        && injected_stream_options
+                        && is_stream_options_http_400(&redacted_raw, &error_body)
+                    {
                         self.trace(format_args!(
                             "provider `{name}` returned HTTP 400; stripping `stream_options` and retrying"
                         ));
@@ -1647,10 +1682,6 @@ impl Client {
                         injected_stream_options = false;
                         continue;
                     }
-                    let wait = retry_after(&resp);
-                    let text = resp.text().await.unwrap_or_default();
-                    let redacted_raw = redact_secret(text, api_key.as_deref());
-                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
                     let structured_output_rejection =
                         status == 400 && is_structured_output_http_400(&redacted_raw, &error_body);
                     if structured_output_rejection && rf_stage != RfStage::None {
@@ -1777,7 +1808,7 @@ impl Client {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
-                    collapse_whitespace(&e.to_string())
+                    collapse_whitespace(&e.without_url().to_string())
                 ))
             })?;
             let at_eof = chunk.is_none();
@@ -2486,6 +2517,52 @@ mod tests {
     }
 
     #[test]
+    fn verbose_http_body_redacts_token_patterns_before_truncation() {
+        let bearer = "bearer_echoed_secret_987654321";
+        let sk_key = "sk-proj-echoedSecretKey1234567890";
+        let header_key = "header_api_key_secret_12345";
+        let raw = format!(
+            "Authorization: Bearer {bearer}; key={sk_key}; x-api-key: {header_key}; api_key={header_key}"
+        );
+        let out = verbose_http_body(&raw, None);
+        assert!(!out.contains(bearer), "Bearer token leaked: {out}");
+        assert!(!out.contains(sk_key), "sk- key leaked: {out}");
+        assert!(!out.contains(header_key), "x-api-key leaked: {out}");
+        assert!(out.contains("Bearer [REDACTED]"), "{out}");
+        assert!(out.contains("x-api-key: [REDACTED]"), "{out}");
+        assert!(out.contains("api_key=[REDACTED]"), "{out}");
+
+        // A token straddling the 4096-byte boundary must be redacted before truncation.
+        let boundary_token = "sk-boundarySecretToken1234567890";
+        let boundary_raw = format!("{}{boundary_token}", "a".repeat(VERBOSE_BODY_MAX_BYTES - 8));
+        let boundary_out = verbose_http_body(&boundary_raw, None);
+        assert!(
+            !boundary_out.contains("sk-boundary"),
+            "partial boundary token leaked: {boundary_out}"
+        );
+        assert!(boundary_out.ends_with('…'));
+        assert!(boundary_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn redact_trace_url_strips_userinfo_query_secrets_and_api_key() {
+        assert_eq!(
+            redact_trace_url(
+                "https://alice:topsecret@api.example.com:8443/v1/chat/completions?api_key=querysecret&model=foo#frag",
+                None,
+            ),
+            "https://[REDACTED]@api.example.com:8443/v1/chat/completions?api_key=[REDACTED]&model=foo#frag"
+        );
+        assert_eq!(
+            redact_trace_url(
+                "https://alice:topsecret@api.example.com/v1/my-configured-secret/chat/completions?token=qtok&model=foo",
+                Some("my-configured-secret"),
+            ),
+            "https://[REDACTED]@api.example.com/v1/[REDACTED]/chat/completions?token=[REDACTED]&model=foo"
+        );
+    }
+
+    #[test]
     fn with_fresh_ledger_preserves_verbose_flag() {
         let p = Provider {
             base_url: "http://127.0.0.1:1/v1".into(),
@@ -2563,6 +2640,63 @@ mod tests {
         assert!(!classify(
             r#"{"error":{"message":"Invalid key sk-grammar-secret","param":"api_key"}}"#,
             Some("sk-grammar-secret")
+        ));
+    }
+
+    #[test]
+    fn http_400_classifier_matches_stream_options_rejections_and_ignores_unrelated_errors() {
+        let classify = |raw: &str, secret: Option<&str>| {
+            let redacted = redact_secret(raw.to_string(), secret);
+            let summary = summarize_http_body(&redacted, secret);
+            is_stream_options_http_400(&redacted, &summary)
+        };
+
+        // Positive cases: JSON error messages, param/code fields, FastAPI detail arrays, plain text.
+        for raw in [
+            r#"{"error":{"message":"unknown field: stream_options"}}"#,
+            r#"{"error":{"message":"STREAM_OPTIONS is not supported"}}"#,
+            r#"{"error":{"message":"stream options are not allowed"}}"#,
+            r#"{"error":{"message":"include_usage true unsupported"}}"#,
+            r#"{"error":{"message":"include usage is unavailable for this model"}}"#,
+            r#"{"error":{"message":"Invalid value","param":"stream_options"}}"#,
+            r#"{"error":{"message":"Unsupported parameter","code":"invalid_include_usage"}}"#,
+            r#"{"param":"stream_options","message":"bad request"}"#,
+            r#"{"detail":[{"loc":["body","stream_options"],"msg":"Extra inputs are not permitted"}]}"#,
+            r#"{"detail":[{"loc":["body","stream_options","include_usage"],"msg":"not supported"}]}"#,
+            "Bad Request: stream_options is not allowed",
+        ] {
+            assert!(classify(raw, None), "expected stream_options match: {raw}");
+        }
+
+        // Signal appearing past summarize_http_body's 160-char truncation still matches raw JSON.
+        let long_json = format!(
+            r#"{{"error":{{"message":"{} stream_options is unsupported"}}}}"#,
+            "x".repeat(200)
+        );
+        assert!(classify(&long_json, None));
+
+        // Negative cases: unrelated 400 errors, response_format errors, empty bodies, HTML pages.
+        for raw in [
+            r#"{"error":{"message":"invalid prompt"}}"#,
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#,
+            r#"{"error":{"message":"response_format unsupported"}}"#,
+            r#"{"error":{"message":"json_schema not supported","param":"response_format"}}"#,
+            r#"{"detail":[{"loc":["body","temperature"],"msg":"Input should be less than or equal to 2"}]}"#,
+            "context length exceeded",
+            "<!DOCTYPE html><html><head><title>400 Bad Request</title></head><body>stream_options</body></html>",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !classify(raw, None),
+                "expected unrelated 400 not to match stream_options: {raw}"
+            );
+        }
+
+        // Secret containing a signal word is redacted before classification.
+        assert!(!classify(
+            r#"{"error":{"message":"Invalid key sk-stream_options-secret","param":"api_key"}}"#,
+            Some("sk-stream_options-secret")
         ));
     }
 
@@ -3459,6 +3593,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrelated_streaming_http_400_fails_fast_without_poisoning_stream_options_cache() {
+        let server = MockServer::start_with_handler(|n, _| {
+            if n == 1 {
+                (400, json!({"error": {"message": "invalid prompt"}}))
+            } else {
+                (200, ok_completion_body("healthy"))
+            }
+        });
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        let msgs = [Message::user("hi")];
+        let mut sink = |_: &str| {};
+
+        // Unrelated HTTP 400 fails fast in a single POST without stripping stream_options.
+        let err = client
+            .chat_stream(&msgs, &ChatOptions::default(), &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 400, .. }));
+        assert_eq!(server.count(), 1);
+
+        // Subsequent healthy streaming request on a shared-cache client still sends stream_options.
+        let c = client
+            .with_fresh_ledger()
+            .chat_stream(&msgs, &ChatOptions::default(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(c.text, "healthy");
+        assert_eq!(server.count(), 2);
+
+        let reqs = server.recorded.lock().unwrap();
+        assert_eq!(reqs[0]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[1]["stream_options"], json!({ "include_usage": true }));
+    }
+
+    #[tokio::test]
+    async fn streaming_structured_output_http_400_downgrades_response_format_without_stripping_stream_options(
+    ) {
+        let server = MockServer::start_with_handler(|_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            let rf_type = req
+                .get("response_format")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str);
+            if rf_type == Some("json_schema") {
+                (
+                    400,
+                    json!({"error": {"message": "json_schema not supported"}}),
+                )
+            } else {
+                (200, ok_completion_body(r#"{"ok":true}"#))
+            }
+        });
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        let msgs = [Message::user("hi")];
+        let opts = schema_chat_options();
+        let mut sink = |_: &str| {};
+
+        // First call downgrades json_schema -> json_object directly in 2 POSTs while preserving stream_options.
+        client.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(server.count(), 2);
+
+        // Follow-up call starts at json_object and still sends stream_options.
+        client
+            .with_fresh_ledger()
+            .chat_stream(&msgs, &opts, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(server.count(), 3);
+
+        let reqs = server.recorded.lock().unwrap();
+        assert_eq!(reqs[0]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+        assert_eq!(reqs[1]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[1]["response_format"]["type"], "json_object");
+        assert_eq!(reqs[2]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[2]["response_format"]["type"], "json_object");
+    }
+
+    #[tokio::test]
     async fn capability_cache_expires_after_ttl_and_reprobes() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let upgraded = Arc::new(AtomicBool::new(false));
@@ -3615,5 +3838,69 @@ mod tests {
         assert!(matches!(e2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
         assert!(p1.count() > p1_after_first);
         assert!(p2.count() > p2_after_first);
+    }
+
+    #[test]
+    fn provider_error_redacts_base_url_credentials_in_404_malformed_and_all_failed() {
+        let cred_url =
+            "https://alice:topsecret@api.example.com/v1?api_key=sk-query-1234&token=tok-5678&model=llada";
+
+        let http_404 = ProviderError::Http {
+            provider: "custom".into(),
+            status: 404,
+            body: "not found".into(),
+            base_url: cred_url.into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+        };
+        let http_msg = http_404.to_string();
+        assert!(!http_msg.contains("alice"));
+        assert!(!http_msg.contains("topsecret"));
+        assert!(!http_msg.contains("sk-query-1234"));
+        assert!(!http_msg.contains("tok-5678"));
+        assert!(http_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let malformed = ProviderError::Malformed {
+            provider: "custom".into(),
+            base_url: cred_url.into(),
+            detail: "expected value at line 1 column 1".into(),
+        };
+        let malformed_msg = malformed.to_string();
+        assert!(!malformed_msg.contains("alice"));
+        assert!(!malformed_msg.contains("topsecret"));
+        assert!(!malformed_msg.contains("sk-query-1234"));
+        assert!(!malformed_msg.contains("tok-5678"));
+        assert!(malformed_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let all_failed = ProviderError::AllFailed {
+            attempts: vec![("p1".into(), http_404), ("p2".into(), malformed)],
+        };
+        let all_msg = all_failed.to_string();
+        assert!(!all_msg.contains("alice"));
+        assert!(!all_msg.contains("topsecret"));
+        assert!(!all_msg.contains("sk-query-1234"));
+        assert!(!all_msg.contains("tok-5678"));
+        assert!(all_msg.contains(
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada"
+        ));
+
+        // Uncredentialed URLs remain verbatim.
+        let clean = ProviderError::Http {
+            provider: "local".into(),
+            status: 404,
+            body: String::new(),
+            base_url: "http://127.0.0.1:30000/v1?model=llada".into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+        };
+        assert!(clean
+            .to_string()
+            .contains("base_url `http://127.0.0.1:30000/v1?model=llada`"));
     }
 }

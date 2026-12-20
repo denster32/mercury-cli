@@ -3033,7 +3033,7 @@ fn gen_stream_retries_http_400_without_stream_options() {
     assert_eq!(reqs[1]["stream"], true);
     assert!(reqs[1].get("stream_options").is_none());
 
-    // A genuine HTTP 400 after stripping stream_options still fails without falling back.
+    // An unrelated HTTP 400 fails fast without stripping stream_options or falling back.
     let bad = Stub::start(|_, _| (400, json!({ "error": { "message": "invalid prompt" } })));
     let spare = Stub::start(|_, _| (200, sse(&["spare"], "stop")));
     let cfg = two_provider_config(dir.path(), &bad.url, &spare.url);
@@ -3042,7 +3042,7 @@ fn gen_stream_retries_http_400_without_stream_options() {
         .assert()
         .code(1)
         .stderr(predicates::str::contains("invalid prompt"));
-    assert_eq!(bad.count(), 2);
+    assert_eq!(bad.count(), 1);
     assert_eq!(spare.count(), 0);
 }
 
@@ -13436,4 +13436,359 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .map(|l| serde_json::from_str::<Value>(l).expect("intact JSONL line"))
         .collect();
     assert_eq!(lines.len(), 12);
+}
+
+#[test]
+fn providers_redacts_urls_extra_and_profiles_across_plain_verbose_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"
+default = "secretprov"
+fallback = ["secretprov"]
+
+[providers.secretprov]
+base_url = "https://alice:supersecretpass@api.example.invalid:8443/v1?api_key=query-secret-val&model=foo#frag"
+model = "secret-model"
+
+[providers.secretprov.extra]
+steps = 32
+api_key = "extra-secret-val"
+auth_token = "extra-token-val"
+
+[providers.secretprov.extra.headers]
+Authorization = "Bearer nested-secret-val"
+X-Region = "us-east"
+
+[providers.secretprov.profiles.fast]
+steps = 16
+client_secret = "profile-secret-val"
+"#,
+    );
+
+    let expected_url =
+        "https://[REDACTED]@api.example.invalid:8443/v1?api_key=[REDACTED]&model=foo#frag";
+    let leaked_values = [
+        "alice:supersecretpass",
+        "supersecretpass",
+        "query-secret-val",
+        "extra-secret-val",
+        "extra-token-val",
+        "nested-secret-val",
+        "profile-secret-val",
+    ];
+
+    // Plain output redacts base_url while preserving non-secret query params and fragment.
+    let plain_out = mercury(dir.path(), &cfg)
+        .args(["providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain = String::from_utf8(plain_out.stdout).unwrap();
+    assert!(
+        plain.contains(expected_url),
+        "expected redacted URL: {plain}"
+    );
+    for secret in leaked_values {
+        assert!(
+            !plain.contains(secret),
+            "plain providers leaked {secret}: {plain}"
+        );
+    }
+
+    // Verbose text output redacts base_url, extra, nested tables, and profile maps.
+    let verbose_out = mercury(dir.path(), &cfg)
+        .args(["providers", "--verbose"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let verbose = String::from_utf8(verbose_out.stdout).unwrap();
+    assert!(
+        verbose.contains(expected_url),
+        "expected redacted URL in verbose output: {verbose}"
+    );
+    assert!(verbose.contains("steps=32"), "{verbose}");
+    assert!(verbose.contains("steps=16"), "{verbose}");
+    assert!(verbose.contains("api_key=\"[REDACTED]\""), "{verbose}");
+    assert!(verbose.contains("auth_token=\"[REDACTED]\""), "{verbose}");
+    assert!(
+        verbose.contains("client_secret=\"[REDACTED]\""),
+        "{verbose}"
+    );
+    assert!(verbose.contains("\"X-Region\":\"us-east\""), "{verbose}");
+    for secret in leaked_values {
+        assert!(
+            !verbose.contains(secret),
+            "verbose providers leaked {secret}: {verbose}"
+        );
+    }
+
+    // JSON output preserves schema keys and non-secret values while redacting secrets.
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json_raw = String::from_utf8(json_out.stdout).unwrap();
+    for secret in leaked_values {
+        assert!(
+            !json_raw.contains(secret),
+            "json providers leaked {secret}: {json_raw}"
+        );
+    }
+    let parsed: Value = serde_json::from_str(&json_raw).unwrap();
+    let prov = parsed["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "secretprov")
+        .unwrap();
+    assert_eq!(prov["base_url"], expected_url);
+    assert_eq!(prov["extra"]["steps"], 32);
+    assert_eq!(prov["extra"]["api_key"], "[REDACTED]");
+    assert_eq!(prov["extra"]["auth_token"], "[REDACTED]");
+    assert_eq!(prov["extra"]["headers"]["Authorization"], "[REDACTED]");
+    assert_eq!(prov["extra"]["headers"]["X-Region"], "us-east");
+    assert_eq!(prov["profile_params"]["fast"]["steps"], 16);
+    assert_eq!(
+        prov["profile_params"]["fast"]["client_secret"],
+        "[REDACTED]"
+    );
+}
+
+#[test]
+fn verbose_http_traces_redact_url_credentials_and_echoed_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let echoed_bearer = "echoed_bearer_token_9999";
+    let echoed_sk = "sk-proj-echoedSecretKey123456";
+    let echoed_header = "echoed_header_key_8888";
+    let body_msg = format!(
+        "upstream rejected Authorization: Bearer {echoed_bearer}, key {echoed_sk}, x-api-key: {echoed_header}"
+    );
+    let stub = Stub::start(move |_, _| (422, json!({"error": {"message": body_msg}})));
+    let authed_url = format!(
+        "{}?api_key=url-query-secret&model=foo",
+        stub.url
+            .replacen("http://", "http://traceuser:tracepass@", 1)
+    );
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{authed_url}"
+model = "stub-dllm"
+"#
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-v", "--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("mercury: verbose: POST http://[REDACTED]@127.0.0.1:"),
+        "POST trace should redact URL userinfo: {stderr}"
+    );
+    assert!(
+        stderr.contains("api_key=[REDACTED]&model=foo"),
+        "POST trace should redact secret query param and preserve model=foo: {stderr}"
+    );
+    assert!(
+        stderr.contains("mercury: verbose: HTTP 422 body from `stub`:"),
+        "missing verbose HTTP body trace: {stderr}"
+    );
+    assert!(
+        stderr.contains("Bearer [REDACTED]"),
+        "verbose body should redact Bearer token: {stderr}"
+    );
+    assert!(
+        stderr.contains("x-api-key: [REDACTED]"),
+        "verbose body should redact x-api-key header: {stderr}"
+    );
+    for secret in [
+        "traceuser",
+        "tracepass",
+        "url-query-secret",
+        echoed_bearer,
+        echoed_sk,
+        echoed_header,
+    ] {
+        assert!(
+            !stderr.contains(secret),
+            "verbose stderr leaked {secret}: {stderr}"
+        );
+    }
+
+    // Connection error traces must also redact URL userinfo and secret query params.
+    let closed_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let down_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "down"
+fallback = ["down"]
+[providers.down]
+base_url = "http://connuser:connpass@127.0.0.1:{closed_port}/v1?api_key=conn-query-secret&model=bar"
+model = "down-model"
+"#
+        ),
+    );
+    let down_out = mercury(dir.path(), &down_cfg)
+        .args(["-v", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let down_stderr = String::from_utf8(down_out.stderr).unwrap();
+    assert!(
+        down_stderr.contains(&format!(
+            "mercury: verbose: POST http://[REDACTED]@127.0.0.1:{closed_port}/v1?api_key=[REDACTED]&model=bar/chat/completions"
+        )),
+        "POST trace for connect error missing redacted URL: {down_stderr}"
+    );
+    assert!(
+        down_stderr.contains("mercury: verbose: request to `down` failed:"),
+        "missing verbose connect failure trace: {down_stderr}"
+    );
+    for secret in ["connuser", "connpass", "conn-query-secret"] {
+        assert!(
+            !down_stderr.contains(secret),
+            "connect error stderr leaked {secret}: {down_stderr}"
+        );
+    }
+}
+
+#[test]
+fn doctor_and_gen_redact_base_url_credentials_in_json_and_logs() {
+    fn cred_url(stub_url: &str) -> String {
+        let addr = stub_url
+            .strip_prefix("http://")
+            .expect("stub url has http:// prefix");
+        format!(
+            "http://alice:supersecret99@{addr}?api_key=querysecret88&token=toksecret77&model=stub"
+        )
+    }
+
+    fn assert_no_leaks(text: &str) {
+        for secret in ["alice", "supersecret99", "querysecret88", "toksecret77"] {
+            assert!(
+                !text.contains(secret),
+                "unexpectedly leaked `{secret}` in:\n{text}"
+            );
+        }
+    }
+
+    // 1. doctor --json on healthy provider redacts base_url while preserving non-secret query params.
+    let dir = tempfile::tempdir().unwrap();
+    let ok_stub = Stub::start(|_, _| (200, reply("ok")));
+    let ok_cfg = stub_config(dir.path(), &cred_url(&ok_stub.url));
+    let out = mercury(dir.path(), &ok_cfg)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_no_leaks(&stdout);
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    let base_url = doc["providers"][0]["base_url"].as_str().unwrap();
+    assert!(base_url.starts_with("http://[REDACTED]@127.0.0.1:"));
+    assert!(base_url.contains("api_key=[REDACTED]"));
+    assert!(base_url.contains("token=[REDACTED]"));
+    assert!(base_url.contains("model=stub"));
+
+    // 2. doctor --json and gen --json on HTTP 404 redact base_url in JSON output and logs.jsonl.
+    let stub_404 = Stub::start(|_, _| (404, json!({"error": {"message": "model not found"}})));
+    let cfg_404 = stub_config(dir.path(), &cred_url(&stub_404.url));
+    let log_404 = dir.path().join("logs-404.jsonl");
+
+    let doc_404_out = mercury(dir.path(), &cfg_404)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_404_stdout = String::from_utf8(doc_404_out.stdout).unwrap();
+    assert_no_leaks(&doc_404_stdout);
+    let doc_404: Value = serde_json::from_str(&doc_404_stdout).unwrap();
+    assert_eq!(doc_404["providers"][0]["status"], "error");
+    assert!(doc_404["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_404_out = mercury(dir.path(), &cfg_404)
+        .env("MERCURY_LOG_FILE", &log_404)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_404_stdout = String::from_utf8(gen_404_out.stdout).unwrap();
+    assert_no_leaks(&gen_404_stdout);
+    let gen_404: Value = serde_json::from_str(&gen_404_stdout).unwrap();
+    let gen_404_err = gen_404["error"].as_str().unwrap();
+    assert!(gen_404_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_404_err.contains("api_key=[REDACTED]"));
+    assert!(gen_404_err.contains("token=[REDACTED]"));
+    assert!(gen_404_err.contains("model=stub"));
+
+    let log_404_raw = std::fs::read_to_string(&log_404).unwrap();
+    assert_no_leaks(&log_404_raw);
+    let log_404_entry: Value = serde_json::from_str(log_404_raw.lines().next().unwrap()).unwrap();
+    assert!(log_404_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    // 3. doctor --json and gen --json on malformed response (empty choices) redact base_url and logs.jsonl.
+    let stub_bad = Stub::start(|_, _| (200, json!({"choices": []})));
+    let cfg_bad = stub_config(dir.path(), &cred_url(&stub_bad.url));
+    let log_bad = dir.path().join("logs-malformed.jsonl");
+
+    let doc_bad_out = mercury(dir.path(), &cfg_bad)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_bad_stdout = String::from_utf8(doc_bad_out.stdout).unwrap();
+    assert_no_leaks(&doc_bad_stdout);
+    let doc_bad: Value = serde_json::from_str(&doc_bad_stdout).unwrap();
+    assert!(doc_bad["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_bad_out = mercury(dir.path(), &cfg_bad)
+        .env("MERCURY_LOG_FILE", &log_bad)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_bad_stdout = String::from_utf8(gen_bad_out.stdout).unwrap();
+    assert_no_leaks(&gen_bad_stdout);
+    let gen_bad: Value = serde_json::from_str(&gen_bad_stdout).unwrap();
+    let gen_bad_err = gen_bad["error"].as_str().unwrap();
+    assert!(gen_bad_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_bad_err.contains("model=stub"));
+
+    let log_bad_raw = std::fs::read_to_string(&log_bad).unwrap();
+    assert_no_leaks(&log_bad_raw);
+    let log_bad_entry: Value = serde_json::from_str(log_bad_raw.lines().next().unwrap()).unwrap();
+    assert!(log_bad_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
 }
