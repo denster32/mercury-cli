@@ -208,8 +208,14 @@ fn tool_list() -> Value {
             "prompt_tokens": {"type": "integer"},
             "max_completion_tokens": {"type": "integer"},
             "cost_usd": {"type": ["number", "null"]},
-            "lines": {"type": "string"},
-            "line": {"type": "integer"},
+            "lines": {
+                "type": "string",
+                "description": "Resolved 1-based inclusive START:END line range for edits, or comma-separated 1-based line numbers for multi-marker fills."
+            },
+            "line": {
+                "type": "integer",
+                "description": "Resolved 1-based line number for a single-marker fill."
+            },
             "messages": {"type": "array", "items": message_schema}
         },
         "required": [
@@ -375,13 +381,9 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
-                "required": [],
-                "oneOf": [
-                    {"required": ["file"]},
-                    {"required": ["files"]}
-                ]
+                "required": []
             },
             "outputSchema": run_report_schema
         },
@@ -767,6 +769,13 @@ async fn call_tool(
                     )));
                 }
             };
+            if let Some(marker) = parsed.marker.as_deref() {
+                if marker.trim().is_empty() {
+                    return Err(McpError::InvalidParams(anyhow::anyhow!(
+                        "marker cannot be empty or whitespace-only"
+                    )));
+                }
+            }
             let client = client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
                 .map_err(McpError::ToolExecution)?;
@@ -1867,6 +1876,50 @@ mod tests {
                 dry_run: true,
             },
             &[],
+        );
+    }
+
+    #[test]
+    fn mcp_tool_schemas_avoid_top_level_one_of_and_document_dry_run_preview() {
+        let tools_val = tool_list();
+        let tools = tools_val.as_array().unwrap();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let input_schema = &tool["inputSchema"];
+            assert!(
+                input_schema.get("oneOf").is_none(),
+                "tool `{name}` must not use top-level `oneOf` in inputSchema"
+            );
+        }
+
+        let fill_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mercury_fill")
+            .expect("mercury_fill tool missing");
+        let fill_dry_run_desc = fill_tool["inputSchema"]["properties"]["dry_run"]["description"]
+            .as_str()
+            .expect("mercury_fill dry_run description missing");
+        assert!(
+            fill_dry_run_desc.contains("resolved marker lines")
+                && fill_dry_run_desc.contains("assembled prompts"),
+            "unexpected mercury_fill dry_run description: {fill_dry_run_desc}"
+        );
+
+        let dry_run_props = &fill_tool["outputSchema"]["properties"]["files"]["items"]
+            ["properties"]["dry_run"]["properties"];
+        let line_desc = dry_run_props["line"]["description"]
+            .as_str()
+            .expect("dry_run_preview_schema.line missing description");
+        assert!(
+            line_desc.contains("1-based") && line_desc.contains("single-marker"),
+            "unexpected dry_run_preview_schema.line description: {line_desc}"
+        );
+        let lines_desc = dry_run_props["lines"]["description"]
+            .as_str()
+            .expect("dry_run_preview_schema.lines missing description");
+        assert!(
+            lines_desc.contains("START:END") && lines_desc.contains("comma-separated"),
+            "unexpected dry_run_preview_schema.lines description: {lines_desc}"
         );
     }
 
