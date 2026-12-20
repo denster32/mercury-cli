@@ -1066,10 +1066,7 @@ where
 
 /// Write multiple `(path, content)` pairs atomically with bounded concurrency,
 /// returning results in exact input order.
-pub(crate) async fn write_atomic_many(
-    items: &[(&Path, &str)],
-    concurrency: usize,
-) -> Vec<Result<()>> {
+async fn write_atomic_many(items: &[(&Path, &str)], concurrency: usize) -> Vec<Result<()>> {
     write_atomic_many_with(items, concurrency, write_atomic).await
 }
 
@@ -1088,17 +1085,17 @@ where
     .await
 }
 
-pub(crate) struct VerifyRollbackOutcome {
-    pub report: VerifyReport,
-    pub reverted: HashSet<PathBuf>,
-    pub failed: HashMap<PathBuf, String>,
+struct VerifyRollbackOutcome {
+    report: VerifyReport,
+    reverted: HashSet<PathBuf>,
+    failed: HashMap<PathBuf, String>,
 }
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
 /// written file atomically (bounded by `opts.concurrency`), record any failed
 /// restores on `report.revert_errors`, and return the outcome.
-pub(crate) async fn verify_and_rollback(
+async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
 ) -> Option<VerifyRollbackOutcome> {
@@ -1132,6 +1129,94 @@ pub(crate) async fn verify_and_rollback(
         reverted,
         failed,
     })
+}
+
+/// Write staged file changes atomically, run post-write verification if enabled,
+/// roll back written files on verification failure, and update each `FileReport`.
+pub(crate) async fn commit_staged_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    commit_staged_writes_with(entries, opts, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn commit_staged_writes_with<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    writer: F,
+) -> Option<VerifyReport>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if !opts.write || opts.dry_run {
+        return None;
+    }
+
+    let to_write: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, report))| report.ok && report.changed)
+        .map(|(i, _)| i)
+        .collect();
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                let (path, report) = &entries[i];
+                (*path, report.new_content.as_deref().unwrap_or_default())
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        let (_, report) = &mut entries[i];
+        match res {
+            Ok(()) => report.written = true,
+            Err(e) => {
+                report.ok = false;
+                report.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    let verify_outcome = {
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
+        let written: Vec<(&Path, &str)> = entries
+            .iter()
+            .filter_map(|(path, report)| {
+                if !report.written {
+                    return None;
+                }
+                let orig = report.original()?;
+                if seen_paths.insert(*path) {
+                    Some((*path, orig))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        verify_and_rollback(opts, &written).await
+    };
+
+    if let Some(outcome) = verify_outcome {
+        for (path, report) in entries.iter_mut() {
+            if report.written {
+                if outcome.reverted.contains(*path) {
+                    report.written = false;
+                    report.reverted = true;
+                } else if let Some(err) = outcome.failed.get(*path) {
+                    report.ok = false;
+                    report.error = Some(format!("rollback failed: {err}"));
+                }
+            }
+        }
+        Some(outcome.report)
+    } else {
+        None
+    }
 }
 
 /// Run every job concurrently, then (if asked) write all changes, verify once,
@@ -1213,62 +1298,14 @@ where
         }
     }
 
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        let to_write: Vec<usize> = files
+    let verify = {
+        let mut entries: Vec<(&Path, &mut FileReport)> = jobs
             .iter()
-            .enumerate()
-            .filter(|(_, f)| f.ok && f.changed)
-            .map(|(i, _)| i)
+            .map(|j| j.path.as_path())
+            .zip(files.iter_mut())
             .collect();
-        let write_results = {
-            let items: Vec<(&Path, &str)> = to_write
-                .iter()
-                .map(|&i| {
-                    (
-                        Path::new(&files[i].path),
-                        files[i].new_content.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            write_atomic_many_with(&items, opts.concurrency, writer).await
-        };
-        for (i, res) in to_write.into_iter().zip(write_results) {
-            match res {
-                Ok(()) => files[i].written = true,
-                Err(e) => {
-                    files[i].ok = false;
-                    files[i].error = Some(format!("{e:#}"));
-                }
-            }
-        }
-        let verify_outcome = {
-            let written: Vec<(&Path, &str)> = files
-                .iter()
-                .filter(|f| f.written)
-                .map(|f| {
-                    (
-                        Path::new(&f.path),
-                        f.original.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            verify_and_rollback(opts, &written).await
-        };
-        if let Some(outcome) = verify_outcome {
-            for f in files.iter_mut().filter(|f| f.written) {
-                let path = Path::new(&f.path);
-                if outcome.reverted.contains(path) {
-                    f.written = false;
-                    f.reverted = true;
-                } else if let Some(err) = outcome.failed.get(path) {
-                    f.ok = false;
-                    f.error = Some(format!("rollback failed: {err}"));
-                }
-            }
-            verify = Some(outcome.report);
-        }
-    }
+        commit_staged_writes_with(&mut entries, opts, writer).await
+    };
 
     let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
@@ -2458,6 +2495,132 @@ mod tests {
         );
         assert_eq!(json["revert_errors"][0]["error"], failed_err.as_str());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_with_skips_unchanged_and_deduplicates_rollback_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed_path = dir.path().join("changed.txt");
+        let unchanged_path = dir.path().join("unchanged.txt");
+        let failed_path = dir.path().join("failed.txt");
+        std::fs::write(&changed_path, "orig-first").unwrap();
+        std::fs::write(&unchanged_path, "keep-me").unwrap();
+        std::fs::write(&failed_path, "keep-failed").unwrap();
+
+        let make_report =
+            |path: &Path, ok: bool, changed: bool, orig: &str, new: &str| FileReport {
+                path: path.display().to_string(),
+                ok,
+                changed,
+                written: false,
+                reverted: false,
+                diff: String::new(),
+                error: None,
+                meta: None,
+                dry_run: None,
+                new_content: Some(new.to_string()),
+                original: Some(orig.to_string()),
+            };
+
+        // Guard check: !write and dry_run skip writer and return None.
+        let mut guard_report = make_report(&changed_path, true, true, "orig-first", "new");
+        let mut guard_entries = vec![(changed_path.as_path(), &mut guard_report)];
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_c = called.clone();
+        let no_write = RunOptions {
+            write: false,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &no_write, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        let dry_run = RunOptions {
+            write: true,
+            dry_run: true,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        let called_c = called.clone();
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &dry_run, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Two entries targeting the same changed path (with distinct originals to confirm
+        // the first wins during deduplication), plus an unchanged entry and a failed entry.
+        let mut first = make_report(&changed_path, true, true, "orig-first", "new-1");
+        let mut dup = make_report(&changed_path, true, true, "orig-second", "new-2");
+        let mut unchanged = make_report(&unchanged_path, true, false, "keep-me", "ignored");
+        let mut failed_rep = make_report(&failed_path, false, true, "keep-failed", "ignored");
+
+        let written_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let written_paths_c = written_paths.clone();
+        let opts = RunOptions {
+            write: true,
+            concurrency: 1,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let verify = {
+            let mut entries = vec![
+                (changed_path.as_path(), &mut first),
+                (changed_path.as_path(), &mut dup),
+                (unchanged_path.as_path(), &mut unchanged),
+                (failed_path.as_path(), &mut failed_rep),
+            ];
+            commit_staged_writes_with(&mut entries, &opts, move |path, content| {
+                let written_paths_c = written_paths_c.clone();
+                let owned = path.to_path_buf();
+                Box::pin(async move {
+                    written_paths_c.lock().unwrap().push(owned);
+                    write_atomic(path, content).await
+                })
+            })
+            .await
+            .expect("verify should run")
+        };
+
+        assert!(!verify.passed);
+        assert!(verify.revert_errors.is_empty());
+        // Only the ok && changed entries were passed to the writer.
+        assert_eq!(
+            *written_paths.lock().unwrap(),
+            vec![changed_path.clone(), changed_path.clone()]
+        );
+        // Both duplicate entries are marked reverted and the file was restored to the first
+        // entry's original content (confirming path deduplication before rollback).
+        assert!(!first.written && first.reverted && first.ok);
+        assert!(!dup.written && dup.reverted && dup.ok);
+        assert!(!unchanged.written && !unchanged.reverted && unchanged.ok);
+        assert!(!failed_rep.written && !failed_rep.reverted && !failed_rep.ok);
+        assert_eq!(
+            std::fs::read_to_string(&changed_path).unwrap(),
+            "orig-first"
+        );
+        assert_eq!(std::fs::read_to_string(&unchanged_path).unwrap(), "keep-me");
+        assert_eq!(
+            std::fs::read_to_string(&failed_path).unwrap(),
+            "keep-failed"
+        );
     }
 
     #[tokio::test]
