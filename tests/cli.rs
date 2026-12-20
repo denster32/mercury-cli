@@ -13001,6 +13001,240 @@ fn init_mcp_cursor_and_claude_support_project_and_global_configs() {
 }
 
 #[test]
+fn init_mcp_codex_preserves_comments_blank_lines_and_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let codex_cfg = home.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let initial = "\
+# Personal Codex config
+z_first = \"keep-order\"
+
+# Model section comment
+a_second = \"after-z\" # inline note
+
+# Neighbor server comment
+[mcp_servers.other]
+command = \"/usr/bin/other\"
+args = [\"serve\"]
+";
+    std::fs::write(&codex_cfg, initial).unwrap();
+
+    let make_cmd = |key: &str| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZENMUX_API_KEY", key)
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Initial insert
+    make_cmd("sk-first")
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    let after_insert = std::fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_insert.contains("# Personal Codex config"));
+    assert!(after_insert.contains("# Model section comment"));
+    assert!(after_insert.contains("# inline note"));
+    assert!(after_insert.contains("# Neighbor server comment"));
+    assert!(after_insert.contains("z_first = \"keep-order\"\n\n# Model section comment"));
+    assert!(after_insert.find("z_first").unwrap() < after_insert.find("a_second").unwrap());
+
+    // Idempotent rerun leaves file unchanged
+    make_cmd("sk-first")
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), after_insert);
+
+    // --force update preserves comments, blank lines, and key order
+    make_cmd("sk-updated")
+        .args(["init", "--mcp", "codex", "--force"])
+        .assert()
+        .success();
+    let after_force = std::fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_force.contains("# Personal Codex config"));
+    assert!(after_force.contains("# Model section comment"));
+    assert!(after_force.contains("# inline note"));
+    assert!(after_force.contains("# Neighbor server comment"));
+    assert!(after_force.contains("z_first = \"keep-order\"\n\n# Model section comment"));
+    assert!(after_force.find("z_first").unwrap() < after_force.find("a_second").unwrap());
+    let parsed: toml::Table = toml::from_str(&after_force).unwrap();
+    assert_eq!(
+        parsed["mcp_servers"]["mercury"]["env"]["ZENMUX_API_KEY"].as_str(),
+        Some("sk-updated")
+    );
+}
+
+#[test]
+fn init_mcp_hardens_new_secret_files_and_redacts_neighbor_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZENMUX_API_KEY", "sk-mercury-secret")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Newly created secret-bearing global/Codex configs get mode 0o600 on Unix.
+    make_cmd()
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    make_cmd()
+        .args(["init", "--mcp", "claude", "--global"])
+        .assert()
+        .success();
+    make_cmd()
+        .args(["init", "--mcp", "cursor", "--global"])
+        .assert()
+        .success();
+
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let claude_global = home.join(".claude.json");
+    let cursor_global = home.join(".cursor").join("mcp.json");
+    assert!(codex_cfg.is_file());
+    assert!(claude_global.is_file());
+    assert!(cursor_global.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&codex_cfg, &claude_global, &cursor_global] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "expected 0o600 for {}, got {:o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    // Dry-run diffs never leak neighboring server secrets in TOML or JSON.
+    let neighbor_toml_secret = "neighbor-toml-secret-xyz";
+    std::fs::write(
+        &codex_cfg,
+        format!(
+            "[mcp_servers.neighbor]\ncommand = \"/usr/bin/neighbor\"\nargs = []\n\n[mcp_servers.neighbor.env]\nNEIGHBOR_KEY = \"{neighbor_toml_secret}\"\n"
+        ),
+    )
+    .unwrap();
+    let codex_dry = make_cmd()
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let codex_dry_stdout = String::from_utf8(codex_dry.stdout).unwrap();
+    assert!(
+        !codex_dry_stdout.contains(neighbor_toml_secret),
+        "TOML dry-run leaked neighbor secret: {codex_dry_stdout}"
+    );
+    assert!(
+        !codex_dry_stdout.contains("sk-mercury-secret"),
+        "TOML dry-run leaked mercury secret: {codex_dry_stdout}"
+    );
+
+    let neighbor_json_secret = "neighbor-json-secret-xyz";
+    std::fs::write(
+        &claude_global,
+        format!(
+            r#"{{"mcpServers":{{"neighbor":{{"command":"neighbor","args":[],"env":{{"NEIGHBOR_KEY":"{neighbor_json_secret}"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let claude_dry = make_cmd()
+        .args(["init", "--mcp", "claude", "--global", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let claude_dry_stdout = String::from_utf8(claude_dry.stdout).unwrap();
+    assert!(
+        !claude_dry_stdout.contains(neighbor_json_secret),
+        "JSON dry-run leaked neighbor secret: {claude_dry_stdout}"
+    );
+    assert!(
+        !claude_dry_stdout.contains("sk-mercury-secret"),
+        "JSON dry-run leaked mercury secret: {claude_dry_stdout}"
+    );
+}
+
+#[test]
+fn init_mcp_empty_env_prints_guidance_and_respects_quiet_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Normal mode prints warning and next-step guidance.
+    let normal_out = make_cmd()
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let normal_stdout = String::from_utf8(normal_out.stdout).unwrap();
+    assert!(normal_stdout.contains("no provider environment variables were forwarded"));
+    assert!(normal_stdout.contains("ZENMUX_API_KEY"));
+    assert!(normal_stdout.contains("mercury doctor"));
+
+    // --quiet suppresses next-step guidance.
+    let quiet_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--quiet"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let quiet_stdout = String::from_utf8(quiet_out.stdout).unwrap();
+    assert!(!quiet_stdout.contains("Next steps:"));
+    assert!(!quiet_stdout.contains("mercury doctor"));
+
+    // --json stays pure valid JSON with existing fields unchanged.
+    let json_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json_val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_val["ok"], true);
+    assert_eq!(json_val["host"], "codex");
+    assert_eq!(json_val["env_keys"], json!([]));
+    assert_eq!(json_val["changed"], false);
+    assert_eq!(json_val["written"], false);
+}
+
+#[test]
 fn missing_instructions_file_exits_nonzero_with_clear_error() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join(".mercury.toml");

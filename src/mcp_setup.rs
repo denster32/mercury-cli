@@ -162,7 +162,11 @@ pub async fn run_mcp_setup(
     };
 
     let written = if !dry_run && plan.changed {
-        ops::write_atomic(&path, &plan.rendered).await?;
+        if global || host == McpHost::Codex {
+            ops::write_atomic_private(&path, &plan.rendered).await?;
+        } else {
+            ops::write_atomic(&path, &plan.rendered).await?;
+        }
         true
     } else {
         false
@@ -182,13 +186,6 @@ pub async fn run_mcp_setup(
     Ok((report, plan.preview_diff))
 }
 
-fn redacted_env_map(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    env_vars
-        .keys()
-        .map(|k| (k.clone(), REDACTED_VALUE.into()))
-        .collect()
-}
-
 fn redacted_replacement(old: Option<&str>, new: Option<&String>) -> &'static str {
     match (old, new) {
         (Some(o), Some(n)) if o != n => REDACTED_PREVIOUS_VALUE,
@@ -204,6 +201,107 @@ fn make_entry<'a>(command: &'a str, env: &'a BTreeMap<String, String>) -> McpSer
     }
 }
 
+fn build_mercury_toml_table(
+    command: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    table.insert("command", toml_edit::value(command));
+    let mut args = toml_edit::Array::new();
+    args.push("mcp");
+    table.insert("args", toml_edit::value(args));
+    if !env_vars.is_empty() {
+        let mut env_table = toml_edit::Table::new();
+        for (k, v) in env_vars {
+            env_table.insert(k, toml_edit::value(v.as_str()));
+        }
+        table.insert("env", toml_edit::Item::Table(env_table));
+    }
+    table
+}
+
+fn toml_item_to_value(item: &toml_edit::Item) -> Option<toml::Value> {
+    let mut tmp = toml_edit::DocumentMut::new();
+    tmp.insert("mercury", item.clone());
+    toml::from_str::<toml::Table>(&tmp.to_string())
+        .ok()
+        .and_then(|mut t| t.remove("mercury"))
+}
+
+fn redact_toml_server_envs(
+    doc: &mut toml_edit::DocumentMut,
+    mercury_new_env: Option<&BTreeMap<String, String>>,
+) {
+    let Some(servers) = doc
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return;
+    };
+    for (server_name, server_item) in servers.iter_mut() {
+        let is_mercury = server_name.get() == "mercury";
+        let Some(env_tbl) = server_item
+            .as_table_like_mut()
+            .and_then(|t| t.get_mut("env"))
+            .and_then(toml_edit::Item::as_table_like_mut)
+        else {
+            continue;
+        };
+        for (k, v) in env_tbl.iter_mut() {
+            let replacement = if is_mercury {
+                if let Some(new_env) = mercury_new_env {
+                    redacted_replacement(v.as_str(), new_env.get(k.get()))
+                } else {
+                    REDACTED_VALUE
+                }
+            } else {
+                REDACTED_VALUE
+            };
+            if let Some(val) = v.as_value_mut() {
+                let decor = val.decor().clone();
+                *val = toml_edit::Value::from(replacement);
+                *val.decor_mut() = decor;
+            } else {
+                *v = toml_edit::value(replacement);
+            }
+        }
+    }
+}
+
+fn redact_json_server_envs(
+    root: &mut JsonMap<String, JsonValue>,
+    mercury_new_env: Option<&BTreeMap<String, String>>,
+) {
+    let Some(servers) = root
+        .get_mut("mcpServers")
+        .and_then(JsonValue::as_object_mut)
+    else {
+        return;
+    };
+    for (server_name, server_val) in servers.iter_mut() {
+        let is_mercury = server_name == "mercury";
+        let Some(env_obj) = server_val
+            .as_object_mut()
+            .and_then(|m| m.get_mut("env"))
+            .and_then(JsonValue::as_object_mut)
+        else {
+            continue;
+        };
+        for (k, v) in env_obj.iter_mut() {
+            let replacement = if is_mercury {
+                if let Some(new_env) = mercury_new_env {
+                    redacted_replacement(v.as_str(), new_env.get(k))
+                } else {
+                    REDACTED_VALUE
+                }
+            } else {
+                REDACTED_VALUE
+            };
+            *v = JsonValue::String(replacement.into());
+        }
+    }
+}
+
 fn plan_toml_merge(
     path: &Path,
     existing: Option<&str>,
@@ -211,63 +309,81 @@ fn plan_toml_merge(
     env_vars: &BTreeMap<String, String>,
     force: bool,
 ) -> Result<PlannedWrite> {
-    let mut root: toml::Table = match existing {
+    let has_existing = existing.is_some_and(|t| !t.trim().is_empty());
+    let mut doc: toml_edit::DocumentMut = match existing {
         Some(text) if !text.trim().is_empty() => {
-            toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?
+            let normalized = if text.ends_with('\n') {
+                std::borrow::Cow::Borrowed(text)
+            } else {
+                std::borrow::Cow::Owned(format!("{text}\n"))
+            };
+            normalized
+                .parse()
+                .with_context(|| format!("parsing {}", path.display()))?
         }
-        _ => toml::Table::new(),
+        _ => toml_edit::DocumentMut::new(),
     };
-    let mut before = root.clone();
+    let mut before = doc.clone();
     let desired = toml::Value::try_from(make_entry(command, env_vars))?;
-    let servers = root
-        .entry("mcp_servers".to_string())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        .as_table_mut()
-        .with_context(|| format!("{}: `mcp_servers` must be a TOML table", path.display()))?;
 
-    let changed = match servers.get("mercury") {
-        Some(cur) if *cur == desired => false,
+    if !doc.contains_key("mcp_servers") {
+        let mut servers = toml_edit::Table::new();
+        servers.set_implicit(true);
+        doc.insert("mcp_servers", toml_edit::Item::Table(servers));
+    }
+
+    let servers_item = doc
+        .get_mut("mcp_servers")
+        .expect("mcp_servers was just ensured");
+    if !servers_item.is_table_like() {
+        bail!("{}: `mcp_servers` must be a TOML table", path.display());
+    }
+
+    let existing_mercury = servers_item
+        .as_table_like()
+        .and_then(|s| s.get("mercury"))
+        .map(toml_item_to_value);
+
+    let changed = match existing_mercury {
+        Some(Some(cur)) if cur == desired => false,
         Some(_) if !force => bail!(
             "{} already contains a different `mercury` MCP server entry (use --force to overwrite)",
             path.display()
         ),
         _ => {
-            servers.insert("mercury".into(), desired);
+            let mut mercury_table = build_mercury_toml_table(command, env_vars);
+            if let Some(servers) = servers_item.as_table_mut() {
+                if let Some(old_decor) = servers
+                    .get("mercury")
+                    .and_then(toml_edit::Item::as_table)
+                    .map(|t| t.decor().clone())
+                {
+                    *mercury_table.decor_mut() = old_decor;
+                }
+                servers.insert("mercury", toml_edit::Item::Table(mercury_table));
+            } else if let Some(servers) = servers_item
+                .as_value_mut()
+                .and_then(toml_edit::Value::as_inline_table_mut)
+            {
+                servers.insert(
+                    "mercury",
+                    toml_edit::Value::InlineTable(mercury_table.into_inline_table()),
+                );
+            }
             true
         }
     };
 
-    let rendered =
-        toml::to_string_pretty(&root).with_context(|| format!("serializing {}", path.display()))?;
+    let rendered = doc.to_string();
     let preview_diff = if changed {
-        if let Some(env_tbl) = before
-            .get_mut("mcp_servers")
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|s| s.get_mut("mercury"))
-            .and_then(toml::Value::as_table_mut)
-            .and_then(|m| m.get_mut("env"))
-            .and_then(toml::Value::as_table_mut)
-        {
-            for (k, v) in env_tbl.iter_mut() {
-                *v = toml::Value::String(redacted_replacement(v.as_str(), env_vars.get(k)).into());
-            }
-        }
-        let before_str = if before.is_empty() {
-            String::new()
+        redact_toml_server_envs(&mut before, Some(env_vars));
+        let before_str = if has_existing {
+            before.to_string()
         } else {
-            toml::to_string_pretty(&before).unwrap_or_default()
+            String::new()
         };
-        let redacted = redacted_env_map(env_vars);
-        if let Some(s) = root
-            .get_mut("mcp_servers")
-            .and_then(toml::Value::as_table_mut)
-        {
-            s.insert(
-                "mercury".into(),
-                toml::Value::try_from(make_entry(command, &redacted))?,
-            );
-        }
-        let after_str = toml::to_string_pretty(&root).unwrap_or_default();
+        redact_toml_server_envs(&mut doc, None);
+        let after_str = doc.to_string();
         tasks::unified_diff(&path.display().to_string(), &before_str, &after_str)
     } else {
         String::new()
@@ -321,18 +437,7 @@ fn plan_json_merge(
     rendered.push('\n');
 
     let preview_diff = if changed {
-        if let Some(env_obj) = before
-            .get_mut("mcpServers")
-            .and_then(JsonValue::as_object_mut)
-            .and_then(|s| s.get_mut("mercury"))
-            .and_then(JsonValue::as_object_mut)
-            .and_then(|m| m.get_mut("env"))
-            .and_then(JsonValue::as_object_mut)
-        {
-            for (k, v) in env_obj.iter_mut() {
-                *v = JsonValue::String(redacted_replacement(v.as_str(), env_vars.get(k)).into());
-            }
-        }
+        redact_json_server_envs(&mut before, Some(env_vars));
         let before_str = if before.is_empty() {
             String::new()
         } else {
@@ -341,16 +446,7 @@ fn plan_json_merge(
                 serde_json::to_string_pretty(&JsonValue::Object(before)).unwrap_or_default()
             )
         };
-        let redacted = redacted_env_map(env_vars);
-        if let Some(s) = root
-            .get_mut("mcpServers")
-            .and_then(JsonValue::as_object_mut)
-        {
-            s.insert(
-                "mercury".into(),
-                serde_json::to_value(make_entry(command, &redacted))?,
-            );
-        }
+        redact_json_server_envs(&mut root, None);
         let after_str = format!(
             "{}\n",
             serde_json::to_string_pretty(&JsonValue::Object(root)).unwrap_or_default()
@@ -518,5 +614,154 @@ args = ["serve"]
         let plan = plan_json_merge(p, None, "/usr/local/bin/mercury", &env, false).unwrap();
         let parsed: JsonValue = serde_json::from_str(&plan.rendered).unwrap();
         assert!(parsed["mcpServers"]["mercury"].get("env").is_none());
+    }
+
+    #[test]
+    fn toml_merge_preserves_comments_blank_lines_and_key_order() {
+        let existing = "\
+# Personal Codex configuration
+z_setting = \"last-alpha-first-in-file\"
+
+# Keep this comment above model
+a_setting = \"first-alpha-second-in-file\" # inline comment
+
+# Existing neighboring server
+[mcp_servers.other]
+command = \"/usr/bin/other\"
+args = [\"serve\"]";
+        let mut env = BTreeMap::new();
+        env.insert("ZENMUX_API_KEY".into(), "sk-first".into());
+
+        let p = Path::new("/tmp/config.toml");
+        let first =
+            plan_toml_merge(p, Some(existing), "/usr/local/bin/mercury", &env, false).unwrap();
+        assert!(first.changed);
+        assert!(first.rendered.contains("# Personal Codex configuration"));
+        assert!(first.rendered.contains("# Keep this comment above model"));
+        assert!(first.rendered.contains("# inline comment"));
+        assert!(first.rendered.contains("# Existing neighboring server"));
+        assert!(first
+            .rendered
+            .contains("z_setting = \"last-alpha-first-in-file\"\n\n# Keep this comment"));
+        let z_pos = first.rendered.find("z_setting").unwrap();
+        let a_pos = first.rendered.find("a_setting").unwrap();
+        assert!(z_pos < a_pos, "key order should be preserved");
+
+        // Idempotent rerun keeps everything intact.
+        let second = plan_toml_merge(
+            p,
+            Some(&first.rendered),
+            "/usr/local/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
+        assert!(!second.changed);
+        assert_eq!(second.rendered, first.rendered);
+
+        // --force update preserves all unrelated comments, blank lines, and key order.
+        let mut new_env = BTreeMap::new();
+        new_env.insert("ZENMUX_API_KEY".into(), "sk-second".into());
+        let forced =
+            plan_toml_merge(p, Some(&first.rendered), "/opt/bin/mercury", &new_env, true).unwrap();
+        assert!(forced.changed);
+        assert!(forced.rendered.contains("# Personal Codex configuration"));
+        assert!(forced.rendered.contains("# Keep this comment above model"));
+        assert!(forced.rendered.contains("# inline comment"));
+        assert!(forced.rendered.contains("# Existing neighboring server"));
+        assert!(forced
+            .rendered
+            .contains("z_setting = \"last-alpha-first-in-file\"\n\n# Keep this comment"));
+        assert!(
+            forced.rendered.find("z_setting").unwrap() < forced.rendered.find("a_setting").unwrap()
+        );
+        let parsed: toml::Table = toml::from_str(&forced.rendered).unwrap();
+        assert_eq!(
+            parsed["mcp_servers"]["mercury"]["command"].as_str(),
+            Some("/opt/bin/mercury")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["mercury"]["env"]["ZENMUX_API_KEY"].as_str(),
+            Some("sk-second")
+        );
+    }
+
+    #[test]
+    fn dry_run_diffs_redact_neighboring_server_envs_in_toml_and_json() {
+        let toml_existing = r#"[mcp_servers.alpha]
+command = "/usr/bin/alpha"
+args = ["run"]
+env = { INLINE_SECRET = "neighbor-inline-secret" }
+
+[mcp_servers.beta]
+command = "/usr/bin/beta"
+args = ["serve"]
+
+[mcp_servers.beta.env]
+BETA_TOKEN = "neighbor-table-secret"
+"#;
+        let mut env = BTreeMap::new();
+        env.insert("ZENMUX_API_KEY".into(), "sk-mercury-1".into());
+        let p_toml = Path::new("/tmp/config.toml");
+
+        let toml_plan =
+            plan_toml_merge(p_toml, Some(toml_existing), "/bin/mercury", &env, false).unwrap();
+        assert!(toml_plan.changed);
+        assert!(!toml_plan.preview_diff.contains("neighbor-inline-secret"));
+        assert!(!toml_plan.preview_diff.contains("neighbor-table-secret"));
+        assert!(!toml_plan.preview_diff.contains("sk-mercury-1"));
+        assert!(toml_plan.preview_diff.contains(REDACTED_VALUE));
+
+        let mut env2 = BTreeMap::new();
+        env2.insert("ZENMUX_API_KEY".into(), "sk-mercury-2".into());
+        let toml_force = plan_toml_merge(
+            p_toml,
+            Some(&toml_plan.rendered),
+            "/bin/mercury",
+            &env2,
+            true,
+        )
+        .unwrap();
+        assert!(toml_force.changed);
+        assert!(!toml_force.preview_diff.contains("neighbor-inline-secret"));
+        assert!(!toml_force.preview_diff.contains("neighbor-table-secret"));
+        assert!(!toml_force.preview_diff.contains("sk-mercury-1"));
+        assert!(!toml_force.preview_diff.contains("sk-mercury-2"));
+        assert!(toml_force.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
+        assert!(toml_force.preview_diff.contains(REDACTED_VALUE));
+
+        let json_existing = r#"{
+  "mcpServers": {
+    "neighbor": {
+      "command": "neighbor-mcp",
+      "args": [],
+      "env": {
+        "NEIGHBOR_API_KEY": "neighbor-json-secret"
+      }
+    }
+  }
+}"#;
+        let p_json = Path::new("/tmp/claude.json");
+        let json_plan =
+            plan_json_merge(p_json, Some(json_existing), "/bin/mercury", &env, false).unwrap();
+        assert!(json_plan.changed);
+        assert!(!json_plan.preview_diff.contains("neighbor-json-secret"));
+        assert!(!json_plan.preview_diff.contains("sk-mercury-1"));
+        assert!(json_plan.preview_diff.contains(REDACTED_VALUE));
+
+        let json_force = plan_json_merge(
+            p_json,
+            Some(&json_plan.rendered),
+            "/bin/mercury",
+            &env2,
+            true,
+        )
+        .unwrap();
+        assert!(json_force.changed);
+        assert!(!json_force.preview_diff.contains("neighbor-json-secret"));
+        assert!(!json_force.preview_diff.contains("sk-mercury-1"));
+        assert!(!json_force.preview_diff.contains("sk-mercury-2"));
+        assert!(json_force.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
+        assert!(json_force.preview_diff.contains(REDACTED_VALUE));
     }
 }

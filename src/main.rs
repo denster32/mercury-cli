@@ -801,6 +801,13 @@ async fn run_init(
         } else {
             println!("{} already up to date (mcp: {})", report.path, report.host);
         }
+        if !json && !quiet && report.env_keys.is_empty() {
+            println!(
+                "\nNote: no provider environment variables were forwarded.\nNext steps:\n  1. Export a provider key or local server URL:\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
+                report.host,
+                if global { " --global" } else { "" },
+            );
+        }
         return Ok(exit::OK);
     }
 
