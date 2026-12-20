@@ -790,20 +790,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
             };
             if ctx.g.dry_run {
-                let (messages, chat_opts) = tasks::prepare_gen(&req);
-                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
-                let preview = DryRunPreview {
-                    estimate,
-                    lines: None,
-                    line: None,
-                    messages,
-                };
+                let preview = DryRunPreview::for_gen(&client, &req)?;
                 if ctx.g.json {
-                    let mut val = serde_json::to_value(&preview)?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("ok".into(), json!(true));
-                        obj.insert("dry_run".into(), json!(true));
-                    }
+                    let val = preview.to_json_envelope()?;
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
                     println!("{}", fmt_dry_run_summary("gen", &preview));
@@ -1027,14 +1016,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 .count();
             if ctx.g.json {
                 // One object, like `edit --json`: verify lands in the payload, not on stderr.
-                let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
-                let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
-                if ctx.g.dry_run {
-                    body["dry_run"] = json!(true);
-                }
-                if let Some(v) = &report.verify {
-                    body["verify"] = serde_json::to_value(v)?;
-                }
+                let (body, _) = report.to_json_envelope(ctx.g.dry_run)?;
                 println!("{}", serde_json::to_string_pretty(&body)?);
             } else {
                 for r in &report.results {
@@ -1084,9 +1066,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 .providers
                 .iter()
                 .map(|(name, p)| {
+                    let profile_params: std::collections::BTreeMap<_, _> = p
+                        .profiles
+                        .iter()
+                        .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                        .collect();
                     json!({
                         "name": name,
-                        "base_url": p.base_url,
+                        "base_url": config::redact_url(&p.base_url),
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
@@ -1096,8 +1083,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         "price_out_per_mtok": p.price_out_per_mtok,
                         "request_usage_cost": p.request_usage_cost,
                         "timeout_secs": p.timeout_secs,
-                        "extra": p.extra,
-                        "profile_params": p.profiles,
+                        "extra": config::redact_toml_map(&p.extra),
+                        "profile_params": profile_params,
                     })
                 })
                 .collect();
@@ -1155,7 +1142,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         status,
                         if p.diffusion { "diffusion" } else { "autoreg" },
                         p.model,
-                        p.base_url,
+                        config::redact_url(&p.base_url),
                         meta.join("  "),
                     );
                     if !p.profiles.is_empty() {
@@ -1164,14 +1151,16 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                     if verbose {
                         if !p.extra.is_empty() {
-                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
+                            let redacted_extra = config::redact_toml_map(&p.extra);
+                            println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
                         }
                         for (prof_name, fields) in &p.profiles {
                             if !fields.is_empty() {
+                                let redacted_fields = config::redact_toml_map(fields);
                                 println!(
                                     "{:<12} profile {prof_name}: {}",
                                     "",
-                                    format_toml_map(fields)
+                                    format_toml_map(&redacted_fields)
                                 );
                             }
                         }
@@ -1207,7 +1196,7 @@ fn format_provider_pricing(p: &config::Provider) -> String {
     }
 }
 
-fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
     map.iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
