@@ -11,10 +11,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 
 use crate::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
@@ -419,7 +421,8 @@ pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
 
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
-    run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast").await
+    run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast", None)
+        .await
 }
 
 enum JobOutcome {
@@ -446,11 +449,12 @@ pub(crate) async fn run_with_report_and_normalized(
     opts: &RunOptions,
     normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
+    permits: Option<Arc<Semaphore>>,
 ) -> BatchReport {
     let base_per_job = RunOptions {
         write: false,
         verify: None,
-        concurrency: 1,
+        concurrency: opts.concurrency,
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -480,6 +484,7 @@ pub(crate) async fn run_with_report_and_normalized(
         })
         .collect();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let stop = AtomicBool::new(false);
     let fail_fast = opts.fail_fast;
     let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
@@ -489,6 +494,7 @@ pub(crate) async fn run_with_report_and_normalized(
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
             let stop = &stop;
+            let sem = Arc::clone(&sem);
             async move {
                 let outcome = match job {
                     Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
@@ -540,7 +546,14 @@ pub(crate) async fn run_with_report_and_normalized(
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs(&job_client, &[job], &per_job).await;
+                        let mut report = ops::run_jobs_with_normalized(
+                            &job_client,
+                            &[job],
+                            &per_job,
+                            None,
+                            Some(Arc::clone(&sem)),
+                        )
+                        .await;
                         let file = report.files.remove(0);
                         JobOutcome::File {
                             id,
@@ -594,7 +607,10 @@ pub(crate) async fn run_with_report_and_normalized(
                                 }
                             }
                         } else {
-                            match tasks::generate(&job_client, &req).await {
+                            let _permit = sem.acquire().await.expect("semaphore open");
+                            let res = tasks::generate(&job_client, &req).await;
+                            drop(_permit);
+                            match res {
                                 Ok(r) => json!({
                                     "id": id, "ok": !r.truncated, "output": r.output,
                                     "truncated": r.truncated, "meta": r.meta
@@ -1766,5 +1782,187 @@ mod tests {
         );
         let jobs = parse(&valid).await.unwrap();
         assert_eq!(jobs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn single_file_multi_marker_batch_fill_runs_markers_in_parallel() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("multi.rs");
+        let mut src = String::from("fn run() {\n");
+        let mut expected = String::from("fn run() {\n");
+        for m in 0..8usize {
+            src.push_str(&format!("    // MERCURY:FILL marker_{m}\n"));
+            expected.push_str(&format!("    let m_{m} = {m};\n"));
+        }
+        src.push_str("}\n");
+        expected.push_str("}\n");
+        std::fs::write(&file, &src).unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let in_flight_bg = Arc::clone(&in_flight);
+        let peak_bg = Arc::clone(&peak);
+
+        let server =
+            crate::test_support::MockServer::start_concurrent_with_handler(move |_n, body| {
+                let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_bg.fetch_max(cur, Ordering::SeqCst);
+
+                let idx: usize = body
+                    .split("What belongs in the hole: marker_")
+                    .nth(1)
+                    .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                // Stagger delays in reverse order to verify deterministic marker application.
+                std::thread::sleep(Duration::from_millis(35 + (7 - idx as u64) * 5));
+
+                in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                (
+                    200,
+                    crate::test_support::ok_completion_body(&format!(
+                        "```rust\nlet m_{idx} = {idx};\n```"
+                    )),
+                )
+            });
+
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let jobs = parse(&format!(
+            "{}\n",
+            json!({ "id": "fill-8", "op": "fill", "file": file })
+        ))
+        .await
+        .unwrap();
+        let opts = RunOptions {
+            write: true,
+            concurrency: 8,
+            ..Default::default()
+        };
+        let report = run_with_report(&client, jobs, &opts).await;
+
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(
+            report.results[0]["ok"], true,
+            "result: {:?}",
+            report.results
+        );
+        assert_eq!(server.count(), 8);
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak > 1,
+            "single-file 8-marker batch fill must not serialize markers (peak={observed_peak})"
+        );
+        assert!(
+            observed_peak <= 8,
+            "peak in-flight {observed_peak} exceeded concurrency 8"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_jobs_share_concurrency_cap() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let cap = 4usize;
+        let dir = tempfile::tempdir().unwrap();
+
+        let edit1 = dir.path().join("edit1.rs");
+        let edit2 = dir.path().join("edit2.rs");
+        let fill1 = dir.path().join("fill1.rs");
+        let fill2 = dir.path().join("fill2.rs");
+        std::fs::write(&edit1, "fn a() {}\n").unwrap();
+        std::fs::write(&edit2, "fn b() {}\n").unwrap();
+        for f in [&fill1, &fill2] {
+            let mut src = String::from("fn run() {\n");
+            for m in 0..4 {
+                src.push_str(&format!("    // MERCURY:FILL hole_{m}\n"));
+            }
+            src.push_str("}\n");
+            std::fs::write(f, src).unwrap();
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let rate_limited = Arc::new(AtomicUsize::new(0));
+        let in_flight_bg = Arc::clone(&in_flight);
+        let peak_bg = Arc::clone(&peak);
+        let rate_limited_bg = Arc::clone(&rate_limited);
+
+        let server =
+            crate::test_support::MockServer::start_concurrent_with_handler(move |_n, _body| {
+                let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_bg.fetch_max(cur, Ordering::SeqCst);
+                if cur > cap {
+                    rate_limited_bg.fetch_add(1, Ordering::SeqCst);
+                    in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                    return (
+                        429,
+                        json!({ "error": { "message": "concurrency limit exceeded" } }),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(35));
+                in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nlet ok = true;\n```"),
+                )
+            });
+
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let input = [
+            json!({ "id": "e1", "op": "edit", "file": edit1, "instruction": "update" }),
+            json!({ "id": "f1", "op": "fill", "file": fill1 }),
+            json!({ "id": "g1", "op": "gen", "prompt": "one" }),
+            json!({ "id": "e2", "op": "edit", "file": edit2, "instruction": "update" }),
+            json!({ "id": "f2", "op": "fill", "file": fill2 }),
+            json!({ "id": "g2", "op": "gen", "prompt": "two" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let jobs = parse(&input).await.unwrap();
+        let opts = RunOptions {
+            concurrency: cap,
+            ..Default::default()
+        };
+        let report = run_with_report(&client, jobs, &opts).await;
+
+        assert_eq!(report.results.len(), 6);
+        for res in &report.results {
+            assert_eq!(res["ok"], true, "batch job failed: {res}");
+        }
+        assert_eq!(
+            rate_limited.load(Ordering::SeqCst),
+            0,
+            "mixed batch exceeded concurrency cap {cap}"
+        );
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak <= cap,
+            "peak in-flight {observed_peak} exceeded cap {cap}"
+        );
+        assert!(
+            observed_peak >= 2,
+            "expected concurrent execution, got peak={observed_peak}"
+        );
+        assert_eq!(server.count(), 12);
     }
 }
