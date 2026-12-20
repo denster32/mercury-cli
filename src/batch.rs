@@ -8,7 +8,7 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -207,6 +207,25 @@ pub fn failed_jsonl(raw_lines: &[String], results: &[Value]) -> String {
 pub struct BatchReport {
     pub results: Vec<Value>,
     pub verify: Option<VerifyReport>,
+}
+
+impl BatchReport {
+    pub fn to_json_envelope(&self, dry_run: bool) -> Result<(Value, bool)> {
+        let verify_ok = self.verify.as_ref().is_none_or(|v| v.passed);
+        let ok = verify_ok
+            && self
+                .results
+                .iter()
+                .all(|r| r["ok"].as_bool().unwrap_or(false));
+        let mut body = json!({ "ok": ok, "results": self.results });
+        if dry_run {
+            body["dry_run"] = json!(true);
+        }
+        if let Some(v) = &self.verify {
+            body["verify"] = serde_json::to_value(v)?;
+        }
+        Ok((body, ok))
+    }
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -598,18 +617,15 @@ pub(crate) async fn run_with_report_and_normalized(
                                         req.max_tokens = opts.max_tokens;
                                     }
                                     let v = if opts.dry_run {
-                                        let (messages, chat_opts) =
-                                            tasks::prepare_gen_with_context(&req, &ctx);
-                                        match job_client.dry_run_charge(&messages, &chat_opts) {
-                                            Ok(estimate) => json!({
+                                        match DryRunPreview::for_gen_with_context(
+                                            &job_client,
+                                            &req,
+                                            &ctx,
+                                        ) {
+                                            Ok(preview) => json!({
                                                 "id": id,
                                                 "ok": true,
-                                                "dry_run": DryRunPreview {
-                                                    estimate,
-                                                    lines: None,
-                                                    line: None,
-                                                    messages,
-                                                },
+                                                "dry_run": preview,
                                             }),
                                             Err(e) => json!({
                                                 "id": id,
@@ -657,76 +673,16 @@ pub(crate) async fn run_with_report_and_normalized(
     )
     .await;
 
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        let to_write: Vec<usize> = outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, outcome)| match outcome {
-                JobOutcome::File { report, .. } if report.ok && report.changed => Some(i),
-                _ => None,
+    let verify = {
+        let mut entries: Vec<_> = outcomes
+            .iter_mut()
+            .filter_map(|outcome| match outcome {
+                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::Json(_) => None,
             })
             .collect();
-        let write_results = {
-            let items: Vec<(&Path, &str)> = to_write
-                .iter()
-                .map(|&i| match &outcomes[i] {
-                    JobOutcome::File { path, report, .. } => (
-                        path.as_path(),
-                        report.new_content.as_deref().unwrap_or_default(),
-                    ),
-                    JobOutcome::Json(_) => unreachable!("to_write only indexes File outcomes"),
-                })
-                .collect();
-            ops::write_atomic_many(&items, opts.concurrency).await
-        };
-        for (i, res) in to_write.into_iter().zip(write_results) {
-            if let JobOutcome::File { report, .. } = &mut outcomes[i] {
-                match res {
-                    Ok(()) => report.written = true,
-                    Err(e) => {
-                        report.ok = false;
-                        report.error = Some(format!("{e:#}"));
-                    }
-                }
-            }
-        }
-
-        let verify_outcome = {
-            let mut seen_paths: HashSet<&Path> = HashSet::new();
-            let written: Vec<(&Path, &str)> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } if report.written => {
-                        let orig = report.original()?;
-                        if seen_paths.insert(path.as_path()) {
-                            Some((path.as_path(), orig))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect();
-            ops::verify_and_rollback(opts, &written).await
-        };
-        if let Some(verify_outcome) = verify_outcome {
-            for outcome in &mut outcomes {
-                if let JobOutcome::File { path, report, .. } = outcome {
-                    if report.written {
-                        if verify_outcome.reverted.contains(path) {
-                            report.written = false;
-                            report.reverted = true;
-                        } else if let Some(err) = verify_outcome.failed.get(path) {
-                            report.ok = false;
-                            report.error = Some(format!("rollback failed: {err}"));
-                        }
-                    }
-                }
-            }
-            verify = Some(verify_outcome.report);
-        }
-    }
+        ops::commit_staged_writes(&mut entries, opts).await
+    };
 
     let results = outcomes
         .into_iter()
@@ -1976,5 +1932,77 @@ mod tests {
             after_val.as_secs_f64() * 1000.0,
             (before_val.as_secs_f64() - after_val.as_secs_f64()) * 1000.0,
         );
+    }
+
+    #[test]
+    fn batch_report_to_json_envelope_handles_dry_run_failures_and_verify() {
+        let passing = BatchReport {
+            results: vec![
+                json!({ "id": 0, "ok": true }),
+                json!({ "id": 1, "ok": true }),
+            ],
+            verify: None,
+        };
+        let (body, ok) = passing.to_json_envelope(false).unwrap();
+        assert!(ok);
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert!(body.get("dry_run").is_none());
+        assert!(body.get("verify").is_none());
+
+        let (dry_body, dry_ok) = passing.to_json_envelope(true).unwrap();
+        assert!(dry_ok);
+        assert_eq!(dry_body["ok"], json!(true));
+        assert_eq!(dry_body["dry_run"], json!(true));
+        assert!(dry_body.get("verify").is_none());
+
+        let with_failure = BatchReport {
+            results: vec![
+                json!({ "id": 0, "ok": true }),
+                json!({ "id": 1, "ok": false, "error": "boom" }),
+            ],
+            verify: None,
+        };
+        let (fail_body, fail_ok) = with_failure.to_json_envelope(false).unwrap();
+        assert!(!fail_ok);
+        assert_eq!(fail_body["ok"], json!(false));
+        assert!(fail_body.get("dry_run").is_none());
+        assert!(fail_body.get("verify").is_none());
+
+        let verify_pass = BatchReport {
+            results: vec![json!({ "id": 0, "ok": true })],
+            verify: Some(VerifyReport {
+                command: "cargo check".into(),
+                passed: true,
+                exit_code: Some(0),
+                duration_ms: 12,
+                output_tail: String::new(),
+                revert_errors: vec![],
+            }),
+        };
+        let (vp_body, vp_ok) = verify_pass.to_json_envelope(false).unwrap();
+        assert!(vp_ok);
+        assert_eq!(vp_body["ok"], json!(true));
+        assert_eq!(vp_body["verify"]["command"], json!("cargo check"));
+        assert_eq!(vp_body["verify"]["passed"], json!(true));
+        assert!(vp_body.get("dry_run").is_none());
+
+        let verify_fail = BatchReport {
+            results: vec![json!({ "id": 0, "ok": true })],
+            verify: Some(VerifyReport {
+                command: "cargo test".into(),
+                passed: false,
+                exit_code: Some(1),
+                duration_ms: 34,
+                output_tail: "failed".into(),
+                revert_errors: vec![],
+            }),
+        };
+        let (vf_body, vf_ok) = verify_fail.to_json_envelope(false).unwrap();
+        assert!(!vf_ok);
+        assert_eq!(vf_body["ok"], json!(false));
+        assert_eq!(vf_body["verify"]["command"], json!("cargo test"));
+        assert_eq!(vf_body["verify"]["passed"], json!(false));
+        assert_eq!(vf_body["verify"]["exit_code"], json!(1));
     }
 }

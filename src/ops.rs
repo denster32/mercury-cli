@@ -13,11 +13,12 @@ use anyhow::{bail, Context, Result};
 use futures::future::{BoxFuture, Either};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
-use crate::tasks::{self, EditRequest, FillRequest, Meta};
+use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -281,6 +282,41 @@ pub struct DryRunPreview {
     pub messages: Vec<Message>,
 }
 
+impl DryRunPreview {
+    pub fn for_gen(client: &Client, req: &GenRequest) -> Result<Self> {
+        let context: Vec<(&str, &str)> = req
+            .context
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        Self::for_gen_with_context(client, req, &context)
+    }
+
+    pub(crate) fn for_gen_with_context(
+        client: &Client,
+        req: &GenRequest,
+        context: &[(&str, &str)],
+    ) -> Result<Self> {
+        let (messages, chat_opts) = tasks::prepare_gen_with_context(req, context);
+        let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+        Ok(Self {
+            estimate,
+            lines: None,
+            line: None,
+            messages,
+        })
+    }
+
+    pub fn to_json_envelope(&self) -> Result<Value> {
+        let mut val = serde_json::to_value(self)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("dry_run".into(), json!(true));
+        }
+        Ok(val)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileReport {
     pub path: String,
@@ -361,15 +397,27 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
     }
 }
 
-fn dry_run_one(
-    client: &Client,
-    job: &FileJob,
-    original: &str,
-    context: &[(&str, &str)],
-    opts: &RunOptions,
+enum FileRequest<'a> {
+    Edit(EditRequest<'a>),
+    Fill(FillRequest<'a>),
+}
+
+#[cfg(test)]
+fn build_file_request<'a>(
+    job: &'a FileJob,
+    original: &'a str,
+    opts: &'a RunOptions,
+) -> Result<FileRequest<'a>> {
+    build_file_request_with_overrides(job, original, opts, opts.temperature, opts.max_tokens)
+}
+
+fn build_file_request_with_overrides<'a>(
+    job: &'a FileJob,
+    original: &'a str,
+    opts: &'a RunOptions,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
-) -> Result<DryRunPreview> {
+) -> Result<FileRequest<'a>> {
     match &job.task {
         FileTask::Edit {
             instruction,
@@ -390,28 +438,18 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_edit_with_context(
-                &EditRequest {
-                    path: &job.path,
-                    original,
-                    instruction,
-                    range,
-                    context: &[],
-                    instructions,
-                    system: system.as_deref(),
-                    temperature,
-                    max_tokens,
-                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-                },
-                context,
-            )?;
-            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
-            Ok(DryRunPreview {
-                estimate,
-                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
-                line: None,
-                messages: prepared.messages,
-            })
+            Ok(FileRequest::Edit(EditRequest {
+                path: &job.path,
+                original,
+                instruction,
+                range,
+                context: &opts.context,
+                instructions,
+                system: system.as_deref(),
+                temperature,
+                max_tokens,
+                skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
+            }))
         }
         FileTask::Fill {
             marker,
@@ -422,20 +460,39 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_fill_with_context(
-                &FillRequest {
-                    path: &job.path,
-                    original,
-                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                    hint: hint.as_deref(),
-                    context: &[],
-                    instructions,
-                    system: system.as_deref(),
-                    temperature,
-                    max_tokens,
-                },
-                context,
-            )?;
+            Ok(FileRequest::Fill(FillRequest {
+                path: &job.path,
+                original,
+                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                hint: hint.as_deref(),
+                context: &opts.context,
+                instructions,
+                system: system.as_deref(),
+                temperature,
+                max_tokens,
+            }))
+        }
+    }
+}
+
+fn dry_run_one(
+    client: &Client,
+    request: &FileRequest<'_>,
+    context: &[(&str, &str)],
+) -> Result<DryRunPreview> {
+    match request {
+        FileRequest::Edit(req) => {
+            let prepared = tasks::prepare_edit_with_context(req, context)?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
+                line: None,
+                messages: prepared.messages,
+            })
+        }
+        FileRequest::Fill(req) => {
+            let prepared = tasks::prepare_fill_with_context(req, context)?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -510,16 +567,13 @@ pub(crate) async fn run_one_with_context(
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
+    let request =
+        match build_file_request_with_overrides(job, &original, opts, temperature, max_tokens) {
+            Ok(req) => req,
+            Err(e) => return failed(&job.path, format!("{e:#}")),
+        };
     if opts.dry_run {
-        return match dry_run_one(
-            client,
-            job,
-            &original,
-            context,
-            opts,
-            temperature,
-            max_tokens,
-        ) {
+        return match dry_run_one(client, &request, context) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
@@ -529,76 +583,13 @@ pub(crate) async fn run_one_with_context(
             Err(e) => failed(&job.path, format!("{e:#}")),
         };
     }
-    let result = match &job.task {
-        FileTask::Edit {
-            instruction,
-            lines,
-            regex,
-            symbol,
-            system,
-            no_instructions,
-            skip_safety_guards,
-        } => {
-            let range = match tasks::resolve_edit_range_for_path(
-                Some(&job.path),
-                &original,
-                lines.as_deref(),
-                regex.as_deref(),
-                symbol.as_deref(),
-            ) {
-                Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("{e:#}")),
-            };
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::edit_with_context(
-                client,
-                &EditRequest {
-                    path: &job.path,
-                    original: &original,
-                    instruction,
-                    range,
-                    context: &[],
-                    instructions,
-                    system: system.as_deref(),
-                    temperature,
-                    max_tokens,
-                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-                },
-                context,
-            )
+    let result = match request {
+        FileRequest::Edit(req) => tasks::edit_with_context(client, &req, context)
             .await
-            .map(|o| (o.new_content, o.meta))
-        }
-        FileTask::Fill {
-            marker,
-            hint,
-            system,
-            no_instructions,
-        } => {
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::fill_with_context(
-                client,
-                &FillRequest {
-                    path: &job.path,
-                    original: &original,
-                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                    hint: hint.as_deref(),
-                    context: &[],
-                    instructions,
-                    system: system.as_deref(),
-                    temperature,
-                    max_tokens,
-                },
-                context,
-                opts.concurrency,
-            )
+            .map(|o| (o.new_content, o.meta)),
+        FileRequest::Fill(req) => tasks::fill_with_context(client, &req, context, opts.concurrency)
             .await
-            .map(|o| (o.new_content, o.meta))
-        }
+            .map(|o| (o.new_content, o.meta)),
     };
     match result {
         Err(e) => failed(&job.path, format!("{e:#}")),
@@ -1151,10 +1142,7 @@ where
 
 /// Write multiple `(path, content)` pairs atomically with bounded concurrency,
 /// returning results in exact input order.
-pub(crate) async fn write_atomic_many(
-    items: &[(&Path, &str)],
-    concurrency: usize,
-) -> Vec<Result<()>> {
+async fn write_atomic_many(items: &[(&Path, &str)], concurrency: usize) -> Vec<Result<()>> {
     write_atomic_many_with(items, concurrency, write_atomic).await
 }
 
@@ -1173,17 +1161,17 @@ where
     .await
 }
 
-pub(crate) struct VerifyRollbackOutcome {
-    pub report: VerifyReport,
-    pub reverted: HashSet<PathBuf>,
-    pub failed: HashMap<PathBuf, String>,
+struct VerifyRollbackOutcome {
+    report: VerifyReport,
+    reverted: HashSet<PathBuf>,
+    failed: HashMap<PathBuf, String>,
 }
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
 /// written file atomically (bounded by `opts.concurrency`), record any failed
 /// restores on `report.revert_errors`, and return the outcome.
-pub(crate) async fn verify_and_rollback(
+async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
 ) -> Option<VerifyRollbackOutcome> {
@@ -1217,6 +1205,94 @@ pub(crate) async fn verify_and_rollback(
         reverted,
         failed,
     })
+}
+
+/// Write staged file changes atomically, run post-write verification if enabled,
+/// roll back written files on verification failure, and update each `FileReport`.
+pub(crate) async fn commit_staged_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    commit_staged_writes_with(entries, opts, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn commit_staged_writes_with<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    writer: F,
+) -> Option<VerifyReport>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if !opts.write || opts.dry_run {
+        return None;
+    }
+
+    let to_write: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, report))| report.ok && report.changed)
+        .map(|(i, _)| i)
+        .collect();
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                let (path, report) = &entries[i];
+                (*path, report.new_content.as_deref().unwrap_or_default())
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        let (_, report) = &mut entries[i];
+        match res {
+            Ok(()) => report.written = true,
+            Err(e) => {
+                report.ok = false;
+                report.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    let verify_outcome = {
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
+        let written: Vec<(&Path, &str)> = entries
+            .iter()
+            .filter_map(|(path, report)| {
+                if !report.written {
+                    return None;
+                }
+                let orig = report.original()?;
+                if seen_paths.insert(*path) {
+                    Some((*path, orig))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        verify_and_rollback(opts, &written).await
+    };
+
+    if let Some(outcome) = verify_outcome {
+        for (path, report) in entries.iter_mut() {
+            if report.written {
+                if outcome.reverted.contains(*path) {
+                    report.written = false;
+                    report.reverted = true;
+                } else if let Some(err) = outcome.failed.get(*path) {
+                    report.ok = false;
+                    report.error = Some(format!("rollback failed: {err}"));
+                }
+            }
+        }
+        Some(outcome.report)
+    } else {
+        None
+    }
 }
 
 /// Run every job concurrently, then (if asked) write all changes, verify once,
@@ -1298,62 +1374,14 @@ where
         }
     }
 
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        let to_write: Vec<usize> = files
+    let verify = {
+        let mut entries: Vec<(&Path, &mut FileReport)> = jobs
             .iter()
-            .enumerate()
-            .filter(|(_, f)| f.ok && f.changed)
-            .map(|(i, _)| i)
+            .map(|j| j.path.as_path())
+            .zip(files.iter_mut())
             .collect();
-        let write_results = {
-            let items: Vec<(&Path, &str)> = to_write
-                .iter()
-                .map(|&i| {
-                    (
-                        Path::new(&files[i].path),
-                        files[i].new_content.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            write_atomic_many_with(&items, opts.concurrency, writer).await
-        };
-        for (i, res) in to_write.into_iter().zip(write_results) {
-            match res {
-                Ok(()) => files[i].written = true,
-                Err(e) => {
-                    files[i].ok = false;
-                    files[i].error = Some(format!("{e:#}"));
-                }
-            }
-        }
-        let verify_outcome = {
-            let written: Vec<(&Path, &str)> = files
-                .iter()
-                .filter(|f| f.written)
-                .map(|f| {
-                    (
-                        Path::new(&f.path),
-                        f.original.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            verify_and_rollback(opts, &written).await
-        };
-        if let Some(outcome) = verify_outcome {
-            for f in files.iter_mut().filter(|f| f.written) {
-                let path = Path::new(&f.path);
-                if outcome.reverted.contains(path) {
-                    f.written = false;
-                    f.reverted = true;
-                } else if let Some(err) = outcome.failed.get(path) {
-                    f.ok = false;
-                    f.error = Some(format!("rollback failed: {err}"));
-                }
-            }
-            verify = Some(outcome.report);
-        }
-    }
+        commit_staged_writes_with(&mut entries, opts, writer).await
+    };
 
     let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
@@ -1742,9 +1770,15 @@ fn build_context_walker(
     builder
 }
 
-fn is_readable_text_prefix(path: &Path) -> bool {
+enum TextPrefixOutcome {
+    Text { file: std::fs::File, buf: Vec<u8> },
+    NonText,
+    Unreadable,
+}
+
+fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
+        return TextPrefixOutcome::Unreadable;
     };
     let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
     if std::io::Read::read_to_end(
@@ -1753,10 +1787,38 @@ fn is_readable_text_prefix(path: &Path) -> bool {
     )
     .is_err()
     {
-        return false;
+        return TextPrefixOutcome::Unreadable;
     }
     let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
-    !buf.contains(&0) && is_valid_utf8_prefix(&buf, may_be_truncated)
+    if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
+        return TextPrefixOutcome::NonText;
+    }
+    TextPrefixOutcome::Text { file, buf }
+}
+
+fn match_walk_entry(
+    entry: &ignore::DirEntry,
+    root: &Path,
+    plan: Option<&GlobPlan>,
+) -> Option<String> {
+    let ft = entry.file_type()?;
+    let path = entry.path();
+    if !(ft.is_file() || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file()))) {
+        return None;
+    }
+    if plan.is_some_and(|p| entry.depth() < p.min_depth) {
+        return None;
+    }
+    let stripped = path.strip_prefix(root).ok()?;
+    let rel = stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
+        return None;
+    }
+    Some(rel)
 }
 
 /// Bounded probe that stops on the first readable text file matching the walk
@@ -1770,34 +1832,16 @@ fn probe_has_readable_text(
     let builder = build_context_walker(root, plan, allow_hidden, disable_git_ignore);
     let mut inspected = 0usize;
     for entry in builder.build().filter_map(Result::ok) {
-        let depth = entry.depth();
-        if depth == 0 {
+        if entry.depth() == 0 {
             continue;
         }
-        let Some(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if !(ft.is_file()
-            || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
-        {
+        if match_walk_entry(&entry, root, plan).is_none() {
             continue;
         }
-        if plan.is_some_and(|p| depth < p.min_depth) {
-            continue;
-        }
-        let Ok(stripped) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = stripped
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
-            continue;
-        }
-        if is_readable_text_prefix(path) {
+        if matches!(
+            open_and_sniff_text_prefix(entry.path()),
+            TextPrefixOutcome::Text { .. }
+        ) {
             return true;
         }
         inspected += 1;
@@ -1904,22 +1948,11 @@ impl ContextCollector {
         if self.seen.contains(&canon) {
             return Ok(ExpandedOutcome::Matched);
         }
-        let Ok(mut file) = std::fs::File::open(path) else {
-            return Ok(ExpandedOutcome::SkippedUnreadable);
+        let (file, mut buf) = match open_and_sniff_text_prefix(path) {
+            TextPrefixOutcome::Text { file, buf } => (file, buf),
+            TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
+            TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
         };
-        let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
-        if std::io::Read::read_to_end(
-            &mut std::io::Read::take(&mut file, BINARY_SNIFF_BYTES as u64),
-            &mut buf,
-        )
-        .is_err()
-        {
-            return Ok(ExpandedOutcome::SkippedUnreadable);
-        }
-        let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
-        if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
-            return Ok(ExpandedOutcome::SkippedNonText);
-        }
         self.check_caps(0)?;
         let remaining = MAX_CONTEXT_BYTES.saturating_sub(self.total_bytes);
         if file
@@ -1957,35 +1990,15 @@ impl ContextCollector {
         let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
         let builder = build_context_walker(root, plan, allow_hidden, opts.include_ignored);
         for entry in builder.build().filter_map(Result::ok) {
-            let depth = entry.depth();
-            if depth == 0 {
+            if entry.depth() == 0 {
                 continue;
             }
             #[cfg(test)]
             self.visited_paths.push(entry.path().to_path_buf());
-            let Some(ft) = entry.file_type() else {
+            let Some(rel) = match_walk_entry(&entry, root, plan) else {
                 continue;
             };
             let path = entry.path();
-            if !(ft.is_file()
-                || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
-            {
-                continue;
-            }
-            if plan.is_some_and(|p| depth < p.min_depth) {
-                continue;
-            }
-            let Ok(stripped) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel = stripped
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
-                continue;
-            }
             let display = if strip_dot_prefix {
                 rel
             } else {
@@ -2558,6 +2571,132 @@ mod tests {
         );
         assert_eq!(json["revert_errors"][0]["error"], failed_err.as_str());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_with_skips_unchanged_and_deduplicates_rollback_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed_path = dir.path().join("changed.txt");
+        let unchanged_path = dir.path().join("unchanged.txt");
+        let failed_path = dir.path().join("failed.txt");
+        std::fs::write(&changed_path, "orig-first").unwrap();
+        std::fs::write(&unchanged_path, "keep-me").unwrap();
+        std::fs::write(&failed_path, "keep-failed").unwrap();
+
+        let make_report =
+            |path: &Path, ok: bool, changed: bool, orig: &str, new: &str| FileReport {
+                path: path.display().to_string(),
+                ok,
+                changed,
+                written: false,
+                reverted: false,
+                diff: String::new(),
+                error: None,
+                meta: None,
+                dry_run: None,
+                new_content: Some(new.to_string()),
+                original: Some(orig.to_string()),
+            };
+
+        // Guard check: !write and dry_run skip writer and return None.
+        let mut guard_report = make_report(&changed_path, true, true, "orig-first", "new");
+        let mut guard_entries = vec![(changed_path.as_path(), &mut guard_report)];
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_c = called.clone();
+        let no_write = RunOptions {
+            write: false,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &no_write, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        let dry_run = RunOptions {
+            write: true,
+            dry_run: true,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        let called_c = called.clone();
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &dry_run, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Two entries targeting the same changed path (with distinct originals to confirm
+        // the first wins during deduplication), plus an unchanged entry and a failed entry.
+        let mut first = make_report(&changed_path, true, true, "orig-first", "new-1");
+        let mut dup = make_report(&changed_path, true, true, "orig-second", "new-2");
+        let mut unchanged = make_report(&unchanged_path, true, false, "keep-me", "ignored");
+        let mut failed_rep = make_report(&failed_path, false, true, "keep-failed", "ignored");
+
+        let written_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let written_paths_c = written_paths.clone();
+        let opts = RunOptions {
+            write: true,
+            concurrency: 1,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let verify = {
+            let mut entries = vec![
+                (changed_path.as_path(), &mut first),
+                (changed_path.as_path(), &mut dup),
+                (unchanged_path.as_path(), &mut unchanged),
+                (failed_path.as_path(), &mut failed_rep),
+            ];
+            commit_staged_writes_with(&mut entries, &opts, move |path, content| {
+                let written_paths_c = written_paths_c.clone();
+                let owned = path.to_path_buf();
+                Box::pin(async move {
+                    written_paths_c.lock().unwrap().push(owned);
+                    write_atomic(path, content).await
+                })
+            })
+            .await
+            .expect("verify should run")
+        };
+
+        assert!(!verify.passed);
+        assert!(verify.revert_errors.is_empty());
+        // Only the ok && changed entries were passed to the writer.
+        assert_eq!(
+            *written_paths.lock().unwrap(),
+            vec![changed_path.clone(), changed_path.clone()]
+        );
+        // Both duplicate entries are marked reverted and the file was restored to the first
+        // entry's original content (confirming path deduplication before rollback).
+        assert!(!first.written && first.reverted && first.ok);
+        assert!(!dup.written && dup.reverted && dup.ok);
+        assert!(!unchanged.written && !unchanged.reverted && unchanged.ok);
+        assert!(!failed_rep.written && !failed_rep.reverted && !failed_rep.ok);
+        assert_eq!(
+            std::fs::read_to_string(&changed_path).unwrap(),
+            "orig-first"
+        );
+        assert_eq!(std::fs::read_to_string(&unchanged_path).unwrap(), "keep-me");
+        assert_eq!(
+            std::fs::read_to_string(&failed_path).unwrap(),
+            "keep-failed"
+        );
     }
 
     #[tokio::test]
@@ -3724,6 +3863,173 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, "linked-toml");
     }
+
+    #[test]
+    fn build_file_request_edit_gates_instructions_and_merges_safety_guards() {
+        let original = "fn one() {}\nfn two() {}\n";
+        let base_opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// context".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.3),
+            max_tokens: Some(256),
+            skip_safety_guards: false,
+            ..Default::default()
+        };
+
+        // Instructions enabled, job-level and opts-level guards both false.
+        let job = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: Some("1:1".into()),
+                regex: None,
+                symbol: None,
+                system: Some("custom system".into()),
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        match build_file_request(&job, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.path, Path::new("src/demo.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.instruction, "rename fn");
+                assert_eq!(req.range.map(|r| (r.start, r.end)), Some((1, 1)));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("custom system"));
+                assert_eq!(req.temperature, Some(0.3));
+                assert_eq!(req.max_tokens, Some(256));
+                assert!(!req.skip_safety_guards);
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `no_instructions: true` suppresses `opts.instructions`, and job-level `skip_safety_guards` wins.
+        let job_suppressed = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: true,
+                skip_safety_guards: true,
+            },
+        };
+        match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.instructions, None);
+                assert!(req.skip_safety_guards);
+                assert!(req.range.is_none());
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `opts.skip_safety_guards: true` also enables guard bypass when job-level is false.
+        let opts_skip = RunOptions {
+            skip_safety_guards: true,
+            ..base_opts
+        };
+        match build_file_request(&job, original, &opts_skip).unwrap() {
+            FileRequest::Edit(req) => assert!(req.skip_safety_guards),
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_fill_applies_default_marker_and_gates_instructions() {
+        let original = "fn main() {\n    // TODO: fill\n}\n";
+        let opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// ctx".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.4),
+            max_tokens: Some(128),
+            ..Default::default()
+        };
+
+        // Default marker fallback + instructions forwarded.
+        let default_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: None,
+                hint: Some("print hi".into()),
+                system: Some("fill system".into()),
+                no_instructions: false,
+            },
+        };
+        match build_file_request(&default_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.path, Path::new("src/main.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.marker, tasks::DEFAULT_FILL_MARKER);
+                assert_eq!(req.hint, Some("print hi"));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("fill system"));
+                assert_eq!(req.temperature, Some(0.4));
+                assert_eq!(req.max_tokens, Some(128));
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+
+        // Custom marker preserved + `no_instructions: true` suppresses `opts.instructions`.
+        let custom_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: Some("CUSTOM_MARKER".into()),
+                hint: None,
+                system: None,
+                no_instructions: true,
+            },
+        };
+        match build_file_request(&custom_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.marker, "CUSTOM_MARKER");
+                assert_eq!(req.hint, None);
+                assert_eq!(req.instructions, None);
+                assert_eq!(req.system, None);
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_edit_rejects_invalid_range() {
+        let original = "line 1\nline 2\n";
+        let opts = RunOptions::default();
+
+        // Inverted line range fails.
+        let bad_lines = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("2:1".into()),
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&bad_lines, original, &opts).is_err());
+
+        // Conflicting selectors fail.
+        let conflicting = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("1:1".into()),
+                regex: Some("line 1".into()),
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&conflicting, original, &opts).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3842,5 +4148,69 @@ mod order_tests {
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
         assert_eq!(merged_timeout.temperature, Some(0.2));
+    }
+
+    #[test]
+    fn dry_run_preview_to_json_envelope_inserts_ok_and_dry_run() {
+        let preview = DryRunPreview {
+            estimate: RequestEstimate {
+                provider: "stub".into(),
+                model: "stub-model".into(),
+                diffusion: true,
+                prompt_tokens: 42,
+                max_completion_tokens: 128,
+                cost_usd: Some(0.0015),
+            },
+            lines: None,
+            line: None,
+            messages: vec![Message::user("hello")],
+        };
+
+        let val = preview.to_json_envelope().unwrap();
+        assert_eq!(val["ok"], json!(true));
+        assert_eq!(val["dry_run"], json!(true));
+        assert_eq!(val["provider"], json!("stub"));
+        assert_eq!(val["model"], json!("stub-model"));
+        assert_eq!(val["diffusion"], json!(true));
+        assert_eq!(val["prompt_tokens"], json!(42));
+        assert_eq!(val["max_completion_tokens"], json!(128));
+        assert_eq!(val["cost_usd"], json!(0.0015));
+        assert_eq!(val["messages"].as_array().unwrap().len(), 1);
+        assert!(val.get("lines").is_none());
+        assert!(val.get("line").is_none());
+    }
+
+    #[test]
+    fn dry_run_preview_for_gen_prepares_messages_and_charges_estimate() {
+        let mut provider = crate::test_support::stub_provider("http://127.0.0.1:1/v1");
+        provider.price_in_per_mtok = Some(1.0);
+        provider.price_out_per_mtok = Some(2.0);
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(Some(1.0)),
+        );
+        let req = GenRequest {
+            prompt: "Write a helper".into(),
+            system: None,
+            instructions: None,
+            context: vec![],
+            code_only: false,
+            schema: None,
+            max_tokens: Some(64),
+            temperature: None,
+        };
+
+        let preview = DryRunPreview::for_gen(&client, &req).unwrap();
+        assert_eq!(preview.estimate.provider, "stub");
+        assert_eq!(preview.estimate.max_completion_tokens, 64);
+        assert!(preview.lines.is_none());
+        assert!(preview.line.is_none());
+        assert!(!preview.messages.is_empty());
+        assert!(client.ledger.spent() > 0.0);
+
+        let envelope = preview.to_json_envelope().unwrap();
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["dry_run"], json!(true));
+        assert_eq!(envelope["provider"], json!("stub"));
     }
 }
