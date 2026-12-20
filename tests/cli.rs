@@ -8614,6 +8614,13 @@ fn docs_cli_subcommands_and_flags_match_help() {
             );
         }
     }
+
+    for (rel, body) in &docs {
+        assert!(
+            body.contains("`completions`, `gen --stream`, and `mcp`"),
+            "{rel} should list `completions`, `gen --stream`, and `mcp` as `--json` exclusions"
+        );
+    }
 }
 
 #[test]
@@ -12307,10 +12314,31 @@ fn help_groups_global_options_and_hides_rejected_flags() {
         "expected description for --force, got: {force_line}"
     );
 
-    for subcmd in ["providers", "doctor", "mcp", "completions", "bench"] {
+    let help_expectations: &[(&[&str], bool, bool)] = &[
+        (&["gen"], true, true),
+        (&["edit"], true, true),
+        (&["fill"], true, true),
+        (&["batch"], true, true),
+        (&["mcp"], true, false),
+        (&["init"], true, true),
+        (&["providers"], false, true),
+        (&["doctor"], false, true),
+        (&["bench"], false, true),
+        (&["config"], false, true),
+        (&["config", "show"], false, true),
+        (&["config", "path"], false, true),
+        (&["logs"], false, true),
+        (&["logs", "path"], false, true),
+        (&["logs", "clear"], false, true),
+        (&["completions"], false, false),
+    ];
+
+    for &(cmd_path, expect_dry_run, expect_json) in help_expectations {
+        let mut args = cmd_path.to_vec();
+        args.push("--help");
         let help = String::from_utf8(
             assert_cmd::cargo::cargo_bin_cmd!("mercury")
-                .args([subcmd, "--help"])
+                .args(&args)
                 .assert()
                 .success()
                 .get_output()
@@ -12319,40 +12347,37 @@ fn help_groups_global_options_and_hides_rejected_flags() {
         )
         .unwrap();
         let flags = parse_help_long_flags(&help);
-        assert!(
-            !flags.contains(&"--dry-run".to_string()),
-            "`mercury {subcmd} --help` should hide --dry-run, got flags: {flags:?}"
+        let label = cmd_path.join(" ");
+        assert_eq!(
+            flags.contains(&"--dry-run".to_string()),
+            expect_dry_run,
+            "`mercury {label} --help` --dry-run visibility mismatch, got flags: {flags:?}"
         );
-        if subcmd == "completions" {
-            assert!(
-                !flags.contains(&"--json".to_string()),
-                "`mercury completions --help` should hide --json, got flags: {flags:?}"
-            );
-        } else {
-            assert!(
-                flags.contains(&"--json".to_string()),
-                "`mercury {subcmd} --help` should show --json, got flags: {flags:?}"
-            );
-        }
+        assert_eq!(
+            flags.contains(&"--json".to_string()),
+            expect_json,
+            "`mercury {label} --help` --json visibility mismatch, got flags: {flags:?}"
+        );
     }
 
-    for subcmd in ["gen", "edit", "fill", "batch"] {
-        let help = String::from_utf8(
-            assert_cmd::cargo::cargo_bin_cmd!("mercury")
-                .args([subcmd, "--help"])
-                .assert()
-                .success()
-                .get_output()
-                .stdout
-                .clone(),
-        )
-        .unwrap();
-        let flags = parse_help_long_flags(&help);
-        assert!(
-            flags.contains(&"--dry-run".to_string()),
-            "`mercury {subcmd} --help` should show --dry-run, got flags: {flags:?}"
-        );
-    }
+    let gen_help = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(["gen", "--help"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let stream_idx = gen_help
+        .find("--stream")
+        .expect("gen --help missing --stream");
+    let stream_section = &gen_help[stream_idx..];
+    assert!(
+        stream_section.contains("--dry-run"),
+        "`mercury gen --help` --stream help text should list --dry-run, got:\n{stream_section}"
+    );
 
     // Explicit rejected invocations still exit with code 2.
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
@@ -14055,6 +14080,191 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .map(|l| serde_json::from_str::<Value>(l).expect("intact JSONL line"))
         .collect();
     assert_eq!(lines.len(), 12);
+}
+
+#[test]
+fn cli_completions_and_runtime_parity_with_help() {
+    let fish = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(["completions", "fish"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+
+    // Helper: check whether fish completions advertise `--<long_flag>` for a given subcommand line filter.
+    let fish_has_flag = |subcmd_needle: &str, long_flag: &str| -> bool {
+        let flag_needle = format!(" -l {long_flag} ");
+        fish.lines()
+            .any(|line| line.contains(subcmd_needle) && line.contains(&flag_needle))
+    };
+
+    // Top-level subcommand completion parity.
+    let fish_expectations: &[(&str, bool, bool)] = &[
+        ("__fish_mercury_using_subcommand gen\"", true, true),
+        ("__fish_mercury_using_subcommand edit\"", true, true),
+        ("__fish_mercury_using_subcommand fill\"", true, true),
+        ("__fish_mercury_using_subcommand batch\"", true, true),
+        ("__fish_mercury_using_subcommand mcp\"", true, false),
+        ("__fish_mercury_using_subcommand init\"", true, true),
+        ("__fish_mercury_using_subcommand providers\"", false, true),
+        ("__fish_mercury_using_subcommand doctor\"", false, true),
+        ("__fish_mercury_using_subcommand bench\"", false, true),
+        ("__fish_mercury_using_subcommand config;", false, true),
+        (
+            "__fish_mercury_using_subcommand config; and __fish_seen_subcommand_from show\"",
+            false,
+            true,
+        ),
+        (
+            "__fish_mercury_using_subcommand config; and __fish_seen_subcommand_from path\"",
+            false,
+            true,
+        ),
+        ("__fish_mercury_using_subcommand logs;", false, true),
+        (
+            "__fish_mercury_using_subcommand logs; and __fish_seen_subcommand_from path\"",
+            false,
+            true,
+        ),
+        (
+            "__fish_mercury_using_subcommand logs; and __fish_seen_subcommand_from clear\"",
+            false,
+            true,
+        ),
+        (
+            "__fish_mercury_using_subcommand completions\"",
+            false,
+            false,
+        ),
+    ];
+
+    for &(needle, expect_dry_run, expect_json) in fish_expectations {
+        assert!(
+            fish.lines().any(|line| line.contains(needle)),
+            "expected fish completion lines matching `{needle}`"
+        );
+        assert_eq!(
+            fish_has_flag(needle, "dry-run"),
+            expect_dry_run,
+            "fish completion for `{needle}` --dry-run mismatch"
+        );
+        assert_eq!(
+            fish_has_flag(needle, "json"),
+            expect_json,
+            "fish completion for `{needle}` --json mismatch"
+        );
+    }
+
+    // Runtime rejection: `mercury mcp --json` (and `--json mcp` / `--dry-run --json`) exits 2 on stderr with empty stdout.
+    for args in [
+        &["mcp", "--json"][..],
+        &["--json", "mcp"][..],
+        &["mcp", "--dry-run", "--json"][..],
+        &["mcp", "--json", "--unknown-flag"][..],
+    ] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(
+            out.stdout.is_empty(),
+            "`mercury {}` must leave stdout empty, got: {:?}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "`mercury {}` should write usage error to stderr",
+            args.join(" ")
+        );
+    }
+
+    // Runtime rejection: `config` and `logs` (and nested actions) reject `--dry-run` with exit code 2.
+    for args in [
+        &["config", "--dry-run"][..],
+        &["--dry-run", "config"][..],
+        &["config", "path", "--dry-run"][..],
+        &["config", "show", "--dry-run"][..],
+        &["logs", "--dry-run"][..],
+        &["--dry-run", "logs"][..],
+        &["logs", "path", "--dry-run"][..],
+        &["logs", "clear", "--dry-run"][..],
+    ] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("--dry-run is only supported"),
+            "`mercury {}` unexpected stderr: {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn logs_path_and_clear_reject_filter_flags_without_modifying_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    let log_file = dir.path().join("requests.jsonl");
+    let original = "{\"ts_ms\":1700000000000,\"source\":\"cli\",\"op\":\"gen\",\"provider\":\"local\",\"model\":\"m\",\"prompt_tokens\":1,\"completion_tokens\":1,\"latency_ms\":10,\"ok\":true}\n";
+    std::fs::write(&log_file, original).unwrap();
+
+    for args in [
+        &["logs", "--since", "24h", "clear"][..],
+        &["logs", "-n", "5", "clear"][..],
+        &["logs", "--stats", "clear"][..],
+        &["logs", "--since", "24h", "path"][..],
+        &["logs", "-n", "5", "path"][..],
+        &["logs", "--stats", "path"][..],
+    ] {
+        let out = mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("cannot be combined with --limit, --since, or --stats"),
+            "`mercury {}` unexpected stderr: {stderr}",
+            args.join(" ")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            original,
+            "`mercury {}` must not modify or delete the log file",
+            args.join(" ")
+        );
+    }
+
+    // With --json, exits 2 with JSON error envelope and still leaves the log file intact.
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--since", "24h", "clear", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be combined with --limit, --since, or --stats"));
+    assert_eq!(std::fs::read_to_string(&log_file).unwrap(), original);
 }
 
 #[test]
