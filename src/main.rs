@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,7 +90,7 @@ struct Global {
     )]
     verbose: bool,
     /// Stop issuing requests once this invocation has spent this many USD.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, allow_hyphen_values = true, value_parser = parse_max_cost)]
     max_cost: Option<f64>,
     /// Max concurrent requests.
     #[arg(short = 'j', long, global = true)]
@@ -335,8 +335,15 @@ fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
         let Some((k, v)) = item.split_once('=') else {
             return Err(UsageError::new(format!("--extra expects KEY=VALUE, got `{item}`")).into());
         };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(UsageError::new(format!(
+                "--extra expects non-empty KEY in KEY=VALUE, got `{item}`"
+            ))
+            .into());
+        }
         let value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()));
-        map.insert(k.trim().to_string(), value);
+        map.insert(key.to_string(), value);
     }
     Ok(map)
 }
@@ -372,8 +379,8 @@ impl Ctx {
     }
 
     fn client_with_source(&self, source: LogSource) -> Result<Client> {
-        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
+        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         for (_, p) in candidates.iter_mut() {
             p.apply_model_override(self.g.model.as_deref());
         }
@@ -448,6 +455,20 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
 
 fn print_verify_status(verify: Option<&VerifyReport>) {
     write_verify_status(verify, &mut std::io::stderr());
+}
+
+async fn write_failed_out(
+    path: Option<&Path>,
+    dry_run: bool,
+    raw_lines: &[String],
+    results: &[Value],
+) -> Option<anyhow::Error> {
+    let path = path.filter(|_| !dry_run)?;
+    let content = batch::failed_jsonl(raw_lines, results);
+    ops::write_atomic(path, &content)
+        .await
+        .with_context(|| format!("writing --failed-out {}", path.display()))
+        .err()
 }
 
 fn is_length_truncation_error(err: Option<&str>) -> bool {
@@ -789,20 +810,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
             };
             if ctx.g.dry_run {
-                let (messages, chat_opts) = tasks::prepare_gen(&req);
-                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
-                let preview = DryRunPreview {
-                    estimate,
-                    lines: None,
-                    line: None,
-                    messages,
-                };
+                let preview = DryRunPreview::for_gen(&client, &req)?;
                 if ctx.g.json {
-                    let mut val = serde_json::to_value(&preview)?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("ok".into(), json!(true));
-                        obj.insert("dry_run".into(), json!(true));
-                    }
+                    let val = preview.to_json_envelope()?;
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
                     println!("{}", fmt_dry_run_summary("gen", &preview));
@@ -979,6 +989,9 @@ async fn run(cli: Cli) -> Result<u8> {
             fail_fast,
             apply,
         } => {
+            if let Some(path) = failed_out.as_deref() {
+                ops::validate_output_path(path)?;
+            }
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -1007,34 +1020,40 @@ async fn run(cli: Cli) -> Result<u8> {
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
-            if let Some(path) = failed_out.as_deref().filter(|_| !ctx.g.dry_run) {
-                let content = batch::failed_jsonl(&raw_lines, &report.results);
-                ops::write_atomic(path, &content)
-                    .await
-                    .with_context(|| format!("writing --failed-out {}", path.display()))?;
-            }
             let failed = report
                 .results
                 .iter()
                 .filter(|r| !r["ok"].as_bool().unwrap_or(false))
                 .count();
-            if ctx.g.json {
-                // One object, like `edit --json`: verify lands in the payload, not on stderr.
-                let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
-                let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
-                if ctx.g.dry_run {
-                    body["dry_run"] = json!(true);
-                }
-                if let Some(v) = &report.verify {
-                    body["verify"] = serde_json::to_value(v)?;
+            let failed_out_err = if ctx.g.json {
+                let err = write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await;
+                // One object, like `edit --json`: verify and any --failed-out error land in the payload, not on stderr.
+                let (mut body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+                if let Some(e) = &err {
+                    body["ok"] = json!(false);
+                    body["error"] = json!(format!("{e:#}"));
                 }
                 println!("{}", serde_json::to_string_pretty(&body)?);
+                err
             } else {
                 for r in &report.results {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref());
-            }
+                write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await
+            };
             if ctx.g.dry_run {
                 let est_cost = report
                     .results
@@ -1051,6 +1070,12 @@ async fn run(cli: Cli) -> Result<u8> {
                     started.elapsed().as_secs_f64(),
                     client.ledger.spent()
                 ));
+            }
+            if let Some(err) = failed_out_err {
+                if !ctx.g.json {
+                    eprintln!("mercury: error: {err:#}");
+                }
+                return Ok(exit::ERROR);
             }
             let any_ok = report
                 .results
@@ -1077,9 +1102,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 .providers
                 .iter()
                 .map(|(name, p)| {
+                    let profile_params: std::collections::BTreeMap<_, _> = p
+                        .profiles
+                        .iter()
+                        .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                        .collect();
                     json!({
                         "name": name,
-                        "base_url": p.base_url,
+                        "base_url": config::redact_url(&p.base_url),
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
@@ -1089,8 +1119,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         "price_out_per_mtok": p.price_out_per_mtok,
                         "request_usage_cost": p.request_usage_cost,
                         "timeout_secs": p.timeout_secs,
-                        "extra": p.extra,
-                        "profile_params": p.profiles,
+                        "extra": config::redact_toml_map(&p.extra),
+                        "profile_params": profile_params,
                     })
                 })
                 .collect();
@@ -1148,7 +1178,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         status,
                         if p.diffusion { "diffusion" } else { "autoreg" },
                         p.model,
-                        p.base_url,
+                        config::redact_url(&p.base_url),
                         meta.join("  "),
                     );
                     if !p.profiles.is_empty() {
@@ -1157,14 +1187,16 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                     if verbose {
                         if !p.extra.is_empty() {
-                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
+                            let redacted_extra = config::redact_toml_map(&p.extra);
+                            println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
                         }
                         for (prof_name, fields) in &p.profiles {
                             if !fields.is_empty() {
+                                let redacted_fields = config::redact_toml_map(fields);
                                 println!(
                                     "{:<12} profile {prof_name}: {}",
                                     "",
-                                    format_toml_map(fields)
+                                    format_toml_map(&redacted_fields)
                                 );
                             }
                         }
@@ -1200,7 +1232,7 @@ fn format_provider_pricing(p: &config::Provider) -> String {
     }
 }
 
-fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
     map.iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
@@ -1431,7 +1463,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             let mut row = json!({
                 "name": name,
                 "model": provider.model,
-                "base_url": provider.base_url,
+                "base_url": config::redact_url(&provider.base_url),
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
@@ -1710,12 +1742,16 @@ fn emit_runtime_error(msg: &str, json: bool) -> ExitCode {
     ExitCode::from(exit::ERROR)
 }
 
-fn non_empty_marker(s: &str) -> Result<String, &'static str> {
-    if s.trim().is_empty() {
-        Err("marker cannot be empty or whitespace-only")
-    } else {
-        Ok(s.to_string())
-    }
+fn parse_max_cost(s: &str) -> Result<f64, String> {
+    let value: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid value `{s}`: must be a finite number greater than 0"))?;
+    config::validate_positive_usd(value, "--max-cost").map_err(|e| e.to_string())
+}
+
+fn non_empty_marker(s: &str) -> Result<String, String> {
+    tasks::validate_fill_marker(s).map_err(|e| e.to_string())?;
+    Ok(s.to_string())
 }
 
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
@@ -1873,6 +1909,14 @@ fn main() -> ExitCode {
         &mut std::io::stderr(),
     ) {
         return ExitCode::from(code);
+    }
+    if let Err(e) = parse_extra(&cli.global.extra) {
+        return ExitCode::from(emit_usage_error(
+            &format!("{e:#}"),
+            cli.global.json,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ));
     }
     let json = cli.global.json;
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -2669,6 +2713,46 @@ mod tests {
             "expected UsageError in chain, got: {err:#}"
         );
         assert!(err.to_string().contains("KEY=VALUE"));
+    }
+
+    #[test]
+    fn parse_extra_returns_usage_error_when_key_is_empty() {
+        for bad in ["=1", " =1", "\t =true"] {
+            let err = parse_extra(&[bad.to_string()]).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain for {bad:?}, got: {err:#}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("--extra"), "got: {msg}");
+            assert!(msg.contains("KEY"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    fn cli_validates_max_cost_flag() {
+        for bad in ["0", "-1", "nan", "inf", "-inf"] {
+            let err_gen = Cli::try_parse_from(["mercury", "--max-cost", bad, "gen", "hi"])
+                .err()
+                .unwrap_or_else(|| panic!("expected --max-cost {bad} to fail on gen"))
+                .to_string();
+            assert!(
+                err_gen.contains("finite number greater than 0"),
+                "for {bad}, got: {err_gen}"
+            );
+
+            let err_bench = Cli::try_parse_from(["mercury", "bench", "--max-cost", bad])
+                .err()
+                .unwrap_or_else(|| panic!("expected --max-cost {bad} to fail on bench"))
+                .to_string();
+            assert!(
+                err_bench.contains("finite number greater than 0"),
+                "for {bad}, got: {err_bench}"
+            );
+        }
+
+        let ok = Cli::try_parse_from(["mercury", "--max-cost", "0.25", "gen", "hi"]).unwrap();
+        assert_eq!(ok.global.max_cost, Some(0.25));
     }
 
     #[test]
