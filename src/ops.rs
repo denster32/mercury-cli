@@ -1700,10 +1700,7 @@ fn build_context_walker(
 }
 
 enum TextPrefixOutcome {
-    Text {
-        file: std::fs::File,
-        prefix: Vec<u8>,
-    },
+    Text { file: std::fs::File, buf: Vec<u8> },
     NonText,
     Unreadable,
 }
@@ -1712,20 +1709,20 @@ fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     let Ok(mut file) = std::fs::File::open(path) else {
         return TextPrefixOutcome::Unreadable;
     };
-    let mut prefix = Vec::with_capacity(BINARY_SNIFF_BYTES);
+    let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
     if std::io::Read::read_to_end(
         &mut std::io::Read::take(&mut file, BINARY_SNIFF_BYTES as u64),
-        &mut prefix,
+        &mut buf,
     )
     .is_err()
     {
         return TextPrefixOutcome::Unreadable;
     }
-    let may_be_truncated = prefix.len() == BINARY_SNIFF_BYTES;
-    if prefix.contains(&0) || !is_valid_utf8_prefix(&prefix, may_be_truncated) {
+    let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
+    if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
         return TextPrefixOutcome::NonText;
     }
-    TextPrefixOutcome::Text { file, prefix }
+    TextPrefixOutcome::Text { file, buf }
 }
 
 fn match_walk_entry(
@@ -1881,7 +1878,7 @@ impl ContextCollector {
             return Ok(ExpandedOutcome::Matched);
         }
         let (file, mut buf) = match open_and_sniff_text_prefix(path) {
-            TextPrefixOutcome::Text { file, prefix } => (file, prefix),
+            TextPrefixOutcome::Text { file, buf } => (file, buf),
             TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
             TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
         };
