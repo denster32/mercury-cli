@@ -199,8 +199,14 @@ fn tool_list() -> Value {
             "prompt_tokens": {"type": "integer"},
             "max_completion_tokens": {"type": "integer"},
             "cost_usd": {"type": ["number", "null"]},
-            "lines": {"type": "string"},
-            "line": {"type": "integer"},
+            "lines": {
+                "type": "string",
+                "description": "Resolved 1-based inclusive START:END line range for edits, or comma-separated 1-based line numbers for multi-marker fills."
+            },
+            "line": {
+                "type": "integer",
+                "description": "Resolved 1-based line number for a single-marker fill."
+            },
             "messages": {"type": "array", "items": message_schema}
         },
         "required": [
@@ -330,6 +336,8 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
@@ -362,13 +370,11 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
+                    "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
-                "required": [],
-                "oneOf": [
-                    {"required": ["file"]},
-                    {"required": ["files"]}
-                ]
+                "required": []
             },
             "outputSchema": run_report_schema
         },
@@ -383,6 +389,7 @@ fn tool_list() -> Value {
                 "properties": {
                     "prompt": {"type": "string"},
                     "system": {"type": "string"},
+                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
                     "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "code_only": {"type": "boolean", "default": false},
@@ -437,6 +444,9 @@ struct EditArgs {
     context_files: Vec<PathBuf>,
     #[serde(default)]
     include_ignored: bool,
+    system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -461,6 +471,9 @@ struct FillArgs {
     context_files: Vec<PathBuf>,
     #[serde(default)]
     include_ignored: bool,
+    system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -474,6 +487,8 @@ struct GenerateArgs {
     prompt: String,
     #[serde(default)]
     system: Option<String>,
+    #[serde(default)]
+    no_instructions: bool,
     #[serde(default, alias = "context")]
     context_files: Vec<PathBuf>,
     #[serde(default)]
@@ -522,6 +537,8 @@ impl ToolArgs for EditArgs {
         "context_files",
         "context",
         "include_ignored",
+        "system",
+        "no_instructions",
         "skip_safety_guards",
         "dry_run",
     ];
@@ -538,6 +555,8 @@ impl ToolArgs for FillArgs {
         "context",
         "dry_run",
         "include_ignored",
+        "system",
+        "no_instructions",
     ];
     const HAS_VERIFY: bool = true;
 }
@@ -546,6 +565,7 @@ impl ToolArgs for GenerateArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "prompt",
         "system",
+        "no_instructions",
         "context_files",
         "context",
         "include_ignored",
@@ -642,6 +662,61 @@ async fn generate_with_progress(
     Ok(r)
 }
 
+struct FileToolExec<'a> {
+    context_files: &'a [PathBuf],
+    include_ignored: bool,
+    overrides: &'a ExecOverrides,
+    verify: &'a VerifyOptions,
+    dry_run: bool,
+}
+
+async fn run_file_tool(
+    client: &Client,
+    base: &RunOptions,
+    locks: &WorkspaceLocks,
+    sem: &Semaphore,
+    files: Vec<PathBuf>,
+    exec: FileToolExec<'_>,
+    task: FileTask,
+) -> std::result::Result<(Value, bool), McpError> {
+    let client = client
+        .with_optional_profile(exec.overrides.profile.as_deref())
+        .map_err(McpError::ToolExecution)?;
+    let dry_run = base.dry_run || exec.dry_run;
+    let write = exec.verify.effective_write();
+    let jobs: Vec<FileJob> = files
+        .into_iter()
+        .map(|path| FileJob {
+            path,
+            task: task.clone(),
+        })
+        .collect();
+    let (opts, prepared) = {
+        let _permit = sem.acquire().await.expect("semaphore open");
+        let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
+        opts.dry_run = dry_run;
+        opts.context = ops::read_context_with_options(
+            exec.context_files,
+            ops::ContextOptions {
+                include_ignored: exec.include_ignored,
+            },
+        )
+        .await
+        .map_err(McpError::ToolExecution)?;
+        let prepared = ops::prepare_jobs(&client, &jobs, &opts).await;
+        (opts, prepared)
+    };
+    let report = if write && !dry_run && prepared.has_changes() {
+        let changed_paths = prepared.changed_paths();
+        let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
+        ops::commit_jobs(prepared, &opts, true).await
+    } else {
+        prepared.into_report()
+    };
+    let value = serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+    Ok((value, report.ok))
+}
+
 async fn call_tool(
     client: &Client,
     base: &RunOptions,
@@ -670,52 +745,25 @@ async fn call_tool(
                 parsed.symbol.as_deref(),
             )
             .map_err(McpError::InvalidParams)?;
-            let client = client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(McpError::ToolExecution)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
                 .map_err(McpError::InvalidParams)?;
-            let dry_run = base.dry_run || parsed.dry_run;
-            let write = parsed.verify.effective_write();
-            let jobs: Vec<FileJob> = parsed
-                .files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: parsed.instruction.clone(),
-                        lines: parsed.lines.clone(),
-                        regex: parsed.regex.clone(),
-                        symbol: parsed.symbol.clone(),
-                        skip_safety_guards: parsed.skip_safety_guards,
-                    },
-                })
-                .collect();
-            let (opts, prepared) = {
-                let _permit = sem.acquire().await.expect("semaphore open");
-                let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-                opts.dry_run = dry_run;
-                opts.context = ops::read_context_with_options(
-                    &parsed.context_files,
-                    ops::ContextOptions {
-                        include_ignored: parsed.include_ignored,
-                    },
-                )
-                .await
-                .map_err(McpError::ToolExecution)?;
-                let prepared = ops::prepare_jobs(&client, &jobs, &opts).await;
-                (opts, prepared)
+            let exec = FileToolExec {
+                context_files: &parsed.context_files,
+                include_ignored: parsed.include_ignored,
+                overrides: &parsed.overrides,
+                verify: &parsed.verify,
+                dry_run: parsed.dry_run,
             };
-            let report = if write && !dry_run && prepared.has_changes() {
-                let changed_paths = prepared.changed_paths();
-                let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
-                ops::commit_jobs(prepared, &opts, true).await
-            } else {
-                prepared.into_report()
+            let task = FileTask::Edit {
+                instruction: parsed.instruction,
+                lines: parsed.lines,
+                regex: parsed.regex,
+                symbol: parsed.symbol,
+                system: parsed.system,
+                no_instructions: parsed.no_instructions,
+                skip_safety_guards: parsed.skip_safety_guards,
             };
-            let value =
-                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            run_file_tool(client, base, locks, sem, parsed.files, exec, task).await
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -740,46 +788,27 @@ async fn call_tool(
                     )));
                 }
             };
-            let client = client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(McpError::ToolExecution)?;
-            let dry_run = base.dry_run || parsed.dry_run;
-            let write = parsed.verify.effective_write();
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Fill {
-                        marker: parsed.marker.clone(),
-                        hint: parsed.hint.clone(),
-                    },
-                })
-                .collect();
-            let (opts, prepared) = {
-                let _permit = sem.acquire().await.expect("semaphore open");
-                let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-                opts.dry_run = dry_run;
-                opts.context = ops::read_context_with_options(
-                    &parsed.context_files,
-                    ops::ContextOptions {
-                        include_ignored: parsed.include_ignored,
-                    },
-                )
-                .await
-                .map_err(McpError::ToolExecution)?;
-                let prepared = ops::prepare_jobs(&client, &jobs, &opts).await;
-                (opts, prepared)
+            if let Some(marker) = parsed.marker.as_deref() {
+                if marker.trim().is_empty() {
+                    return Err(McpError::InvalidParams(anyhow::anyhow!(
+                        "marker cannot be empty or whitespace-only"
+                    )));
+                }
+            }
+            let exec = FileToolExec {
+                context_files: &parsed.context_files,
+                include_ignored: parsed.include_ignored,
+                overrides: &parsed.overrides,
+                verify: &parsed.verify,
+                dry_run: parsed.dry_run,
             };
-            let report = if write && !dry_run && prepared.has_changes() {
-                let changed_paths = prepared.changed_paths();
-                let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
-                ops::commit_jobs(prepared, &opts, true).await
-            } else {
-                prepared.into_report()
+            let task = FileTask::Fill {
+                marker: parsed.marker,
+                hint: parsed.hint,
+                system: parsed.system,
+                no_instructions: parsed.no_instructions,
             };
-            let value =
-                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
-            Ok((value, report.ok))
+            run_file_tool(client, base, locks, sem, files, exec, task).await
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -805,6 +834,9 @@ async fn call_tool(
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
+                instructions: (!parsed.no_instructions)
+                    .then(|| base.instructions.clone())
+                    .flatten(),
                 context: ops::read_context_with_options(
                     &parsed.context_files,
                     ops::ContextOptions {
@@ -1844,6 +1876,8 @@ mod tests {
                 symbol: Some("bar".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
+                system: Some("sys".into()),
+                no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
@@ -1862,6 +1896,8 @@ mod tests {
                 marker: Some("MERCURY:FILL".into()),
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
+                system: Some("sys".into()),
+                no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 dry_run: true,
@@ -1875,6 +1911,7 @@ mod tests {
             &GenerateArgs {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
+                no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
                 code_only: false,
@@ -1891,6 +1928,7 @@ mod tests {
             &GenerateArgs {
                 prompt: "hello".into(),
                 system: Some("sys".into()),
+                no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
                 include_ignored: false,
                 code_only: false,
@@ -1912,6 +1950,50 @@ mod tests {
                 dry_run: true,
             },
             &[],
+        );
+    }
+
+    #[test]
+    fn mcp_tool_schemas_avoid_top_level_one_of_and_document_dry_run_preview() {
+        let tools_val = tool_list();
+        let tools = tools_val.as_array().unwrap();
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let input_schema = &tool["inputSchema"];
+            assert!(
+                input_schema.get("oneOf").is_none(),
+                "tool `{name}` must not use top-level `oneOf` in inputSchema"
+            );
+        }
+
+        let fill_tool = tools
+            .iter()
+            .find(|t| t["name"] == "mercury_fill")
+            .expect("mercury_fill tool missing");
+        let fill_dry_run_desc = fill_tool["inputSchema"]["properties"]["dry_run"]["description"]
+            .as_str()
+            .expect("mercury_fill dry_run description missing");
+        assert!(
+            fill_dry_run_desc.contains("resolved marker lines")
+                && fill_dry_run_desc.contains("assembled prompts"),
+            "unexpected mercury_fill dry_run description: {fill_dry_run_desc}"
+        );
+
+        let dry_run_props = &fill_tool["outputSchema"]["properties"]["files"]["items"]
+            ["properties"]["dry_run"]["properties"];
+        let line_desc = dry_run_props["line"]["description"]
+            .as_str()
+            .expect("dry_run_preview_schema.line missing description");
+        assert!(
+            line_desc.contains("1-based") && line_desc.contains("single-marker"),
+            "unexpected dry_run_preview_schema.line description: {line_desc}"
+        );
+        let lines_desc = dry_run_props["lines"]["description"]
+            .as_str()
+            .expect("dry_run_preview_schema.lines missing description");
+        assert!(
+            lines_desc.contains("START:END") && lines_desc.contains("comma-separated"),
+            "unexpected dry_run_preview_schema.lines description: {lines_desc}"
         );
     }
 
@@ -2356,6 +2438,7 @@ mod tests {
         let compiled = tasks::CompiledSchema::from_value(schema).unwrap();
         let req = GenRequest {
             prompt: "emit json".into(),
+            instructions: None,
             system: None,
             context: Vec::new(),
             code_only: false,

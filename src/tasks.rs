@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,40 @@ const FILL_SYSTEM: &str = "You are a code infilling engine called by another AI 
 receive the code before and after a hole and write only the code that belongs in the hole, \
 matching the surrounding indentation and style. Output only that code in a single fenced \
 code block, with no explanation and without repeating the surrounding code.";
+
+fn normalize_text(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn compose_system(
+    base: Option<&str>,
+    instructions: Option<&str>,
+    system: Option<&str>,
+) -> Option<String> {
+    let instructions = normalize_text(instructions);
+    let system = normalize_text(system);
+    match (base, instructions, system) {
+        (None, None, None) => None,
+        (Some(b), None, None) => Some(b.to_string()),
+        (None, Some(inst), None) => Some(inst.to_string()),
+        (None, None, Some(sys)) => Some(sys.to_string()),
+        (None, Some(inst), Some(sys)) => Some(format!(
+            "Project instructions:\n{inst}\n\nAdditional instructions:\n{sys}"
+        )),
+        (Some(b), inst, sys) => {
+            let mut out = String::from(b);
+            if let Some(inst) = inst {
+                out.push_str("\n\nProject instructions:\n");
+                out.push_str(inst);
+            }
+            if let Some(sys) = sys {
+                out.push_str("\n\nAdditional instructions:\n");
+                out.push_str(sys);
+            }
+            Some(out)
+        }
+    }
+}
 
 fn parse_fence(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_start();
@@ -891,6 +925,7 @@ impl CompiledSchema {
 pub struct GenRequest {
     pub prompt: String,
     pub system: Option<String>,
+    pub instructions: Option<String>,
     pub context: Vec<(String, String)>,
     pub code_only: bool,
     pub schema: Option<CompiledSchema>,
@@ -1088,8 +1123,8 @@ pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
         ));
     }
     let mut messages = Vec::new();
-    if let Some(s) = &req.system {
-        messages.push(Message::system(s.clone()));
+    if let Some(s) = compose_system(None, req.instructions.as_deref(), req.system.as_deref()) {
+        messages.push(Message::system(s));
     }
     messages.push(Message::user(user));
     let response_format = req.schema.as_ref().map(|schema| {
@@ -1265,6 +1300,8 @@ pub struct EditRequest<'a> {
     pub instruction: &'a str,
     pub range: Option<LineRange>,
     pub context: &'a [(String, String)],
+    pub instructions: Option<&'a str>,
+    pub system: Option<&'a str>,
     pub temperature: Option<f32>,
     /// Completion cap; defaults to a budget sized from the region being rewritten.
     pub max_tokens: Option<u32>,
@@ -1277,21 +1314,19 @@ const GUARD_HINT: &str =
      (skip_safety_guards: true) to override.";
 
 fn is_placeholder_comment(line: &str) -> bool {
-    static RE_ELLIPSIS_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_KEYWORD_FIRST: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let re_a = RE_ELLIPSIS_FIRST.get_or_init(|| {
+    static RE_ELLIPSIS_FIRST: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)^\s*(?://|#|/\*|--|<!--)\s*(?:\.{3}|…)\s*[(\[]?\s*(?:existing|rest|remaining|unchanged|omitted|elided|other|more|previous|original|same|keep|snip|truncated|code|file|content|methods|functions|imports|implementation)\b",
         )
         .expect("valid placeholder regex")
     });
-    let re_b = RE_KEYWORD_FIRST.get_or_init(|| {
+    static RE_KEYWORD_FIRST: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)^\s*(?://|#|/\*|--|<!--)\s*[(\[]?\s*(?:existing\s+code|rest\s+of\s+(?:the\s+)?(?:file|code)|remaining\s+(?:code|file|lines|methods|functions)|unchanged\s+(?:code|lines)|code\s+(?:omitted|unchanged|elided|truncated))\s*[)\]]?\s*(?:\.{3}|…|\*/|-->|$)",
         )
         .expect("valid placeholder regex")
     });
-    re_a.is_match(line) || re_b.is_match(line)
+    RE_ELLIPSIS_FIRST.is_match(line) || RE_KEYWORD_FIRST.is_match(line)
 }
 
 fn introduced_placeholder_marker(original: &str, new_content: &str) -> Option<String> {
@@ -1314,53 +1349,50 @@ fn introduced_placeholder_marker(original: &str, new_content: &str) -> Option<St
 }
 
 fn top_level_import_count(path: &Path, content: &str) -> Option<usize> {
-    static RE_RS: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_JS: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_PY: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_GO: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_JAVA: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static RE_RS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+")
+            .expect("valid rs import regex")
+    });
+    static RE_JS: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(?:import\s+|(?:const|let|var)\s+.+=\s*require\s*\()")
+            .expect("valid js import regex")
+    });
+    static RE_PY: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^(?:import\s+|from\s+\S+\s+import\s+)")
+            .expect("valid py import regex")
+    });
+    static RE_GO: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+        regex_lite::Regex::new(r"^import(?:\s+|\()").expect("valid go import regex")
+    });
+    static RE_JAVA: LazyLock<regex_lite::Regex> =
+        LazyLock::new(|| regex_lite::Regex::new(r"^import\s+").expect("valid java import regex"));
 
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let re = match ext.as_str() {
-        "rs" => RE_RS.get_or_init(|| {
-            regex_lite::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\s+")
-                .expect("valid rs import regex")
-        }),
-        "ts" | "tsx" | "js" | "jsx" => RE_JS.get_or_init(|| {
-            regex_lite::Regex::new(r"^(?:import\s+|(?:const|let|var)\s+.+=\s*require\s*\()")
-                .expect("valid js import regex")
-        }),
-        "py" => RE_PY.get_or_init(|| {
-            regex_lite::Regex::new(r"^(?:import\s+|from\s+\S+\s+import\s+)")
-                .expect("valid py import regex")
-        }),
-        "go" => RE_GO.get_or_init(|| {
-            regex_lite::Regex::new(r"^import(?:\s+|\()").expect("valid go import regex")
-        }),
-        "java" => RE_JAVA.get_or_init(|| {
-            regex_lite::Regex::new(r"^import\s+").expect("valid java import regex")
-        }),
+        "rs" => &*RE_RS,
+        "ts" | "tsx" | "js" | "jsx" => &*RE_JS,
+        "py" => &*RE_PY,
+        "go" => &*RE_GO,
+        "java" => &*RE_JAVA,
         _ => return None,
     };
     Some(content.lines().filter(|l| re.is_match(l)).count())
 }
 
 fn instruction_mentions_removing_imports(instruction: &str) -> bool {
-    static RE_IMPORT: OnceLock<regex_lite::Regex> = OnceLock::new();
-    static RE_REMOVE: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let re_import = RE_IMPORT.get_or_init(|| {
+    static RE_IMPORT: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)\b(?:imports?|use\s+(?:statements?|declarations?|items?|lines?)|unused\s+uses?|extern\s+crate|requires?|dependenc(?:y|ies))\b",
         )
         .expect("valid import intent regex")
     });
-    let re_remove = RE_REMOVE.get_or_init(|| {
+    static RE_REMOVE: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
         regex_lite::Regex::new(
             r"(?i)\b(?:remov\w*|delet\w*|drop\w*|strip\w*|clean\w*|prun\w*|unused|clear\w*|eliminat\w*)\b",
         )
         .expect("valid removal intent regex")
     });
-    re_import.is_match(instruction) && re_remove.is_match(instruction)
+    RE_IMPORT.is_match(instruction) && RE_REMOVE.is_match(instruction)
 }
 
 fn check_edit_guards(req: &EditRequest<'_>, new_content: &str) -> Result<()> {
@@ -1483,8 +1515,10 @@ pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
         temperature: Some(req.temperature.unwrap_or(0.0)),
         ..Default::default()
     };
+    let system = compose_system(Some(EDIT_SYSTEM), req.instructions, req.system)
+        .expect("EDIT_SYSTEM is always present");
     Ok(PreparedEdit {
-        messages: vec![Message::system(EDIT_SYSTEM), Message::user(user)],
+        messages: vec![Message::system(system), Message::user(user)],
         opts,
         range: req.range,
         splice,
@@ -1532,6 +1566,8 @@ pub struct FillRequest<'a> {
     pub marker: &'a str,
     pub hint: Option<&'a str>,
     pub context: &'a [(String, String)],
+    pub instructions: Option<&'a str>,
+    pub system: Option<&'a str>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
 }
@@ -1576,6 +1612,8 @@ pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let lang = fence_lang(req.path);
     let ctx = context_block(req.context);
     let mut holes = Vec::with_capacity(hits.len());
+    let system = compose_system(Some(FILL_SYSTEM), req.instructions, req.system)
+        .expect("FILL_SYSTEM is always present");
     for idx in hits {
         let line_num = idx + 1;
         let marker_line = lines[idx];
@@ -1618,7 +1656,7 @@ pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
             ..Default::default()
         };
         holes.push(PreparedFillHole {
-            messages: vec![Message::system(FILL_SYSTEM), Message::user(user)],
+            messages: vec![Message::system(system.clone()), Message::user(user)],
             opts,
             line: line_num,
             indent,
@@ -1991,6 +2029,8 @@ mod tests {
                 instruction: "update",
                 range: None,
                 context: &[],
+                instructions: None,
+                system: None,
                 temperature: None,
                 max_tokens: None,
                 skip_safety_guards: false,
@@ -2017,6 +2057,8 @@ mod tests {
                 instruction: "update line 2",
                 range: Some(LineRange { start: 2, end: 2 }),
                 context: &[],
+                instructions: None,
+                system: None,
                 temperature: None,
                 max_tokens: None,
                 skip_safety_guards: false,
@@ -2038,6 +2080,8 @@ mod tests {
                 marker: DEFAULT_FILL_MARKER,
                 hint: None,
                 context: &[],
+                instructions: None,
+                system: None,
                 temperature: None,
                 max_tokens: None,
             },
@@ -2766,6 +2810,7 @@ export function target() {
         let req = GenRequest {
             prompt: "emit status".into(),
             system: None,
+            instructions: None,
             context: Vec::new(),
             code_only: false,
             schema: Some(compiled),
@@ -2882,6 +2927,7 @@ export function target() {
         let compiled = CompiledSchema::from_value(schema.clone()).unwrap();
         let req = GenRequest {
             prompt: "emit status".into(),
+            instructions: None,
             system: Some("sys".into()),
             context: vec![("ctx.txt".into(), "hello".into())],
             code_only: false,
@@ -2922,6 +2968,7 @@ export function target() {
         let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
         let req = GenRequest {
             prompt: "emit status".into(),
+            instructions: None,
             system: None,
             context: Vec::new(),
             code_only: false,
@@ -2953,6 +3000,8 @@ export function target() {
             instruction,
             range,
             context: &[],
+            instructions: None,
+            system: None,
             temperature: None,
             max_tokens: None,
             skip_safety_guards,
@@ -3228,6 +3277,8 @@ export function target() {
                 marker,
                 hint: None,
                 context: &[],
+                instructions: None,
+                system: None,
                 temperature: None,
                 max_tokens: None,
             })
@@ -3246,6 +3297,8 @@ export function target() {
             marker: DEFAULT_FILL_MARKER,
             hint: None,
             context: &[],
+            instructions: None,
+            system: None,
             temperature: None,
             max_tokens: None,
         })
@@ -3272,6 +3325,8 @@ export function target() {
             marker: DEFAULT_FILL_MARKER,
             hint: None,
             context: &[],
+            instructions: None,
+            system: None,
             temperature: None,
             max_tokens: None,
         })
@@ -3288,6 +3343,8 @@ export function target() {
             marker: DEFAULT_FILL_MARKER,
             hint: None,
             context: &[],
+            instructions: None,
+            system: None,
             temperature: None,
             max_tokens: None,
         })
@@ -3304,6 +3361,8 @@ export function target() {
             marker: DEFAULT_FILL_MARKER,
             hint: None,
             context: &[],
+            instructions: None,
+            system: None,
             temperature: None,
             max_tokens: None,
         })
@@ -3327,6 +3386,8 @@ export function target() {
                     marker: DEFAULT_FILL_MARKER,
                     hint: None,
                     context: &[],
+                    instructions: None,
+                    system: None,
                     temperature: None,
                     max_tokens: None,
                 })
@@ -3357,6 +3418,8 @@ export function target() {
                 marker: DEFAULT_FILL_MARKER,
                 hint: None,
                 context: &[],
+                instructions: None,
+                system: None,
                 temperature: None,
                 max_tokens: None,
             })
@@ -3384,6 +3447,8 @@ export function target() {
                 marker: DEFAULT_FILL_MARKER,
                 hint: None,
                 context: &[],
+                instructions: None,
+                system: None,
                 temperature: None,
                 max_tokens: None,
             })
@@ -3402,6 +3467,8 @@ export function target() {
             marker: DEFAULT_FILL_MARKER,
             hint: None,
             context: &[],
+            instructions: None,
+            system: None,
             temperature: None,
             max_tokens: None,
         })
@@ -3427,6 +3494,96 @@ export function target() {
         assert_eq!(reindent("\u{3000}a\n\u{3000}  b", "    "), "    a\n      b");
         // Empty and whitespace-only interior lines stay empty without trailing spaces or tabs.
         assert_eq!(reindent("  a\n   \n\n  b", "\t"), "\ta\n\n\n\tb");
+    }
+
+    #[test]
+    fn compose_system_prompts_for_edit_fill_and_gen() {
+        // Edit: preserves EDIT_SYSTEM first and appends headings; whitespace-only treated as absent.
+        let base_edit = prepare_edit(&EditRequest {
+            path: Path::new("a.rs"),
+            original: "fn a() {}\n",
+            instruction: "noop",
+            range: None,
+            context: &[],
+            instructions: Some("   "),
+            system: Some("\t\n "),
+            temperature: None,
+            max_tokens: None,
+            skip_safety_guards: false,
+        })
+        .unwrap();
+        assert_eq!(base_edit.messages[0].content, EDIT_SYSTEM);
+
+        let full_edit = prepare_edit(&EditRequest {
+            path: Path::new("a.rs"),
+            original: "fn a() {}\n",
+            instruction: "noop",
+            range: None,
+            context: &[],
+            instructions: Some("Follow repo style."),
+            system: Some("Use anyhow::Context."),
+            temperature: None,
+            max_tokens: None,
+            skip_safety_guards: false,
+        })
+        .unwrap();
+        assert_eq!(
+            full_edit.messages[0].content,
+            format!(
+                "{EDIT_SYSTEM}\n\nProject instructions:\nFollow repo style.\n\nAdditional instructions:\nUse anyhow::Context."
+            )
+        );
+
+        // Fill: preserves FILL_SYSTEM first.
+        let full_fill = prepare_fill(&FillRequest {
+            path: Path::new("a.rs"),
+            original: "fn a() {\n    // MERCURY:FILL\n}\n",
+            marker: DEFAULT_FILL_MARKER,
+            hint: None,
+            context: &[],
+            instructions: Some("No unwrap()."),
+            system: Some("Return Result."),
+            temperature: None,
+            max_tokens: None,
+        })
+        .unwrap();
+        assert_eq!(
+            full_fill.holes[0].messages[0].content,
+            format!(
+                "{FILL_SYSTEM}\n\nProject instructions:\nNo unwrap().\n\nAdditional instructions:\nReturn Result."
+            )
+        );
+
+        // Gen: omits system message when both absent/whitespace; prepends project instructions before system.
+        let (empty_gen, _) = prepare_gen(&GenRequest {
+            prompt: "hi".into(),
+            system: Some("   ".into()),
+            instructions: Some("".into()),
+            context: Vec::new(),
+            code_only: false,
+            schema: None,
+            max_tokens: None,
+            temperature: None,
+        });
+        assert_eq!(empty_gen.len(), 1);
+        assert_eq!(empty_gen[0].role, "user");
+
+        let (both_gen, _) = prepare_gen(&GenRequest {
+            prompt: "hi".into(),
+            system: Some("One-off rule.".into()),
+            instructions: Some("Repo rule.".into()),
+            context: Vec::new(),
+            code_only: false,
+            schema: None,
+            max_tokens: None,
+            temperature: None,
+        });
+        assert_eq!(both_gen.len(), 2);
+        assert_eq!(both_gen[0].role, "system");
+        assert_eq!(
+            both_gen[0].content,
+            "Project instructions:\nRepo rule.\n\nAdditional instructions:\nOne-off rule."
+        );
     }
 
     #[test]

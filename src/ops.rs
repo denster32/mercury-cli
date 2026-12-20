@@ -169,6 +169,10 @@ pub enum FileTask {
         #[serde(default)]
         symbol: Option<String>,
         #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
+        #[serde(default)]
         skip_safety_guards: bool,
     },
     Fill {
@@ -176,6 +180,10 @@ pub enum FileTask {
         marker: Option<String>,
         #[serde(default)]
         hint: Option<String>,
+        #[serde(default)]
+        system: Option<String>,
+        #[serde(default)]
+        no_instructions: bool,
     },
 }
 
@@ -230,6 +238,7 @@ pub struct RunOptions {
     pub verify_timeout: Duration,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
+    pub instructions: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
@@ -364,6 +373,8 @@ fn dry_run_one(
             lines,
             regex,
             symbol,
+            system,
+            no_instructions,
             skip_safety_guards,
         } => {
             let range = tasks::resolve_edit_range_for_path(
@@ -373,12 +384,17 @@ fn dry_run_one(
                 regex.as_deref(),
                 symbol.as_deref(),
             )?;
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
             let prepared = tasks::prepare_edit(&EditRequest {
                 path: &job.path,
                 original,
                 instruction,
                 range,
                 context: &opts.context,
+                instructions,
+                system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
@@ -391,13 +407,23 @@ fn dry_run_one(
                 messages: prepared.messages,
             })
         }
-        FileTask::Fill { marker, hint } => {
+        FileTask::Fill {
+            marker,
+            hint,
+            system,
+            no_instructions,
+        } => {
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
             let prepared = tasks::prepare_fill(&FillRequest {
                 path: &job.path,
                 original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
                 hint: hint.as_deref(),
                 context: &opts.context,
+                instructions,
+                system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
             })?;
@@ -468,6 +494,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             lines,
             regex,
             symbol,
+            system,
+            no_instructions,
             skip_safety_guards,
         } => {
             let range = match tasks::resolve_edit_range_for_path(
@@ -480,6 +508,9 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 Ok(r) => r,
                 Err(e) => return failed(&job.path, format!("{e:#}")),
             };
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
             tasks::edit(
                 client,
                 &EditRequest {
@@ -488,6 +519,8 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                     instruction,
                     range,
                     context: &opts.context,
+                    instructions,
+                    system: system.as_deref(),
                     temperature: opts.temperature,
                     max_tokens: opts.max_tokens,
                     skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
@@ -496,21 +529,33 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             .await
             .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill { marker, hint } => tasks::fill_with_concurrency(
-            client,
-            &FillRequest {
-                path: &job.path,
-                original: &original,
-                marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                hint: hint.as_deref(),
-                context: &opts.context,
-                temperature: opts.temperature,
-                max_tokens: opts.max_tokens,
-            },
-            opts.concurrency,
-        )
-        .await
-        .map(|o| (o.new_content, o.meta)),
+        FileTask::Fill {
+            marker,
+            hint,
+            system,
+            no_instructions,
+        } => {
+            let instructions = (!*no_instructions)
+                .then_some(opts.instructions.as_deref())
+                .flatten();
+            tasks::fill_with_concurrency(
+                client,
+                &FillRequest {
+                    path: &job.path,
+                    original: &original,
+                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
+                    hint: hint.as_deref(),
+                    context: &opts.context,
+                    instructions,
+                    system: system.as_deref(),
+                    temperature: opts.temperature,
+                    max_tokens: opts.max_tokens,
+                },
+                opts.concurrency,
+            )
+            .await
+            .map(|o| (o.new_content, o.meta))
+        }
     };
     match result {
         Err(e) => failed(&job.path, format!("{e:#}")),
@@ -1734,9 +1779,15 @@ fn build_context_walker(
     builder
 }
 
-fn is_readable_text_prefix(path: &Path) -> bool {
+enum TextPrefixOutcome {
+    Text { file: std::fs::File, buf: Vec<u8> },
+    NonText,
+    Unreadable,
+}
+
+fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
+        return TextPrefixOutcome::Unreadable;
     };
     let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
     if std::io::Read::read_to_end(
@@ -1745,10 +1796,38 @@ fn is_readable_text_prefix(path: &Path) -> bool {
     )
     .is_err()
     {
-        return false;
+        return TextPrefixOutcome::Unreadable;
     }
     let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
-    !buf.contains(&0) && is_valid_utf8_prefix(&buf, may_be_truncated)
+    if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
+        return TextPrefixOutcome::NonText;
+    }
+    TextPrefixOutcome::Text { file, buf }
+}
+
+fn match_walk_entry(
+    entry: &ignore::DirEntry,
+    root: &Path,
+    plan: Option<&GlobPlan>,
+) -> Option<String> {
+    let ft = entry.file_type()?;
+    let path = entry.path();
+    if !(ft.is_file() || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file()))) {
+        return None;
+    }
+    if plan.is_some_and(|p| entry.depth() < p.min_depth) {
+        return None;
+    }
+    let stripped = path.strip_prefix(root).ok()?;
+    let rel = stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
+        return None;
+    }
+    Some(rel)
 }
 
 /// Bounded probe that stops on the first readable text file matching the walk
@@ -1762,34 +1841,16 @@ fn probe_has_readable_text(
     let builder = build_context_walker(root, plan, allow_hidden, disable_git_ignore);
     let mut inspected = 0usize;
     for entry in builder.build().filter_map(Result::ok) {
-        let depth = entry.depth();
-        if depth == 0 {
+        if entry.depth() == 0 {
             continue;
         }
-        let Some(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if !(ft.is_file()
-            || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
-        {
+        if match_walk_entry(&entry, root, plan).is_none() {
             continue;
         }
-        if plan.is_some_and(|p| depth < p.min_depth) {
-            continue;
-        }
-        let Ok(stripped) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = stripped
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
-            continue;
-        }
-        if is_readable_text_prefix(path) {
+        if matches!(
+            open_and_sniff_text_prefix(entry.path()),
+            TextPrefixOutcome::Text { .. }
+        ) {
             return true;
         }
         inspected += 1;
@@ -1896,22 +1957,11 @@ impl ContextCollector {
         if self.seen.contains(&canon) {
             return Ok(ExpandedOutcome::Matched);
         }
-        let Ok(mut file) = std::fs::File::open(path) else {
-            return Ok(ExpandedOutcome::SkippedUnreadable);
+        let (file, mut buf) = match open_and_sniff_text_prefix(path) {
+            TextPrefixOutcome::Text { file, buf } => (file, buf),
+            TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
+            TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
         };
-        let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
-        if std::io::Read::read_to_end(
-            &mut std::io::Read::take(&mut file, BINARY_SNIFF_BYTES as u64),
-            &mut buf,
-        )
-        .is_err()
-        {
-            return Ok(ExpandedOutcome::SkippedUnreadable);
-        }
-        let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
-        if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
-            return Ok(ExpandedOutcome::SkippedNonText);
-        }
         self.check_caps(0)?;
         let remaining = MAX_CONTEXT_BYTES.saturating_sub(self.total_bytes);
         if file
@@ -1949,35 +1999,15 @@ impl ContextCollector {
         let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
         let builder = build_context_walker(root, plan, allow_hidden, opts.include_ignored);
         for entry in builder.build().filter_map(Result::ok) {
-            let depth = entry.depth();
-            if depth == 0 {
+            if entry.depth() == 0 {
                 continue;
             }
             #[cfg(test)]
             self.visited_paths.push(entry.path().to_path_buf());
-            let Some(ft) = entry.file_type() else {
+            let Some(rel) = match_walk_entry(&entry, root, plan) else {
                 continue;
             };
             let path = entry.path();
-            if !(ft.is_file()
-                || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
-            {
-                continue;
-            }
-            if plan.is_some_and(|p| depth < p.min_depth) {
-                continue;
-            }
-            let Ok(stripped) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel = stripped
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
-                continue;
-            }
             let display = if strip_dot_prefix {
                 rel
             } else {
@@ -2583,6 +2613,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             },
@@ -2593,6 +2625,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             },
@@ -2735,6 +2769,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             });
@@ -2773,6 +2809,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             });
@@ -2869,6 +2907,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             });
@@ -2912,6 +2952,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 });
@@ -2972,6 +3014,8 @@ mod tests {
                 lines: None,
                 regex: None,
                 symbol: None,
+                system: None,
+                no_instructions: false,
                 skip_safety_guards: false,
             },
         };
@@ -3009,6 +3053,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 },
@@ -3019,6 +3065,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 },
@@ -3060,6 +3108,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 },
@@ -3070,6 +3120,8 @@ mod tests {
                         lines: None,
                         regex: None,
                         symbol: None,
+                        system: None,
+                        no_instructions: false,
                         skip_safety_guards: false,
                     },
                 },
@@ -3117,6 +3169,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             },
@@ -3127,6 +3181,8 @@ mod tests {
                     lines: None,
                     regex: None,
                     symbol: None,
+                    system: None,
+                    no_instructions: false,
                     skip_safety_guards: false,
                 },
             },

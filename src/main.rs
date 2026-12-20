@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,9 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
+use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
+use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
     VerifyReport,
@@ -104,6 +107,9 @@ struct Global {
     /// Preview resolved targets, prompts, and estimated cost without calling a model or modifying files.
     #[arg(long, global = true)]
     dry_run: bool,
+    /// Disable persisting request records to the JSONL log file for this invocation. Respects MERCURY_NO_LOG.
+    #[arg(long, global = true)]
+    no_log: bool,
 }
 
 #[derive(Subcommand)]
@@ -120,6 +126,9 @@ enum Command {
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         /// Return only the code from the first fenced block.
         #[arg(long)]
         code: bool,
@@ -157,6 +166,12 @@ enum Command {
         /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Additional instructions appended to the edit system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         /// Maximum completion tokens per file (default: sized from the region rewritten).
         #[arg(long)]
         max_tokens: Option<u32>,
@@ -181,6 +196,12 @@ enum Command {
         /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Additional instructions appended to the fill system prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this call.
+        #[arg(long)]
+        no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
         #[command(flatten)]
@@ -189,6 +210,9 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Skip project and global config instructions for all jobs in this batch.
+        #[arg(long)]
+        no_instructions: bool,
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports) for edit jobs.
         #[arg(long)]
         no_edit_guards: bool,
@@ -221,14 +245,31 @@ enum Command {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
     },
-    /// Write a starter config (./.mercury.toml, --config PATH, or the global config with --global).
+    /// Write a starter config (./.mercury.toml, --config PATH, or the global config with --global), or register mercury in an MCP host config with --mcp.
     Init {
-        /// Write to the global user config (~/.config/mercury/config.toml) instead of ./.mercury.toml.
+        /// Write to the global config path (~/.config/mercury/config.toml, ~/.cursor/mcp.json, or ~/.claude.json).
         #[arg(long)]
         global: bool,
-        /// Overwrite the target config file if it already exists.
+        /// Overwrite an existing config file or differing `mercury` MCP server entry.
         #[arg(long)]
         force: bool,
+        /// Register `mercury mcp` in a host MCP config (claude, codex, or cursor).
+        #[arg(long, value_enum, value_name = "HOST")]
+        mcp: Option<McpHost>,
+    },
+    /// Inspect, filter, summarize, or clear the JSONL request log.
+    Logs {
+        #[command(subcommand)]
+        action: Option<LogsAction>,
+        /// Maximum number of most recent entries to show (default: 20, or all with --stats).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Only include entries since a relative duration (e.g. 30m, 24h, 7d) or ISO-8601 UTC timestamp.
+        #[arg(long)]
+        since: Option<String>,
+        /// Show aggregated call counts, tokens, spend, and fallbacks grouped by provider.
+        #[arg(long)]
+        stats: bool,
     },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
@@ -236,6 +277,14 @@ enum Command {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+enum LogsAction {
+    /// Print the resolved request log file path.
+    Path,
+    /// Remove the request log file.
+    Clear,
 }
 
 #[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,14 +348,32 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
+        if self.g.no_log || no_log_env() || !self.cfg.logging.enabled {
+            return None;
+        }
+        let path = self.cfg.resolve_log_path()?;
+        Some(Arc::new(RequestLogger::new(
+            path,
+            source,
+            self.cfg.logging.content,
+            self.cfg.logging.max_chars,
+            self.g.quiet,
+        )))
+    }
+
     fn client(&self) -> Result<Client> {
+        self.client_with_source(LogSource::Cli)
+    }
+
+    fn client_with_source(&self, source: LogSource) -> Result<Client> {
         let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
         for (_, p) in candidates.iter_mut() {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger);
+        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -405,6 +472,15 @@ fn classify_exit(
 
 fn no_color_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+fn no_log_env() -> bool {
+    std::env::var("MERCURY_NO_LOG").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
@@ -525,19 +601,55 @@ fn cli_command() -> clap::Command {
         .expect("global --json arg must exist")
         .clone()
         .hide(true);
-    for name in ["init", "providers", "doctor", "mcp", "completions", "bench"] {
+    for name in ["providers", "doctor", "mcp", "completions", "bench"] {
         cmd = cmd.mut_subcommand(name, |sub| sub.arg(hidden_dry_run.clone()));
     }
     cmd.mut_subcommand("completions", |sub| sub.arg(hidden_json.clone()))
 }
 
-fn run_init(
+async fn run_init(
     global: bool,
     force: bool,
+    mcp: Option<McpHost>,
     config_path: Option<PathBuf>,
+    dry_run: bool,
     json: bool,
     quiet: bool,
 ) -> Result<u8> {
+    if let Some(host) = mcp {
+        let (report, preview_diff) = mcp_setup::run_mcp_setup(host, global, force, dry_run).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if dry_run {
+            let env_summary = if report.env_keys.is_empty() {
+                "(none)".to_string()
+            } else {
+                report.env_keys.join(", ")
+            };
+            if report.changed {
+                println!(
+                    "dry-run: would update {} (mcp: {})",
+                    report.path, report.host
+                );
+                println!("command: {} {}", report.command, report.args.join(" "));
+                println!("env keys: {env_summary}");
+                if !preview_diff.is_empty() {
+                    print!("{preview_diff}");
+                }
+            } else {
+                println!(
+                    "dry-run: {} already up to date (mcp: {})",
+                    report.path, report.host
+                );
+            }
+        } else if report.written {
+            println!("wrote {} (mcp: {})", report.path, report.host);
+        } else {
+            println!("{} already up to date (mcp: {})", report.path, report.host);
+        }
+        return Ok(exit::OK);
+    }
+
     let path = if let Some(path) = config_path {
         path
     } else if global {
@@ -551,10 +663,7 @@ fn run_init(
             path.display()
         );
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, config::STARTER_CONFIG)?;
+    ops::write_atomic(&path, config::STARTER_CONFIG).await?;
     if json {
         println!(
             "{}",
@@ -577,14 +686,17 @@ fn run_init(
 
 async fn run(cli: Cli) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force } => {
+        Command::Init { global, force, mcp } => {
             return run_init(
                 global,
                 force,
+                mcp,
                 cli.global.config,
+                cli.global.dry_run,
                 cli.global.json,
                 cli.global.quiet,
-            );
+            )
+            .await;
         }
         Command::Config {
             action: Some(ConfigCommand::Path),
@@ -605,6 +717,7 @@ async fn run(cli: Cli) -> Result<u8> {
             context,
             include_ignored,
             system,
+            no_instructions,
             code,
             schema,
             max_tokens,
@@ -657,6 +770,9 @@ async fn run(cli: Cli) -> Result<u8> {
             let req = GenRequest {
                 prompt,
                 system,
+                instructions: (!no_instructions)
+                    .then(|| ctx.cfg.instructions.clone())
+                    .flatten(),
                 context: ops::read_context_with_options(
                     &context,
                     ops::ContextOptions { include_ignored },
@@ -772,6 +888,8 @@ async fn run(cli: Cli) -> Result<u8> {
             symbol,
             context,
             include_ignored,
+            system,
+            no_instructions,
             max_tokens,
             no_edit_guards,
             apply,
@@ -799,6 +917,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         lines: lines.clone(),
                         regex: regex.clone(),
                         symbol: symbol.clone(),
+                        system: system.clone(),
+                        no_instructions,
                         skip_safety_guards: no_edit_guards,
                     },
                 })
@@ -819,6 +939,8 @@ async fn run(cli: Cli) -> Result<u8> {
             marker,
             context,
             include_ignored,
+            system,
+            no_instructions,
             max_tokens,
             apply,
         } => {
@@ -829,6 +951,8 @@ async fn run(cli: Cli) -> Result<u8> {
                     task: FileTask::Fill {
                         marker: Some(marker.clone()),
                         hint: hint.clone(),
+                        system: system.clone(),
+                        no_instructions,
                     },
                 })
                 .collect();
@@ -844,6 +968,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Batch {
             file,
+            no_instructions,
             no_edit_guards,
             failed_out,
             fail_fast,
@@ -866,6 +991,9 @@ async fn run(cli: Cli) -> Result<u8> {
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
+                instructions: (!no_instructions)
+                    .then(|| ctx.cfg.instructions.clone())
+                    .flatten(),
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
@@ -928,9 +1056,10 @@ async fn run(cli: Cli) -> Result<u8> {
             Ok(code)
         }
         Command::Mcp { timeout } => {
-            let client = ctx.client()?;
+            let client = ctx.client_with_source(LogSource::Mcp)?;
             let mut base = mcp::default_options(ctx.concurrency());
             base.dry_run = ctx.g.dry_run;
+            base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
             mcp::serve(client, base).await?;
@@ -1045,6 +1174,12 @@ async fn run(cli: Cli) -> Result<u8> {
         },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
+        Command::Logs {
+            action,
+            limit,
+            since,
+            stats,
+        } => run_logs(&ctx, action, limit, since.as_deref(), stats),
         Command::Init { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
@@ -1081,6 +1216,7 @@ async fn run_file_jobs(
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
+        instructions: ctx.cfg.instructions.clone(),
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
@@ -1404,6 +1540,111 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
     })
 }
 
+fn run_logs(
+    ctx: &Ctx,
+    action: Option<LogsAction>,
+    limit: Option<usize>,
+    since: Option<&str>,
+    stats: bool,
+) -> Result<u8> {
+    let path = ctx
+        .cfg
+        .resolve_log_path()
+        .context("cannot resolve request log path (set MERCURY_LOG_FILE or HOME)")?;
+
+    match action {
+        Some(LogsAction::Path) => {
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "exists": path.is_file(),
+                    }))?
+                );
+            } else {
+                println!("{}", path.display());
+            }
+            return Ok(exit::OK);
+        }
+        Some(LogsAction::Clear) => {
+            let cleared = if path.exists() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing log file {}", path.display()))?;
+                true
+            } else {
+                false
+            };
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "cleared": cleared,
+                    }))?
+                );
+            } else if cleared {
+                println!("cleared {}", path.display());
+            } else {
+                println!("no log file at {}", path.display());
+            }
+            return Ok(exit::OK);
+        }
+        None => {}
+    }
+
+    let since_ms = match since {
+        Some(raw) => Some(logs::parse_since(raw, logs::now_epoch_ms())?),
+        None => None,
+    };
+    let entries = logs::read_entries(&path)?;
+    let effective_limit = if stats {
+        limit
+    } else {
+        Some(limit.unwrap_or(logs::DEFAULT_LIMIT))
+    };
+    let filtered = logs::filter_entries(
+        entries,
+        &LogFilter {
+            provider: ctx.g.provider.as_deref(),
+            model: ctx.g.model.as_deref(),
+            since_ms,
+            limit: effective_limit,
+        },
+    );
+
+    if stats {
+        let report = logs::compute_stats(&filtered);
+        if ctx.g.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "total": report.total,
+                    "providers": report.providers,
+                }))?
+            );
+        } else {
+            print!("{}", logs::format_stats(&report));
+        }
+    } else if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "entries": filtered,
+            }))?
+        );
+    } else {
+        print!("{}", logs::format_entries(&filtered));
+    }
+    Ok(exit::OK)
+}
+
 fn println_if(cond: bool, s: &str) {
     if cond {
         println!("{s}");
@@ -1455,13 +1696,14 @@ fn check_dry_run(
         return None;
     }
     let msg = match command {
-        Command::Init { .. }
+        Command::Init { mcp: None, .. }
         | Command::Providers
         | Command::Config { .. }
         | Command::Doctor
         | Command::Completions { .. }
-        | Command::Bench { .. } => {
-            "--dry-run is only supported for gen, edit, fill, batch, and mcp"
+        | Command::Bench { .. }
+        | Command::Logs { .. } => {
+            "--dry-run is only supported for gen, edit, fill, batch, mcp, and init --mcp"
         }
         Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
         _ => return None,
@@ -1480,6 +1722,9 @@ fn check_usage(
     let msg = match command {
         Command::Init { global: true, .. } if has_config => {
             "init cannot combine --config with --global"
+        }
+        Command::Init { mcp: Some(_), .. } if has_config => {
+            "init cannot combine --config with --mcp"
         }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
@@ -1627,6 +1872,7 @@ mod tests {
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                no_instructions: false,
                 code: false,
                 schema: None,
                 max_tokens: None,
@@ -1652,6 +1898,7 @@ mod tests {
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                no_instructions: false,
                 code: false,
                 schema: None,
                 max_tokens: None,
@@ -1677,6 +1924,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1688,6 +1936,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1699,6 +1948,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1741,6 +1991,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             schema: None,
             max_tokens: None,
@@ -1789,6 +2040,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1835,6 +2088,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1869,6 +2124,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            system: None,
+            no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
             apply: dummy_apply(),
@@ -1888,6 +2145,7 @@ mod tests {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
                 file,
+                no_instructions: false,
                 no_edit_guards: false,
                 failed_out: None,
                 fail_fast: false,
@@ -1927,6 +2185,7 @@ mod tests {
 
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
+            no_instructions: false,
             no_edit_guards: false,
             failed_out: None,
             fail_fast: false,
@@ -2117,6 +2376,7 @@ mod tests {
             Command::Init {
                 global: false,
                 force: false,
+                mcp: None,
             },
             Command::Providers,
             Command::Doctor,
@@ -2162,6 +2422,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             max_tokens: None,
             stream: true,
@@ -2183,6 +2444,7 @@ mod tests {
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            no_instructions: false,
             code: false,
             max_tokens: None,
             stream: false,
@@ -2201,6 +2463,16 @@ mod tests {
         };
         assert_eq!(
             check_dry_run(&mcp_cmd, true, true, &mut stdout, &mut stderr),
+            None
+        );
+
+        let init_mcp = Command::Init {
+            global: false,
+            force: false,
+            mcp: Some(McpHost::Codex),
+        };
+        assert_eq!(
+            check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
             None
         );
     }
@@ -2372,6 +2644,8 @@ mod tests {
                 symbol: None,
                 context: Vec::new(),
                 include_ignored: false,
+                system: None,
+                no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
                 apply: dummy_apply(),
@@ -2455,6 +2729,7 @@ mod tests {
         let cmd = Command::Init {
             global: true,
             force: false,
+            mcp: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -2481,6 +2756,7 @@ mod tests {
         let local_init = Command::Init {
             global: false,
             force: false,
+            mcp: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -2491,6 +2767,22 @@ mod tests {
         assert_eq!(
             check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
+        );
+
+        let mcp_init = Command::Init {
+            global: false,
+            force: false,
+            mcp: Some(McpHost::Claude),
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&mcp_init, false, false, true, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: init cannot combine --config with --mcp\n"
         );
     }
 }
