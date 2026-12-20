@@ -771,7 +771,9 @@ async fn run_init(
     quiet: bool,
 ) -> Result<u8> {
     if let Some(host) = mcp {
-        let (report, preview_diff) = mcp_setup::run_mcp_setup(host, global, force, dry_run).await?;
+        let cfg = Config::load(config_path.as_deref())?;
+        let (report, preview_diff) =
+            mcp_setup::run_mcp_setup(host, global, force, dry_run, &cfg).await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else if dry_run {
