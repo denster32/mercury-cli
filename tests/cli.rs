@@ -3033,7 +3033,7 @@ fn gen_stream_retries_http_400_without_stream_options() {
     assert_eq!(reqs[1]["stream"], true);
     assert!(reqs[1].get("stream_options").is_none());
 
-    // A genuine HTTP 400 after stripping stream_options still fails without falling back.
+    // An unrelated HTTP 400 fails fast without stripping stream_options or falling back.
     let bad = Stub::start(|_, _| (400, json!({ "error": { "message": "invalid prompt" } })));
     let spare = Stub::start(|_, _| (200, sse(&["spare"], "stop")));
     let cfg = two_provider_config(dir.path(), &bad.url, &spare.url);
@@ -3042,7 +3042,7 @@ fn gen_stream_retries_http_400_without_stream_options() {
         .assert()
         .code(1)
         .stderr(predicates::str::contains("invalid prompt"));
-    assert_eq!(bad.count(), 2);
+    assert_eq!(bad.count(), 1);
     assert_eq!(spare.count(), 0);
 }
 
