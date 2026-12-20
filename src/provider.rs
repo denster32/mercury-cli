@@ -678,6 +678,14 @@ struct ParsedResponse {
     model: Option<String>,
 }
 
+struct ErrorLogContext<'a> {
+    provider: &'a str,
+    model: &'a str,
+    diffusion: bool,
+    latency_ms: u64,
+    fell_back_from: Vec<String>,
+}
+
 fn toml_to_json(v: &toml::Value) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -1121,17 +1129,7 @@ impl Client {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn log_error(
-        &self,
-        messages: &[Message],
-        provider: &str,
-        model: &str,
-        diffusion: bool,
-        latency_ms: u64,
-        fell_back_from: Vec<String>,
-        err: &ProviderError,
-    ) {
+    fn log_error(&self, messages: &[Message], ctx: ErrorLogContext<'_>, err: &ProviderError) {
         let Some(logger) = &self.logger else {
             return;
         };
@@ -1144,15 +1142,15 @@ impl Client {
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
-            provider: provider.to_string(),
-            model: model.to_string(),
-            diffusion,
-            latency_ms,
+            provider: ctx.provider.to_string(),
+            model: ctx.model.to_string(),
+            diffusion: ctx.diffusion,
+            latency_ms: ctx.latency_ms,
             prompt_tokens: 0,
             completion_tokens: 0,
             cost_usd: None,
             finish_reason: None,
-            fell_back_from,
+            fell_back_from: ctx.fell_back_from,
             status: crate::logs::LogStatus::Error,
             error: Some(summary),
             prompt,
@@ -1427,11 +1425,13 @@ impl Client {
                 Err(e) => {
                     self.log_error(
                         messages,
-                        name,
-                        &provider.model,
-                        provider.diffusion,
-                        started.elapsed().as_millis() as u64,
-                        passed_over,
+                        ErrorLogContext {
+                            provider: name,
+                            model: &provider.model,
+                            diffusion: provider.diffusion,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            fell_back_from: passed_over,
+                        },
                         &e,
                     );
                     return Err(e);
@@ -1454,11 +1454,13 @@ impl Client {
         }
         self.log_error(
             messages,
-            &prov,
-            &model,
-            diffusion,
-            started.elapsed().as_millis() as u64,
-            passed_over,
+            ErrorLogContext {
+                provider: &prov,
+                model: &model,
+                diffusion,
+                latency_ms: started.elapsed().as_millis() as u64,
+                fell_back_from: passed_over,
+            },
             &err,
         );
         Err(err)
@@ -1611,17 +1613,16 @@ impl Client {
                             .and_then(|v| v.to_str().ok())
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
-                            return self
-                                .read_stream(
-                                    name,
-                                    provider,
-                                    messages,
-                                    resp,
-                                    started,
-                                    reservation,
-                                    sink,
-                                )
-                                .await;
+                            let parsed = self.read_stream(name, provider, resp, sink).await?;
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            return self.finish(
+                                name,
+                                provider,
+                                Some(messages),
+                                parsed,
+                                latency_ms,
+                                reservation,
+                            );
                         }
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
@@ -1758,17 +1759,13 @@ impl Client {
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
-    #[allow(clippy::too_many_arguments)]
     async fn read_stream(
         &self,
         name: &str,
         provider: &Provider,
-        messages: &[Message],
         mut resp: reqwest::Response,
-        started: Instant,
-        reservation: Option<Reservation<'_>>,
         sink: &mut dyn StreamSink,
-    ) -> Result<Completion, ProviderError> {
+    ) -> Result<ParsedResponse, ProviderError> {
         let malformed = |detail: String| ProviderError::Malformed {
             provider: name.into(),
             base_url: provider.base_url.clone(),
@@ -1854,15 +1851,7 @@ impl Client {
                 "stream ended prematurely without [DONE] or finish_reason".into(),
             ));
         }
-        let latency_ms = started.elapsed().as_millis() as u64;
-        self.finish(
-            name,
-            provider,
-            Some(messages),
-            parsed,
-            latency_ms,
-            reservation,
-        )
+        Ok(parsed)
     }
 
     fn finish(
