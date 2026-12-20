@@ -507,13 +507,17 @@ impl Ledger {
         let Some(limit) = self.limit_usd else {
             return Ok(());
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(());
-        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: None,
+            });
+        }
         let limit_micro = usd_to_micro(limit);
-        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+        if used >= limit_micro {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
@@ -530,20 +534,18 @@ impl Ledger {
                 committed: false,
             });
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: Some(estimated_usd),
             });
         }
         let limit_micro = usd_to_micro(limit);
         let est_micro = estimated_to_micro(estimated_usd);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if limit.is_nan()
-            || limit <= 0.0
-            || used >= limit_micro
+        if used >= limit_micro
             || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
         {
             return Err(ProviderError::Budget {
@@ -2076,6 +2078,21 @@ mod tests {
         let r = l.reserve(0.005).unwrap();
         r.commit(0.005);
         assert!((l.spent() - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ledger_fails_closed_on_non_finite_and_non_positive_limits() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            let l = Ledger::new(Some(bad));
+            assert!(
+                matches!(l.check(), Err(ProviderError::Budget { .. })),
+                "expected check() Budget error for limit {bad:?}"
+            );
+            assert!(
+                matches!(l.reserve(0.0), Err(ProviderError::Budget { .. })),
+                "expected reserve() Budget error for limit {bad:?}"
+            );
+        }
     }
 
     #[test]
