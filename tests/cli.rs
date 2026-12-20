@@ -11116,6 +11116,340 @@ fn batch_verify_failure_writes_reverted_jobs_to_failed_out() {
 }
 
 #[test]
+fn batch_failed_out_preflight_rejects_invalid_targets_before_calling_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_dir = dir.path().join("existing_dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    let regular_file = dir.path().join("blocker.txt");
+    std::fs::write(&regular_file, "file").unwrap();
+    let target_file = dir.path().join("a.txt");
+    std::fs::write(&target_file, "original\n").unwrap();
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"update"}
+"#,
+    )
+    .unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Existing directory target fails pre-flight in plain mode with exit code 2.
+    let dir_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(dir_out.stdout.is_empty());
+    let dir_stderr = String::from_utf8(dir_out.stderr).unwrap();
+    assert!(dir_stderr.contains("directory"), "stderr: {dir_stderr}");
+
+    // Existing directory target fails pre-flight in --json mode with valid JSON error.
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v.get("results").is_none(), "expected error envelope: {v}");
+    assert!(v["error"].as_str().unwrap().contains("directory"));
+
+    // Trailing slash fails pre-flight even when the directory does not exist yet.
+    let slash_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "missing_dir/",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let slash_stderr = String::from_utf8(slash_out.stderr).unwrap();
+    assert!(slash_stderr.contains("directory"), "stderr: {slash_stderr}");
+    assert!(!dir.path().join("missing_dir").exists());
+
+    // Empty path fails at argument parsing with exit code 2.
+    let empty_out = mercury(dir.path(), &cfg)
+        .args(["batch", input_path.to_str().unwrap(), "--failed-out", ""])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let empty_stderr = String::from_utf8(empty_out.stderr).unwrap();
+    assert!(
+        empty_stderr.contains("value is required") || empty_stderr.contains("empty"),
+        "stderr: {empty_stderr}"
+    );
+
+    // Missing file name (e.g. "..") fails pre-flight with exit code 2.
+    let no_name_out = mercury(dir.path(), &cfg)
+        .args(["batch", input_path.to_str().unwrap(), "--failed-out", ".."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let no_name_stderr = String::from_utf8(no_name_out.stderr).unwrap();
+    assert!(
+        no_name_stderr.contains("no file name"),
+        "stderr: {no_name_stderr}"
+    );
+
+    // Non-directory parent ancestor fails pre-flight with exit code 2.
+    let parent_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "blocker.txt/nested/failed.jsonl",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parent_stderr = String::from_utf8(parent_out.stderr).unwrap();
+    assert!(
+        parent_stderr.contains("not a directory"),
+        "stderr: {parent_stderr}"
+    );
+
+    // Symlink pointing to a directory fails pre-flight via metadata lookup.
+    #[cfg(unix)]
+    {
+        let link_dir = dir.path().join("dir_link");
+        std::os::unix::fs::symlink(&existing_dir, &link_dir).unwrap();
+        let link_out = mercury(dir.path(), &cfg)
+            .args([
+                "batch",
+                input_path.to_str().unwrap(),
+                "--failed-out",
+                "dir_link",
+            ])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let link_stderr = String::from_utf8(link_out.stderr).unwrap();
+        assert!(link_stderr.contains("directory"), "stderr: {link_stderr}");
+    }
+
+    // --dry-run validates --failed-out with exit code 2 without touching disk.
+    let dry_out = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(dry_out.stdout.is_empty());
+    let dry_stderr = String::from_utf8(dry_out.stderr).unwrap();
+    assert!(dry_stderr.contains("directory"), "stderr: {dry_stderr}");
+
+    let dry_json = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let dv: Value = serde_json::from_slice(&dry_json.stdout).unwrap();
+    assert_eq!(dv["ok"], false);
+    assert!(dv["error"].as_str().unwrap().contains("directory"));
+
+    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "original\n");
+    assert_eq!(
+        stub.count(),
+        0,
+        "pre-flight --failed-out validation must fail before any HTTP call"
+    );
+}
+
+#[test]
+fn batch_failed_out_write_error_preserves_jsonl_output_and_verify_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.txt");
+    std::fs::write(&a_path, "orig a\n").unwrap();
+
+    // Target does not exist at preflight time; stub creates a directory there during execution
+    // so ops::write_atomic fails after the batch job and --verify complete.
+    let failed_path = dir.path().join("late_collision.jsonl");
+    let failed_path_for_stub = failed_path.clone();
+    let stub = Stub::start(move |_, _| {
+        std::fs::create_dir_all(&failed_path_for_stub).unwrap();
+        (200, reply("updated a\n"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"update"}
+"#,
+    )
+    .unwrap();
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--verify",
+            "exit 0",
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    // Disk edit succeeded and complete JSONL result was printed to stdout.
+    assert_eq!(std::fs::read_to_string(&a_path).unwrap(), "updated a\n");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "stdout: {stdout}");
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+
+    // Stderr contains both verify status and the --failed-out write error.
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("verify passed"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("writing --failed-out"),
+        "expected --failed-out error on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn batch_failed_out_write_error_emits_single_json_object_with_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.txt");
+    std::fs::write(&a_path, "orig a\n").unwrap();
+
+    // 1. With --verify (passing): single JSON object includes ok: false, results, verify, and error.
+    let failed_path_verify = dir.path().join("late_json_verify.jsonl");
+    let fp1 = failed_path_verify.clone();
+    let stub = Stub::start(move |_, _| {
+        let _ = std::fs::create_dir_all(&fp1);
+        (200, reply("updated a\n"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"update"}
+"#,
+    )
+    .unwrap();
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--verify",
+            "exit 0",
+            "--failed-out",
+            failed_path_verify.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be a single valid JSON object: {e}; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(v["ok"], false, "json: {v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["id"], "e1");
+    assert_eq!(v["results"][0]["ok"], true);
+    assert_eq!(v["verify"]["passed"], true);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("writing --failed-out"),
+        "json: {v}"
+    );
+
+    // 2. Without --verify: single JSON object omits verify and still includes ok: false, results, error.
+    let failed_path_plain = dir.path().join("late_json_plain.jsonl");
+    let fp2 = failed_path_plain.clone();
+    let stub2 = Stub::start(move |_, _| {
+        let _ = std::fs::create_dir_all(&fp2);
+        (200, reply("generated"))
+    });
+    let cfg2 = stub_config(dir.path(), &stub2.url);
+    let gen_input = dir.path().join("gen.jsonl");
+    std::fs::write(&gen_input, r#"{"id":"g1","op":"gen","prompt":"hi"}"#).unwrap();
+
+    let out2 = mercury(dir.path(), &cfg2)
+        .args([
+            "--json",
+            "batch",
+            gen_input.to_str().unwrap(),
+            "--failed-out",
+            failed_path_plain.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(v2["ok"], false, "json: {v2}");
+    assert_eq!(v2["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v2["results"][0]["id"], "g1");
+    assert_eq!(v2["results"][0]["ok"], true);
+    assert!(v2.get("verify").is_none(), "json: {v2}");
+    assert!(
+        v2["error"]
+            .as_str()
+            .unwrap()
+            .contains("writing --failed-out"),
+        "json: {v2}"
+    );
+}
+
+#[test]
 fn config_path_reports_missing_active_and_explicit_override() {
     let root = tempfile::tempdir().unwrap();
     let global_path = root.path().join("global.toml");
@@ -13876,4 +14210,129 @@ model = "down-model"
             "connect error stderr leaked {secret}: {down_stderr}"
         );
     }
+}
+
+#[test]
+fn doctor_and_gen_redact_base_url_credentials_in_json_and_logs() {
+    fn cred_url(stub_url: &str) -> String {
+        let addr = stub_url
+            .strip_prefix("http://")
+            .expect("stub url has http:// prefix");
+        format!(
+            "http://alice:supersecret99@{addr}?api_key=querysecret88&token=toksecret77&model=stub"
+        )
+    }
+
+    fn assert_no_leaks(text: &str) {
+        for secret in ["alice", "supersecret99", "querysecret88", "toksecret77"] {
+            assert!(
+                !text.contains(secret),
+                "unexpectedly leaked `{secret}` in:\n{text}"
+            );
+        }
+    }
+
+    // 1. doctor --json on healthy provider redacts base_url while preserving non-secret query params.
+    let dir = tempfile::tempdir().unwrap();
+    let ok_stub = Stub::start(|_, _| (200, reply("ok")));
+    let ok_cfg = stub_config(dir.path(), &cred_url(&ok_stub.url));
+    let out = mercury(dir.path(), &ok_cfg)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_no_leaks(&stdout);
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    let base_url = doc["providers"][0]["base_url"].as_str().unwrap();
+    assert!(base_url.starts_with("http://[REDACTED]@127.0.0.1:"));
+    assert!(base_url.contains("api_key=[REDACTED]"));
+    assert!(base_url.contains("token=[REDACTED]"));
+    assert!(base_url.contains("model=stub"));
+
+    // 2. doctor --json and gen --json on HTTP 404 redact base_url in JSON output and logs.jsonl.
+    let stub_404 = Stub::start(|_, _| (404, json!({"error": {"message": "model not found"}})));
+    let cfg_404 = stub_config(dir.path(), &cred_url(&stub_404.url));
+    let log_404 = dir.path().join("logs-404.jsonl");
+
+    let doc_404_out = mercury(dir.path(), &cfg_404)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_404_stdout = String::from_utf8(doc_404_out.stdout).unwrap();
+    assert_no_leaks(&doc_404_stdout);
+    let doc_404: Value = serde_json::from_str(&doc_404_stdout).unwrap();
+    assert_eq!(doc_404["providers"][0]["status"], "error");
+    assert!(doc_404["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_404_out = mercury(dir.path(), &cfg_404)
+        .env("MERCURY_LOG_FILE", &log_404)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_404_stdout = String::from_utf8(gen_404_out.stdout).unwrap();
+    assert_no_leaks(&gen_404_stdout);
+    let gen_404: Value = serde_json::from_str(&gen_404_stdout).unwrap();
+    let gen_404_err = gen_404["error"].as_str().unwrap();
+    assert!(gen_404_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_404_err.contains("api_key=[REDACTED]"));
+    assert!(gen_404_err.contains("token=[REDACTED]"));
+    assert!(gen_404_err.contains("model=stub"));
+
+    let log_404_raw = std::fs::read_to_string(&log_404).unwrap();
+    assert_no_leaks(&log_404_raw);
+    let log_404_entry: Value = serde_json::from_str(log_404_raw.lines().next().unwrap()).unwrap();
+    assert!(log_404_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    // 3. doctor --json and gen --json on malformed response (empty choices) redact base_url and logs.jsonl.
+    let stub_bad = Stub::start(|_, _| (200, json!({"choices": []})));
+    let cfg_bad = stub_config(dir.path(), &cred_url(&stub_bad.url));
+    let log_bad = dir.path().join("logs-malformed.jsonl");
+
+    let doc_bad_out = mercury(dir.path(), &cfg_bad)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_bad_stdout = String::from_utf8(doc_bad_out.stdout).unwrap();
+    assert_no_leaks(&doc_bad_stdout);
+    let doc_bad: Value = serde_json::from_str(&doc_bad_stdout).unwrap();
+    assert!(doc_bad["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_bad_out = mercury(dir.path(), &cfg_bad)
+        .env("MERCURY_LOG_FILE", &log_bad)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_bad_stdout = String::from_utf8(gen_bad_out.stdout).unwrap();
+    assert_no_leaks(&gen_bad_stdout);
+    let gen_bad: Value = serde_json::from_str(&gen_bad_stdout).unwrap();
+    let gen_bad_err = gen_bad["error"].as_str().unwrap();
+    assert!(gen_bad_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_bad_err.contains("model=stub"));
+
+    let log_bad_raw = std::fs::read_to_string(&log_bad).unwrap();
+    assert_no_leaks(&log_bad_raw);
+    let log_bad_entry: Value = serde_json::from_str(log_bad_raw.lines().next().unwrap()).unwrap();
+    assert!(log_bad_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
 }
