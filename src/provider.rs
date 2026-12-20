@@ -183,9 +183,12 @@ fn fmt_http(
         402 => format!(
             "account lacks credits or billing access (HTTP 402){suffix}. Top up your {provider} account or switch providers."
         ),
-        404 => format!(
-            "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
-        ),
+        404 => {
+            let base_url = crate::config::redact_url(base_url);
+            format!(
+                "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
+            )
+        }
         429 => format!(
             "rate-limited the request (HTTP 429){suffix}. Retry shortly, lower -j, or add a fallback provider."
         ),
@@ -205,6 +208,7 @@ fn fmt_http(
 }
 
 fn fmt_malformed(base_url: &str, detail: &str) -> String {
+    let base_url = crate::config::redact_url(base_url);
     let d = detail.trim().trim_end_matches('.');
     format!(
         "returned an unreadable response ({d}). Check base_url `{base_url}` or run `mercury doctor`."
@@ -503,13 +507,17 @@ impl Ledger {
         let Some(limit) = self.limit_usd else {
             return Ok(());
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(());
-        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: None,
+            });
+        }
         let limit_micro = usd_to_micro(limit);
-        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+        if used >= limit_micro {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
@@ -526,20 +534,18 @@ impl Ledger {
                 committed: false,
             });
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: Some(estimated_usd),
             });
         }
         let limit_micro = usd_to_micro(limit);
         let est_micro = estimated_to_micro(estimated_usd);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if limit.is_nan()
-            || limit <= 0.0
-            || used >= limit_micro
+        if used >= limit_micro
             || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
         {
             return Err(ProviderError::Budget {
@@ -1649,7 +1655,7 @@ impl Client {
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
                             base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.to_string()),
+                            detail: collapse_whitespace(&e.without_url().to_string()),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1804,7 +1810,7 @@ impl Client {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
-                    collapse_whitespace(&e.to_string())
+                    collapse_whitespace(&e.without_url().to_string())
                 ))
             })?;
             let at_eof = chunk.is_none();
@@ -2072,6 +2078,21 @@ mod tests {
         let r = l.reserve(0.005).unwrap();
         r.commit(0.005);
         assert!((l.spent() - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ledger_fails_closed_on_non_finite_and_non_positive_limits() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            let l = Ledger::new(Some(bad));
+            assert!(
+                matches!(l.check(), Err(ProviderError::Budget { .. })),
+                "expected check() Budget error for limit {bad:?}"
+            );
+            assert!(
+                matches!(l.reserve(0.0), Err(ProviderError::Budget { .. })),
+                "expected reserve() Budget error for limit {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -3834,5 +3855,69 @@ mod tests {
         assert!(matches!(e2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
         assert!(p1.count() > p1_after_first);
         assert!(p2.count() > p2_after_first);
+    }
+
+    #[test]
+    fn provider_error_redacts_base_url_credentials_in_404_malformed_and_all_failed() {
+        let cred_url =
+            "https://alice:topsecret@api.example.com/v1?api_key=sk-query-1234&token=tok-5678&model=llada";
+
+        let http_404 = ProviderError::Http {
+            provider: "custom".into(),
+            status: 404,
+            body: "not found".into(),
+            base_url: cred_url.into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+        };
+        let http_msg = http_404.to_string();
+        assert!(!http_msg.contains("alice"));
+        assert!(!http_msg.contains("topsecret"));
+        assert!(!http_msg.contains("sk-query-1234"));
+        assert!(!http_msg.contains("tok-5678"));
+        assert!(http_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let malformed = ProviderError::Malformed {
+            provider: "custom".into(),
+            base_url: cred_url.into(),
+            detail: "expected value at line 1 column 1".into(),
+        };
+        let malformed_msg = malformed.to_string();
+        assert!(!malformed_msg.contains("alice"));
+        assert!(!malformed_msg.contains("topsecret"));
+        assert!(!malformed_msg.contains("sk-query-1234"));
+        assert!(!malformed_msg.contains("tok-5678"));
+        assert!(malformed_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let all_failed = ProviderError::AllFailed {
+            attempts: vec![("p1".into(), http_404), ("p2".into(), malformed)],
+        };
+        let all_msg = all_failed.to_string();
+        assert!(!all_msg.contains("alice"));
+        assert!(!all_msg.contains("topsecret"));
+        assert!(!all_msg.contains("sk-query-1234"));
+        assert!(!all_msg.contains("tok-5678"));
+        assert!(all_msg.contains(
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada"
+        ));
+
+        // Uncredentialed URLs remain verbatim.
+        let clean = ProviderError::Http {
+            provider: "local".into(),
+            status: 404,
+            body: String::new(),
+            base_url: "http://127.0.0.1:30000/v1?model=llada".into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+        };
+        assert!(clean
+            .to_string()
+            .contains("base_url `http://127.0.0.1:30000/v1?model=llada`"));
     }
 }
