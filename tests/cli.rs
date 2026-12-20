@@ -10145,6 +10145,10 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{}}}),
         // 5. Passing empty `files: []` returns usage error
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":[]}}}),
+        // 6. Passing empty `marker: ""` fails fast with -32602 before reading context_files or calling the model
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"a.rs","marker":"","context_files":["does-not-exist.rs"]}}}),
+        // 7. Passing whitespace-only `marker` fails fast with -32602 before reading context_files or calling the model
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["a.rs"],"marker":"   \t ","context_files":["does-not-exist.rs"]}}}),
     ]
     .iter()
     .map(|v| v.to_string())
@@ -10201,6 +10205,8 @@ fn mcp_fill_supports_file_or_files_and_rejects_invalid_combinations() {
         (3, "not both"),
         (4, "missing required"),
         (5, "at least one"),
+        (6, "marker cannot be empty or whitespace-only"),
+        (7, "marker cannot be empty or whitespace-only"),
     ] {
         let r = by_id(id);
         assert_eq!(r["error"]["code"], -32602, "id={id} reply={r}");
