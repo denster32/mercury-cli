@@ -13667,3 +13667,128 @@ model = "down-model"
         );
     }
 }
+
+#[test]
+fn doctor_and_gen_redact_base_url_credentials_in_json_and_logs() {
+    fn cred_url(stub_url: &str) -> String {
+        let addr = stub_url
+            .strip_prefix("http://")
+            .expect("stub url has http:// prefix");
+        format!(
+            "http://alice:supersecret99@{addr}?api_key=querysecret88&token=toksecret77&model=stub"
+        )
+    }
+
+    fn assert_no_leaks(text: &str) {
+        for secret in ["alice", "supersecret99", "querysecret88", "toksecret77"] {
+            assert!(
+                !text.contains(secret),
+                "unexpectedly leaked `{secret}` in:\n{text}"
+            );
+        }
+    }
+
+    // 1. doctor --json on healthy provider redacts base_url while preserving non-secret query params.
+    let dir = tempfile::tempdir().unwrap();
+    let ok_stub = Stub::start(|_, _| (200, reply("ok")));
+    let ok_cfg = stub_config(dir.path(), &cred_url(&ok_stub.url));
+    let out = mercury(dir.path(), &ok_cfg)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_no_leaks(&stdout);
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    let base_url = doc["providers"][0]["base_url"].as_str().unwrap();
+    assert!(base_url.starts_with("http://[REDACTED]@127.0.0.1:"));
+    assert!(base_url.contains("api_key=[REDACTED]"));
+    assert!(base_url.contains("token=[REDACTED]"));
+    assert!(base_url.contains("model=stub"));
+
+    // 2. doctor --json and gen --json on HTTP 404 redact base_url in JSON output and logs.jsonl.
+    let stub_404 = Stub::start(|_, _| (404, json!({"error": {"message": "model not found"}})));
+    let cfg_404 = stub_config(dir.path(), &cred_url(&stub_404.url));
+    let log_404 = dir.path().join("logs-404.jsonl");
+
+    let doc_404_out = mercury(dir.path(), &cfg_404)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_404_stdout = String::from_utf8(doc_404_out.stdout).unwrap();
+    assert_no_leaks(&doc_404_stdout);
+    let doc_404: Value = serde_json::from_str(&doc_404_stdout).unwrap();
+    assert_eq!(doc_404["providers"][0]["status"], "error");
+    assert!(doc_404["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_404_out = mercury(dir.path(), &cfg_404)
+        .env("MERCURY_LOG_FILE", &log_404)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_404_stdout = String::from_utf8(gen_404_out.stdout).unwrap();
+    assert_no_leaks(&gen_404_stdout);
+    let gen_404: Value = serde_json::from_str(&gen_404_stdout).unwrap();
+    let gen_404_err = gen_404["error"].as_str().unwrap();
+    assert!(gen_404_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_404_err.contains("api_key=[REDACTED]"));
+    assert!(gen_404_err.contains("token=[REDACTED]"));
+    assert!(gen_404_err.contains("model=stub"));
+
+    let log_404_raw = std::fs::read_to_string(&log_404).unwrap();
+    assert_no_leaks(&log_404_raw);
+    let log_404_entry: Value = serde_json::from_str(log_404_raw.lines().next().unwrap()).unwrap();
+    assert!(log_404_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    // 3. doctor --json and gen --json on malformed response (empty choices) redact base_url and logs.jsonl.
+    let stub_bad = Stub::start(|_, _| (200, json!({"choices": []})));
+    let cfg_bad = stub_config(dir.path(), &cred_url(&stub_bad.url));
+    let log_bad = dir.path().join("logs-malformed.jsonl");
+
+    let doc_bad_out = mercury(dir.path(), &cfg_bad)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_bad_stdout = String::from_utf8(doc_bad_out.stdout).unwrap();
+    assert_no_leaks(&doc_bad_stdout);
+    let doc_bad: Value = serde_json::from_str(&doc_bad_stdout).unwrap();
+    assert!(doc_bad["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_bad_out = mercury(dir.path(), &cfg_bad)
+        .env("MERCURY_LOG_FILE", &log_bad)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_bad_stdout = String::from_utf8(gen_bad_out.stdout).unwrap();
+    assert_no_leaks(&gen_bad_stdout);
+    let gen_bad: Value = serde_json::from_str(&gen_bad_stdout).unwrap();
+    let gen_bad_err = gen_bad["error"].as_str().unwrap();
+    assert!(gen_bad_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_bad_err.contains("model=stub"));
+
+    let log_bad_raw = std::fs::read_to_string(&log_bad).unwrap();
+    assert_no_leaks(&log_bad_raw);
+    let log_bad_entry: Value = serde_json::from_str(log_bad_raw.lines().next().unwrap()).unwrap();
+    assert!(log_bad_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+}

@@ -169,12 +169,24 @@ impl RequestLogger {
     }
 }
 
-/// Redact configured provider API keys and common secret token patterns.
+/// Redact configured provider API keys, URL credentials, and common secret token patterns.
 pub fn redact_text(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
         out = redact_secret(out, Some(secret.as_str()));
     }
+
+    static URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"'`]+"#).expect("valid url regex"));
+    out = URL_RE
+        .replace_all(&out, |caps: &regex_lite::Captures<'_>| {
+            let matched = caps.get(0).map_or("", |m| m.as_str());
+            let trimmed = matched.trim_end_matches(['.', ',', ';', ':', '!', ')', ']', '}']);
+            let suffix = &matched[trimmed.len()..];
+            format!("{}{}", crate::config::redact_url(trimmed), suffix)
+        })
+        .into_owned();
+
     static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
     });
@@ -678,6 +690,23 @@ mod tests {
         assert!(!out.contains("sk-or-v1-abcdef1234567890"));
         assert!(!out.contains("my-custom-provider-key-9999"));
         assert!(out.contains("Bearer [REDACTED]"));
+    }
+
+    #[test]
+    fn redact_text_redacts_url_userinfo_and_secret_query_params() {
+        let input = "Check base_url `https://alice:pass123@api.example.com/v1?token=tok999&api_key=key888&model=llada`. Also see (http://bob:pw@[::1]:30000/v1?access_token=abc&v=1) and https://example.com/v1?model=ok.";
+        let out = redact_text(input, &[]);
+        assert!(!out.contains("alice"));
+        assert!(!out.contains("pass123"));
+        assert!(!out.contains("tok999"));
+        assert!(!out.contains("key888"));
+        assert!(!out.contains("bob"));
+        assert!(!out.contains("pw@"));
+        assert!(!out.contains("access_token=abc"));
+        assert_eq!(
+            out,
+            "Check base_url `https://[REDACTED]@api.example.com/v1?token=[REDACTED]&api_key=[REDACTED]&model=llada`. Also see (http://[REDACTED]@[::1]:30000/v1?access_token=[REDACTED]&v=1) and https://example.com/v1?model=ok."
+        );
     }
 
     #[test]
