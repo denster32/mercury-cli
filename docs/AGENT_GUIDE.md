@@ -192,7 +192,7 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `provider` | `string` | no | — | Optional provider name (or `auto`) to route this call to (CLI: `-p` / `--provider`). |
 | `model` | `string` | no | — | Optional model ID override for this call (CLI: `-m` / `--model`). |
 | `max_cost` | `number` | no | — | Optional USD spend cap for this call (must be positive and cannot exceed the server's `--max-cost` / `max_cost_usd` ceiling). |
-| `dry_run` | `boolean` | no | `false` | Preview resolved marker line, assembled prompt, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
+| `dry_run` | `boolean` | no | `false` | Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 | `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 
