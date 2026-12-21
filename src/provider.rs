@@ -1,5 +1,6 @@
 //! OpenAI-compatible chat client with timeouts, jittered retries, `Retry-After`
 //! support, provider fallback and a shared spend ledger.
+#![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -88,6 +89,7 @@ pub enum ProviderError {
         model: String,
         api_key_env: Option<String>,
         structured_output_rejection: bool,
+        retry_after_ms: Option<u64>,
     },
     #[error("{provider}: {}", fmt_malformed(base_url, detail))]
     Malformed {
@@ -183,9 +185,12 @@ fn fmt_http(
         402 => format!(
             "account lacks credits or billing access (HTTP 402){suffix}. Top up your {provider} account or switch providers."
         ),
-        404 => format!(
-            "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
-        ),
+        404 => {
+            let base_url = crate::config::redact_url(base_url);
+            format!(
+                "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
+            )
+        }
         429 => format!(
             "rate-limited the request (HTTP 429){suffix}. Retry shortly, lower -j, or add a fallback provider."
         ),
@@ -205,6 +210,7 @@ fn fmt_http(
 }
 
 fn fmt_malformed(base_url: &str, detail: &str) -> String {
+    let base_url = crate::config::redact_url(base_url);
     let d = detail.trim().trim_end_matches('.');
     format!(
         "returned an unreadable response ({d}). Check base_url `{base_url}` or run `mercury doctor`."
@@ -503,13 +509,17 @@ impl Ledger {
         let Some(limit) = self.limit_usd else {
             return Ok(());
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(());
-        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: None,
+            });
+        }
         let limit_micro = usd_to_micro(limit);
-        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+        if used >= limit_micro {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
@@ -526,20 +536,18 @@ impl Ledger {
                 committed: false,
             });
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: Some(estimated_usd),
             });
         }
         let limit_micro = usd_to_micro(limit);
         let est_micro = estimated_to_micro(estimated_usd);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if limit.is_nan()
-            || limit <= 0.0
-            || used >= limit_micro
+        if used >= limit_micro
             || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
         {
             return Err(ProviderError::Budget {
@@ -749,7 +757,7 @@ fn extract_json_error(raw: &str) -> Option<String> {
 
 pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
     match secret {
-        Some(k) if k.len() >= 4 => text.replace(k, "[REDACTED]"),
+        Some(k) if k.len() >= 4 && text.contains(k) => text.replace(k, "[REDACTED]"),
         _ => text,
     }
 }
@@ -1125,13 +1133,72 @@ impl Client {
         }
     }
 
+    fn log_prompt_prefix(messages: &[Message], max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let has_user = messages.iter().any(|m| m.role == "user");
+        let mut out = String::new();
+        let mut remaining = max_chars;
+        let mut first = true;
+        for msg in messages.iter().filter(|m| !has_user || m.role == "user") {
+            if !first {
+                if remaining == 0 {
+                    break;
+                }
+                let sep_chars = remaining.min(2);
+                out.push_str(&"\n\n"[..sep_chars]);
+                remaining -= sep_chars;
+            }
+            first = false;
+            if remaining == 0 {
+                break;
+            }
+            if let Some((idx, _)) = msg.content.char_indices().nth(remaining) {
+                out.push_str(&msg.content[..idx]);
+                break;
+            }
+            out.push_str(&msg.content);
+            remaining -= msg.content.chars().count();
+        }
+        out
+    }
+
+    fn capture_prompt(
+        logger: &crate::logs::RequestLogger,
+        messages: &[Message],
+        secrets: &[String],
+    ) -> Option<String> {
+        match logger.content_mode() {
+            crate::config::LogContentMode::None => None,
+            crate::config::LogContentMode::Preview => {
+                let window = logger.preview_window_chars(secrets);
+                if window == 0 {
+                    logger.capture_text("", secrets)
+                } else {
+                    let prefix = Self::log_prompt_prefix(messages, window.saturating_add(1));
+                    logger.capture_text(&prefix, secrets)
+                }
+            }
+            crate::config::LogContentMode::Full => {
+                logger.capture_text(&Self::log_prompt_text(messages), secrets)
+            }
+        }
+    }
+
     fn log_completion(&self, messages: &[Message], c: &Completion) {
         let Some(logger) = &self.logger else {
             return;
         };
-        let secrets = self.candidate_secrets();
-        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
-        let response = logger.capture_text(&c.text, &secrets);
+        let (prompt, response) = match logger.content_mode() {
+            crate::config::LogContentMode::None => (None, None),
+            _ => {
+                let secrets = self.candidate_secrets();
+                let prompt = Self::capture_prompt(logger, messages, &secrets);
+                let response = logger.capture_text(&c.text, &secrets);
+                (prompt, response)
+            }
+        };
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
@@ -1146,6 +1213,10 @@ impl Client {
             fell_back_from: c.fell_back_from.clone(),
             status: crate::logs::LogStatus::Ok,
             error: None,
+            error_code: None,
+            retryable: None,
+            http_status: None,
+            retry_after_ms: None,
             prompt,
             response,
         });
@@ -1156,11 +1227,12 @@ impl Client {
             return;
         };
         let secrets = self.candidate_secrets();
-        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
+        let prompt = Self::capture_prompt(logger, messages, &secrets);
         let summary = truncate(
             &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
             512,
         );
+        let info = crate::ErrorInfo::from_provider(err);
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
@@ -1175,6 +1247,10 @@ impl Client {
             fell_back_from: ctx.fell_back_from,
             status: crate::logs::LogStatus::Error,
             error: Some(summary),
+            error_code: Some(info.error_code),
+            retryable: Some(info.retryable),
+            http_status: info.http_status,
+            retry_after_ms: info.retry_after_ms,
             prompt,
             response: None,
         });
@@ -1649,7 +1725,7 @@ impl Client {
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
                             base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.to_string()),
+                            detail: collapse_whitespace(&e.without_url().to_string()),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1720,6 +1796,7 @@ impl Client {
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
                         structured_output_rejection,
+                        retry_after_ms: wait.map(|d| d.as_millis() as u64),
                     };
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
@@ -1804,7 +1881,7 @@ impl Client {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
-                    collapse_whitespace(&e.to_string())
+                    collapse_whitespace(&e.without_url().to_string())
                 ))
             })?;
             let at_eof = chunk.is_none();
@@ -2075,6 +2152,21 @@ mod tests {
     }
 
     #[test]
+    fn ledger_fails_closed_on_non_finite_and_non_positive_limits() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            let l = Ledger::new(Some(bad));
+            assert!(
+                matches!(l.check(), Err(ProviderError::Budget { .. })),
+                "expected check() Budget error for limit {bad:?}"
+            );
+            assert!(
+                matches!(l.reserve(0.0), Err(ProviderError::Budget { .. })),
+                "expected reserve() Budget error for limit {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ledger_concurrent_reservations_never_exceed_limit() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Barrier;
@@ -2288,6 +2380,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(!e.is_transport());
         assert!(!e.is_structured_output_rejection());
@@ -2299,6 +2392,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: true,
+            retry_after_ms: None,
         };
         assert!(!e.is_transport());
         assert!(e.is_structured_output_rejection());
@@ -2310,6 +2404,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(e.is_transport());
         let e = ProviderError::UnpricedBudget {
@@ -2755,6 +2850,7 @@ mod tests {
                 model: "inclusionai/llada2.1-flash".into(),
                 api_key_env: Some("ZENMUX_API_KEY".into()),
                 structured_output_rejection: false,
+                retry_after_ms: None,
             }
             .to_string()
         };
@@ -2903,6 +2999,7 @@ mod tests {
                         model: "m".into(),
                         api_key_env: Some("ZENMUX_API_KEY".into()),
                         structured_output_rejection: false,
+                        retry_after_ms: None,
                     },
                 ),
             ],
@@ -3834,5 +3931,123 @@ mod tests {
         assert!(matches!(e2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
         assert!(p1.count() > p1_after_first);
         assert!(p2.count() > p2_after_first);
+    }
+
+    #[test]
+    fn provider_error_redacts_base_url_credentials_in_404_malformed_and_all_failed() {
+        let cred_url =
+            "https://alice:topsecret@api.example.com/v1?api_key=sk-query-1234&token=tok-5678&model=llada";
+
+        let http_404 = ProviderError::Http {
+            provider: "custom".into(),
+            status: 404,
+            body: "not found".into(),
+            base_url: cred_url.into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+            retry_after_ms: None,
+        };
+        let http_msg = http_404.to_string();
+        assert!(!http_msg.contains("alice"));
+        assert!(!http_msg.contains("topsecret"));
+        assert!(!http_msg.contains("sk-query-1234"));
+        assert!(!http_msg.contains("tok-5678"));
+        assert!(http_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let malformed = ProviderError::Malformed {
+            provider: "custom".into(),
+            base_url: cred_url.into(),
+            detail: "expected value at line 1 column 1".into(),
+        };
+        let malformed_msg = malformed.to_string();
+        assert!(!malformed_msg.contains("alice"));
+        assert!(!malformed_msg.contains("topsecret"));
+        assert!(!malformed_msg.contains("sk-query-1234"));
+        assert!(!malformed_msg.contains("tok-5678"));
+        assert!(malformed_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let all_failed = ProviderError::AllFailed {
+            attempts: vec![("p1".into(), http_404), ("p2".into(), malformed)],
+        };
+        let all_msg = all_failed.to_string();
+        assert!(!all_msg.contains("alice"));
+        assert!(!all_msg.contains("topsecret"));
+        assert!(!all_msg.contains("sk-query-1234"));
+        assert!(!all_msg.contains("tok-5678"));
+        assert!(all_msg.contains(
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada"
+        ));
+
+        // Uncredentialed URLs remain verbatim.
+        let clean = ProviderError::Http {
+            provider: "local".into(),
+            status: 404,
+            body: String::new(),
+            base_url: "http://127.0.0.1:30000/v1?model=llada".into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+            retry_after_ms: None,
+        };
+        assert!(clean
+            .to_string()
+            .contains("base_url `http://127.0.0.1:30000/v1?model=llada`"));
+    }
+
+    #[test]
+    fn log_prompt_prefix_bounds_single_and_multi_message_prompts() {
+        // Single user message stops at the exact char bound (including multi-byte UTF-8).
+        let single = [
+            Message::system("system prompt ignored when user exists"),
+            Message::user("héllo 🚀 world"),
+        ];
+        assert_eq!(Client::log_prompt_prefix(&single, 0), "");
+        assert_eq!(Client::log_prompt_prefix(&single, 5), "héllo");
+        assert_eq!(Client::log_prompt_prefix(&single, 7), "héllo 🚀");
+        assert_eq!(
+            Client::log_prompt_prefix(&single, 100),
+            Client::log_prompt_text(&single)
+        );
+
+        // Multiple user messages match prefixes of `log_prompt_text` across "\n\n" boundaries.
+        let multi = [
+            Message::system("ignored"),
+            Message::user("abc"),
+            Message {
+                role: "assistant".into(),
+                content: "ignored".into(),
+            },
+            Message::user("defg"),
+            Message::user("hij"),
+        ];
+        let full = Client::log_prompt_text(&multi);
+        assert_eq!(full, "abc\n\ndefg\n\nhij");
+        for limit in 0..=full.chars().count() + 2 {
+            let expected: String = full.chars().take(limit).collect();
+            assert_eq!(
+                Client::log_prompt_prefix(&multi, limit),
+                expected,
+                "limit={limit}"
+            );
+        }
+
+        // Fallback when no user messages exist includes all messages in order.
+        let no_user = [
+            Message::system("sys1"),
+            Message {
+                role: "assistant".into(),
+                content: "asst2".into(),
+            },
+        ];
+        assert_eq!(Client::log_prompt_prefix(&no_user, 7), "sys1\n\na");
+        assert_eq!(
+            Client::log_prompt_prefix(&no_user, 50),
+            Client::log_prompt_text(&no_user)
+        );
     }
 }
