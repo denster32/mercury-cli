@@ -13,11 +13,13 @@ use anyhow::{bail, Context, Result};
 use futures::future::{BoxFuture, Either};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
-use crate::tasks::{self, EditRequest, FillRequest, Meta};
+use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -281,6 +283,28 @@ pub struct DryRunPreview {
     pub messages: Vec<Message>,
 }
 
+impl DryRunPreview {
+    pub fn for_gen(client: &Client, req: &GenRequest) -> Result<Self> {
+        let (messages, chat_opts) = tasks::prepare_gen(req);
+        let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+        Ok(Self {
+            estimate,
+            lines: None,
+            line: None,
+            messages,
+        })
+    }
+
+    pub fn to_json_envelope(&self) -> Result<Value> {
+        let mut val = serde_json::to_value(self)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("dry_run".into(), json!(true));
+        }
+        Ok(val)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileReport {
     pub path: String,
@@ -361,12 +385,16 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
     }
 }
 
-fn dry_run_one(
-    client: &Client,
-    job: &FileJob,
-    original: &str,
-    opts: &RunOptions,
-) -> Result<DryRunPreview> {
+enum FileRequest<'a> {
+    Edit(EditRequest<'a>),
+    Fill(FillRequest<'a>),
+}
+
+fn build_file_request<'a>(
+    job: &'a FileJob,
+    original: &'a str,
+    opts: &'a RunOptions,
+) -> Result<FileRequest<'a>> {
     match &job.task {
         FileTask::Edit {
             instruction,
@@ -387,7 +415,7 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_edit(&EditRequest {
+            Ok(FileRequest::Edit(EditRequest {
                 path: &job.path,
                 original,
                 instruction,
@@ -398,14 +426,7 @@ fn dry_run_one(
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-            })?;
-            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
-            Ok(DryRunPreview {
-                estimate,
-                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
-                line: None,
-                messages: prepared.messages,
-            })
+            }))
         }
         FileTask::Fill {
             marker,
@@ -416,7 +437,7 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_fill(&FillRequest {
+            Ok(FileRequest::Fill(FillRequest {
                 path: &job.path,
                 original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
@@ -426,7 +447,25 @@ fn dry_run_one(
                 system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
-            })?;
+            }))
+        }
+    }
+}
+
+fn dry_run_one(client: &Client, request: &FileRequest<'_>) -> Result<DryRunPreview> {
+    match request {
+        FileRequest::Edit(req) => {
+            let prepared = tasks::prepare_edit(req)?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
+                line: None,
+                messages: prepared.messages,
+            })
+        }
+        FileRequest::Fill(req) => {
+            let prepared = tasks::prepare_fill(req)?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -472,13 +511,22 @@ fn dry_run_one(
     }
 }
 
-async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+async fn run_one(
+    client: &Client,
+    job: &FileJob,
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
         Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
     };
+    let request = match build_file_request(job, &original, opts) {
+        Ok(req) => req,
+        Err(e) => return failed(&job.path, format!("{e:#}")),
+    };
     if opts.dry_run {
-        return match dry_run_one(client, job, &original, opts) {
+        return match dry_run_one(client, &request) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
@@ -488,73 +536,17 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
             Err(e) => failed(&job.path, format!("{e:#}")),
         };
     }
-    let result = match &job.task {
-        FileTask::Edit {
-            instruction,
-            lines,
-            regex,
-            symbol,
-            system,
-            no_instructions,
-            skip_safety_guards,
-        } => {
-            let range = match tasks::resolve_edit_range_for_path(
-                Some(&job.path),
-                &original,
-                lines.as_deref(),
-                regex.as_deref(),
-                symbol.as_deref(),
-            ) {
-                Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("{e:#}")),
-            };
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::edit(
-                client,
-                &EditRequest {
-                    path: &job.path,
-                    original: &original,
-                    instruction,
-                    range,
-                    context: &opts.context,
-                    instructions,
-                    system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
-                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-                },
-            )
-            .await
-            .map(|o| (o.new_content, o.meta))
+    let result = match request {
+        FileRequest::Edit(req) => {
+            let _permit = permits.acquire().await.expect("semaphore open");
+            tasks::edit(client, &req)
+                .await
+                .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill {
-            marker,
-            hint,
-            system,
-            no_instructions,
-        } => {
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::fill_with_concurrency(
-                client,
-                &FillRequest {
-                    path: &job.path,
-                    original: &original,
-                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                    hint: hint.as_deref(),
-                    context: &opts.context,
-                    instructions,
-                    system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
-                },
-                opts.concurrency,
-            )
-            .await
-            .map(|o| (o.new_content, o.meta))
+        FileRequest::Fill(req) => {
+            tasks::fill_with_concurrency(client, &req, opts.concurrency, Some(Arc::clone(permits)))
+                .await
+                .map(|o| (o.new_content, o.meta))
         }
     };
     match result {
@@ -609,17 +601,24 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::fs::File)> {
+async fn create_unique_temp(
+    dir: &Path,
+    name: &str,
+    private: bool,
+) -> Result<(PathBuf, tokio::fs::File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let suffix: u64 = rand::random();
         let tmp = dir.join(format!(".{name}.mercury-tmp.{pid}.{suffix:016x}"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await
-        {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match opts.open(&tmp).await {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -717,6 +716,17 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
 /// write to a unique exclusive temp file in the resolved target directory,
 /// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, false).await
+}
+
+/// Like [`write_atomic`], but on Unix enforces mode `0o600` (both when creating
+/// new files and when replacing existing files) before writing any bytes so
+/// secret-bearing configs are never world-readable.
+pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, true).await
+}
+
+async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -740,7 +750,7 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .await
         .with_context(|| format!("creating parent directory {}", dir.display()))?;
 
-    let (tmp_path, file) = create_unique_temp(dir, &name).await?;
+    let (tmp_path, file) = create_unique_temp(dir, &name, private).await?;
     let mut guard = TempFileGuard::new(tmp_path);
 
     let write_result = async {
@@ -753,13 +763,15 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     .await;
     write_result.with_context(|| format!("writing temp file for {}", target.display()))?;
 
-    if let Ok(meta) = tokio::fs::metadata(&target).await {
-        if meta.is_file() {
-            tokio::fs::set_permissions(guard.path(), meta.permissions())
-                .await
-                .with_context(|| {
-                    format!("setting permissions on temp file for {}", target.display())
-                })?;
+    if !private {
+        if let Ok(meta) = tokio::fs::metadata(&target).await {
+            if meta.is_file() {
+                tokio::fs::set_permissions(guard.path(), meta.permissions())
+                    .await
+                    .with_context(|| {
+                        format!("setting permissions on temp file for {}", target.display())
+                    })?;
+            }
         }
     }
 
@@ -871,6 +883,41 @@ async fn terminate_process_group(child: &mut Child) {
 
 const VERIFY_TAIL_LINES: usize = 40;
 const MAX_VERIFY_LINE_BYTES: usize = 8 * 1024;
+const VERIFY_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+fn merge_tail_lines(
+    mut stdout_lines: VecDeque<String>,
+    stderr_lines: VecDeque<String>,
+    max_lines: usize,
+) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    while stdout_lines.len() > max_lines {
+        stdout_lines.pop_front();
+    }
+    for line in stderr_lines {
+        if stdout_lines.len() == max_lines {
+            stdout_lines.pop_front();
+        }
+        stdout_lines.push_back(line);
+    }
+    stdout_lines.make_contiguous().join("\n")
+}
+
+async fn drain_tail_task(
+    mut task: tokio::task::JoinHandle<VecDeque<String>>,
+    deadline: tokio::time::Instant,
+) -> VecDeque<String> {
+    match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(_)) => VecDeque::new(),
+        Err(_) => {
+            task.abort();
+            VecDeque::new()
+        }
+    }
+}
 
 fn push_tail_line(lines: &mut VecDeque<String>, raw: &[u8], max_lines: usize) {
     if max_lines == 0 {
@@ -1003,14 +1050,24 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     match tokio::time::timeout(timeout, child.wait()).await {
         Err(_) => {
             terminate_process_group(&mut child).await;
-            stdout_task.abort();
-            stderr_task.abort();
+            let drain_deadline = tokio::time::Instant::now() + VERIFY_DRAIN_GRACE;
+            let (stdout_lines, stderr_lines) = tokio::join!(
+                drain_tail_task(stdout_task, drain_deadline),
+                drain_tail_task(stderr_task, drain_deadline),
+            );
+            let tail = merge_tail_lines(stdout_lines, stderr_lines, VERIFY_TAIL_LINES);
+            let timeout_msg = format!("timed out after {}s", timeout.as_secs());
+            let output_tail = if tail.is_empty() {
+                timeout_msg
+            } else {
+                format!("{timeout_msg}\n{tail}")
+            };
             VerifyReport {
                 command: command.into(),
                 passed: false,
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
-                output_tail: format!("timed out after {}s", timeout.as_secs()),
+                output_tail,
                 revert_errors: Vec::new(),
             }
         }
@@ -1027,16 +1084,10 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
             }
         }
         Ok(Ok(status)) => {
-            let mut lines = stdout_task.await.unwrap_or_default();
+            let stdout_lines = stdout_task.await.unwrap_or_default();
             let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
-            for line in stderr_lines {
-                if lines.len() == VERIFY_TAIL_LINES {
-                    lines.pop_front();
-                }
-                lines.push_back(line);
-            }
-            let tail = lines.make_contiguous().join("\n");
+            let tail = merge_tail_lines(stdout_lines, stderr_lines, VERIFY_TAIL_LINES);
             VerifyReport {
                 command: command.into(),
                 passed: status.success(),
@@ -1108,10 +1159,7 @@ where
 
 /// Write multiple `(path, content)` pairs atomically with bounded concurrency,
 /// returning results in exact input order.
-pub(crate) async fn write_atomic_many(
-    items: &[(&Path, &str)],
-    concurrency: usize,
-) -> Vec<Result<()>> {
+async fn write_atomic_many(items: &[(&Path, &str)], concurrency: usize) -> Vec<Result<()>> {
     write_atomic_many_with(items, concurrency, write_atomic).await
 }
 
@@ -1130,17 +1178,17 @@ where
     .await
 }
 
-pub(crate) struct VerifyRollbackOutcome {
-    pub report: VerifyReport,
-    pub reverted: HashSet<PathBuf>,
-    pub failed: HashMap<PathBuf, String>,
+struct VerifyRollbackOutcome {
+    report: VerifyReport,
+    reverted: HashSet<PathBuf>,
+    failed: HashMap<PathBuf, String>,
 }
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
 /// written file atomically (bounded by `opts.concurrency`), record any failed
 /// restores on `report.revert_errors`, and return the outcome.
-pub(crate) async fn verify_and_rollback(
+async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
 ) -> Option<VerifyRollbackOutcome> {
@@ -1176,8 +1224,97 @@ pub(crate) async fn verify_and_rollback(
     })
 }
 
+/// Write staged file changes atomically, run post-write verification if enabled,
+/// roll back written files on verification failure, and update each `FileReport`.
+pub(crate) async fn commit_staged_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    commit_staged_writes_with(entries, opts, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn commit_staged_writes_with<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    writer: F,
+) -> Option<VerifyReport>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if !opts.write || opts.dry_run {
+        return None;
+    }
+
+    let to_write: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, report))| report.ok && report.changed)
+        .map(|(i, _)| i)
+        .collect();
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                let (path, report) = &entries[i];
+                (*path, report.new_content.as_deref().unwrap_or_default())
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        let (_, report) = &mut entries[i];
+        match res {
+            Ok(()) => report.written = true,
+            Err(e) => {
+                report.ok = false;
+                report.error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    let verify_outcome = {
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
+        let written: Vec<(&Path, &str)> = entries
+            .iter()
+            .filter_map(|(path, report)| {
+                if !report.written {
+                    return None;
+                }
+                let orig = report.original()?;
+                if seen_paths.insert(*path) {
+                    Some((*path, orig))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        verify_and_rollback(opts, &written).await
+    };
+
+    if let Some(outcome) = verify_outcome {
+        for (path, report) in entries.iter_mut() {
+            if report.written {
+                if outcome.reverted.contains(*path) {
+                    report.written = false;
+                    report.reverted = true;
+                } else if let Some(err) = outcome.failed.get(*path) {
+                    report.ok = false;
+                    report.error = Some(format!("rollback failed: {err}"));
+                }
+            }
+        }
+        Some(outcome.report)
+    } else {
+        None
+    }
+}
+
 /// Output of Phase 1 (`prepare_jobs`): inference completed without touching disk.
 pub(crate) struct PreparedJobs {
+    paths: Vec<PathBuf>,
     pub(crate) files: Vec<FileReport>,
     usage: Usage,
     dry_run: bool,
@@ -1236,6 +1373,7 @@ pub(crate) async fn prepare_jobs(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
+    permits: Option<Arc<Semaphore>>,
 ) -> PreparedJobs {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
@@ -1245,12 +1383,14 @@ pub(crate) async fn prepare_jobs(
         vec![None; jobs.len()]
     };
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
         let dup = dups[i].clone();
+        let sem = Arc::clone(&sem);
         async move {
             match dup {
                 Some(e) => failed(&jobs[i].path, e),
-                None => run_one(client, &jobs[i], opts).await,
+                None => run_one(client, &jobs[i], opts, &sem).await,
             }
         }
     })
@@ -1270,6 +1410,7 @@ pub(crate) async fn prepare_jobs(
     }
 
     PreparedJobs {
+        paths: jobs.iter().map(|j| j.path.clone()).collect(),
         files,
         usage,
         dry_run: opts.dry_run,
@@ -1299,77 +1440,31 @@ async fn commit_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        if check_stale {
-            let mut any_stale = false;
-            for f in prepared.files.iter_mut().filter(|f| f.ok && f.changed) {
-                if let Some(err) = check_file_stale(Path::new(&f.path), f.original()).await {
+    if opts.write && !opts.dry_run && check_stale {
+        let mut any_stale = false;
+        for (path, f) in prepared.paths.iter().zip(prepared.files.iter_mut()) {
+            if f.ok && f.changed {
+                if let Some(err) = check_file_stale(path, f.original()).await {
                     f.ok = false;
                     f.error = Some(err);
                     any_stale = true;
                 }
             }
-            if any_stale && opts.verify.is_some() {
-                return prepared.into_report();
-            }
         }
-        let to_write: Vec<usize> = prepared
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.ok && f.changed)
-            .map(|(i, _)| i)
-            .collect();
-        let write_results = {
-            let items: Vec<(&Path, &str)> = to_write
-                .iter()
-                .map(|&i| {
-                    (
-                        Path::new(&prepared.files[i].path),
-                        prepared.files[i].new_content.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            write_atomic_many_with(&items, opts.concurrency, writer).await
-        };
-        for (i, res) in to_write.into_iter().zip(write_results) {
-            match res {
-                Ok(()) => prepared.files[i].written = true,
-                Err(e) => {
-                    prepared.files[i].ok = false;
-                    prepared.files[i].error = Some(format!("{e:#}"));
-                }
-            }
-        }
-        let verify_outcome = {
-            let written: Vec<(&Path, &str)> = prepared
-                .files
-                .iter()
-                .filter(|f| f.written)
-                .map(|f| {
-                    (
-                        Path::new(&f.path),
-                        f.original.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            verify_and_rollback(opts, &written).await
-        };
-        if let Some(outcome) = verify_outcome {
-            for f in prepared.files.iter_mut().filter(|f| f.written) {
-                let path = Path::new(&f.path);
-                if outcome.reverted.contains(path) {
-                    f.written = false;
-                    f.reverted = true;
-                } else if let Some(err) = outcome.failed.get(path) {
-                    f.ok = false;
-                    f.error = Some(format!("rollback failed: {err}"));
-                }
-            }
-            verify = Some(outcome.report);
+        if any_stale && opts.verify.is_some() {
+            return prepared.into_report();
         }
     }
+
+    let verify = {
+        let mut entries: Vec<(&Path, &mut FileReport)> = prepared
+            .paths
+            .iter()
+            .map(PathBuf::as_path)
+            .zip(prepared.files.iter_mut())
+            .collect();
+        commit_staged_writes_with(&mut entries, opts, writer).await
+    };
 
     let ok = prepared.files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
@@ -1385,7 +1480,7 @@ where
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    let prepared = prepare_jobs(client, jobs, opts).await;
+    let prepared = prepare_jobs(client, jobs, opts, None).await;
     commit_jobs(prepared, opts, false).await
 }
 
@@ -1399,7 +1494,7 @@ async fn run_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    let prepared = prepare_jobs(client, jobs, opts).await;
+    let prepared = prepare_jobs(client, jobs, opts, None).await;
     commit_jobs_with_writer(prepared, opts, false, writer).await
 }
 
@@ -2111,6 +2206,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_private_tightens_existing_0644_while_write_atomic_preserves_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("private.toml");
+        let pub_path = dir.path().join("public.toml");
+        std::fs::write(&priv_path, "old-secret").unwrap();
+        std::fs::write(&pub_path, "old-public").unwrap();
+        std::fs::set_permissions(&priv_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomic_private(&priv_path, "new-secret")
+            .await
+            .unwrap();
+        write_atomic(&pub_path, "new-public").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&priv_path).unwrap(), "new-secret");
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), "new-public");
+        let priv_mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+        let pub_mode = std::fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(priv_mode, 0o600, "expected 0o600, got {priv_mode:o}");
+        assert_eq!(pub_mode, 0o644, "expected 0o644, got {pub_mode:o}");
+    }
+
     #[tokio::test]
     async fn atomic_write_creates_missing_parents_and_rejects_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -2339,6 +2460,86 @@ mod tests {
         assert_eq!(report.exit_code, Some(5));
         let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
         assert_eq!(lines, vec!["out-line", "err-line"]);
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_silent_keeps_only_timeout_message() {
+        let cmd = if cfg!(windows) {
+            "ping -n 10 127.0.0.1 >nul"
+        } else {
+            "sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(200)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        assert_eq!(report.output_tail, "timed out after 0s");
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_preserves_stdout_and_stderr() {
+        let cmd = if cfg!(windows) {
+            "(echo out-line)& (echo err-line 1>&2)& <nul set /p =partial-line& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "printf 'out-line\\n'; printf 'err-line\\n' >&2; printf 'partial-line'; sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(500)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines.first().copied(), Some("timed out after 0s"));
+        assert!(
+            lines.contains(&"out-line"),
+            "missing stdout line: {:?}",
+            lines
+        );
+        assert!(
+            lines.contains(&"partial-line"),
+            "missing partial stdout line: {:?}",
+            lines
+        );
+        assert!(
+            lines.contains(&"err-line"),
+            "missing stderr line: {:?}",
+            lines
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_truncates_captured_output_to_40_lines() {
+        let cmd = if cfg!(windows) {
+            "(for /L %i in (1,1,60) do @echo line-%i)& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "i=1; while [ $i -le 60 ]; do echo \"line-$i\"; i=$((i+1)); done; sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(500)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines.first().copied(), Some("timed out after 0s"));
+        let captured = &lines[1..];
+        assert_eq!(captured.len(), VERIFY_TAIL_LINES);
+        assert_eq!(captured.first().copied(), Some("line-21"));
+        assert_eq!(captured.last().copied(), Some("line-60"));
+    }
+
+    #[tokio::test]
+    async fn drain_tail_task_aborts_stalled_reader_at_deadline() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"stuck-line\n")
+            .await
+            .unwrap();
+        // Keep `writer` alive so `read_tail_lines` never observes EOF.
+        let task = tokio::spawn(async move {
+            read_tail_lines(reader, VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+                .await
+                .unwrap_or_default()
+        });
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let lines = drain_tail_task(task, deadline).await;
+        assert!(lines.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(writer);
     }
 
     #[cfg(unix)]
@@ -2580,6 +2781,132 @@ mod tests {
         );
         assert_eq!(json["revert_errors"][0]["error"], failed_err.as_str());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_with_skips_unchanged_and_deduplicates_rollback_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed_path = dir.path().join("changed.txt");
+        let unchanged_path = dir.path().join("unchanged.txt");
+        let failed_path = dir.path().join("failed.txt");
+        std::fs::write(&changed_path, "orig-first").unwrap();
+        std::fs::write(&unchanged_path, "keep-me").unwrap();
+        std::fs::write(&failed_path, "keep-failed").unwrap();
+
+        let make_report =
+            |path: &Path, ok: bool, changed: bool, orig: &str, new: &str| FileReport {
+                path: path.display().to_string(),
+                ok,
+                changed,
+                written: false,
+                reverted: false,
+                diff: String::new(),
+                error: None,
+                meta: None,
+                dry_run: None,
+                new_content: Some(new.to_string()),
+                original: Some(orig.to_string()),
+            };
+
+        // Guard check: !write and dry_run skip writer and return None.
+        let mut guard_report = make_report(&changed_path, true, true, "orig-first", "new");
+        let mut guard_entries = vec![(changed_path.as_path(), &mut guard_report)];
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_c = called.clone();
+        let no_write = RunOptions {
+            write: false,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &no_write, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        let dry_run = RunOptions {
+            write: true,
+            dry_run: true,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        let called_c = called.clone();
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &dry_run, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Two entries targeting the same changed path (with distinct originals to confirm
+        // the first wins during deduplication), plus an unchanged entry and a failed entry.
+        let mut first = make_report(&changed_path, true, true, "orig-first", "new-1");
+        let mut dup = make_report(&changed_path, true, true, "orig-second", "new-2");
+        let mut unchanged = make_report(&unchanged_path, true, false, "keep-me", "ignored");
+        let mut failed_rep = make_report(&failed_path, false, true, "keep-failed", "ignored");
+
+        let written_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let written_paths_c = written_paths.clone();
+        let opts = RunOptions {
+            write: true,
+            concurrency: 1,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let verify = {
+            let mut entries = vec![
+                (changed_path.as_path(), &mut first),
+                (changed_path.as_path(), &mut dup),
+                (unchanged_path.as_path(), &mut unchanged),
+                (failed_path.as_path(), &mut failed_rep),
+            ];
+            commit_staged_writes_with(&mut entries, &opts, move |path, content| {
+                let written_paths_c = written_paths_c.clone();
+                let owned = path.to_path_buf();
+                Box::pin(async move {
+                    written_paths_c.lock().unwrap().push(owned);
+                    write_atomic(path, content).await
+                })
+            })
+            .await
+            .expect("verify should run")
+        };
+
+        assert!(!verify.passed);
+        assert!(verify.revert_errors.is_empty());
+        // Only the ok && changed entries were passed to the writer.
+        assert_eq!(
+            *written_paths.lock().unwrap(),
+            vec![changed_path.clone(), changed_path.clone()]
+        );
+        // Both duplicate entries are marked reverted and the file was restored to the first
+        // entry's original content (confirming path deduplication before rollback).
+        assert!(!first.written && first.reverted && first.ok);
+        assert!(!dup.written && dup.reverted && dup.ok);
+        assert!(!unchanged.written && !unchanged.reverted && unchanged.ok);
+        assert!(!failed_rep.written && !failed_rep.reverted && !failed_rep.ok);
+        assert_eq!(
+            std::fs::read_to_string(&changed_path).unwrap(),
+            "orig-first"
+        );
+        assert_eq!(std::fs::read_to_string(&unchanged_path).unwrap(), "keep-me");
+        assert_eq!(
+            std::fs::read_to_string(&failed_path).unwrap(),
+            "keep-failed"
+        );
     }
 
     #[tokio::test]
@@ -3076,7 +3403,7 @@ mod tests {
                 concurrency: 2,
                 ..Default::default()
             };
-            let prepared = prepare_jobs(&client, &jobs, &opts).await;
+            let prepared = prepare_jobs(&client, &jobs, &opts, None).await;
             // External edit between prepare and commit.
             std::fs::write(&stale, "external-newer\n").unwrap();
 
@@ -3133,7 +3460,7 @@ mod tests {
                 concurrency: 2,
                 ..Default::default()
             };
-            let prepared = prepare_jobs(&client, &jobs, &opts).await;
+            let prepared = prepare_jobs(&client, &jobs, &opts, None).await;
             std::fs::write(&stale, "external-newer\n").unwrap();
 
             let report = commit_jobs(prepared, &opts, true).await;
@@ -3195,7 +3522,7 @@ mod tests {
             concurrency: 2,
             ..Default::default()
         };
-        let prepared = prepare_jobs(&client, &jobs, &opts).await;
+        let prepared = prepare_jobs(&client, &jobs, &opts, None).await;
         // Phase 1 must not touch disk.
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
@@ -3922,6 +4249,173 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, "linked-toml");
     }
+
+    #[test]
+    fn build_file_request_edit_gates_instructions_and_merges_safety_guards() {
+        let original = "fn one() {}\nfn two() {}\n";
+        let base_opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// context".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.3),
+            max_tokens: Some(256),
+            skip_safety_guards: false,
+            ..Default::default()
+        };
+
+        // Instructions enabled, job-level and opts-level guards both false.
+        let job = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: Some("1:1".into()),
+                regex: None,
+                symbol: None,
+                system: Some("custom system".into()),
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        match build_file_request(&job, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.path, Path::new("src/demo.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.instruction, "rename fn");
+                assert_eq!(req.range.map(|r| (r.start, r.end)), Some((1, 1)));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("custom system"));
+                assert_eq!(req.temperature, Some(0.3));
+                assert_eq!(req.max_tokens, Some(256));
+                assert!(!req.skip_safety_guards);
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `no_instructions: true` suppresses `opts.instructions`, and job-level `skip_safety_guards` wins.
+        let job_suppressed = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: true,
+                skip_safety_guards: true,
+            },
+        };
+        match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.instructions, None);
+                assert!(req.skip_safety_guards);
+                assert!(req.range.is_none());
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `opts.skip_safety_guards: true` also enables guard bypass when job-level is false.
+        let opts_skip = RunOptions {
+            skip_safety_guards: true,
+            ..base_opts
+        };
+        match build_file_request(&job, original, &opts_skip).unwrap() {
+            FileRequest::Edit(req) => assert!(req.skip_safety_guards),
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_fill_applies_default_marker_and_gates_instructions() {
+        let original = "fn main() {\n    // TODO: fill\n}\n";
+        let opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// ctx".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.4),
+            max_tokens: Some(128),
+            ..Default::default()
+        };
+
+        // Default marker fallback + instructions forwarded.
+        let default_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: None,
+                hint: Some("print hi".into()),
+                system: Some("fill system".into()),
+                no_instructions: false,
+            },
+        };
+        match build_file_request(&default_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.path, Path::new("src/main.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.marker, tasks::DEFAULT_FILL_MARKER);
+                assert_eq!(req.hint, Some("print hi"));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("fill system"));
+                assert_eq!(req.temperature, Some(0.4));
+                assert_eq!(req.max_tokens, Some(128));
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+
+        // Custom marker preserved + `no_instructions: true` suppresses `opts.instructions`.
+        let custom_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: Some("CUSTOM_MARKER".into()),
+                hint: None,
+                system: None,
+                no_instructions: true,
+            },
+        };
+        match build_file_request(&custom_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.marker, "CUSTOM_MARKER");
+                assert_eq!(req.hint, None);
+                assert_eq!(req.instructions, None);
+                assert_eq!(req.system, None);
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_edit_rejects_invalid_range() {
+        let original = "line 1\nline 2\n";
+        let opts = RunOptions::default();
+
+        // Inverted line range fails.
+        let bad_lines = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("2:1".into()),
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&bad_lines, original, &opts).is_err());
+
+        // Conflicting selectors fail.
+        let conflicting = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("1:1".into()),
+                regex: Some("line 1".into()),
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&conflicting, original, &opts).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -4040,5 +4534,191 @@ mod order_tests {
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
         assert_eq!(merged_timeout.temperature, Some(0.2));
+    }
+
+    #[test]
+    fn dry_run_preview_to_json_envelope_inserts_ok_and_dry_run() {
+        let preview = DryRunPreview {
+            estimate: RequestEstimate {
+                provider: "stub".into(),
+                model: "stub-model".into(),
+                diffusion: true,
+                prompt_tokens: 42,
+                max_completion_tokens: 128,
+                cost_usd: Some(0.0015),
+            },
+            lines: None,
+            line: None,
+            messages: vec![Message::user("hello")],
+        };
+
+        let val = preview.to_json_envelope().unwrap();
+        assert_eq!(val["ok"], json!(true));
+        assert_eq!(val["dry_run"], json!(true));
+        assert_eq!(val["provider"], json!("stub"));
+        assert_eq!(val["model"], json!("stub-model"));
+        assert_eq!(val["diffusion"], json!(true));
+        assert_eq!(val["prompt_tokens"], json!(42));
+        assert_eq!(val["max_completion_tokens"], json!(128));
+        assert_eq!(val["cost_usd"], json!(0.0015));
+        assert_eq!(val["messages"].as_array().unwrap().len(), 1);
+        assert!(val.get("lines").is_none());
+        assert!(val.get("line").is_none());
+    }
+
+    #[test]
+    fn dry_run_preview_for_gen_prepares_messages_and_charges_estimate() {
+        let mut provider = crate::test_support::stub_provider("http://127.0.0.1:1/v1");
+        provider.price_in_per_mtok = Some(1.0);
+        provider.price_out_per_mtok = Some(2.0);
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(Some(1.0)),
+        );
+        let req = GenRequest {
+            prompt: "Write a helper".into(),
+            system: None,
+            instructions: None,
+            context: vec![],
+            code_only: false,
+            schema: None,
+            max_tokens: Some(64),
+            temperature: None,
+        };
+
+        let preview = DryRunPreview::for_gen(&client, &req).unwrap();
+        assert_eq!(preview.estimate.provider, "stub");
+        assert_eq!(preview.estimate.max_completion_tokens, 64);
+        assert!(preview.lines.is_none());
+        assert!(preview.line.is_none());
+        assert!(!preview.messages.is_empty());
+        assert!(client.ledger.spent() > 0.0);
+
+        let envelope = preview.to_json_envelope().unwrap();
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["dry_run"], json!(true));
+        assert_eq!(envelope["provider"], json!("stub"));
+    }
+
+    #[tokio::test]
+    async fn multi_file_fill_respects_concurrency_cap_and_is_deterministic() {
+        use std::sync::atomic::AtomicUsize;
+
+        for cap in [4usize, 8usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let rate_limited = Arc::new(AtomicUsize::new(0));
+
+            let in_flight_bg = Arc::clone(&in_flight);
+            let peak_bg = Arc::clone(&peak);
+            let rate_limited_bg = Arc::clone(&rate_limited);
+
+            let server = crate::test_support::MockServer::start_concurrent_with_handler(
+                move |_n, body| {
+                    let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_bg.fetch_max(cur, Ordering::SeqCst);
+                    if cur > cap {
+                        rate_limited_bg.fetch_add(1, Ordering::SeqCst);
+                        in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                        return (
+                            429,
+                            serde_json::json!({ "error": { "message": "concurrency limit exceeded" } }),
+                        );
+                    }
+
+                    // Extract the slot tag from the fill prompt and stagger delays in reverse
+                    // order so markers complete out of order.
+                    let tag = body
+                        .split("What belongs in the hole: slot_")
+                        .nth(1)
+                        .and_then(|rest| {
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .next()
+                        })
+                        .unwrap_or("unknown");
+                    let marker_idx: u64 = tag
+                        .rsplit('_')
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let delay_ms = 20 + ((cap as u64).saturating_sub(marker_idx)) * 5;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+
+                    in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                    (
+                        200,
+                        crate::test_support::ok_completion_body(&format!(
+                            "```rust\nlet v_{tag} = {marker_idx};\n```"
+                        )),
+                    )
+                },
+            );
+
+            let client = Client::new(
+                vec![(
+                    "stub".into(),
+                    crate::test_support::stub_provider(&server.url),
+                )],
+                crate::provider::Ledger::new(None),
+            );
+
+            let mut jobs = Vec::with_capacity(cap);
+            let mut expected = Vec::with_capacity(cap);
+            for f in 0..cap {
+                let path = dir.path().join(format!("f{f}.rs"));
+                let mut src = String::from("fn run() {\n");
+                let mut exp = String::from("fn run() {\n");
+                for m in 0..cap {
+                    src.push_str(&format!("    // MERCURY:FILL slot_{f}_{m}\n"));
+                    exp.push_str(&format!("    let v_{f}_{m} = {m};\n"));
+                }
+                src.push_str("}\n");
+                exp.push_str("}\n");
+                std::fs::write(&path, &src).unwrap();
+                expected.push(exp);
+                jobs.push(FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: None,
+                        hint: None,
+                        system: None,
+                        no_instructions: false,
+                    },
+                });
+            }
+
+            let opts = RunOptions {
+                concurrency: cap,
+                ..Default::default()
+            };
+            let report = run_jobs(&client, &jobs, &opts).await;
+
+            assert!(report.ok, "cap={cap}: expected all files ok: {report:?}");
+            assert_eq!(
+                rate_limited.load(Ordering::SeqCst),
+                0,
+                "cap={cap}: expected 0 HTTP 429 errors"
+            );
+            let observed_peak = peak.load(Ordering::SeqCst);
+            assert!(
+                observed_peak <= cap,
+                "cap={cap}: peak in-flight {observed_peak} exceeded cap"
+            );
+            assert!(
+                observed_peak >= 2,
+                "cap={cap}: expected concurrent execution, got peak={observed_peak}"
+            );
+            assert_eq!(server.count(), (cap * cap) as u64);
+
+            for (idx, file) in report.files.iter().enumerate() {
+                assert!(file.ok, "cap={cap} file {idx} failed: {:?}", file.error);
+                assert_eq!(
+                    file.new_content.as_deref(),
+                    Some(expected[idx].as_str()),
+                    "cap={cap} file {idx} output was not deterministic"
+                );
+            }
+        }
     }
 }
