@@ -51,6 +51,7 @@ mercury config show --json
 mercury config path --json
 mercury doctor
 mercury logs --stats --since 24h
+mercury undo --dry-run --json        # preview/restore the most recent write run (--force overrides drift)
 mercury completions zsh
 ```
 
@@ -61,7 +62,7 @@ Useful flags:
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
 - `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH` and cannot be combined with `--global`; with `init --mcp`, loads custom providers from `PATH` and forwards `MERCURY_CONFIG`, with or without `--global`).
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
-- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, and `init --mcp`).
+- `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, `undo`, and `init --mcp`).
 - `--no-log` (or `MERCURY_NO_LOG=1`): disable appending to the JSONL request log for this invocation.
 - `--no-progress`: disable live single-line ANSI progress updates on stderr during TTY `edit`, `fill`, and `batch` runs (automatically suppressed when stderr is not a TTY or when `--quiet`, `--json`, or `--verbose` is set).
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
@@ -74,6 +75,9 @@ Useful flags:
 - `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed. `PATH` is validated pre-flight (including under `--dry-run`, exiting with code `2` on invalid targets without modifying disk; writes are skipped in `--dry-run`). If writing `PATH` fails after batch execution, all batch results and verification status are still emitted while exiting with code `1` (under `--json`, the single report sets `ok: false` and includes an additive top-level `error` field).
 - `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
+- `--require-clean-git` (on `edit`, `fill`, and `batch`; or `require_clean_git = true` in `.mercury.toml`): before writing, run `git status --porcelain -- <targets>` and abort if any target has uncommitted or untracked changes.
+- `--no-undo` (on `edit`, `fill`, and `batch`; or `undo = false` in `.mercury.toml`): skip saving a pre-write undo snapshot for this run (enabled by default on `--write` runs).
+- `undo [--dry-run] [--force] [--json]`: restore files modified by the most recent unconsumed write run (`edit`, `fill`, or `batch`) in the current workspace from `$XDG_STATE_HOME/mercury/undo/` (or `~/.local/state/mercury/undo/`). Refuses to overwrite files modified on disk after mercury wrote them unless `--force` is passed.
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
