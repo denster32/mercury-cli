@@ -17,6 +17,7 @@ pub mod mcp_setup;
 pub mod ops;
 pub mod provider;
 pub mod tasks;
+pub mod templates;
 #[cfg(test)]
 pub(crate) mod test_support;
 

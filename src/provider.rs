@@ -984,6 +984,26 @@ impl Client {
         }
     }
 
+    /// Return a scoped clone of this client using `candidates`, sharing the
+    /// HTTP pool, spend ledger, logger, extra fields, and cooldowns.
+    pub fn with_candidates(&self, candidates: Vec<(String, Provider)>) -> Self {
+        let mut next = self.clone();
+        next.candidates = candidates;
+        next
+    }
+
+    /// Return a scoped clone of this client with `model` applied to every
+    /// candidate provider when present.
+    pub fn with_optional_model(&self, model: Option<&str>) -> Self {
+        let mut next = self.clone();
+        if let Some(m) = model {
+            for (_, p) in next.candidates.iter_mut() {
+                p.apply_model_override(Some(m));
+            }
+        }
+        next
+    }
+
     /// Estimate worst-case USD cost for a request before dispatch.
     /// Returns `None` when the provider has no configured token prices.
     fn estimate_request_cost(

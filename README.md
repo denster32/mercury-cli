@@ -81,6 +81,8 @@ mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop d
 # Inspect, benchmark, request logs, and shell completions.
 mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)
 mercury providers --verbose
+mercury templates                                                  # list configured prompt templates offline (with source layer and variables)
+mercury templates show extract --json                              # inspect one template offline
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
@@ -103,6 +105,7 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512, "no_instructions": true}
 {"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
 {"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
+{"id": "g", "op": "gen",  "template": "extract", "vars": {"lang": "Rust"}}
 ```
 
 ### Exit codes
@@ -201,6 +204,16 @@ base_url = "https://openrouter.ai/api/v1"
 model = "qwen/qwen3.7-flash"
 api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
+
+[templates.extract]                       # invoke via --template extract --var lang=Rust on gen/edit/fill (or in batch JSONL)
+description = "Extract structured data"
+system = "Return accurate JSON for {{lang}} input."
+prompt = "Extract fields from the following {{lang}} snippet:"
+schema = "schemas/extract.json"           # relative paths resolve against the declaring config file
+profile = "careful"
+temperature = 0.0
+[templates.extract.defaults]
+lang = "Rust"
 ```
 
 Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`.

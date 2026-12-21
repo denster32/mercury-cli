@@ -324,6 +324,40 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Reusable prompt template defined under `[templates.<name>]` in config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_instructions: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub defaults: BTreeMap<String, String>,
+}
+
 /// On-disk config file shape. Every field is optional so files can be partial.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -351,6 +385,9 @@ pub struct ConfigFile {
     pub instructions_file: Option<String>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
+    /// Named prompt templates (`[templates.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, TemplateConfig>,
 }
 
 /// Origin layer of an effective configuration value.
@@ -389,6 +426,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
     pub providers: BTreeMap<String, Provider>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, TemplateConfig>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
     /// The user configured the `local` provider.
@@ -599,6 +638,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
             }
         }
     }
+    for (name, template) in over.templates {
+        base.templates.insert(name, template);
+    }
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
@@ -758,6 +800,9 @@ fn record_layer_sources(
             }
         }
     }
+    for name in file.templates.keys() {
+        setting_sources.insert(format!("templates.{name}"), source);
+    }
 }
 
 impl Config {
@@ -891,6 +936,17 @@ impl Config {
                     layer_file.instructions_file = Some(resolved.to_string_lossy().into_owned());
                 }
             }
+            // Resolve relative template `schema` file paths against the declaring config file.
+            if let Some(dir) = path.as_deref().and_then(Path::parent) {
+                for tpl in layer_file.templates.values_mut() {
+                    if let Some(raw) = tpl.schema.as_deref().map(str::trim) {
+                        if !raw.is_empty() && !raw.starts_with('{') {
+                            let resolved = resolve_relative_path(raw, Some(dir));
+                            tpl.schema = Some(resolved.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
             record_layer_sources(&mut setting_sources, &layer_file, layer_source);
             merge(&mut merged, layer_file);
             if let Some(p) = path {
@@ -986,6 +1042,7 @@ impl Config {
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             providers,
+            templates: merged.templates,
             sources,
             local_configured,
             setting_sources,
@@ -1063,6 +1120,23 @@ impl Config {
             ))
             .into()
         })
+    }
+
+    /// Look up a configured prompt template by name, returning [`UsageError`] when unknown.
+    pub fn get_template(&self, name: &str) -> Result<&TemplateConfig> {
+        self.templates.get(name).ok_or_else(|| {
+            UsageError::new(format!(
+                "unknown template `{name}` (see `mercury templates`)"
+            ))
+            .into()
+        })
+    }
+
+    /// Return the config layer that defined a template, if known.
+    pub fn template_source(&self, name: &str) -> Option<ConfigSource> {
+        self.setting_sources
+            .get(&format!("templates.{name}"))
+            .copied()
     }
 
     /// Providers to try, in order, for a request. A named provider is tried alone;
@@ -2919,5 +2993,99 @@ instructions = "Global inline rule"
                 "got: {err_out}"
             );
         }
+    }
+
+    #[test]
+    fn templates_merge_across_layers_and_resolve_relative_schema() {
+        let global_dir = PathBuf::from("/tmp/global-cfg");
+        let project_dir = PathBuf::from("/tmp/project-cfg");
+        let global: ConfigFile = toml::from_str(
+            r#"
+[templates.shared]
+description = "global shared"
+prompt = "Global {{x}}"
+schema = "schemas/global.json"
+
+[templates.global_only]
+prompt = "Inline"
+schema = '{"type":"object"}'
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[templates.shared]
+description = "project shared"
+prompt = "Project {{y}}"
+schema = "./schemas/project.json"
+temperature = 0.1
+max_tokens = 256
+no_instructions = true
+[templates.shared.defaults]
+y = "default-y"
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    global,
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project,
+                ),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let shared = cfg.get_template("shared").unwrap();
+        assert_eq!(shared.description.as_deref(), Some("project shared"));
+        assert_eq!(shared.prompt.as_deref(), Some("Project {{y}}"));
+        assert_eq!(
+            shared.schema.as_deref(),
+            Some(
+                project_dir
+                    .join("schemas/project.json")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(shared.temperature, Some(0.1));
+        assert_eq!(shared.max_tokens, Some(256));
+        assert_eq!(shared.no_instructions, Some(true));
+        assert_eq!(
+            shared.defaults.get("y").map(String::as_str),
+            Some("default-y")
+        );
+        assert_eq!(cfg.template_source("shared"), Some(ConfigSource::Project));
+
+        let global_only = cfg.get_template("global_only").unwrap();
+        assert_eq!(global_only.schema.as_deref(), Some(r#"{"type":"object"}"#));
+        assert_eq!(
+            cfg.template_source("global_only"),
+            Some(ConfigSource::Global)
+        );
+
+        let err = cfg.get_template("unknown").unwrap_err();
+        assert!(err.is::<UsageError>());
+
+        // Unknown field in [templates.<name>] must fail deserialization.
+        let bad: Result<ConfigFile, _> = toml::from_str(
+            r#"
+[templates.bad]
+unknown_knob = 123
+"#,
+        );
+        assert!(bad.is_err());
     }
 }
