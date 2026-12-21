@@ -256,7 +256,7 @@ enum SchemaCacheKey {
     Object(String),
 }
 
-fn resolve_cached_schema(
+async fn resolve_cached_schema(
     input: SchemaInput,
     cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
 ) -> Result<CompiledSchema> {
@@ -267,7 +267,7 @@ fn resolve_cached_schema(
     if let Some(compiled) = cache.get(&key) {
         return Ok(compiled.clone());
     }
-    let compiled = input.resolve_compiled()?;
+    let compiled = input.resolve_compiled_async().await?;
     cache.insert(key, compiled.clone());
     Ok(compiled)
 }
@@ -498,10 +498,14 @@ async fn parse_job_value(
                 ))
                 .into());
             }
-            let schema = effective_schema
-                .map(|s| resolve_cached_schema(s, schema_cache))
-                .transpose()
-                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            let schema = match effective_schema {
+                Some(s) => Some(
+                    resolve_cached_schema(s, schema_cache)
+                        .await
+                        .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?,
+                ),
+                None => None,
+            };
             Job::Gen {
                 id: id.unwrap_or_else(default_id),
                 req: GenRequest {
