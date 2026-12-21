@@ -144,8 +144,9 @@ enum Command {
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
+    /// Apply one instruction to one or more files (in parallel), or `-` to read from stdin. Prints diffs unless --write or --stdout.
     Edit {
+        /// File paths to edit, or `-` to read source text from stdin.
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// The change to make (`-` reads it from stdin).
@@ -179,10 +180,13 @@ enum Command {
         #[arg(long)]
         no_edit_guards: bool,
         #[command(flatten)]
+        filter: FilterArgs,
+        #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel), or `-` to read from stdin.
     Fill {
+        /// File paths to fill, or `-` to read source text from stdin.
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// What belongs in each hole (else: text after the marker on its line).
@@ -204,6 +208,8 @@ enum Command {
         no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
+        #[command(flatten)]
+        filter: FilterArgs,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -302,6 +308,19 @@ struct VerifyTimeoutArgs {
     verify_timeout: u64,
 }
 
+#[derive(Args, Clone, Debug, Default)]
+struct FilterArgs {
+    /// Print the resulting file content verbatim to stdout instead of a diff (single file only; incompatible with --write, --verify, and --json).
+    #[arg(long)]
+    stdout: bool,
+    /// Virtual file path for stdin (`-`) input (sets language fences, --symbol scanning, import guards, and diff label).
+    #[arg(long, value_name = "PATH", conflicts_with = "lang")]
+    path_hint: Option<PathBuf>,
+    /// Language extension for stdin (`-`) input, e.g. `rs` or `py` (shorthand for --path-hint `<stdin>.<EXT>`).
+    #[arg(long, value_name = "EXT", conflicts_with = "path_hint")]
+    lang: Option<String>,
+}
+
 #[derive(Args, Clone)]
 struct ApplyArgs {
     /// Write changes to disk (default: print a unified diff).
@@ -315,6 +334,10 @@ struct ApplyArgs {
 }
 
 impl ApplyArgs {
+    fn effective_write(&self) -> bool {
+        self.write || self.verify.is_some()
+    }
+
     fn into_verify_options(self) -> VerifyOptions {
         VerifyOptions {
             write: self.write,
@@ -322,6 +345,77 @@ impl ApplyArgs {
             verify_timeout: Some(self.timeout.verify_timeout),
         }
     }
+}
+
+fn is_stdin_target(files: &[PathBuf]) -> bool {
+    files.len() == 1 && files[0].as_os_str() == "-"
+}
+
+fn resolve_stdin_virtual_path(filter: &FilterArgs) -> PathBuf {
+    if let Some(hint) = &filter.path_hint {
+        hint.clone()
+    } else if let Some(lang) = &filter.lang {
+        let ext = lang.trim().trim_start_matches('.');
+        PathBuf::from(format!("<stdin>.{ext}"))
+    } else {
+        PathBuf::from("<stdin>")
+    }
+}
+
+fn validate_filter_usage(
+    cmd_name: &str,
+    files: &[PathBuf],
+    instruction_is_stdin: bool,
+    filter: &FilterArgs,
+    apply: &ApplyArgs,
+    stdin_is_terminal: bool,
+    json: bool,
+) -> Option<String> {
+    let has_stdin = files.iter().any(|p| p.as_os_str() == "-");
+    if has_stdin && instruction_is_stdin {
+        return Some(
+            "edit cannot read both the target file (`-`) and `--instruction -` from stdin"
+                .to_string(),
+        );
+    }
+    if has_stdin && files.len() > 1 {
+        return Some("stdin target `-` cannot be combined with other file arguments".to_string());
+    }
+    if has_stdin && apply.effective_write() {
+        return Some("stdin target `-` cannot be combined with --write or --verify".to_string());
+    }
+    if !has_stdin && (filter.path_hint.is_some() || filter.lang.is_some()) {
+        return Some("--path-hint and --lang can only be used with stdin target `-`".to_string());
+    }
+    if filter.path_hint.is_some() && filter.lang.is_some() {
+        return Some("--path-hint and --lang cannot be combined".to_string());
+    }
+    if let Some(hint) = &filter.path_hint {
+        if hint.as_os_str().is_empty() || hint.to_string_lossy().trim().is_empty() {
+            return Some("--path-hint cannot be empty".to_string());
+        }
+    }
+    if let Some(lang) = &filter.lang {
+        let ext = lang.trim().trim_start_matches('.');
+        if ext.is_empty() || ext.contains(['/', '\\']) || ext.chars().any(char::is_whitespace) {
+            return Some(
+                "--lang must be a non-empty file extension (for example, `rs` or `py`)".to_string(),
+            );
+        }
+    }
+    if filter.stdout && files.len() > 1 {
+        return Some("--stdout applies to a single file".to_string());
+    }
+    if filter.stdout && apply.effective_write() {
+        return Some("--stdout cannot be combined with --write or --verify".to_string());
+    }
+    if filter.stdout && json {
+        return Some("--stdout prints raw file content; it cannot be combined with --json".into());
+    }
+    if has_stdin && stdin_is_terminal {
+        return Some(format!("{cmd_name} - needs source text on stdin"));
+    }
+    None
 }
 
 fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
@@ -523,7 +617,7 @@ fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
     )
 }
 
-fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+fn print_report(ctx: &Ctx, report: &RunReport, write: bool, stdout_mode: bool) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
         println!(
@@ -536,6 +630,10 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: error: {e}");
             } else if let Some(p) = &f.dry_run {
                 println!("{}", fmt_dry_run_summary(&f.path, p));
+            } else if stdout_mode {
+                if let Some(content) = &f.new_content {
+                    print!("{content}");
+                }
             } else if !write {
                 if f.changed {
                     if color {
@@ -1049,6 +1147,7 @@ async fn run(cli: Cli) -> Result<u8> {
             no_instructions,
             max_tokens,
             no_edit_guards,
+            filter,
             apply,
         } => {
             let instruction = if instruction == "-" {
@@ -1065,25 +1164,37 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Edit {
-                        instruction: instruction.clone(),
-                        lines: lines.clone(),
-                        regex: regex.clone(),
-                        symbol: symbol.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                        skip_safety_guards: no_edit_guards,
-                    },
-                })
-                .collect();
+            let task = FileTask::Edit {
+                instruction,
+                lines,
+                regex,
+                symbol,
+                system,
+                no_instructions,
+                skip_safety_guards: no_edit_guards,
+            };
+            let jobs: Vec<FileJob> = if is_stdin_target(&files) {
+                let source = read_stdin()?;
+                vec![FileJob {
+                    path: resolve_stdin_virtual_path(&filter),
+                    task,
+                    content: Some(source),
+                }]
+            } else {
+                files
+                    .into_iter()
+                    .map(|path| FileJob {
+                        path,
+                        task: task.clone(),
+                        content: None,
+                    })
+                    .collect()
+            };
             run_file_jobs(
                 &ctx,
                 jobs,
                 apply,
+                filter.stdout,
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
                     .await?,
                 max_tokens,
@@ -1099,24 +1210,37 @@ async fn run(cli: Cli) -> Result<u8> {
             system,
             no_instructions,
             max_tokens,
+            filter,
             apply,
         } => {
-            let jobs = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: FileTask::Fill {
-                        marker: Some(marker.clone()),
-                        hint: hint.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                    },
-                })
-                .collect();
+            let task = FileTask::Fill {
+                marker: Some(marker),
+                hint,
+                system,
+                no_instructions,
+            };
+            let jobs: Vec<FileJob> = if is_stdin_target(&files) {
+                let source = read_stdin()?;
+                vec![FileJob {
+                    path: resolve_stdin_virtual_path(&filter),
+                    task,
+                    content: Some(source),
+                }]
+            } else {
+                files
+                    .into_iter()
+                    .map(|path| FileJob {
+                        path,
+                        task: task.clone(),
+                        content: None,
+                    })
+                    .collect()
+            };
             run_file_jobs(
                 &ctx,
                 jobs,
                 apply,
+                filter.stdout,
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
                     .await?,
                 max_tokens,
@@ -1385,6 +1509,7 @@ async fn run_file_jobs(
     ctx: &Ctx,
     jobs: Vec<FileJob>,
     apply: ApplyArgs,
+    stdout_mode: bool,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
@@ -1403,7 +1528,7 @@ async fn run_file_jobs(
     }
     .with_overrides(&ExecOverrides::default(), Some(&verify));
     let report = ops::run_jobs(&client, &jobs, &opts).await;
-    Ok(print_report(ctx, &report, write))
+    Ok(print_report(ctx, &report, write, stdout_mode))
 }
 
 #[derive(Serialize)]
@@ -2036,18 +2161,47 @@ fn check_usage(
         Command::Gen {
             prompt: Some(p), ..
         } if p != "-" && p.trim().is_empty() && stdin_is_terminal => "empty prompt",
-        Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
-            "edit -i - needs instruction text on stdin"
+        Command::Edit {
+            files,
+            instruction,
+            lines,
+            filter,
+            apply,
+            ..
+        } => {
+            if let Some(msg) = validate_filter_usage(
+                "edit",
+                files,
+                instruction == "-",
+                filter,
+                apply,
+                stdin_is_terminal,
+                json,
+            ) {
+                return Some(emit_usage_error(&msg, json, stdout, stderr));
+            }
+            if instruction == "-" && stdin_is_terminal {
+                "edit -i - needs instruction text on stdin"
+            } else if instruction != "-" && instruction.trim().is_empty() {
+                "empty instruction"
+            } else if tasks::validate_lines_target_count(lines.as_deref(), files.len()).is_err() {
+                tasks::MULTI_FILE_LINES_ERR
+            } else {
+                return None;
+            }
         }
-        Command::Edit { instruction, .. }
-            if instruction != "-" && instruction.trim().is_empty() =>
-        {
-            "empty instruction"
-        }
-        Command::Edit { files, lines, .. }
-            if tasks::validate_lines_target_count(lines.as_deref(), files.len()).is_err() =>
-        {
-            tasks::MULTI_FILE_LINES_ERR
+        Command::Fill {
+            files,
+            filter,
+            apply,
+            ..
+        } => {
+            if let Some(msg) =
+                validate_filter_usage("fill", files, false, filter, apply, stdin_is_terminal, json)
+            {
+                return Some(emit_usage_error(&msg, json, stdout, stderr));
+            }
+            return None;
         }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
@@ -2357,6 +2511,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            filter: FilterArgs::default(),
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -2405,6 +2560,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            filter: FilterArgs::default(),
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -2441,6 +2597,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            filter: FilterArgs::default(),
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -3193,6 +3350,7 @@ mod tests {
                 no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
+                filter: FilterArgs::default(),
                 apply: dummy_apply(),
             };
             for is_tty in [true, false] {
@@ -3328,6 +3486,166 @@ mod tests {
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
             "mercury: init cannot combine --config with --mcp\n"
+        );
+    }
+
+    #[test]
+    fn resolve_stdin_virtual_path_handles_default_path_hint_and_lang() {
+        assert_eq!(
+            resolve_stdin_virtual_path(&FilterArgs::default()),
+            PathBuf::from("<stdin>")
+        );
+        assert_eq!(
+            resolve_stdin_virtual_path(&FilterArgs {
+                path_hint: Some(PathBuf::from("src/app.rs")),
+                ..Default::default()
+            }),
+            PathBuf::from("src/app.rs")
+        );
+        assert_eq!(
+            resolve_stdin_virtual_path(&FilterArgs {
+                lang: Some("py".into()),
+                ..Default::default()
+            }),
+            PathBuf::from("<stdin>.py")
+        );
+        assert_eq!(
+            resolve_stdin_virtual_path(&FilterArgs {
+                lang: Some(".rs".into()),
+                ..Default::default()
+            }),
+            PathBuf::from("<stdin>.rs")
+        );
+    }
+
+    #[test]
+    fn edit_and_fill_stdin_and_stdout_usage_validation() {
+        let make_edit =
+            |files: Vec<&str>, instruction: &str, filter: FilterArgs, apply: ApplyArgs| {
+                Command::Edit {
+                    files: files.into_iter().map(PathBuf::from).collect(),
+                    instruction: instruction.into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    context: Vec::new(),
+                    include_ignored: false,
+                    system: None,
+                    no_instructions: false,
+                    max_tokens: None,
+                    no_edit_guards: false,
+                    filter,
+                    apply,
+                }
+            };
+        let make_fill = |files: Vec<&str>, filter: FilterArgs, apply: ApplyArgs| Command::Fill {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            filter,
+            apply,
+        };
+
+        // TTY stdin with `-` target exits 2.
+        for (cmd, expected) in [
+            (
+                make_edit(vec!["-"], "add docs", FilterArgs::default(), dummy_apply()),
+                "edit - needs source text on stdin",
+            ),
+            (
+                make_fill(vec!["-"], FilterArgs::default(), dummy_apply()),
+                "fill - needs source text on stdin",
+            ),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("mercury: {expected}\n")
+            );
+            // Non-TTY succeeds.
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+        }
+
+        // Double stdin (`edit - -i -`) rejected even on TTY.
+        let double_stdin = make_edit(vec!["-"], "-", FilterArgs::default(), dummy_apply());
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&double_stdin, false, false, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(String::from_utf8(stderr)
+            .unwrap()
+            .contains("cannot read both"));
+
+        // `--stdout --json` emits JSON usage error and exits 2.
+        let stdout_json = make_edit(
+            vec!["a.rs"],
+            "edit",
+            FilterArgs {
+                stdout: true,
+                ..Default::default()
+            },
+            dummy_apply(),
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&stdout_json, false, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("--stdout"));
+
+        // Invalid --lang and --path-hint values rejected.
+        for bad_lang in ["", ".", "  ", "a/b", "rs py"] {
+            let cmd = make_fill(
+                vec!["-"],
+                FilterArgs {
+                    lang: Some(bad_lang.into()),
+                    ..Default::default()
+                },
+                dummy_apply(),
+            );
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE),
+                "expected bad --lang `{bad_lang}` to fail"
+            );
+        }
+        let empty_hint = make_fill(
+            vec!["-"],
+            FilterArgs {
+                path_hint: Some(PathBuf::from("   ")),
+                ..Default::default()
+            },
+            dummy_apply(),
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&empty_hint, false, false, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
         );
     }
 }

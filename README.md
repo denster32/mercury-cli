@@ -61,10 +61,12 @@ mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a un
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
 mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
+cat app.rs | mercury edit - --path-hint app.rs -i "add doc comments" --stdout  # filter stdin to raw stdout (--lang rs shorthand; omit --stdout for a diff)
 
 # Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
 mercury fill src/parse.rs src/format.rs --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+cat tpl.py | mercury fill - --lang py --stdout                             # infill stdin to raw stdout (no disk writes)
 
 # Gen: free-form generation (prompt from the argument or stdin).
 mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)

@@ -20,12 +20,14 @@ Do it yourself when the change needs investigation, design decisions, multi-step
 mercury edit path/a.rs path/b.rs -i "<precise instruction>"
 mercury edit path/big.rs --symbol parse_config -i "<precise instruction>"
 mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruction>"
+cat app.rs | mercury edit - --path-hint app.rs -i "<precise instruction>" --stdout
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
 
 # 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
+cat tpl.py | mercury fill - --lang py --stdout
 
 # 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
 mercury batch jobs.jsonl --verify "cargo check -q" --failed-out failed.jsonl
@@ -67,6 +69,8 @@ Useful flags:
 - `--system TEXT` (on `edit`, `fill`, and `gen`): pass a per-call system rule (appended after the built-in edit/fill system prompt and any project instructions from `.mercury.toml`).
 - `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
+- `--stdout` (on `edit` and `fill`): print the resulting file content verbatim to stdout instead of a diff (single file only; keeps all stats and errors on stderr; emits unchanged content on no-op; incompatible with `--write`, `--verify`, and `--json`).
+- `-` with `--path-hint PATH` or `--lang EXT` (on `edit` and `fill`): read a single target from stdin in memory without touching disk (`--path-hint` or `--lang` sets the virtual path extension for code fences, `--symbol` scanning, import-drop guards, and diff headers; cannot be combined with `--write`, `--verify`, multiple files, or `edit -i -`).
 - `--no-edit-guards` (on `edit` and `batch`): bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions.
 - `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed. `PATH` is validated pre-flight (including under `--dry-run`, exiting with code `2` on invalid targets without modifying disk; writes are skipped in `--dry-run`). If writing `PATH` fails after batch execution, all batch results and verification status are still emitted while exiting with code `1` (under `--json`, the single report sets `ok: false` and includes an additive top-level `error` field).
 - `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).

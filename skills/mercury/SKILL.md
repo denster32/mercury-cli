@@ -10,6 +10,7 @@ description: Delegate well-specified, mechanical code edits, infills, boilerplat
 ## Commands
 
 - Preview an edit (no writes): `mercury edit FILES... -i "precise instruction"` (`--max-tokens N` caps completion per file; `--system "..."` appends a per-call rule; `--no-instructions` skips `.mercury.toml` `instructions`/`instructions_file`; `--no-edit-guards` bypasses placeholder/truncation/dropped-import guards for intentional large deletions)
+- Filter stdin or a single file to raw stdout: `cat app.rs | mercury edit - --path-hint app.rs -i "..." --stdout` or `cat tpl.py | mercury fill - --lang py --stdout` (`--stdout` prints resulting code verbatim for a single target with stats on stderr; incompatible with `--write`, `--verify`, and `--json`; `-` cannot be combined with `--write`, `--verify`, other files, or `edit -i -`)
 - Apply with rollback safety: `mercury edit FILES... -i "..." --verify "<fast check, e.g. cargo check -q / tsc --noEmit / pytest -q -x>"` (set `--verify-timeout SECS` to override the `600`s default)
 - Rewrite just a region: `mercury edit FILE --lines START:END -i "..." --write`, or across files with `--regex PATTERN` or `--symbol NAME` (mutually exclusive)
 - Read-only context: add `-c path/or/dir/or/glob` (`--context`, repeatable; expands files, directories, and globs on `edit`, `fill`, and `gen`; add `--include-ignored` to include `.gitignore`-ignored and hidden files)

@@ -193,6 +193,8 @@ pub enum FileTask {
 pub struct FileJob {
     pub path: PathBuf,
     pub task: FileTask,
+    /// Optional in-memory source text (e.g. from stdin); when `None`, `path` is read from disk.
+    pub content: Option<String>,
 }
 
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
@@ -517,9 +519,12 @@ async fn run_one(
     opts: &RunOptions,
     permits: &Arc<Semaphore>,
 ) -> FileReport {
-    let original = match tokio::fs::read_to_string(&job.path).await {
-        Ok(s) => s,
-        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+    let original = match &job.content {
+        Some(s) => s.clone(),
+        None => match tokio::fs::read_to_string(&job.path).await {
+            Ok(s) => s,
+            Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+        },
     };
     let request = match build_file_request(job, &original, opts) {
         Ok(req) => req,
@@ -2718,6 +2723,7 @@ mod tests {
                     no_instructions: false,
                     skip_safety_guards: false,
                 },
+                content: None,
             },
             FileJob {
                 path: good.clone(),
@@ -2730,6 +2736,7 @@ mod tests {
                     no_instructions: false,
                     skip_safety_guards: false,
                 },
+                content: None,
             },
         ];
 
@@ -2874,6 +2881,7 @@ mod tests {
                     no_instructions: false,
                     skip_safety_guards: false,
                 },
+                content: None,
             });
         }
         let client = spawn_edit_stub("updated\n", None);
@@ -2914,6 +2922,7 @@ mod tests {
                     no_instructions: false,
                     skip_safety_guards: false,
                 },
+                content: None,
             });
         }
         let client = spawn_edit_stub("updated\n", None);
@@ -3012,6 +3021,7 @@ mod tests {
                     no_instructions: false,
                     skip_safety_guards: false,
                 },
+                content: None,
             });
         }
         let client = spawn_edit_stub("updated\n", None);
@@ -3057,6 +3067,7 @@ mod tests {
                         no_instructions: false,
                         skip_safety_guards: false,
                     },
+                    content: None,
                 });
             }
             let bad_path = jobs[2].path.clone();
@@ -3119,6 +3130,7 @@ mod tests {
                 no_instructions: false,
                 skip_safety_guards: false,
             },
+            content: None,
         };
         let opts = RunOptions {
             max_tokens: Some(77),
@@ -3872,6 +3884,7 @@ mod tests {
                 no_instructions: false,
                 skip_safety_guards: false,
             },
+            content: None,
         };
         match build_file_request(&job, original, &base_opts).unwrap() {
             FileRequest::Edit(req) => {
@@ -3901,6 +3914,7 @@ mod tests {
                 no_instructions: true,
                 skip_safety_guards: true,
             },
+            content: None,
         };
         match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
             FileRequest::Edit(req) => {
@@ -3942,6 +3956,7 @@ mod tests {
                 system: Some("fill system".into()),
                 no_instructions: false,
             },
+            content: None,
         };
         match build_file_request(&default_job, original, &opts).unwrap() {
             FileRequest::Fill(req) => {
@@ -3967,6 +3982,7 @@ mod tests {
                 system: None,
                 no_instructions: true,
             },
+            content: None,
         };
         match build_file_request(&custom_job, original, &opts).unwrap() {
             FileRequest::Fill(req) => {
@@ -3996,6 +4012,7 @@ mod tests {
                 no_instructions: false,
                 skip_safety_guards: false,
             },
+            content: None,
         };
         assert!(build_file_request(&bad_lines, original, &opts).is_err());
 
@@ -4011,6 +4028,7 @@ mod tests {
                 no_instructions: false,
                 skip_safety_guards: false,
             },
+            content: None,
         };
         assert!(build_file_request(&conflicting, original, &opts).is_err());
     }
@@ -4283,6 +4301,7 @@ mod order_tests {
                         system: None,
                         no_instructions: false,
                     },
+                    content: None,
                 });
             }
 

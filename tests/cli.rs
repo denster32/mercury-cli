@@ -8683,6 +8683,9 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--include-ignored",
         "--max-tokens",
         "--no-edit-guards",
+        "--stdout",
+        "--path-hint",
+        "--lang",
         "--failed-out",
         "--fail-fast",
         "--write",
@@ -15520,4 +15523,415 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
         "expected concurrent MCP execution, got peak={observed_peak}"
     );
     assert_eq!(stub.count(), 32);
+}
+
+#[test]
+fn edit_stdin_stdout_filters_without_disk_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _| {
+        (
+            200,
+            reply("```rs\n/// Adds one.\nfn add_one(x: i32) -> i32 {\n    x + 1\n}\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = "fn add_one(x: i32) -> i32 {\n    x + 1\n}\n";
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "-",
+            "--path-hint",
+            "app.rs",
+            "-i",
+            "add doc comments",
+            "--stdout",
+        ])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        stdout,
+        "/// Adds one.\nfn add_one(x: i32) -> i32 {\n    x + 1\n}\n"
+    );
+    assert!(
+        stderr.contains("mercury:"),
+        "expected stats on stderr, got: {stderr}"
+    );
+    assert!(!dir.path().join("app.rs").exists());
+    assert!(!dir.path().join("-").exists());
+
+    let req = stub.last();
+    let user_msg = req["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user_msg.contains("File `app.rs`:\n```rs\n"),
+        "expected path-hint fence in prompt, got:\n{user_msg}"
+    );
+}
+
+#[test]
+fn fill_stdin_stdout_with_lang_infills_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _| (200, reply("```py\nreturn x * 2\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = "def double(x: int) -> int:\n    # MERCURY:FILL return x * 2\n";
+    let out = mercury(dir.path(), &cfg)
+        .args(["fill", "-", "--lang", "py", "--stdout"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stdout, "def double(x: int) -> int:\n    return x * 2\n");
+    assert!(
+        stderr.contains("mercury:"),
+        "expected stats on stderr, got: {stderr}"
+    );
+    assert!(!dir.path().join("-").exists());
+    assert!(!dir.path().join("<stdin>.py").exists());
+
+    let req = stub.last();
+    let user_msg = req["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user_msg.contains("File `<stdin>.py`."),
+        "expected virtual path in prompt, got:\n{user_msg}"
+    );
+    assert!(
+        user_msg.contains("```py\n"),
+        "expected py fence in prompt, got:\n{user_msg}"
+    );
+}
+
+#[test]
+fn edit_disk_file_with_stdout_prints_rewritten_and_leaves_disk_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("lib.rs");
+    let orig = "pub fn value() -> i32 { 1 }\n";
+    std::fs::write(&target, orig).unwrap();
+
+    let stub = Stub::start(|_req, _| (200, reply("```rs\npub fn value() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "lib.rs", "-i", "return 2", "--stdout"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "pub fn value() -> i32 { 2 }\n"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), orig);
+}
+
+#[test]
+fn edit_stdin_stdout_noop_still_prints_full_unchanged_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "fn main() {}\n";
+    let stub = Stub::start(|_req, _| (200, reply("```rs\nfn main() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "-", "--lang", "rs", "-i", "fix typos", "--stdout"])
+        .write_stdin(orig)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), orig);
+}
+
+#[test]
+fn edit_stdin_without_stdout_prints_unified_diff_with_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _| (200, reply("```\nlet x = 2;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Default `<stdin>` label.
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "-", "-i", "change 1 to 2"])
+        .write_stdin("let x = 1;\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let diff = String::from_utf8(out.stdout).unwrap();
+    assert!(diff.contains("--- a/<stdin>"), "got:\n{diff}");
+    assert!(diff.contains("+++ b/<stdin>"), "got:\n{diff}");
+    assert!(diff.contains("-let x = 1;"), "got:\n{diff}");
+    assert!(diff.contains("+let x = 2;"), "got:\n{diff}");
+
+    // Custom `--path-hint` label.
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "-", "--path-hint", "demo.rs", "-i", "change 1 to 2"])
+        .write_stdin("let x = 1;\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let diff = String::from_utf8(out.stdout).unwrap();
+    assert!(diff.contains("--- a/demo.rs"), "got:\n{diff}");
+    assert!(diff.contains("+++ b/demo.rs"), "got:\n{diff}");
+}
+
+#[test]
+fn edit_stdin_path_hint_and_lang_enable_symbol_scanning_and_import_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let py_src = "import os\n\ndef keep():\n    return 1\n\ndef target():\n    # hash comment with } brace\n    return 2\n";
+
+    // 1. `--path-hint foo.py` enables Python `--symbol` scanning and `py` code fences.
+    let stub = Stub::start(|_req, _| {
+        (
+            200,
+            reply("```py\ndef target():\n    # hash comment with } brace\n    return 42\n```"),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "-",
+            "--path-hint",
+            "foo.py",
+            "--symbol",
+            "target",
+            "-i",
+            "return 42",
+            "--stdout",
+        ])
+        .write_stdin(py_src)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "import os\n\ndef keep():\n    return 1\n\ndef target():\n    # hash comment with } brace\n    return 42\n"
+    );
+    let user_msg = stub.last()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        user_msg.contains("REGION to rewrite (lines 6-8):\n```py\n"),
+        "expected Python symbol region & fence, got:\n{user_msg}"
+    );
+
+    // 2. `--lang py` activates Python import-drop safety guard and writes 0 bytes to stdout on rejection.
+    let drop_stub = Stub::start(|_req, _| {
+        (
+            200,
+            reply("```py\ndef keep():\n    return 1\n\ndef target():\n    return 99\n```"),
+        )
+    });
+    let drop_cfg = stub_config(dir.path(), &drop_stub.url);
+
+    let out = mercury(dir.path(), &drop_cfg)
+        .args([
+            "edit",
+            "-",
+            "--lang",
+            "py",
+            "-i",
+            "change return value in target",
+            "--stdout",
+        ])
+        .write_stdin(py_src)
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    assert!(
+        out.stdout.is_empty(),
+        "expected zero bytes on stdout after guard rejection, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("edit safety guard (dropped imports)"),
+        "expected dropped-imports guard error on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn edit_and_fill_stdin_support_dry_run_without_calling_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _| panic!("model must not be called during --dry-run"));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "-",
+            "--path-hint",
+            "app.rs",
+            "-i",
+            "add docs",
+            "--dry-run",
+        ])
+        .write_stdin("fn main() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("dry-run app.rs"), "got: {stdout}");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["fill", "-", "--lang", "rs", "--dry-run"])
+        .write_stdin("fn main() {\n    // MERCURY:FILL greet\n}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("dry-run <stdin>.rs"), "got: {stdout}");
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn edit_and_fill_stdout_writes_nothing_on_truncation_or_empty_output() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Truncated edit response -> exit 4, zero bytes on stdout.
+    let trunc_stub = Stub::start(|_req, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rs\nfn cut(" },
+                    "finish_reason": "length"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+            }),
+        )
+    });
+    let trunc_cfg = stub_config(dir.path(), &trunc_stub.url);
+
+    let out = mercury(dir.path(), &trunc_cfg)
+        .args(["edit", "-", "--lang", "rs", "-i", "rewrite", "--stdout"])
+        .write_stdin("fn main() {}\n")
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "truncated output leaked to stdout");
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("finish_reason=length"));
+
+    // Truncated fill response -> exit 4, zero bytes on stdout.
+    let out = mercury(dir.path(), &trunc_cfg)
+        .args(["fill", "-", "--lang", "rs", "--stdout"])
+        .write_stdin("fn main() {\n    // MERCURY:FILL\n}\n")
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "truncated fill leaked to stdout");
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("finish_reason=length"));
+
+    // Empty edit response -> exit 1, zero bytes on stdout.
+    let empty_stub = Stub::start(|_req, _| (200, reply("")));
+    let empty_cfg = stub_config(dir.path(), &empty_stub.url);
+    let out = mercury(dir.path(), &empty_cfg)
+        .args(["edit", "-", "--lang", "rs", "-i", "rewrite", "--stdout"])
+        .write_stdin("fn main() {}\n")
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(out.stdout.is_empty(), "empty output leaked to stdout");
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("empty file"));
+}
+
+#[test]
+fn edit_and_fill_reject_invalid_stdin_and_stdout_combinations_with_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+    let stub = Stub::start(|_req, _| panic!("model must not be called on usage error"));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let cases: &[&[&str]] = &[
+        // Double stdin on edit
+        &["edit", "-", "-i", "-"],
+        &["edit", "-", "-i", "-", "--stdout"],
+        // `-` with --write or --verify
+        &["edit", "-", "-i", "x", "--write"],
+        &["edit", "-", "-i", "x", "--verify", "true"],
+        &["fill", "-", "--write"],
+        &["fill", "-", "--verify", "true"],
+        // `-` with multiple files or repeated `-`
+        &["edit", "-", "a.rs", "-i", "x"],
+        &["edit", "a.rs", "-", "-i", "x"],
+        &["edit", "-", "-", "-i", "x"],
+        &["fill", "-", "a.rs"],
+        &["fill", "-", "-"],
+        // `--stdout` with multiple files
+        &["edit", "a.rs", "b.rs", "-i", "x", "--stdout"],
+        &["fill", "a.rs", "b.rs", "--stdout"],
+        // `--stdout` with --write, --verify, or --json
+        &["edit", "a.rs", "-i", "x", "--stdout", "--write"],
+        &["edit", "a.rs", "-i", "x", "--stdout", "--verify", "true"],
+        &["edit", "a.rs", "-i", "x", "--stdout", "--json"],
+        &["fill", "a.rs", "--stdout", "--write"],
+        &["fill", "a.rs", "--stdout", "--verify", "true"],
+        &["fill", "a.rs", "--stdout", "--json"],
+        // `--path-hint` / `--lang` without `-`, or combined
+        &["edit", "a.rs", "-i", "x", "--path-hint", "b.rs"],
+        &["edit", "a.rs", "-i", "x", "--lang", "rs"],
+        &["fill", "a.rs", "--path-hint", "b.rs"],
+        &["fill", "a.rs", "--lang", "rs"],
+        &[
+            "edit",
+            "-",
+            "-i",
+            "x",
+            "--path-hint",
+            "a.rs",
+            "--lang",
+            "rs",
+        ],
+    ];
+
+    for args in cases {
+        let out = mercury(dir.path(), &cfg)
+            .args(*args)
+            .write_stdin("fn main() {}\n")
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.trim().is_empty(),
+            "expected actionable error message for {args:?}"
+        );
+    }
+    assert_eq!(stub.count(), 0);
 }

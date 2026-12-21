@@ -795,6 +795,7 @@ async fn run_file_tool(
         .map(|path| FileJob {
             path,
             task: task.clone(),
+            content: None,
         })
         .collect();
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
