@@ -371,6 +371,10 @@ impl RunReport {
 }
 
 fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
+    failed_with_meta(path, err, None)
+}
+
+fn failed_with_meta(path: &Path, err: impl std::fmt::Display, meta: Option<Meta>) -> FileReport {
     FileReport {
         path: path.display().to_string(),
         ok: false,
@@ -379,7 +383,7 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         reverted: false,
         diff: String::new(),
         error: Some(err.to_string()),
-        meta: None,
+        meta,
         dry_run: None,
         new_content: None,
         original: None,
@@ -551,7 +555,7 @@ async fn run_one(
         }
     };
     match result {
-        Err(e) => failed(&job.path, format!("{e:#}")),
+        Err(e) => failed_with_meta(&job.path, format!("{e:#}"), tasks::error_meta(&e).cloned()),
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
@@ -4633,5 +4637,131 @@ mod order_tests {
             .unwrap_or("")
             .contains("duplicate target"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn main() {}\n");
+    }
+
+    #[tokio::test]
+    async fn run_jobs_preserves_partial_meta_and_usage_on_failed_fill_and_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fill_path = dir.path().join("multi.rs");
+        let fill_orig = "\
+fn demo() {
+    // MERCURY:FILL marker-a
+    // MERCURY:FILL marker-b
+    // MERCURY:FILL marker-c
+}
+";
+        std::fs::write(&fill_path, fill_orig).unwrap();
+
+        let edit_path = dir.path().join("edit.rs");
+        let edit_orig = "fn main() {}\n";
+        std::fs::write(&edit_path, edit_orig).unwrap();
+
+        let missing_path = dir.path().join("missing.rs");
+
+        let server = crate::test_support::MockServer::start_with_handler(|_, body| {
+            let (content, finish, prompt_tok, comp_tok) =
+                if body.contains("What belongs in the hole: marker-a") {
+                    ("```rs\nlet a = 1;\n```", "stop", 10, 5)
+                } else if body.contains("What belongs in the hole: marker-b") {
+                    ("```rs\nlet b = 2;\n```", "stop", 20, 10)
+                } else if body.contains("What belongs in the hole: marker-c") {
+                    ("```rs\n\n```", "stop", 30, 15)
+                } else {
+                    ("```rs\nfn main(", "length", 40, 20)
+                };
+            (
+                200,
+                serde_json::json!({
+                    "model": "test-model",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": finish,
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tok,
+                        "completion_tokens": comp_tok,
+                    }
+                }),
+            )
+        });
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let jobs = vec![
+            FileJob {
+                path: fill_path.clone(),
+                task: FileTask::Fill {
+                    marker: None,
+                    hint: None,
+                    system: None,
+                    no_instructions: false,
+                },
+            },
+            FileJob {
+                path: edit_path.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: missing_path,
+                task: FileTask::Fill {
+                    marker: None,
+                    hint: None,
+                    system: None,
+                    no_instructions: false,
+                },
+            },
+        ];
+        let opts = RunOptions {
+            write: true,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &jobs, &opts).await;
+
+        assert!(!report.ok);
+        assert_eq!(report.files.len(), 3);
+
+        // Multi-marker fill: 2 succeeded + 1 empty -> failed with aggregated Meta
+        let fill_rep = &report.files[0];
+        assert!(!fill_rep.ok);
+        assert!(!fill_rep.written);
+        assert!(fill_rep
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("multi.rs:4: model returned an empty fill"));
+        let fill_meta = fill_rep.meta.as_ref().expect("fill should preserve Meta");
+        assert_eq!(fill_meta.usage.prompt_tokens, 60);
+        assert_eq!(fill_meta.usage.completion_tokens, 30);
+
+        // Truncated edit -> failed with Meta
+        let edit_rep = &report.files[1];
+        assert!(!edit_rep.ok);
+        assert!(!edit_rep.written);
+        assert!(edit_rep
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("finish_reason=length"));
+        let edit_meta = edit_rep.meta.as_ref().expect("edit should preserve Meta");
+        assert_eq!(edit_meta.usage.prompt_tokens, 40);
+        assert_eq!(edit_meta.usage.completion_tokens, 20);
+
+        // Missing file -> failed before LLM call -> meta is None
+        assert!(!report.files[2].ok);
+        assert!(report.files[2].meta.is_none());
+
+        // Total RunReport.usage sums all partial spend
+        assert_eq!(report.usage.prompt_tokens, 100);
+        assert_eq!(report.usage.completion_tokens, 50);
+
+        // Files remain untouched on disk
+        assert_eq!(std::fs::read_to_string(&fill_path).unwrap(), fill_orig);
+        assert_eq!(std::fs::read_to_string(&edit_path).unwrap(), edit_orig);
     }
 }
