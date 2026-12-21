@@ -507,13 +507,17 @@ impl Ledger {
         let Some(limit) = self.limit_usd else {
             return Ok(());
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(());
-        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: None,
+            });
+        }
         let limit_micro = usd_to_micro(limit);
-        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+        if used >= limit_micro {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
@@ -530,20 +534,18 @@ impl Ledger {
                 committed: false,
             });
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: Some(estimated_usd),
             });
         }
         let limit_micro = usd_to_micro(limit);
         let est_micro = estimated_to_micro(estimated_usd);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if limit.is_nan()
-            || limit <= 0.0
-            || used >= limit_micro
+        if used >= limit_micro
             || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
         {
             return Err(ProviderError::Budget {
@@ -753,7 +755,7 @@ fn extract_json_error(raw: &str) -> Option<String> {
 
 pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
     match secret {
-        Some(k) if k.len() >= 4 => text.replace(k, "[REDACTED]"),
+        Some(k) if k.len() >= 4 && text.contains(k) => text.replace(k, "[REDACTED]"),
         _ => text,
     }
 }
@@ -1129,13 +1131,72 @@ impl Client {
         }
     }
 
+    fn log_prompt_prefix(messages: &[Message], max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let has_user = messages.iter().any(|m| m.role == "user");
+        let mut out = String::new();
+        let mut remaining = max_chars;
+        let mut first = true;
+        for msg in messages.iter().filter(|m| !has_user || m.role == "user") {
+            if !first {
+                if remaining == 0 {
+                    break;
+                }
+                let sep_chars = remaining.min(2);
+                out.push_str(&"\n\n"[..sep_chars]);
+                remaining -= sep_chars;
+            }
+            first = false;
+            if remaining == 0 {
+                break;
+            }
+            if let Some((idx, _)) = msg.content.char_indices().nth(remaining) {
+                out.push_str(&msg.content[..idx]);
+                break;
+            }
+            out.push_str(&msg.content);
+            remaining -= msg.content.chars().count();
+        }
+        out
+    }
+
+    fn capture_prompt(
+        logger: &crate::logs::RequestLogger,
+        messages: &[Message],
+        secrets: &[String],
+    ) -> Option<String> {
+        match logger.content_mode() {
+            crate::config::LogContentMode::None => None,
+            crate::config::LogContentMode::Preview => {
+                let window = logger.preview_window_chars(secrets);
+                if window == 0 {
+                    logger.capture_text("", secrets)
+                } else {
+                    let prefix = Self::log_prompt_prefix(messages, window.saturating_add(1));
+                    logger.capture_text(&prefix, secrets)
+                }
+            }
+            crate::config::LogContentMode::Full => {
+                logger.capture_text(&Self::log_prompt_text(messages), secrets)
+            }
+        }
+    }
+
     fn log_completion(&self, messages: &[Message], c: &Completion) {
         let Some(logger) = &self.logger else {
             return;
         };
-        let secrets = self.candidate_secrets();
-        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
-        let response = logger.capture_text(&c.text, &secrets);
+        let (prompt, response) = match logger.content_mode() {
+            crate::config::LogContentMode::None => (None, None),
+            _ => {
+                let secrets = self.candidate_secrets();
+                let prompt = Self::capture_prompt(logger, messages, &secrets);
+                let response = logger.capture_text(&c.text, &secrets);
+                (prompt, response)
+            }
+        };
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
@@ -1160,7 +1221,7 @@ impl Client {
             return;
         };
         let secrets = self.candidate_secrets();
-        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
+        let prompt = Self::capture_prompt(logger, messages, &secrets);
         let summary = truncate(
             &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
             512,
@@ -2076,6 +2137,21 @@ mod tests {
         let r = l.reserve(0.005).unwrap();
         r.commit(0.005);
         assert!((l.spent() - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ledger_fails_closed_on_non_finite_and_non_positive_limits() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            let l = Ledger::new(Some(bad));
+            assert!(
+                matches!(l.check(), Err(ProviderError::Budget { .. })),
+                "expected check() Budget error for limit {bad:?}"
+            );
+            assert!(
+                matches!(l.reserve(0.0), Err(ProviderError::Budget { .. })),
+                "expected reserve() Budget error for limit {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -3902,5 +3978,57 @@ mod tests {
         assert!(clean
             .to_string()
             .contains("base_url `http://127.0.0.1:30000/v1?model=llada`"));
+    }
+
+    #[test]
+    fn log_prompt_prefix_bounds_single_and_multi_message_prompts() {
+        // Single user message stops at the exact char bound (including multi-byte UTF-8).
+        let single = [
+            Message::system("system prompt ignored when user exists"),
+            Message::user("héllo 🚀 world"),
+        ];
+        assert_eq!(Client::log_prompt_prefix(&single, 0), "");
+        assert_eq!(Client::log_prompt_prefix(&single, 5), "héllo");
+        assert_eq!(Client::log_prompt_prefix(&single, 7), "héllo 🚀");
+        assert_eq!(
+            Client::log_prompt_prefix(&single, 100),
+            Client::log_prompt_text(&single)
+        );
+
+        // Multiple user messages match prefixes of `log_prompt_text` across "\n\n" boundaries.
+        let multi = [
+            Message::system("ignored"),
+            Message::user("abc"),
+            Message {
+                role: "assistant".into(),
+                content: "ignored".into(),
+            },
+            Message::user("defg"),
+            Message::user("hij"),
+        ];
+        let full = Client::log_prompt_text(&multi);
+        assert_eq!(full, "abc\n\ndefg\n\nhij");
+        for limit in 0..=full.chars().count() + 2 {
+            let expected: String = full.chars().take(limit).collect();
+            assert_eq!(
+                Client::log_prompt_prefix(&multi, limit),
+                expected,
+                "limit={limit}"
+            );
+        }
+
+        // Fallback when no user messages exist includes all messages in order.
+        let no_user = [
+            Message::system("sys1"),
+            Message {
+                role: "assistant".into(),
+                content: "asst2".into(),
+            },
+        ];
+        assert_eq!(Client::log_prompt_prefix(&no_user, 7), "sys1\n\na");
+        assert_eq!(
+            Client::log_prompt_prefix(&no_user, 50),
+            Client::log_prompt_text(&no_user)
+        );
     }
 }
