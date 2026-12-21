@@ -245,6 +245,7 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
+    pub undo_command: Option<String>,
 }
 
 impl RunOptions {
@@ -1117,7 +1118,10 @@ where
 
 /// Write multiple `(path, content)` pairs atomically with bounded concurrency,
 /// returning results in exact input order.
-async fn write_atomic_many(items: &[(&Path, &str)], concurrency: usize) -> Vec<Result<()>> {
+pub(crate) async fn write_atomic_many(
+    items: &[(&Path, &str)],
+    concurrency: usize,
+) -> Vec<Result<()>> {
     write_atomic_many_with(items, concurrency, write_atomic).await
 }
 
@@ -1252,7 +1256,7 @@ where
         verify_and_rollback(opts, &written).await
     };
 
-    if let Some(outcome) = verify_outcome {
+    let verify_report = if let Some(outcome) = verify_outcome {
         for (path, report) in entries.iter_mut() {
             if report.written {
                 if outcome.reverted.contains(*path) {
@@ -1267,7 +1271,52 @@ where
         Some(outcome.report)
     } else {
         None
+    };
+
+    if let Some(command) = opts.undo_command.as_deref() {
+        let verify_passed = verify_report.as_ref().is_none_or(|v| v.passed);
+        if verify_passed {
+            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+            let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
+            for (path, report) in entries.iter() {
+                if !report.written {
+                    continue;
+                }
+                let Some(original) = report.original() else {
+                    continue;
+                };
+                let canonical = normalize_target_path(path);
+                if !seen_paths.insert(canonical.clone()) {
+                    continue;
+                }
+                let new_content = report.new_content.as_deref().unwrap_or_default();
+                snapshot_entries.push(crate::undo::UndoFileEntry {
+                    path: canonical,
+                    original: original.to_string(),
+                    post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+                });
+            }
+            if !snapshot_entries.is_empty() {
+                if let (Some(undo_dir), Ok(cwd)) =
+                    (crate::config::default_undo_dir(), std::env::current_dir())
+                {
+                    let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+                    if let Err(err) = crate::undo::save_snapshot(
+                        &undo_dir,
+                        &workspace_root,
+                        command,
+                        snapshot_entries,
+                    )
+                    .await
+                    {
+                        eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+                    }
+                }
+            }
+        }
     }
+
+    verify_report
 }
 
 /// Run every job concurrently, then (if asked) write all changes, verify once,

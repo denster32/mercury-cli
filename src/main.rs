@@ -22,6 +22,7 @@ use mercury::ops::{
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
+use mercury::undo;
 use mercury::UsageError;
 
 /// Exit codes are part of the agent-facing contract.
@@ -271,6 +272,12 @@ enum Command {
         #[arg(long)]
         stats: bool,
     },
+    /// Restore files modified by the most recent write run in this workspace.
+    Undo {
+        /// Overwrite files even if they changed on disk after mercury wrote them.
+        #[arg(long)]
+        force: bool,
+    },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
     Completions {
@@ -310,6 +317,12 @@ struct ApplyArgs {
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write.
     #[arg(long)]
     verify: Option<String>,
+    /// Refuse to write if any target file has uncommitted or untracked git changes.
+    #[arg(long)]
+    require_clean_git: bool,
+    /// Skip saving a pre-write undo snapshot for this run.
+    #[arg(long)]
+    no_undo: bool,
     #[command(flatten)]
     timeout: VerifyTimeoutArgs,
 }
@@ -663,6 +676,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         json: true,
     },
     CommandCapabilities {
+        name: "undo",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
         name: "completions",
         dry_run: false,
         json: false,
@@ -687,6 +705,7 @@ impl Command {
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
+            Command::Undo { .. } => "undo",
             Command::Completions { .. } => "completions",
         }
     }
@@ -864,6 +883,15 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Undo { force } => {
+            return run_undo(
+                force,
+                cli.global.dry_run,
+                cli.global.json,
+                cli.global.concurrency.unwrap_or(8).max(1),
+            )
+            .await;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -1082,6 +1110,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 .collect();
             run_file_jobs(
                 &ctx,
+                "edit",
                 jobs,
                 apply,
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
@@ -1115,6 +1144,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 .collect();
             run_file_jobs(
                 &ctx,
+                "fill",
                 jobs,
                 apply,
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
@@ -1146,8 +1176,20 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 Vec::new()
             };
-            let client = ctx.client()?;
+            let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+            let record_undo = !apply.no_undo && ctx.cfg.undo;
             let verify = apply.into_verify_options();
+            if verify.effective_write() && !ctx.g.dry_run && require_clean_git {
+                let targets: Vec<PathBuf> = jobs
+                    .iter()
+                    .filter_map(|j| match j {
+                        batch::Job::File { job, .. } => Some(job.path.clone()),
+                        batch::Job::Gen { .. } => None,
+                    })
+                    .collect();
+                undo::check_clean_git(&targets).await?;
+            }
+            let client = ctx.client()?;
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
@@ -1157,6 +1199,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                undo_command: record_undo.then(|| "batch".to_string()),
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
@@ -1359,7 +1402,7 @@ async fn run(cli: Cli) -> Result<u8> {
             since,
             stats,
         } => run_logs(&ctx, action, limit, since.as_deref(), stats),
-        Command::Init { .. } | Command::Completions { .. } => {
+        Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
     }
@@ -1381,15 +1424,55 @@ fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
         .join(", ")
 }
 
+async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize) -> Result<u8> {
+    let undo_dir = config::default_undo_dir()
+        .context("cannot resolve undo state directory (set XDG_STATE_HOME or HOME)")?;
+    let cwd = std::env::current_dir().context("cannot determine current working directory")?;
+    let workspace_root = undo::resolve_workspace_root(&cwd);
+    let report =
+        undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.dry_run {
+        println!(
+            "dry-run: would restore {} file(s) from {} snapshot {}:",
+            report.restored.len(),
+            report.command,
+            report.snapshot_id
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    } else {
+        println!(
+            "restored {} file(s) from {} snapshot {}:",
+            report.restored.len(),
+            report.command,
+            report.snapshot_id
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    }
+    Ok(exit::OK)
+}
+
 async fn run_file_jobs(
     ctx: &Ctx,
+    command_kind: &str,
     jobs: Vec<FileJob>,
     apply: ApplyArgs,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+    let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
+    if write && !ctx.g.dry_run && require_clean_git {
+        let targets: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+        undo::check_clean_git(&targets).await?;
+    }
     let client = ctx.client()?;
     let opts = RunOptions {
         dry_run: ctx.g.dry_run,
@@ -1399,6 +1482,7 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        undo_command: record_undo.then(|| command_kind.to_string()),
         ..Default::default()
     }
     .with_overrides(&ExecOverrides::default(), Some(&verify));
@@ -1511,6 +1595,12 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 .unwrap_or_else(|| "none".to_string()),
             src("max_cost_usd")
         );
+        println!(
+            "require_clean_git: {}  [{}]",
+            report.require_clean_git,
+            src("require_clean_git")
+        );
+        println!("undo:          {}  [{}]", report.undo, src("undo"));
         let log_src = |k: &str| {
             report
                 .logging
@@ -1987,7 +2077,7 @@ fn check_dry_run(
     }
     let msg =
         if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
-            "--dry-run is only supported for gen, edit, fill, batch, mcp, and init --mcp"
+            "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init --mcp"
         } else if matches!(command, Command::Gen { stream: true, .. }) {
             "--dry-run cannot be combined with --stream"
         } else {
@@ -2171,6 +2261,8 @@ mod tests {
         ApplyArgs {
             write: false,
             verify: None,
+            require_clean_git: false,
+            no_undo: false,
             timeout: VerifyTimeoutArgs {
                 verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
             },

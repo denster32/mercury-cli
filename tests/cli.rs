@@ -14473,6 +14473,7 @@ fn cli_completions_and_runtime_parity_with_help() {
             false,
             true,
         ),
+        ("__fish_mercury_using_subcommand undo\"", true, true),
         (
             "__fish_mercury_using_subcommand completions\"",
             false,
@@ -15520,4 +15521,329 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
         "expected concurrent MCP execution, got peak={observed_peak}"
     );
     assert_eq!(stub.count(), 32);
+}
+
+#[test]
+fn undo_restores_edit_fill_and_batch_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let stub = Stub::start(|req, _n| {
+        let content = req["messages"][1]["content"].as_str().unwrap_or("");
+        if content.contains("fn answer()") {
+            (200, reply("```rust\n    42\n```"))
+        } else if content.contains("fn alpha()") {
+            (200, reply("```rust\nfn alpha() -> i32 { 1 }\n```"))
+        } else if content.contains("fn beta()") {
+            (200, reply("```rust\nfn beta() -> i32 { 2 }\n```"))
+        } else {
+            (200, reply("```rust\nfn gamma() -> i32 { 3 }\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let a_orig = "fn alpha() -> i32 { 0 }\n";
+    let b_orig = "fn beta() -> i32 { 0 }\n";
+    std::fs::write(&a, a_orig).unwrap();
+    std::fs::write(&b, b_orig).unwrap();
+
+    // 1. Multi-file `edit --write` -> `mercury undo` restores both files.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "a.rs", "b.rs", "-i", "return non-zero", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn alpha() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn beta() -> i32 { 2 }\n"
+    );
+
+    let undo_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let undo_stdout = String::from_utf8(undo_out.stdout).unwrap();
+    assert!(undo_stdout.contains("restored 2 file(s) from edit snapshot"));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), a_orig);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), b_orig);
+
+    // 2. `fill --write` -> `mercury undo` restores exact pre-write bytes.
+    let fill_file = dir.path().join("fill.rs");
+    let fill_orig = "fn answer() -> i32 {\n    // MERCURY:FILL return 42\n}\n";
+    std::fs::write(&fill_file, fill_orig).unwrap();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["fill", "fill.rs", "--write"])
+        .assert()
+        .success();
+    assert!(std::fs::read_to_string(&fill_file).unwrap().contains("42"));
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&fill_file).unwrap(), fill_orig);
+
+    // 3. `batch --write` -> `mercury undo` restores exact pre-write bytes.
+    let c = dir.path().join("c.rs");
+    let c_orig = "fn gamma() -> i32 { 0 }\n";
+    std::fs::write(&c, c_orig).unwrap();
+    let batch_jsonl = json!({
+        "id": "b1",
+        "op": "edit",
+        "file": "c.rs",
+        "instruction": "return 3"
+    })
+    .to_string();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["batch", "--write"])
+        .write_stdin(format!("{batch_jsonl}\n"))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&c).unwrap(),
+        "fn gamma() -> i32 { 3 }\n"
+    );
+
+    let batch_undo = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&batch_undo.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["dry_run"], false);
+    assert_eq!(v["command"], "batch");
+    assert_eq!(v["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), c_orig);
+}
+
+#[test]
+fn undo_skips_snapshot_when_verify_fails_or_no_undo_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn x() -> i32 { 9 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let f = dir.path().join("x.rs");
+    let orig = "fn x() -> i32 { 0 }\n";
+    std::fs::write(&f, orig).unwrap();
+
+    // Failing `--verify` rolls back changes and records no undo snapshot.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "x.rs", "-i", "return 9", "--verify", "exit 1"])
+        .assert()
+        .code(3);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+
+    let err_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(err_out.stderr)
+        .unwrap()
+        .contains("no undo snapshot found"));
+
+    // `--no-undo` writes the file without recording an undo snapshot.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "x.rs", "-i", "return 9", "--write", "--no-undo"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn x() -> i32 { 9 }\n"
+    );
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1);
+}
+
+#[test]
+fn undo_detects_drift_and_supports_force_dry_run_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn v() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let f = dir.path().join("v.rs");
+    let orig = "fn v() -> i32 { 1 }\n";
+    std::fs::write(&f, orig).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "v.rs", "-i", "return 2", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn v() -> i32 { 2 }\n"
+    );
+
+    // `--dry-run --json` previews without touching the file or consuming the snapshot.
+    let dry_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["command"], "edit");
+    assert_eq!(dry_json["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn v() -> i32 { 2 }\n"
+    );
+
+    // Manual edit triggers drift refusal without `--force`.
+    let manual = "fn v() -> i32 { 99 }\n";
+    std::fs::write(&f, manual).unwrap();
+    let drift_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let drift_stderr = String::from_utf8(drift_out.stderr).unwrap();
+    assert!(drift_stderr.contains("changed since mercury wrote them"));
+    assert!(drift_stderr.contains("--force"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), manual);
+
+    // `--force --json` overrides drift and restores original bytes.
+    let force_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--force", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let force_json: Value = serde_json::from_slice(&force_out.stdout).unwrap();
+    assert_eq!(force_json["ok"], true);
+    assert_eq!(force_json["dry_run"], false);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+}
+
+#[test]
+fn require_clean_git_blocks_dirty_targets_and_allows_clean_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run_git(&["init", "-q"]);
+    let tracked = dir.path().join("tracked.rs");
+    std::fs::write(&tracked, "fn tracked() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "tracked.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn tracked() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Dirty tracked file is refused before calling the model or writing disk.
+    let dirty_body = "fn tracked() -> i32 { 42 }\n";
+    std::fs::write(&tracked, dirty_body).unwrap();
+    let err_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "tracked.rs",
+            "-i",
+            "return 2",
+            "--write",
+            "--require-clean-git",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(stderr.contains("tracked.rs"), "stderr: {stderr}");
+    assert!(stderr.contains("--require-clean-git"), "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), dirty_body);
+    assert_eq!(
+        stub.count(),
+        0,
+        "dirty git guard must abort before model calls"
+    );
+
+    // Untracked file is also refused under `--require-clean-git`.
+    let untracked = dir.path().join("untracked.rs");
+    std::fs::write(&untracked, "fn u() {}\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "untracked.rs",
+            "-i",
+            "change",
+            "--write",
+            "--require-clean-git",
+        ])
+        .assert()
+        .code(1);
+    assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fn u() {}\n");
+    assert_eq!(stub.count(), 0);
+
+    // Config `require_clean_git = true` enforces the guard on `--write` but allows diff-only.
+    let cfg_strict = dir.path().join("strict.toml");
+    let cfg_body = format!(
+        "require_clean_git = true\n{}",
+        std::fs::read_to_string(&cfg).unwrap()
+    );
+    std::fs::write(&cfg_strict, cfg_body).unwrap();
+
+    // Diff-only (no `--write`) still succeeds on dirty file.
+    mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "tracked.rs", "-i", "return 2"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), dirty_body);
+
+    // Once clean, `--write --require-clean-git` succeeds.
+    run_git(&["checkout", "--", "tracked.rs"]);
+    mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "tracked.rs", "-i", "return 2", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&tracked).unwrap(),
+        "fn tracked() -> i32 { 2 }\n"
+    );
 }
