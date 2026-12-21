@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::keys::KeySource;
 use crate::UsageError;
 
 /// One OpenAI-compatible endpoint.
@@ -53,11 +54,21 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// Resolve the active API key and its source (`env` takes precedence over `keys.json`).
+    pub fn api_key_with_source(&self) -> Option<(String, KeySource)> {
+        let name = self.api_key_env.as_deref()?;
+        if let Some(val) = env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+            return Some((val, KeySource::Env));
+        }
+        crate::keys::lookup_key(name).map(|v| (v, KeySource::Store))
+    }
+
     pub fn api_key(&self) -> Option<String> {
-        self.api_key_env
-            .as_ref()
-            .and_then(|name| env::var(name).ok())
-            .filter(|v| !v.trim().is_empty())
+        self.api_key_with_source().map(|(v, _)| v)
+    }
+
+    pub fn api_key_source(&self) -> Option<KeySource> {
+        self.api_key_with_source().map(|(_, src)| src)
     }
 
     /// A provider is usable when it needs no key, or its key is present.
@@ -114,10 +125,13 @@ impl ProviderReadiness {
                 "not_configured",
                 "set MERCURY_LOCAL_URL or add [providers.local] in config".to_string(),
             )),
-            Self::MissingKey => Some((
-                "missing_key",
-                format!("set ${}", provider.api_key_env.as_deref().unwrap_or("")),
-            )),
+            Self::MissingKey => {
+                let var = provider.api_key_env.as_deref().unwrap_or("");
+                Some((
+                    "missing_key",
+                    format!("set ${var} or run `mercury keys set {var}`"),
+                ))
+            }
         }
     }
 }
@@ -1172,7 +1186,7 @@ impl Config {
             let p = self.get_provider(name)?;
             if !p.is_ready() {
                 bail!(
-                    "provider `{name}` needs ${} to be set",
+                    "provider `{name}` needs ${} to be set (or run `mercury keys set {name}`)",
                     p.api_key_env.as_deref().unwrap_or("?")
                 );
             }
@@ -1190,9 +1204,10 @@ impl Config {
             .collect();
         if list.is_empty() {
             bail!(
-                "no provider is ready. Set ZENMUX_API_KEY (hosted diffusion LLM), \
-                 OPENROUTER_API_KEY (fast fallback), or MERCURY_LOCAL_URL for a local \
-                 server. Run `mercury doctor` for details."
+                "no provider is ready. Run `mercury keys set zenmux` (hosted diffusion LLM) \
+                 or `mercury keys set openrouter` (fast fallback), or set ZENMUX_API_KEY, \
+                 OPENROUTER_API_KEY, or MERCURY_LOCAL_URL for a local server. Run `mercury doctor` \
+                 for details."
             );
         }
         Ok(list)
@@ -1228,6 +1243,7 @@ impl Config {
                     .iter()
                     .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|f| (f.to_string(), *v)))
                     .collect();
+                let api_key_source = p.api_key_source();
                 let report = ProviderReport {
                     name: name.clone(),
                     source: self
@@ -1239,7 +1255,8 @@ impl Config {
                     model: p.model.clone(),
                     diffusion: p.diffusion,
                     api_key_env: p.api_key_env.clone(),
-                    api_key_set: p.api_key().is_some(),
+                    api_key_set: api_key_source.is_some(),
+                    api_key_source,
                     ready: self.is_provider_ready(name),
                     price_in_per_mtok: p.price_in_per_mtok,
                     price_out_per_mtok: p.price_out_per_mtok,
@@ -1370,6 +1387,8 @@ pub struct ProviderReport {
     pub diffusion: bool,
     pub api_key_env: Option<String>,
     pub api_key_set: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_source: Option<KeySource>,
     pub ready: bool,
     pub price_in_per_mtok: Option<f64>,
     pub price_out_per_mtok: Option<f64>,
@@ -1655,7 +1674,7 @@ pub const STARTER_CONFIG: &str = r#"# Mercury config. Every provider is an OpenA
 # Built-in presets: local, zenmux, openrouter. Entries here override or extend them.
 
 # Provider used when --provider is not given. "auto" tries `fallback` in order,
-# skipping providers whose API key env var is unset.
+# skipping providers whose API key is not set (via `mercury keys set <provider>` or env var).
 default = "auto"
 # fallback = ["local", "zenmux", "openrouter"]
 
@@ -2667,7 +2686,7 @@ fallback = []
                 .unready_status(&cfg.providers["needs_key"]),
             Some((
                 "missing_key",
-                "set $MERCURY_TEST_SURELY_UNSET_READINESS_KEY".to_string()
+                "set $MERCURY_TEST_SURELY_UNSET_READINESS_KEY or run `mercury keys set MERCURY_TEST_SURELY_UNSET_READINESS_KEY`".to_string()
             ))
         );
 
