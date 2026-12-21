@@ -94,7 +94,7 @@ mercury mcp
 mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
-Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), `--no-progress` (disable live ANSI stderr progress updates on TTY `edit`/`fill`/`batch` runs; also suppressed automatically under non-TTY, `--quiet`, `--json`, and `--verbose`), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -116,6 +116,8 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |
+
+Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
 
 ## Use it from an agent
 

@@ -319,6 +319,8 @@ pub struct FileReport {
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(flatten)]
+    pub error_info: Option<crate::ErrorInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,11 +373,16 @@ impl RunReport {
     }
 }
 
-fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
-    failed_with_meta(path, err, None)
+fn failed(path: &Path, err: impl std::fmt::Display, info: Option<crate::ErrorInfo>) -> FileReport {
+    failed_with_meta(path, err, info, None)
 }
 
-fn failed_with_meta(path: &Path, err: impl std::fmt::Display, meta: Option<Meta>) -> FileReport {
+fn failed_with_meta(
+    path: &Path,
+    err: impl std::fmt::Display,
+    info: Option<crate::ErrorInfo>,
+    meta: Option<Meta>,
+) -> FileReport {
     FileReport {
         path: path.display().to_string(),
         ok: false,
@@ -384,6 +391,7 @@ fn failed_with_meta(path: &Path, err: impl std::fmt::Display, meta: Option<Meta>
         reverted: false,
         diff: String::new(),
         error: Some(err.to_string()),
+        error_info: info,
         meta,
         dry_run: None,
         new_content: None,
@@ -527,22 +535,39 @@ async fn run_one(
         Some(s) => s.clone(),
         None => match tokio::fs::read_to_string(&job.path).await {
             Ok(s) => s,
-            Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+            Err(e) => {
+                return failed(
+                    &job.path,
+                    format!("{}: {e}", job.path.display()),
+                    Some(crate::ErrorInfo::io()),
+                )
+            }
         },
     };
     let request = match build_file_request(job, &original, opts) {
         Ok(req) => req,
-        Err(e) => return failed(&job.path, format!("{e:#}")),
+        Err(e) => {
+            return failed(
+                &job.path,
+                format!("{e:#}"),
+                Some(crate::ErrorInfo::from_anyhow(&e)),
+            )
+        }
     };
     if opts.dry_run {
         return match dry_run_one(client, &request) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
+                error_info: None,
                 dry_run: Some(preview),
-                ..failed(&job.path, "")
+                ..failed(&job.path, "", None)
             },
-            Err(e) => failed(&job.path, format!("{e:#}")),
+            Err(e) => failed(
+                &job.path,
+                format!("{e:#}"),
+                Some(crate::ErrorInfo::from_anyhow(&e)),
+            ),
         };
     }
     let result = match request {
@@ -559,7 +584,12 @@ async fn run_one(
         }
     };
     match result {
-        Err(e) => failed_with_meta(&job.path, format!("{e:#}"), tasks::error_meta(&e).cloned()),
+        Err(e) => failed_with_meta(
+            &job.path,
+            format!("{e:#}"),
+            Some(crate::ErrorInfo::from_anyhow(&e)),
+            tasks::error_meta(&e).cloned(),
+        ),
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
@@ -575,6 +605,7 @@ async fn run_one(
                 written: false,
                 reverted: false,
                 error: None,
+                error_info: None,
                 meta: Some(meta),
                 dry_run: None,
                 new_content: Some(new_content),
@@ -1109,27 +1140,58 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     }
 }
 
+/// Incremental progress update emitted as each concurrent job resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub failed: usize,
+    pub label: String,
+}
+
 /// Poll futures with `buffer_unordered` up to `concurrency.max(1)` in-flight
 /// slots and restore results to their exact input order before returning.
 /// Unlike `buffered`, a slow early job doesn't stop later slots from refilling.
 pub(crate) async fn run_unordered_in_order<I, T, Fut, F>(
     items: I,
     concurrency: usize,
-    mut f: F,
+    f: F,
 ) -> Vec<T>
 where
     I: IntoIterator,
     F: FnMut(I::Item) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+    run_unordered_in_order_with_progress(items, concurrency, f, None::<fn(usize, &T)>).await
+}
+
+/// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
+/// each future resolves in completion order before restoring input order.
+pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
+    items: I,
+    concurrency: usize,
+    mut f: F,
+    mut on_complete: Option<P>,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: FnMut(usize, &T),
+{
+    let mut s = stream::iter(items.into_iter().enumerate())
         .map(move |(idx, item)| {
             let fut = f(item);
             async move { (idx, fut.await) }
         })
-        .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(concurrency.max(1));
+    let mut indexed: Vec<(usize, T)> = Vec::new();
+    while let Some((idx, value)) = s.next().await {
+        if let Some(cb) = on_complete.as_mut() {
+            cb(idx, &value);
+        }
+        indexed.push((idx, value));
+    }
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1137,12 +1199,13 @@ where
 /// Like [`run_unordered_in_order`], but checks `stop` before dispatching each
 /// newly pulled item. Once `stop` is `true`, already in-flight futures run to
 /// completion while unstarted items are converted synchronously with `on_skip`.
+#[cfg(test)]
 pub(crate) async fn run_unordered_in_order_with_stop<I, T, Fut, F, S>(
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
-    mut f: F,
-    mut on_skip: S,
+    f: F,
+    on_skip: S,
 ) -> Vec<T>
 where
     I: IntoIterator,
@@ -1150,7 +1213,35 @@ where
     Fut: std::future::Future<Output = T>,
     S: FnMut(I::Item) -> T,
 {
-    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+    run_unordered_in_order_with_stop_and_progress(
+        items,
+        concurrency,
+        stop,
+        f,
+        on_skip,
+        None::<fn(usize, &T)>,
+    )
+    .await
+}
+
+/// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
+/// as each item resolves in completion order, including skipped items.
+pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
+    items: I,
+    concurrency: usize,
+    stop: &AtomicBool,
+    mut f: F,
+    mut on_skip: S,
+    mut on_complete: Option<P>,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    S: FnMut(I::Item) -> T,
+    P: FnMut(usize, &T),
+{
+    let mut s = stream::iter(items.into_iter().enumerate())
         .map(move |(idx, item)| {
             if stop.load(Ordering::Acquire) {
                 Either::Left(std::future::ready((idx, on_skip(item))))
@@ -1159,9 +1250,14 @@ where
                 Either::Right(async move { (idx, fut.await) })
             }
         })
-        .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(concurrency.max(1));
+    let mut indexed: Vec<(usize, T)> = Vec::new();
+    while let Some((idx, value)) = s.next().await {
+        if let Some(cb) = on_complete.as_mut() {
+            cb(idx, &value);
+        }
+        indexed.push((idx, value));
+    }
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1280,6 +1376,7 @@ where
             Err(e) => {
                 report.ok = false;
                 report.error = Some(format!("{e:#}"));
+                report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
             }
         }
     }
@@ -1312,6 +1409,7 @@ where
                 } else if let Some(err) = outcome.failed.get(*path) {
                     report.ok = false;
                     report.error = Some(format!("rollback failed: {err}"));
+                    report.error_info = Some(crate::ErrorInfo::io());
                 }
             }
         }
@@ -1325,6 +1423,28 @@ where
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
     run_jobs_with_normalized(client, jobs, opts, None, None).await
+}
+
+/// Like [`run_jobs`], invoking `on_progress` as each file job completes.
+pub async fn run_jobs_with_progress<P>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    on_progress: P,
+) -> RunReport
+where
+    P: FnMut(ProgressEvent),
+{
+    run_jobs_with_normalized_and_writer(
+        client,
+        jobs,
+        opts,
+        None,
+        None,
+        |path, content| Box::pin(write_atomic(path, content)),
+        Some(on_progress),
+    )
+    .await
 }
 
 pub(crate) async fn run_jobs_with_normalized(
@@ -1341,6 +1461,7 @@ pub(crate) async fn run_jobs_with_normalized(
         normalized_paths,
         permits,
         |path, content| Box::pin(write_atomic(path, content)),
+        None::<fn(ProgressEvent)>,
     )
     .await
 }
@@ -1355,19 +1476,30 @@ async fn run_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, None, None, writer).await
+    run_jobs_with_normalized_and_writer(
+        client,
+        jobs,
+        opts,
+        None,
+        None,
+        writer,
+        None::<fn(ProgressEvent)>,
+    )
+    .await
 }
 
-async fn run_jobs_with_normalized_and_writer<F>(
+async fn run_jobs_with_normalized_and_writer<F, P>(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
     permits: Option<Arc<Semaphore>>,
     writer: F,
+    mut on_progress: Option<P>,
 ) -> RunReport
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+    P: FnMut(ProgressEvent),
 {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
@@ -1384,16 +1516,37 @@ where
     };
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
-    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
-        let dup = dups[i].clone();
-        let sem = Arc::clone(&sem);
-        async move {
-            match dup {
-                Some(e) => failed(&jobs[i].path, e),
-                None => run_one(client, &jobs[i], opts, &sem).await,
+    let total = jobs.len();
+    let mut completed = 0usize;
+    let mut failed_count = 0usize;
+    let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
+        0..jobs.len(),
+        concurrency,
+        |i| {
+            let dup = dups[i].clone();
+            let sem = Arc::clone(&sem);
+            async move {
+                match dup {
+                    Some(e) => failed(&jobs[i].path, e, Some(crate::ErrorInfo::usage())),
+                    None => run_one(client, &jobs[i], opts, &sem).await,
+                }
             }
-        }
-    })
+        },
+        on_progress.as_mut().map(|cb| {
+            move |_idx: usize, report: &FileReport| {
+                completed += 1;
+                if !report.ok {
+                    failed_count += 1;
+                }
+                cb(ProgressEvent {
+                    completed,
+                    total,
+                    failed: failed_count,
+                    label: report.path.clone(),
+                });
+            }
+        }),
+    )
     .await;
 
     let mut usage = Usage::default();
@@ -2733,6 +2886,7 @@ mod tests {
                 reverted: false,
                 diff: String::new(),
                 error: None,
+                error_info: None,
                 meta: None,
                 dry_run: None,
                 new_content: Some(new.to_string()),
@@ -4246,6 +4400,58 @@ mod order_tests {
 
         assert_eq!(started.load(Ordering::SeqCst), 2);
         assert_eq!(out, vec!["done-0", "fail-1", "skip-2", "skip-3", "skip-4"]);
+    }
+
+    #[tokio::test]
+    async fn unordered_progress_fires_in_completion_order() {
+        let delays = [80u64, 10, 40];
+        let mut seen = Vec::new();
+        let out = run_unordered_in_order_with_progress(
+            delays.iter().enumerate(),
+            3,
+            |(i, &ms)| async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                i
+            },
+            Some(|idx: usize, value: &usize| seen.push((idx, *value))),
+        )
+        .await;
+        assert_eq!(out, vec![0, 1, 2]);
+        assert_eq!(seen, vec![(1, 1), (2, 2), (0, 0)]);
+    }
+
+    #[tokio::test]
+    async fn unordered_with_stop_progress_includes_skipped_items() {
+        let stop = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let out = run_unordered_in_order_with_stop_and_progress(
+            0..4usize,
+            2,
+            &stop,
+            |i| {
+                let stop = &stop;
+                async move {
+                    if i == 0 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        format!("done-{i}")
+                    } else {
+                        stop.store(true, Ordering::Release);
+                        format!("fail-{i}")
+                    }
+                }
+            },
+            |i| format!("skip-{i}"),
+            Some(|idx: usize, value: &String| seen.push((idx, value.clone()))),
+        )
+        .await;
+        assert_eq!(out, vec!["done-0", "fail-1", "skip-2", "skip-3"]);
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().any(|(idx, v)| *idx == 2 && v == "skip-2"));
+        assert!(seen.iter().any(|(idx, v)| *idx == 3 && v == "skip-3"));
+        // Slow in-flight item 0 finishes after fast fail-1.
+        let pos_fail = seen.iter().position(|(idx, _)| *idx == 1).unwrap();
+        let pos_done = seen.iter().position(|(idx, _)| *idx == 0).unwrap();
+        assert!(pos_fail < pos_done);
     }
 
     #[test]

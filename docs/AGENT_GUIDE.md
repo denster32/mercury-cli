@@ -63,6 +63,7 @@ Useful flags:
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, and `init --mcp`).
 - `--no-log` (or `MERCURY_NO_LOG=1`): disable appending to the JSONL request log for this invocation.
+- `--no-progress`: disable live single-line ANSI progress updates on stderr during TTY `edit`, `fill`, and `batch` runs (automatically suppressed when stderr is not a TTY or when `--quiet`, `--json`, or `--verbose` is set).
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
 - `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
@@ -250,6 +251,16 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 ## Exit codes
 
 `0` ok · `1` error (or every batch job / probed benchmark provider failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed, a benchmark probe failed quality, or output was truncated (nothing truncated is ever written).
+
+## Structured error metadata
+
+Failed CLI `--json` envelopes, `FileReport` objects, `batch` job records, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` records include machine-readable error fields alongside `ok: false` and `error`:
+
+- `error_code`: stable `snake_case` code (`rate_limited`, `auth_failed`, `payment_required`, `not_found`, `timeout`, `server_error`, `invalid_request`, `connection_refused`, `dns_error`, `tls_error`, `connection_error`, `malformed_response`, `budget_exceeded`, `budget_unpriced`, `provider_not_configured`, `output_truncated`, `usage_error`, `io_error`, `cancelled`, `internal_error`).
+- `retryable`: boolean indicating whether retrying the request may succeed.
+- `retry_after_ms` (optional): parsed `Retry-After` delay in milliseconds on HTTP 429/5xx responses.
+- `http_status` (optional): upstream HTTP status code when applicable.
+- `provider` (optional): provider name associated with the failure (omitted on `LogEntry` where `provider` is already a top-level field).
 
 ## Always
 

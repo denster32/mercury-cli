@@ -247,6 +247,11 @@ fn tool_list() -> Value {
             "reverted": {"type": "boolean"},
             "diff": {"type": "string"},
             "error": {"type": "string"},
+            "error_code": {"type": "string"},
+            "retryable": {"type": "boolean"},
+            "retry_after_ms": {"type": "integer"},
+            "http_status": {"type": "integer"},
+            "provider": {"type": "string"},
             "meta": meta_schema,
             "dry_run": dry_run_preview_schema
         },
@@ -302,6 +307,11 @@ fn tool_list() -> Value {
                         "output": {"type": "string"},
                         "truncated": {"type": "boolean"},
                         "error": {"type": "string"},
+                        "error_code": {"type": "string"},
+                        "retryable": {"type": "boolean"},
+                        "retry_after_ms": {"type": "integer"},
+                        "http_status": {"type": "integer"},
+                        "provider": {"type": "string"},
                         "meta": meta_schema,
                         "dry_run": dry_run_preview_schema
                     },
@@ -1310,13 +1320,18 @@ async fn handle_with_locks(
                     }),
                 ),
                 Err(McpError::InvalidParams(e)) => error(id, -32602, format!("{e:#}")),
-                Err(McpError::ToolExecution(e)) => response(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": format!("{e:#}") }],
-                        "isError": true
-                    }),
-                ),
+                Err(McpError::ToolExecution(e)) => {
+                    let msg = format!("{e:#}");
+                    let structured = crate::ErrorInfo::from_anyhow(&e).to_error_envelope(&msg);
+                    response(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": msg }],
+                            "structuredContent": structured,
+                            "isError": true
+                        }),
+                    )
+                }
             }
         }
         other => error(id, -32601, format!("method not found: {other}")),
