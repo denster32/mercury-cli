@@ -4546,6 +4546,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                 },
+                content: None,
             },
             FileJob {
                 path: edit_path.clone(),
@@ -4558,6 +4559,7 @@ fn demo() {
                     no_instructions: false,
                     skip_safety_guards: false,
                 },
+                content: None,
             },
             FileJob {
                 path: missing_path,
@@ -4567,6 +4569,7 @@ fn demo() {
                     system: None,
                     no_instructions: false,
                 },
+                content: None,
             },
         ];
         let opts = RunOptions {
