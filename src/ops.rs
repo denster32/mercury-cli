@@ -539,6 +539,16 @@ async fn run_one(
             )
         }
     };
+    run_one_with_content(client, job, original, opts, permits).await
+}
+
+async fn run_one_with_content(
+    client: &Client,
+    job: &FileJob,
+    original: String,
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
     let request = match build_file_request(job, &original, opts) {
         Ok(req) => req,
         Err(e) => {
@@ -1411,6 +1421,45 @@ where
         Some(outcome.report)
     } else {
         None
+    }
+}
+
+/// Run a single job against in-memory content (e.g. stdin filter mode) without
+/// reading from or writing to disk.
+pub async fn run_in_memory_job(
+    client: &Client,
+    job: &FileJob,
+    original: String,
+    opts: &RunOptions,
+) -> RunReport {
+    let started = Instant::now();
+    let concurrency = if opts.dry_run {
+        1
+    } else {
+        opts.concurrency.max(1)
+    };
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let file = run_one_with_content(client, job, original, opts, &sem).await;
+
+    let mut usage = Usage::default();
+    if let Some(m) = &file.meta {
+        usage.add(&m.usage);
+    } else if let Some(p) = &file.dry_run {
+        usage.add(&Usage {
+            prompt_tokens: p.estimate.prompt_tokens,
+            completion_tokens: p.estimate.max_completion_tokens,
+            cost_usd: p.estimate.cost_usd,
+        });
+    }
+
+    let ok = file.ok;
+    RunReport {
+        ok,
+        dry_run: opts.dry_run,
+        files: vec![file],
+        verify: None,
+        usage,
+        wall_ms: started.elapsed().as_millis() as u64,
     }
 }
 
