@@ -8676,6 +8676,7 @@ fn docs_cli_subcommands_and_flags_match_help() {
     let init_flags = parse_help_long_flags(&String::from_utf8(init_help_out.stdout).unwrap());
 
     let key_flags = [
+        "--filename",
         "--lines",
         "--regex",
         "--symbol",
@@ -15520,4 +15521,264 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
         "expected concurrent MCP execution, got peak={observed_peak}"
     );
     assert_eq!(stub.count(), 32);
+}
+
+#[test]
+fn edit_and_fill_stdin_filter_mode_stdout_json_and_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let is_fill = req["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.first())
+            .and_then(|m| m["content"].as_str())
+            .is_some_and(|s| s.contains("infilling"));
+        if is_fill {
+            (200, reply("```rust\nprintln!(\"filled\");\n```"))
+        } else {
+            (200, reply("```rust\n// added comment\nfn a() {}\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. `mercury edit - --filename src/a.rs -i "..."` writes edited code to stdout and stats to stderr,
+    // without touching disk (src/a.rs does not exist).
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "-", "--filename", "src/a.rs", "-i", "add comment"])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "// added comment\nfn a() {}\n"
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("mercury: 1 file(s)"), "stderr={stderr}");
+    assert!(!dir.path().join("src/a.rs").exists());
+
+    // 2. `mercury fill - --filename src/a.rs` writes filled code to stdout.
+    let fill_out = mercury(dir.path(), &cfg)
+        .args(["fill", "-", "--filename", "src/a.rs"])
+        .write_stdin("fn a() {\n    // MERCURY:FILL\n}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(fill_out.stdout).unwrap(),
+        "fn a() {\n    println!(\"filled\");\n}\n"
+    );
+    assert!(!dir.path().join("src/a.rs").exists());
+
+    // 3. `--json` preserves RunReport / FileReport schema with normalized diff headers.
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "-",
+            "--filename",
+            "./src/a.rs",
+            "-i",
+            "add comment",
+        ])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"][0]["path"], "./src/a.rs");
+    assert_eq!(v["files"][0]["changed"], true);
+    assert_eq!(v["files"][0]["written"], false);
+    let diff = v["files"][0]["diff"].as_str().unwrap();
+    assert!(
+        diff.starts_with("--- a/src/a.rs\n+++ b/src/a.rs\n"),
+        "expected normalized diff header, got:\n{diff}"
+    );
+
+    // 4. `--json` without `--filename` uses `"-"`.
+    let dash_json = mercury(dir.path(), &cfg)
+        .args(["--json", "edit", "-", "-i", "add comment"])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v_dash: Value = serde_json::from_slice(&dash_json.stdout).unwrap();
+    assert_eq!(v_dash["ok"], true);
+    assert_eq!(v_dash["files"][0]["path"], "-");
+    assert!(v_dash["files"][0]["diff"]
+        .as_str()
+        .unwrap()
+        .starts_with("--- a/-\n+++ b/-\n"));
+
+    // 5. `--dry-run` previews stdin request without calling the provider.
+    let calls_before = stub.count();
+    let dry_out = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "edit",
+            "-",
+            "--filename",
+            "src/a.rs",
+            "-i",
+            "add comment",
+        ])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), calls_before);
+    assert!(String::from_utf8(dry_out.stdout)
+        .unwrap()
+        .contains("dry-run src/a.rs"));
+}
+
+#[test]
+fn edit_and_fill_reject_invalid_stdin_combinations_with_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("unused")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["edit", "-", "-i", "-"], "both the target file"),
+        (&["edit", "-", "--write", "-i", "x"], "--write or --verify"),
+        (
+            &["edit", "-", "--verify", "true", "-i", "x"],
+            "--write or --verify",
+        ),
+        (&["edit", "-", "a.rs", "-i", "x"], "other file paths"),
+        (
+            &["edit", "a.rs", "--filename", "b.rs", "-i", "x"],
+            "--filename can only be used",
+        ),
+        (&["fill", "-", "--write"], "--write or --verify"),
+        (&["fill", "-", "--verify", "true"], "--write or --verify"),
+        (&["fill", "-", "a.rs"], "other file paths"),
+        (
+            &["fill", "a.rs", "--filename", "b.rs"],
+            "--filename can only be used",
+        ),
+    ];
+
+    for (args, expected_substr) in cases {
+        let out = mercury(dir.path(), &cfg)
+            .args(*args)
+            .write_stdin("fn a() {}\n")
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(expected_substr),
+            "args={args:?}: expected `{expected_substr}` in stderr, got: {stderr}"
+        );
+    }
+    assert_eq!(stub.count(), 0, "usage errors must not call provider");
+}
+
+#[test]
+fn edit_diff_headers_pass_git_apply_check_for_relative_dot_and_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed");
+
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let file = src_dir.join("foo.rs");
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn a() {\n    let x = 1;\n}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let abs_path = file.display().to_string();
+    for target in ["src/foo.rs", "./src/foo.rs", abs_path.as_str()] {
+        let out = mercury(dir.path(), &cfg)
+            .args(["edit", target, "-i", "add x"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let diff = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            diff.starts_with("--- a/src/foo.rs\n+++ b/src/foo.rs\n"),
+            "target={target}: expected normalized header, got:\n{diff}"
+        );
+
+        let mut child = std::process::Command::new("git")
+            .args(["apply", "--check", "-"])
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git apply");
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(diff.as_bytes())
+            .unwrap();
+        let apply_out = child.wait_with_output().unwrap();
+        assert!(
+            apply_out.status.success(),
+            "git apply --check failed for target={target}: {}",
+            String::from_utf8_lossy(&apply_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn init_mcp_dry_run_emits_normalized_diff_headers_without_double_slashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("CODEX_HOME")
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("--- a/"),
+        "expected unified diff:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("a//") && !stdout.contains("b//"),
+        "expected no double slashes in codex dry-run diff:\n{stdout}"
+    );
+
+    let cursor_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["init", "--mcp", "cursor", "--global", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cursor_stdout = String::from_utf8(cursor_out.stdout).unwrap();
+    assert!(
+        cursor_stdout.contains("--- a/"),
+        "expected unified diff:\n{cursor_stdout}"
+    );
+    assert!(
+        !cursor_stdout.contains("a//") && !cursor_stdout.contains("b//"),
+        "expected no double slashes in cursor dry-run diff:\n{cursor_stdout}"
+    );
 }

@@ -886,4 +886,44 @@ BETA_TOKEN = "neighbor-table-secret"
         assert!(json_force.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
         assert!(json_force.preview_diff.contains(REDACTED_VALUE));
     }
+
+    #[test]
+    fn mcp_setup_preview_diffs_normalize_absolute_paths_without_double_slashes() {
+        let env = BTreeMap::new();
+        let toml_plan = plan_toml_merge(
+            Path::new("/tmp/codex/config.toml"),
+            None,
+            "/usr/local/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
+        assert!(
+            toml_plan
+                .preview_diff
+                .starts_with("--- a/tmp/codex/config.toml\n+++ b/tmp/codex/config.toml\n"),
+            "unexpected TOML diff header:\n{}",
+            toml_plan.preview_diff
+        );
+        assert!(!toml_plan.preview_diff.contains("a//"));
+        assert!(!toml_plan.preview_diff.contains("b//"));
+
+        let json_plan = plan_json_merge(
+            Path::new("/tmp/cursor/mcp.json"),
+            None,
+            "/usr/local/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
+        assert!(
+            json_plan
+                .preview_diff
+                .starts_with("--- a/tmp/cursor/mcp.json\n+++ b/tmp/cursor/mcp.json\n"),
+            "unexpected JSON diff header:\n{}",
+            json_plan.preview_diff
+        );
+        assert!(!json_plan.preview_diff.contains("a//"));
+        assert!(!json_plan.preview_diff.contains("b//"));
+    }
 }
