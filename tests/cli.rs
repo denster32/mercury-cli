@@ -15521,3 +15521,26 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     );
     assert_eq!(stub.count(), 32);
 }
+
+#[test]
+fn init_non_interactive_flags_write_starter_config() {
+    for flag in ["--non-interactive", "--yes", "-y"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+            .env_remove("MERCURY_CONFIG")
+            .args(["init", flag])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.starts_with("wrote .mercury.toml\n"),
+            "flag {flag} produced unexpected stdout: {stdout}"
+        );
+        let written = std::fs::read_to_string(dir.path().join(".mercury.toml")).unwrap();
+        assert_eq!(written, mercury::config::STARTER_CONFIG);
+    }
+}
