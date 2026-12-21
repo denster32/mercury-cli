@@ -15522,6 +15522,7 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     assert_eq!(stub.count(), 32);
 }
 
+#[cfg(unix)]
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
