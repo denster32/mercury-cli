@@ -24,6 +24,13 @@ pub const DEFAULT_LIMIT: usize = 20;
 /// Chunk size used when reading seekable log files backward from EOF.
 const TAIL_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Maximum backward timestamp skew tolerated before stopping a reverse `--since` scan early.
+const OUT_OF_ORDER_GRACE_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// Number of consecutive valid timestamps below the grace threshold required before stopping
+/// a reverse `--since` scan early.
+const CONSECUTIVE_OLD_STOP_THRESHOLD: usize = 8;
+
 /// Where a logged model request originated.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -713,7 +720,22 @@ pub struct LogFilter<'a> {
 }
 
 impl LogFilter<'_> {
+    fn has_header_filter(&self) -> bool {
+        self.since_ms.is_some()
+            || self.provider.is_some_and(|p| p != "auto")
+            || self.model.is_some()
+    }
+
     fn matches(&self, provider: &str, model: &str, timestamp: &str) -> bool {
+        let parsed_ts = if self.since_ms.is_some() {
+            parse_utc_timestamp_ms(timestamp)
+        } else {
+            None
+        };
+        self.matches_with_parsed_ts(provider, model, parsed_ts)
+    }
+
+    fn matches_with_parsed_ts(&self, provider: &str, model: &str, parsed_ts: Option<i64>) -> bool {
         if let Some(p) = self.provider.filter(|p| *p != "auto") {
             if provider != p {
                 return false;
@@ -725,7 +747,7 @@ impl LogFilter<'_> {
             }
         }
         if let Some(cutoff) = self.since_ms {
-            let Some(ts) = parse_utc_timestamp_ms(timestamp) else {
+            let Some(ts) = parsed_ts else {
                 return false;
             };
             if ts < cutoff {
@@ -968,33 +990,79 @@ fn for_each_line_reverse<R: Read + Seek>(
     Ok(())
 }
 
-fn read_tail_matching_seekable<R, T, F>(
+/// Lightweight borrowed header used to pre-filter lines during reverse scans
+/// before deserializing full [`LogEntry`] or [`StatsRow`] payloads.
+#[derive(Deserialize)]
+struct LogLineHeader<'a> {
+    #[serde(borrow)]
+    timestamp: Cow<'a, str>,
+    #[serde(borrow)]
+    provider: Cow<'a, str>,
+    #[serde(borrow)]
+    model: Cow<'a, str>,
+}
+
+fn read_reverse_matching_seekable<R, T>(
     reader: &mut R,
     file_len: u64,
     path: &Path,
-    limit: usize,
-    matches: F,
+    filter: &LogFilter<'_>,
 ) -> Result<Vec<T>>
 where
     R: Read + Seek,
     T: serde::de::DeserializeOwned,
-    F: Fn(&T) -> bool,
 {
-    if limit == 0 || file_len == 0 {
+    if filter.limit == Some(0) || file_len == 0 {
         return Ok(Vec::new());
     }
-    let mut collected = Vec::with_capacity(limit.min(1024));
+    let stop_cutoff = filter
+        .since_ms
+        .map(|ms| ms.saturating_sub(OUT_OF_ORDER_GRACE_MS));
+    let use_header_prefilter = filter.has_header_filter();
+    let mut consecutive_old = 0usize;
+    let mut collected = match filter.limit {
+        Some(limit) => Vec::with_capacity(limit.min(1024)),
+        None => Vec::new(),
+    };
     for_each_line_reverse(reader, file_len, path, |line_bytes| {
         let line = std::str::from_utf8(line_bytes)
             .with_context(|| format!("reading line from {}", path.display()))?;
         let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            if let Ok(item) = serde_json::from_str::<T>(trimmed) {
-                if matches(&item) {
-                    collected.push(item);
-                    if collected.len() >= limit {
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        if use_header_prefilter {
+            let Ok(header) = serde_json::from_str::<LogLineHeader<'_>>(trimmed) else {
+                return Ok(true);
+            };
+            let parsed_ts = if filter.since_ms.is_some() {
+                parse_utc_timestamp_ms(header.timestamp.as_ref())
+            } else {
+                None
+            };
+            if let (Some(stop_ms), Some(ts)) = (stop_cutoff, parsed_ts) {
+                if ts < stop_ms {
+                    consecutive_old += 1;
+                    if consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
                         return Ok(false);
                     }
+                } else {
+                    consecutive_old = 0;
+                }
+            }
+            if !filter.matches_with_parsed_ts(
+                header.provider.as_ref(),
+                header.model.as_ref(),
+                parsed_ts,
+            ) {
+                return Ok(true);
+            }
+        }
+        if let Ok(item) = serde_json::from_str::<T>(trimmed) {
+            collected.push(item);
+            if let Some(limit) = filter.limit {
+                if collected.len() >= limit {
+                    return Ok(false);
                 }
             }
         }
@@ -1004,45 +1072,56 @@ where
     Ok(collected)
 }
 
-fn query_tail_records<T, F>(path: &Path, limit: usize, matches: F) -> Result<Vec<T>>
+fn query_reverse_records<T, F>(path: &Path, filter: &LogFilter<'_>, matches: F) -> Result<Vec<T>>
 where
     T: serde::de::DeserializeOwned,
     F: Fn(&T) -> bool,
 {
-    if limit == 0 {
+    if filter.limit == Some(0) {
         return Ok(Vec::new());
     }
     let Some(mut file) = open_log_file_optional(path)? else {
         return Ok(Vec::new());
     };
     if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
-        return read_tail_matching_seekable(&mut file, file_len, path, limit, matches);
+        return read_reverse_matching_seekable(&mut file, file_len, path, filter);
     }
-    // Fallback for non-seekable paths (e.g. FIFOs/streams): bounded VecDeque ring buffer.
-    let mut ring: VecDeque<T> = VecDeque::with_capacity(limit.min(1024));
+    // Fallback for non-seekable paths (e.g. FIFOs/streams).
+    if let Some(limit) = filter.limit {
+        let mut ring: VecDeque<T> = VecDeque::with_capacity(limit.min(1024));
+        for_each_line_forward(file, path, |trimmed| {
+            if let Ok(item) = serde_json::from_str::<T>(trimmed) {
+                if matches(&item) {
+                    if ring.len() == limit {
+                        ring.pop_front();
+                    }
+                    ring.push_back(item);
+                }
+            }
+        })?;
+        return Ok(ring.into_iter().collect());
+    }
+    let mut matched = Vec::new();
     for_each_line_forward(file, path, |trimmed| {
         if let Ok(item) = serde_json::from_str::<T>(trimmed) {
             if matches(&item) {
-                if ring.len() == limit {
-                    ring.pop_front();
-                }
-                ring.push_back(item);
+                matched.push(item);
             }
         }
     })?;
-    Ok(ring.into_iter().collect())
+    Ok(matched)
 }
 
 /// Query matching log entries directly from `path`.
-/// When `filter.limit` is `Some(limit)` on a seekable file, reads backward from EOF in
-/// 64 KiB chunks and stops as soon as `limit` matching entries are collected, returning
-/// them in chronological order.
+/// When `filter.limit` or `filter.since_ms` is set on a seekable file, reads backward from
+/// EOF in 64 KiB chunks and stops early once `limit` entries are collected or timestamps cross
+/// the bounded out-of-order grace cutoff, returning matches in chronological order.
 pub fn query_entries(path: &Path, filter: &LogFilter<'_>) -> Result<Vec<LogEntry>> {
     if filter.limit == Some(0) {
         return Ok(Vec::new());
     }
-    if let Some(limit) = filter.limit {
-        return query_tail_records(path, limit, |e: &LogEntry| {
+    if filter.limit.is_some() || filter.since_ms.is_some() {
+        return query_reverse_records(path, filter, |e: &LogEntry| {
             filter.matches(&e.provider, &e.model, &e.timestamp)
         });
     }
@@ -1066,8 +1145,8 @@ pub fn query_stats(path: &Path, filter: &LogFilter<'_>) -> Result<LogStatsReport
     if filter.limit == Some(0) {
         return Ok(StatsCollector::default().finish());
     }
-    if let Some(limit) = filter.limit {
-        let rows: Vec<StatsRow> = query_tail_records(path, limit, |r: &StatsRow| {
+    if filter.limit.is_some() || filter.since_ms.is_some() {
+        let rows: Vec<StatsRow> = query_reverse_records(path, filter, |r: &StatsRow| {
             filter.matches(&r.provider, &r.model, &r.timestamp)
         })?;
         let mut collector = StatsCollector::default();
@@ -1827,13 +1906,252 @@ mod tests {
             bytes_read: 0,
         };
         let tail_counted: Vec<LogEntry> =
-            read_tail_matching_seekable(&mut counting, file_len, &path, 20, |_| true).unwrap();
+            read_reverse_matching_seekable(&mut counting, file_len, &path, &filter).unwrap();
         assert_eq!(tail_counted.len(), 20);
         assert!(
             counting.bytes_read <= TAIL_CHUNK_SIZE * 2,
             "expected tail scan to read at most 2 chunks ({} bytes), read {} of {} bytes",
             TAIL_CHUNK_SIZE * 2,
             counting.bytes_read,
+            file_len
+        );
+    }
+
+    #[test]
+    fn query_since_parity_across_grace_window_corrupt_and_oversized_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("since_parity.jsonl");
+
+        // Cutoff is 2026-12-18T12:00:00.000Z; grace window reaches down to 10:00:00.000Z.
+        let since_1200 = parse_utc_timestamp_ms("2026-12-18T12:00:00.000Z");
+
+        // Entries older than the grace window before the recent window.
+        let mut old_entries = Vec::new();
+        for i in 0..12_u64 {
+            let mut e = sample_entry(
+                "zenmux",
+                "llada",
+                &format!("2026-12-18T08:{:02}:00.000Z", i),
+                true,
+            );
+            e.latency_ms = 50 + i;
+            old_entries.push(serde_json::to_string(&e).unwrap());
+        }
+
+        // In-window entry followed by out-of-order entries within the 2-hour grace window,
+        // isolated stale entries (< CONSECUTIVE_OLD_STOP_THRESHOLD), invalid timestamps,
+        // corrupt JSON, missing required fields, and an oversized multi-byte UTF-8 entry.
+        let mut in_window_early =
+            sample_entry("openrouter", "deepseek", "2026-12-18T12:05:00.000Z", true);
+        in_window_early.cost_usd = Some(0.015);
+        in_window_early.latency_ms = 310;
+
+        let mut grace_skew = sample_entry("zenmux", "llada", "2026-12-18T10:15:00.000Z", true);
+        grace_skew.latency_ms = 220;
+
+        let stale_isolated = sample_entry("zenmux", "llada", "2026-12-18T07:00:00.000Z", true);
+
+        let invalid_ts = sample_entry("openrouter", "deepseek", "invalid-timestamp", true);
+
+        let mut oversized_in_window =
+            sample_entry("zenmux", "llada", "2026-12-18T12:10:00.000Z", true);
+        let big_utf8 = "日本語🚀éü—".repeat(12_000);
+        assert!(big_utf8.len() > TAIL_CHUNK_SIZE * 2);
+        oversized_in_window.prompt = Some(big_utf8.clone());
+        oversized_in_window.response = Some(big_utf8);
+        oversized_in_window.cost_usd = Some(0.025);
+
+        let mut escaped_model = sample_entry(
+            "openrouter",
+            "deepseek/r1\"escaped",
+            "2026-12-18T12:20:00.000Z",
+            false,
+        );
+        escaped_model.cost_usd = Some(0.005);
+
+        let missing_source = r#"{"timestamp":"2026-12-18T12:25:00.000Z","provider":"openrouter","model":"deepseek","diffusion":true,"latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok"}"#;
+        let missing_diffusion = r#"{"timestamp":"2026-12-18T12:26:00.000Z","source":"cli","provider":"openrouter","model":"deepseek","latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok"}"#;
+
+        let s_early = serde_json::to_string(&in_window_early).unwrap();
+        let s_grace = serde_json::to_string(&grace_skew).unwrap();
+        let s_stale = serde_json::to_string(&stale_isolated).unwrap();
+        let s_invalid_ts = serde_json::to_string(&invalid_ts).unwrap();
+        let s_oversized = serde_json::to_string(&oversized_in_window).unwrap();
+        let s_escaped = serde_json::to_string(&escaped_model).unwrap();
+
+        let mut lines: Vec<&str> = old_entries.iter().map(String::as_str).collect();
+        lines.extend([
+            s_early.as_str(),
+            "{corrupt json",
+            "",
+            s_grace.as_str(),
+            s_stale.as_str(),
+            s_invalid_ts.as_str(),
+            s_oversized.as_str(),
+            missing_source,
+            missing_diffusion,
+            "   ",
+            s_escaped.as_str(),
+        ]);
+        write_jsonl_lines(&path, &lines, "\n", true);
+
+        let filters = [
+            LogFilter {
+                provider: None,
+                model: None,
+                since_ms: since_1200,
+                limit: None,
+            },
+            LogFilter {
+                provider: None,
+                model: None,
+                since_ms: since_1200,
+                limit: Some(20),
+            },
+            LogFilter {
+                provider: None,
+                model: None,
+                since_ms: since_1200,
+                limit: Some(2),
+            },
+            LogFilter {
+                provider: Some("openrouter"),
+                model: None,
+                since_ms: since_1200,
+                limit: None,
+            },
+            LogFilter {
+                provider: Some("openrouter"),
+                model: Some("deepseek/r1\"escaped"),
+                since_ms: since_1200,
+                limit: Some(5),
+            },
+            LogFilter {
+                provider: Some("zenmux"),
+                model: Some("llada"),
+                since_ms: since_1200,
+                limit: Some(20),
+            },
+        ];
+        for filter in &filters {
+            assert_query_parity(&path, filter);
+        }
+    }
+
+    #[test]
+    fn query_since_reads_only_trailing_chunks_on_large_log() {
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: usize,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl<R: Seek> Seek for CountingReader<R> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large_since.jsonl");
+
+        // Write invalid UTF-8 at byte 0 followed by ~500 KiB of old entries (> 6 chunks)
+        // and 5 recent entries. A full scan from byte 0 fails on the invalid UTF-8 line,
+        // whereas reverse `--since` scans must stop after crossing the grace threshold.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\xff\xfe\xfd\n");
+        let payload = "x".repeat(512);
+        for i in 0..800_u64 {
+            let mut e = sample_entry("zenmux", "llada", "2026-12-17T06:00:00.000Z", true);
+            e.latency_ms = i;
+            e.prompt = Some(payload.clone());
+            serde_json::to_writer(&mut raw, &e).unwrap();
+            raw.push(b'\n');
+        }
+        let mut expected_recent = Vec::new();
+        for i in 0..5_u64 {
+            let mut e = sample_entry(
+                if i % 2 == 0 { "openrouter" } else { "zenmux" },
+                "llada",
+                &format!("2026-12-18T12:{:02}:00.000Z", i),
+                true,
+            );
+            e.latency_ms = 1000 + i;
+            e.prompt = Some(payload.clone());
+            serde_json::to_writer(&mut raw, &e).unwrap();
+            raw.push(b'\n');
+            expected_recent.push(e);
+        }
+        assert!(raw.len() > TAIL_CHUNK_SIZE * 6);
+        fs::write(&path, &raw).unwrap();
+
+        // Confirm full forward scan fails at byte 0.
+        assert!(read_entries(&path).is_err());
+
+        let since_1130 = parse_utc_timestamp_ms("2026-12-18T11:30:00.000Z");
+
+        // 1) `--stats --since` (`limit: None`) must succeed without reading byte 0.
+        let stats_filter = LogFilter {
+            provider: None,
+            model: None,
+            since_ms: since_1130,
+            limit: None,
+        };
+        let stats = query_stats(&path, &stats_filter).unwrap();
+        assert_eq!(stats, compute_stats(&expected_recent));
+
+        let file = fs::File::open(&path).unwrap();
+        let file_len = file.metadata().unwrap().len();
+        let mut counting_stats = CountingReader {
+            inner: file,
+            bytes_read: 0,
+        };
+        let stats_rows: Vec<StatsRow> =
+            read_reverse_matching_seekable(&mut counting_stats, file_len, &path, &stats_filter)
+                .unwrap();
+        assert_eq!(stats_rows.len(), 5);
+        assert!(
+            counting_stats.bytes_read <= TAIL_CHUNK_SIZE * 2,
+            "expected --stats --since to read at most 2 chunks ({} bytes), read {} of {} bytes",
+            TAIL_CHUNK_SIZE * 2,
+            counting_stats.bytes_read,
+            file_len
+        );
+
+        // 2) Sparse `--since --limit 20 --provider openrouter` (only 3 matches) must also stop early.
+        let sparse_filter = LogFilter {
+            provider: Some("openrouter"),
+            model: None,
+            since_ms: since_1130,
+            limit: Some(20),
+        };
+        let sparse_entries = query_entries(&path, &sparse_filter).unwrap();
+        let expected_openrouter: Vec<LogEntry> = expected_recent
+            .iter()
+            .filter(|e| e.provider == "openrouter")
+            .cloned()
+            .collect();
+        assert_eq!(sparse_entries, expected_openrouter);
+
+        let file2 = fs::File::open(&path).unwrap();
+        let mut counting_sparse = CountingReader {
+            inner: file2,
+            bytes_read: 0,
+        };
+        let sparse_counted: Vec<LogEntry> =
+            read_reverse_matching_seekable(&mut counting_sparse, file_len, &path, &sparse_filter)
+                .unwrap();
+        assert_eq!(sparse_counted, expected_openrouter);
+        assert!(
+            counting_sparse.bytes_read <= TAIL_CHUNK_SIZE * 2,
+            "expected sparse --since --limit to read at most 2 chunks ({} bytes), read {} of {} bytes",
+            TAIL_CHUNK_SIZE * 2,
+            counting_sparse.bytes_read,
             file_len
         );
     }
@@ -1877,11 +2195,27 @@ mod tests {
         assert_eq!(got, expected[3..].to_vec());
 
         let fifo_writer2 = fifo.clone();
+        let writer_payload2 = payload.clone();
         let writer2 = std::thread::spawn(move || {
-            fs::write(&fifo_writer2, payload).unwrap();
+            fs::write(&fifo_writer2, writer_payload2).unwrap();
         });
         let stats = query_stats(&fifo, &filter).unwrap();
         writer2.join().unwrap();
         assert_eq!(stats, compute_stats(&expected[3..]));
+
+        // Also verify `--since` with `limit: None` falls back cleanly on a non-seekable FIFO.
+        let since_filter = LogFilter {
+            provider: None,
+            model: None,
+            since_ms: parse_utc_timestamp_ms("2026-12-18T11:59:00.000Z"),
+            limit: None,
+        };
+        let fifo_writer3 = fifo.clone();
+        let writer3 = std::thread::spawn(move || {
+            fs::write(&fifo_writer3, payload).unwrap();
+        });
+        let stats_since = query_stats(&fifo, &since_filter).unwrap();
+        writer3.join().unwrap();
+        assert_eq!(stats_since, compute_stats(&expected));
     }
 }
