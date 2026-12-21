@@ -300,9 +300,11 @@ fn tool_list() -> Value {
                     "required": ["id", "ok"]
                 }
             },
-            "verify": verify_schema
+            "verify": verify_schema,
+            "usage": usage_schema,
+            "wall_ms": {"type": "integer"}
         },
-        "required": ["ok", "results"]
+        "required": ["ok", "results", "usage", "wall_ms"]
     });
     // Edits, fills and batches may write files; generation only reads context.
     let write_annotations = json!({
@@ -503,6 +505,8 @@ fn tool_list() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "jobs": {"type": "array", "items": batch_jobs_items_schema},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns shared by all jobs in this batch."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding batch-level context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
                     "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
                     "write": {"type": "boolean", "default": false},
@@ -597,6 +601,10 @@ struct GenerateArgs {
 #[derive(Debug, Deserialize, Serialize)]
 struct BatchArgs {
     jobs: Vec<Value>,
+    #[serde(default, alias = "context")]
+    context_files: Vec<PathBuf>,
+    #[serde(default)]
+    include_ignored: bool,
     #[serde(flatten)]
     overrides: ExecOverrides,
     #[serde(flatten)]
@@ -675,6 +683,9 @@ impl ToolArgs for GenerateArgs {
 impl ToolArgs for BatchArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "jobs",
+        "context_files",
+        "context",
+        "include_ignored",
         "no_instructions",
         "skip_safety_guards",
         "fail_fast",
@@ -987,6 +998,14 @@ async fn call_tool(
                     McpError::ToolExecution(e)
                 }
             })?;
+            let shared_context = ops::read_context_with_options(
+                &parsed.context_files,
+                ops::ContextOptions {
+                    include_ignored: parsed.include_ignored,
+                },
+            )
+            .await
+            .map_err(McpError::ToolExecution)?;
             let (_guard, normalized_paths) = if write && !dry_run {
                 let target_paths: Vec<PathBuf> = jobs
                     .iter()
@@ -1003,6 +1022,7 @@ async fn call_tool(
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
+            opts.context = shared_context;
             if parsed.no_instructions {
                 opts.instructions = None;
             }
@@ -1962,6 +1982,8 @@ mod tests {
             "mercury_batch",
             &BatchArgs {
                 jobs: vec![json!({"op": "gen", "prompt": "hi"})],
+                context_files: vec![PathBuf::from("ctx.rs")],
+                include_ignored: true,
                 overrides,
                 verify,
                 no_instructions: true,
@@ -1969,7 +1991,7 @@ mod tests {
                 fail_fast: true,
                 dry_run: true,
             },
-            &[],
+            &["context"],
         );
 
         // Verify mercury_batch jobs.items oneOf variants stay in sync with batch.rs allowlists.
@@ -2388,7 +2410,7 @@ mod tests {
         let client = test_client();
         let base = default_options(1);
 
-        // Missing context file in mercury_batch is a runtime I/O error (not UsageError).
+        // Missing batch-level context file in mercury_batch fails fast as a runtime I/O error (not UsageError).
         let batch_io_err = handle(
             &client,
             &base,
@@ -2399,10 +2421,10 @@ mod tests {
                 "params": {
                     "name": "mercury_batch",
                     "arguments": {
+                        "context_files": ["/nonexistent/mercury_mcp_missing_batch_ctx.txt"],
                         "jobs": [{
                             "op": "gen",
-                            "prompt": "hello",
-                            "context": ["/nonexistent/mercury_mcp_missing_ctx.txt"]
+                            "prompt": "hello"
                         }]
                     }
                 }
@@ -2415,7 +2437,10 @@ mod tests {
         let text = batch_io_err["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("");
-        assert!(text.contains("jobs[0]"), "got: {text}");
+        assert!(
+            text.contains("mercury_mcp_missing_batch_ctx.txt"),
+            "got: {text}"
+        );
         assert!(!text.contains("batch line"), "got: {text}");
     }
 
@@ -3053,5 +3078,166 @@ mod tests {
                 "reply: {reply}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mercury_batch_emits_usage_and_wall_ms_and_shares_deduplicated_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared.rs");
+        let extra = dir.path().join("extra.rs");
+        let target_edit = dir.path().join("edit.rs");
+        let target_fill = dir.path().join("fill.rs");
+        std::fs::write(
+            &shared,
+            "pub const SHARED_TOKEN: &str = \"SHARED_CTX_MARKER\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &extra,
+            "pub const EXTRA_TOKEN: &str = \"EXTRA_CTX_MARKER\";\n",
+        )
+        .unwrap();
+        std::fs::write(&target_edit, "fn old() {}\n").unwrap();
+        std::fs::write(&target_fill, "fn run() {\n    // MERCURY:FILL body\n}\n").unwrap();
+
+        let (client, recorded) = crate::test_support::mock_client("```rust\nfn updated() {}\n```");
+        let base = default_options(1);
+
+        // Verify outputSchema declares required usage and wall_ms.
+        let tools = tool_list();
+        let batch_tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mercury_batch")
+            .unwrap();
+        let req_fields: Vec<&str> = batch_tool["outputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(req_fields.contains(&"usage"), "required: {req_fields:?}");
+        assert!(req_fields.contains(&"wall_ms"), "required: {req_fields:?}");
+
+        // Normal run with batch-level context_files and overlapping per-job context.
+        let shared_alias = dir.path().join(".").join("shared.rs");
+        let resp = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "context_files": [shared],
+                        "jobs": [
+                            {"id": "e1", "op": "edit", "file": target_edit, "instruction": "rename", "context": [shared_alias, extra]},
+                            {"id": "f1", "op": "fill", "file": target_fill},
+                            {"id": "g1", "op": "gen", "prompt": "write code", "context": [shared_alias]}
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "resp: {resp}");
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["ok"], true);
+        assert!(sc["usage"]["prompt_tokens"].is_u64());
+        assert!(sc["usage"]["completion_tokens"].is_u64());
+        assert!(sc["wall_ms"].is_u64());
+
+        // Every job received SHARED_CTX_MARKER exactly once (no duplication on e1 or g1).
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            for (idx, body) in calls.iter().enumerate() {
+                let body_str = body.to_string();
+                let count = body_str.matches("SHARED_CTX_MARKER").count();
+                assert_eq!(
+                    count, 1,
+                    "job {idx} should include shared context once, got {count}"
+                );
+            }
+            assert_eq!(calls[0].to_string().matches("EXTRA_CTX_MARKER").count(), 1);
+        }
+
+        // Dry-run also emits top-level usage and wall_ms, and accepts `context` alias.
+        let dry_resp = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "dry_run": true,
+                        "context": [shared],
+                        "jobs": [
+                            {"id": "g1", "op": "gen", "prompt": "say hi"}
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dry_resp["result"]["isError"], false, "dry_resp: {dry_resp}");
+        let dry_sc = &dry_resp["result"]["structuredContent"];
+        assert_eq!(dry_sc["dry_run"], true);
+        assert!(dry_sc["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+        assert!(dry_sc["wall_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn mercury_batch_isolates_missing_gen_context_when_fail_fast_disabled() {
+        let (client, _recorded) = crate::test_support::mock_client("hello");
+        let base = default_options(1);
+
+        let resp = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_batch",
+                    "arguments": {
+                        "fail_fast": false,
+                        "jobs": [
+                            {"id": "bad", "op": "gen", "prompt": "p1", "context": ["/nonexistent/mcp_gen_missing.txt"]},
+                            {"id": "good", "op": "gen", "prompt": "p2"}
+                        ]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(resp.get("error").is_none(), "resp: {resp}");
+        assert_eq!(resp["result"]["isError"], true);
+        let sc = &resp["result"]["structuredContent"];
+        assert_eq!(sc["ok"], false);
+        assert_eq!(sc["results"].as_array().unwrap().len(), 2);
+        assert_eq!(sc["results"][0]["id"], "bad");
+        assert_eq!(sc["results"][0]["ok"], false);
+        assert!(
+            sc["results"][0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mcp_gen_missing.txt"),
+            "sc: {sc}"
+        );
+        assert_eq!(sc["results"][1]["id"], "good");
+        assert_eq!(sc["results"][1]["ok"], true);
+        assert!(sc["usage"]["prompt_tokens"].is_u64());
+        assert!(sc["wall_ms"].is_u64());
     }
 }

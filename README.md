@@ -73,9 +73,9 @@ mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --n
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line
-# (with --json: one object with ok, results and verify).
+# (with --json: one object with ok, results, usage, wall_ms, and optional verify).
 mercury batch jobs.jsonl --write
-mercury batch jobs.jsonl --verify "cargo check"
+mercury batch jobs.jsonl -c types.rs --verify "cargo check"            # shared -c/--context (and --include-ignored) merged into every job without duplicates
 mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop dispatching on first error and save failed/skipped/reverted lines for replay
 
 # Inspect, benchmark, request logs, and shell completions.
@@ -165,7 +165,7 @@ ZENMUX_API_KEY = "your-zenmux-key"
 }
 ```
 
-Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
+Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `context_files` / `include_ignored` / `fail_fast` / `no_instructions`), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
 
 ## Configuration
 

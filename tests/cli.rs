@@ -15521,3 +15521,188 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     );
     assert_eq!(stub.count(), 32);
 }
+
+#[test]
+fn batch_json_emits_usage_and_wall_ms_while_jsonl_stays_line_per_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_file = dir.path().join("edit.rs");
+    std::fs::write(&edit_file, "fn old() {}\n").unwrap();
+
+    let stub = Stub::start(move |_req, _n| {
+        (
+            200,
+            json!({
+                "choices": [{"message": {"content": "```rust\nfn new_fn() {}\n```"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20}
+            }),
+        )
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            "default = \"stub\"\nfallback = []\n\
+             [providers.stub]\nbase_url = \"{}\"\nmodel = \"m\"\n\
+             price_in_per_mtok = 1.0\nprice_out_per_mtok = 2.0\n",
+            stub.url
+        ),
+    );
+    let jobs = format!(
+        "{}\n{}\n",
+        json!({"id": "e1", "op": "edit", "file": edit_file, "instruction": "rename"}),
+        json!({"id": "g1", "op": "gen", "prompt": "say hi"}),
+    );
+
+    // 1. --json normal run emits top-level usage and wall_ms.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "batch"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["usage"]["prompt_tokens"], 160);
+    assert_eq!(report["usage"]["completion_tokens"], 40);
+    assert!(report["usage"]["cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(report["wall_ms"].is_u64());
+
+    // 2. --json --dry-run aggregates dry-run estimates into top-level usage and wall_ms.
+    let dry_out = mercury(dir.path(), &cfg)
+        .args(["--json", "--dry-run", "batch"])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_report: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_report["ok"], true);
+    assert_eq!(dry_report["dry_run"], true);
+    assert!(dry_report["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(dry_report["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+    assert!(dry_report["usage"]["cost_usd"].as_f64().unwrap() > 0.0);
+    assert!(dry_report["wall_ms"].is_u64());
+
+    // 3. Plain JSONL stdout remains one line per job (no summary line).
+    let jsonl_out = mercury(dir.path(), &cfg)
+        .args(["batch"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let lines: Vec<&str> = std::str::from_utf8(&jsonl_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 JSONL lines, got: {lines:?}");
+}
+
+#[test]
+fn batch_isolates_missing_gen_context_and_writes_failed_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed_out = dir.path().join("failed.jsonl");
+    let stub = Stub::start(|_req, _n| (200, reply("hello world")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let bad_line = json!({
+        "id": "bad_gen",
+        "op": "gen",
+        "prompt": "summarize",
+        "context": [dir.path().join("does_not_exist.txt")]
+    })
+    .to_string();
+    let good_line = json!({
+        "id": "good_gen",
+        "op": "gen",
+        "prompt": "say hi"
+    })
+    .to_string();
+    let stdin = format!("{bad_line}\n{good_line}\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "batch",
+            "--failed-out",
+            failed_out.to_str().unwrap(),
+        ])
+        .write_stdin(stdin)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["results"][0]["id"], "bad_gen");
+    assert_eq!(report["results"][0]["ok"], false);
+    assert!(
+        report["results"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does_not_exist.txt"),
+        "report: {report}"
+    );
+    assert_eq!(report["results"][1]["id"], "good_gen");
+    assert_eq!(report["results"][1]["ok"], true);
+    assert_eq!(stub.count(), 1);
+
+    let failed_content = std::fs::read_to_string(&failed_out).unwrap();
+    assert_eq!(failed_content.trim(), bad_line);
+}
+
+#[test]
+fn batch_shared_context_flag_dedups_and_fails_fast_on_missing_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_ctx = dir.path().join("shared_types.rs");
+    let edit_file = dir.path().join("edit.rs");
+    let fill_file = dir.path().join("fill.rs");
+    std::fs::write(&shared_ctx, "pub struct SharedType;\n").unwrap();
+    std::fs::write(&edit_file, "fn old() {}\n").unwrap();
+    std::fs::write(&fill_file, "fn run() {\n    // MERCURY:FILL body\n}\n").unwrap();
+
+    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_bodies);
+    let stub = Stub::start(move |req, _n| {
+        seen_bg.lock().unwrap().push(req.to_string());
+        (200, reply("```rust\nfn updated() {}\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let shared_alias = dir.path().join(".").join("shared_types.rs");
+    let jobs = format!(
+        "{}\n{}\n{}\n",
+        json!({"id": "e1", "op": "edit", "file": edit_file, "instruction": "update", "context": [shared_alias]}),
+        json!({"id": "f1", "op": "fill", "file": fill_file}),
+        json!({"id": "g1", "op": "gen", "prompt": "use SharedType", "context": [shared_alias]}),
+    );
+
+    mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "-c", shared_ctx.to_str().unwrap()])
+        .write_stdin(jobs.clone())
+        .assert()
+        .success();
+
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    for (idx, body) in bodies.iter().enumerate() {
+        assert_eq!(
+            body.matches("pub struct SharedType;").count(),
+            1,
+            "job {idx} should include shared context exactly once"
+        );
+    }
+
+    // Missing batch-level -c path fails fast before launching any jobs.
+    let before = stub.count();
+    mercury(dir.path(), &cfg)
+        .args(["--json", "batch", "-c", "/nonexistent/batch_shared_ctx.rs"])
+        .write_stdin(jobs)
+        .assert()
+        .code(1);
+    assert_eq!(
+        stub.count(),
+        before,
+        "missing batch-level -c must fail before calling provider"
+    );
+}

@@ -210,6 +210,12 @@ enum Command {
     /// Run many edit/fill/gen jobs from a JSONL file (`-` or omitted: stdin). Emits JSONL (one JSON object with --json).
     Batch {
         file: Option<PathBuf>,
+        /// Read-only reference file, directory, or glob pattern to include for all jobs (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
         /// Skip project and global config instructions for all jobs in this batch.
         #[arg(long)]
         no_instructions: bool,
@@ -1125,6 +1131,8 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Batch {
             file,
+            context,
+            include_ignored,
             no_instructions,
             no_edit_guards,
             failed_out,
@@ -1140,6 +1148,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 _ => read_stdin()?,
             };
             let jobs = batch::parse(&input).await?;
+            let shared_context =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
             let n = jobs.len();
             let raw_lines: Vec<String> = if failed_out.is_some() && !ctx.g.dry_run {
                 jobs.iter().map(|j| j.raw_line().to_string()).collect()
@@ -1151,6 +1162,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
+                context: shared_context,
                 instructions: (!no_instructions)
                     .then(|| ctx.cfg.instructions.clone())
                     .flatten(),
@@ -2458,6 +2470,8 @@ mod tests {
         for file in [None, Some(PathBuf::from("-"))] {
             let cmd = Command::Batch {
                 file,
+                context: vec![],
+                include_ignored: false,
                 no_instructions: false,
                 no_edit_guards: false,
                 failed_out: None,
@@ -2498,6 +2512,8 @@ mod tests {
 
         let with_file = Command::Batch {
             file: Some(PathBuf::from("jobs.jsonl")),
+            context: vec![],
+            include_ignored: false,
             no_instructions: false,
             no_edit_guards: false,
             failed_out: None,

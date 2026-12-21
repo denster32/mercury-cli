@@ -27,8 +27,8 @@ mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --ve
 # 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
 
-# 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
-mercury batch jobs.jsonl --verify "cargo check -q" --failed-out failed.jsonl
+# 4. Many independent jobs at once (supports shared -c/--context, --verify with rollback, --fail-fast, and --failed-out replay)
+mercury batch jobs.jsonl -c path/types.rs --verify "cargo check -q" --failed-out failed.jsonl
 mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl
 
 # Free-form generation (stdin works)
@@ -62,8 +62,8 @@ Useful flags:
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, and `init --mcp`).
 - `--no-log` (or `MERCURY_NO_LOG=1`): disable appending to the JSONL request log for this invocation.
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
-- `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
-- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
+- `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, `gen`, and `batch`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`); on `batch`, shared context is merged into every job without duplicating identical paths.
+- `--include-ignored` (on `edit`, `fill`, `gen`, and `batch`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
 - `--system TEXT` (on `edit`, `fill`, and `gen`): pass a per-call system rule (appended after the built-in edit/fill system prompt and any project instructions from `.mercury.toml`).
 - `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
@@ -74,7 +74,7 @@ Useful flags:
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
-- `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`). Supported on all commands except `completions`, `gen --stream`, and `mcp`.
+- `--json`: emit a structured report on stdout—per-file/per-job results plus top-level `ok`, `usage` (tokens, `cost_usd`), `wall_ms`, and optional `verify` (command, `passed`, `output_tail`) across `edit`, `fill`, and `batch`. Supported on all commands except `completions`, `gen --stream`, and `mcp`.
 - `providers [-v|--verbose]`: list configured providers with pricing (`$in/$out` or `unpriced`), `usage-cost` billing mode, `timeout <N>s`, missing key env var names (`no $VAR`), and profile names; pass `--verbose` to also print `extra` fields and per-profile parameter values. Under `--json`, each provider object includes `name`, `base_url`, `model`, `diffusion`, `api_key_env`, `profiles`, `ready`, `price_in_per_mtok`, `price_out_per_mtok`, `request_usage_cost`, `timeout_secs`, `extra`, and `profile_params`.
 - `config [show|path]`: inspect merged settings, effective `[logging]` settings (including `MERCURY_NO_LOG` / `MERCURY_LOG_FILE` `env` overrides), active `instructions`/`instructions_file` (truncated preview by default, full text with `-v`/`--verbose`), per-setting source attribution (`preset`, `global`, `project`, `explicit`, `env`), redacted provider config (`show`, default), or resolved global/project/explicit config paths (`path`) completely offline (supports `--json` with structured `logging` and `instructions` objects, and `--config`).
 - `bench [--runs N]`: probe every ready configured provider concurrently (bounded by `-j` / `--concurrency` or config `concurrency`, or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `completed_runs`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
@@ -215,6 +215,8 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `jobs` | `object[]` | yes | — | Discriminated `oneOf` job objects: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `id`, `lines`/`regex`/`symbol` (`edit`), `marker`/`hint` (`fill`), `code`/`code_only`/`schema` (`gen`), `context`/`context_files`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, `profile`, and `skip_safety_guards` (`edit`). |
+| `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns shared by all jobs in this batch (alias: `context`; CLI: `-c` / `--context`). Merged with per-job context without duplicating identical paths. |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding batch-level `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
