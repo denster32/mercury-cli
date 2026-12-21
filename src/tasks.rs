@@ -885,6 +885,8 @@ impl From<&Completion> for Meta {
 pub struct TaskError {
     pub message: String,
     pub meta: Meta,
+    /// True when the failure is a cut-off (`finish_reason=length`) completion.
+    pub truncated: bool,
 }
 
 impl TaskError {
@@ -892,6 +894,14 @@ impl TaskError {
         Self {
             message: message.into(),
             meta,
+            truncated: false,
+        }
+    }
+
+    pub fn truncated(message: impl Into<String>, meta: Meta) -> Self {
+        Self {
+            truncated: true,
+            ..Self::new(message, meta)
         }
     }
 }
@@ -982,6 +992,10 @@ pub struct GenResult {
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
 pub struct TruncatedError;
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct TruncatedMessage(pub String);
 
 #[cfg(test)]
 thread_local! {
@@ -1605,7 +1619,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     let meta = Meta::from(&c);
     if c.truncated() {
-        return Err(TaskError::new(
+        return Err(TaskError::truncated(
             format!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol."),
             meta,
         )
@@ -1802,6 +1816,8 @@ pub(crate) async fn fill_with_concurrency(
     struct HoleResult {
         completion: Option<Completion>,
         outcome: std::result::Result<String, String>,
+        truncated: bool,
+        source: Option<anyhow::Error>,
     }
 
     let hole_results =
@@ -1832,6 +1848,8 @@ pub(crate) async fn fill_with_concurrency(
                         return HoleResult {
                             completion: None,
                             outcome: Err(msg),
+                            truncated: false,
+                            source: Some(e.into()),
                         };
                     }
                 };
@@ -1841,6 +1859,8 @@ pub(crate) async fn fill_with_concurrency(
                         outcome: Err(format!(
                             "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
                         )),
+                        truncated: true,
+                        source: None,
                     };
                 }
                 let filled = extract_code(&c.text);
@@ -1848,11 +1868,15 @@ pub(crate) async fn fill_with_concurrency(
                     return HoleResult {
                         completion: Some(c),
                         outcome: Err(format!("{loc}: model returned an empty fill")),
+                        truncated: false,
+                        source: None,
                     };
                 }
                 HoleResult {
                     completion: Some(c),
                     outcome: Ok(filled),
+                    truncated: false,
+                    source: None,
                 }
             }
         })
@@ -1861,9 +1885,15 @@ pub(crate) async fn fill_with_concurrency(
     let mut completions = Vec::with_capacity(hole_results.len());
     let mut filled_snippets = Vec::with_capacity(hole_results.len());
     let mut errors = Vec::new();
+    let mut any_truncated = false;
+    let mut first_source = None;
     for res in hole_results {
         if let Some(c) = res.completion {
             completions.push(c);
+        }
+        any_truncated |= res.truncated;
+        if first_source.is_none() {
+            first_source = res.source;
         }
         match res.outcome {
             Ok(filled) => filled_snippets.push(filled),
@@ -1874,7 +1904,20 @@ pub(crate) async fn fill_with_concurrency(
     if !errors.is_empty() {
         let message = errors.join("\n");
         if !completions.is_empty() {
-            return Err(TaskError::new(message, aggregate_meta(&completions)).into());
+            let meta = aggregate_meta(&completions);
+            let err = if any_truncated {
+                TaskError::truncated(message, meta)
+            } else {
+                TaskError::new(message, meta)
+            };
+            return Err(err.into());
+        }
+        // A lone provider failure keeps its original error so callers can
+        // classify it (rate limit, timeout, budget, ...).
+        if let (Some(src), 1) = (first_source, errors.len()) {
+            if !multi {
+                return Err(src);
+            }
         }
         return Err(anyhow!(message));
     }

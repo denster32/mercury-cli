@@ -86,6 +86,14 @@ pub struct LogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<String>,
@@ -1310,6 +1318,10 @@ mod tests {
             fell_back_from: Vec::new(),
             status: if ok { LogStatus::Ok } else { LogStatus::Error },
             error: if ok { None } else { Some("timeout".into()) },
+            error_code: if ok { None } else { Some("timeout".into()) },
+            retryable: if ok { None } else { Some(true) },
+            http_status: None,
+            retry_after_ms: None,
             prompt: None,
             response: None,
         }
@@ -2217,5 +2229,25 @@ mod tests {
         let stats_since = query_stats(&fifo, &since_filter).unwrap();
         writer3.join().unwrap();
         assert_eq!(stats_since, compute_stats(&expected));
+    }
+
+    #[test]
+    fn log_entry_deserializes_legacy_lines_and_roundtrips_error_metadata() {
+        let legacy = r#"{"timestamp":"2026-12-18T12:00:00.000Z","source":"cli","provider":"zenmux","model":"llada","diffusion":true,"latency_ms":50,"prompt_tokens":0,"completion_tokens":0,"status":"error","error":"HTTP 429"}"#;
+        let parsed: LogEntry = serde_json::from_str(legacy).expect("legacy log line parses");
+        assert_eq!(parsed.status, LogStatus::Error);
+        assert_eq!(parsed.error_code, None);
+        assert_eq!(parsed.retryable, None);
+        assert_eq!(parsed.http_status, None);
+        assert_eq!(parsed.retry_after_ms, None);
+
+        let mut structured = parsed.clone();
+        structured.error_code = Some("rate_limited".into());
+        structured.retryable = Some(true);
+        structured.http_status = Some(429);
+        structured.retry_after_ms = Some(1000);
+        let serialized = serde_json::to_string(&structured).unwrap();
+        let roundtrip: LogEntry = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, structured);
     }
 }

@@ -513,9 +513,11 @@ pub(crate) async fn run_with_report_and_normalized(
             let sem = Arc::clone(&sem);
             async move {
                 let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
-                        json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
-                    ),
+                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(job_error_json(
+                        &id,
+                        dup.map(|e| e.to_string()).unwrap_or_default(),
+                        &crate::ErrorInfo::usage(),
+                    )),
                     Job::File {
                         id,
                         job,
@@ -532,9 +534,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                 if fail_fast {
                                     stop.store(true, Ordering::Release);
                                 }
-                                return JobOutcome::Json(
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
+                                return JobOutcome::Json(job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ));
                             }
                         };
                         if !context.is_empty() {
@@ -549,9 +553,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                     if fail_fast {
                                         stop.store(true, Ordering::Release);
                                     }
-                                    return JobOutcome::Json(
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                    );
+                                    return JobOutcome::Json(job_error_json(
+                                        &id,
+                                        format!("{e:#}"),
+                                        &crate::ErrorInfo::from_anyhow(&e),
+                                    ));
                                 }
                             }
                         }
@@ -590,9 +596,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                 if fail_fast {
                                     stop.store(true, Ordering::Release);
                                 }
-                                return JobOutcome::Json(
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
+                                return JobOutcome::Json(job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ));
                             }
                         };
                         if !no_instructions && req.instructions.is_none() {
@@ -618,9 +626,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                     "ok": true,
                                     "dry_run": preview,
                                 }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
+                                Err(e) => job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
                             }
                         } else {
                             let _permit = sem.acquire().await.expect("semaphore open");
@@ -631,9 +641,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                     "id": id, "ok": !r.truncated, "output": r.output,
                                     "truncated": r.truncated, "meta": r.meta
                                 }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
+                                Err(e) => job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
                             }
                         };
                         JobOutcome::Json(v)
@@ -646,11 +658,11 @@ pub(crate) async fn run_with_report_and_normalized(
             }
         },
         |(job, _dup)| {
-            JobOutcome::Json(json!({
-                "id": job.id().clone(),
-                "ok": false,
-                "error": fail_fast_reason
-            }))
+            JobOutcome::Json(job_error_json(
+                job.id(),
+                fail_fast_reason,
+                &crate::ErrorInfo::cancelled(),
+            ))
         },
     )
     .await;
@@ -679,6 +691,12 @@ pub(crate) async fn run_with_report_and_normalized(
         .collect();
 
     BatchReport { results, verify }
+}
+
+fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {
+    let mut v = info.to_error_envelope(&msg.into());
+    v["id"] = id.clone();
+    v
 }
 
 /// Run all jobs; returns one JSON value per job in input order.
