@@ -36,8 +36,8 @@ cargo install --git https://github.com/denster32/mercury-cli
 | Preset | What it is | Setup |
 |---|---|---|
 | `local` | Your own diffusion LLM server (default model `inclusionAI/LLaDA2.1-mini`, Apache-2.0) | `export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1` |
-| `zenmux` | Hosted LLaDA 2.1 flash diffusion LLM ($0.28 / $2.85 per M tokens in/out) | `export ZENMUX_API_KEY=...` |
-| `openrouter` | Fast, cheap autoregressive fallback (`deepseek/deepseek-v4-flash` by default; OpenRouter lists no diffusion models right now) | `export OPENROUTER_API_KEY=...` |
+| `zenmux` | Hosted LLaDA 2.1 flash diffusion LLM ($0.28 / $2.85 per M tokens in/out) | `mercury keys set zenmux` (or `export ZENMUX_API_KEY=...`) |
+| `openrouter` | Fast, cheap autoregressive fallback (`deepseek/deepseek-v4-flash` by default; OpenRouter lists no diffusion models right now) | `mercury keys set openrouter` (or `export OPENROUTER_API_KEY=...`) |
 
 Run a local diffusion model with SGLang (needs a GPU):
 
@@ -57,9 +57,10 @@ mercury doctor
 ## Commands
 
 ```bash
-# Edit: one instruction, any number of files, run in parallel. Prints a diff by default.
+# Edit: one instruction, any number of files, directories, or globs, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
+mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write   # native .gitignore-aware glob & directory expansion (add --include-ignored for ignored/hidden files)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
@@ -68,8 +69,9 @@ mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # rea
 mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
 cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # stdin filter mode: writes edited code to stdout (stats on stderr)
 
-# Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
+# Fill: put one or more `MERCURY:FILL <hint>` lines across files, directories, or globs and fill them in parallel (directories/globs skip unmarked files).
 mercury fill src/parse.rs src/format.rs --write
+mercury fill src/ --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
@@ -92,6 +94,7 @@ mercury config                                                     # show merged
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
+mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
 # Agents: run as an MCP tool server (add --dry-run for read-only preview mode).
@@ -221,7 +224,7 @@ api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`. Process environment variables always take precedence over keys stored via `mercury keys set`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
