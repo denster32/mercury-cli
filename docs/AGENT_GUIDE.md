@@ -20,12 +20,14 @@ Do it yourself when the change needs investigation, design decisions, multi-step
 mercury edit path/a.rs path/b.rs -i "<precise instruction>"
 mercury edit path/big.rs --symbol parse_config -i "<precise instruction>"
 mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruction>"
+cat path/a.rs | mercury edit - --filename path/a.rs -i "<precise instruction>"   # stdin filter mode: writes edited code to stdout
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
 mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
 
 # 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
+cat path/a.py | mercury fill - --filename path/a.py                              # stdin filter mode: writes filled code to stdout
 
 # 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
 mercury batch jobs.jsonl --verify "cargo check -q" --failed-out failed.jsonl

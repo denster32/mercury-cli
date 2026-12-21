@@ -147,10 +147,14 @@ enum Command {
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
+    /// Apply one instruction to one or more files (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
+        /// Target file paths (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
+        #[arg(long, value_name = "PATH")]
+        filename: Option<PathBuf>,
         /// The change to make (`-` reads it from stdin).
         #[arg(short, long)]
         instruction: String,
@@ -184,10 +188,14 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel), or `-` to filter stdin to stdout.
     Fill {
+        /// Target file paths (`-` reads a single file from stdin and writes the filled code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
+        #[arg(long, value_name = "PATH")]
+        filename: Option<PathBuf>,
         /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
@@ -644,7 +652,14 @@ fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
     )
 }
 
-fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputMode {
+    Diff,
+    Write,
+    StdinFilter,
+}
+
+fn print_report(ctx: &Ctx, report: &RunReport, mode: OutputMode) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
         println!(
@@ -657,7 +672,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: error: {e}");
             } else if let Some(p) = &f.dry_run {
                 println!("{}", fmt_dry_run_summary(&f.path, p));
-            } else if !write {
+            } else if mode == OutputMode::StdinFilter {
+                if let Some(content) = &f.new_content {
+                    print!("{content}");
+                }
+            } else if mode == OutputMode::Diff {
                 if f.changed {
                     if color {
                         print!("{}", tasks::colorize_diff(&f.diff));
@@ -1163,6 +1182,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Edit {
             files,
+            filename,
             instruction,
             lines,
             regex,
@@ -1175,6 +1195,7 @@ async fn run(cli: Cli) -> Result<u8> {
             no_edit_guards,
             apply,
         } => {
+            let stdin_target = has_stdin_target(&files);
             let instruction = if instruction == "-" {
                 read_stdin()?
             } else {
@@ -1189,33 +1210,38 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            let task = FileTask::Edit {
+                instruction,
+                lines,
+                regex,
+                symbol,
+                system,
+                no_instructions,
+                skip_safety_guards: no_edit_guards,
+            };
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            if stdin_target {
+                let original = read_stdin()?;
+                let job = FileJob {
+                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
+                    task,
+                };
+                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+            }
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Edit {
-                        instruction: instruction.clone(),
-                        lines: lines.clone(),
-                        regex: regex.clone(),
-                        symbol: symbol.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                        skip_safety_guards: no_edit_guards,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, jobs, apply, ctx_files, max_tokens).await
         }
         Command::Fill {
             files,
+            filename,
             hint,
             marker,
             context,
@@ -1225,27 +1251,32 @@ async fn run(cli: Cli) -> Result<u8> {
             max_tokens,
             apply,
         } => {
+            let stdin_target = has_stdin_target(&files);
+            let task = FileTask::Fill {
+                marker: Some(marker),
+                hint,
+                system,
+                no_instructions,
+            };
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            if stdin_target {
+                let original = read_stdin()?;
+                let job = FileJob {
+                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
+                    task,
+                };
+                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+            }
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Fill {
-                        marker: Some(marker.clone()),
-                        hint: hint.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, jobs, apply, ctx_files, max_tokens).await
         }
         Command::Batch {
             file,
@@ -1537,7 +1568,34 @@ async fn run_file_jobs(
     })
     .await;
     progress.finish();
-    Ok(print_report(ctx, &report, write))
+    let mode = if write {
+        OutputMode::Write
+    } else {
+        OutputMode::Diff
+    };
+    Ok(print_report(ctx, &report, mode))
+}
+
+async fn run_stdin_file_job(
+    ctx: &Ctx,
+    job: FileJob,
+    original: String,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    let client = ctx.client()?;
+    let opts = RunOptions {
+        dry_run: ctx.g.dry_run,
+        concurrency: ctx.concurrency(),
+        context,
+        instructions: ctx.cfg.instructions.clone(),
+        temperature: ctx.g.temperature,
+        max_tokens,
+        skip_safety_guards: false,
+        ..Default::default()
+    };
+    let report = ops::run_in_memory_job(&client, &job, original, &opts).await;
+    Ok(print_report(ctx, &report, OutputMode::StdinFilter))
 }
 
 #[derive(Serialize)]
@@ -2130,6 +2188,10 @@ fn check_dry_run(
     Some(emit_usage_error(msg, json, stdout, stderr))
 }
 
+fn has_stdin_target(files: &[PathBuf]) -> bool {
+    files.iter().any(|p| p.as_os_str() == "-")
+}
+
 fn check_usage(
     command: &Command,
     stdin_is_terminal: bool,
@@ -2176,6 +2238,30 @@ fn check_usage(
         Command::Gen {
             prompt: Some(p), ..
         } if p != "-" && p.trim().is_empty() && stdin_is_terminal => "empty prompt",
+        Command::Edit { files, .. } if has_stdin_target(files) && files.len() > 1 => {
+            "edit cannot combine stdin (`-`) with other file paths"
+        }
+        Command::Edit {
+            files, instruction, ..
+        } if has_stdin_target(files) && instruction == "-" => {
+            "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin"
+        }
+        Command::Edit { files, apply, .. }
+            if has_stdin_target(files) && (apply.write || apply.verify.is_some()) =>
+        {
+            "edit with stdin (`-`) cannot be combined with --write or --verify"
+        }
+        Command::Edit { files, .. } if has_stdin_target(files) && stdin_is_terminal => {
+            "edit - needs target source on stdin"
+        }
+        Command::Edit {
+            files, filename, ..
+        } if !has_stdin_target(files) && filename.is_some() => {
+            "--filename can only be used when reading from stdin (`-`)"
+        }
+        Command::Edit {
+            filename: Some(p), ..
+        } if p.as_os_str().is_empty() => "--filename must not be empty",
         Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
             "edit -i - needs instruction text on stdin"
         }
@@ -2189,6 +2275,25 @@ fn check_usage(
         {
             tasks::MULTI_FILE_LINES_ERR
         }
+        Command::Fill { files, .. } if has_stdin_target(files) && files.len() > 1 => {
+            "fill cannot combine stdin (`-`) with other file paths"
+        }
+        Command::Fill { files, apply, .. }
+            if has_stdin_target(files) && (apply.write || apply.verify.is_some()) =>
+        {
+            "fill with stdin (`-`) cannot be combined with --write or --verify"
+        }
+        Command::Fill { files, .. } if has_stdin_target(files) && stdin_is_terminal => {
+            "fill - needs target source on stdin"
+        }
+        Command::Fill {
+            files, filename, ..
+        } if !has_stdin_target(files) && filename.is_some() => {
+            "--filename can only be used when reading from stdin (`-`)"
+        }
+        Command::Fill {
+            filename: Some(p), ..
+        } if p.as_os_str().is_empty() => "--filename must not be empty",
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -2488,6 +2593,7 @@ mod tests {
     fn edit_stdin_tty_formats_json_and_plain() {
         let cmd = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
+            filename: None,
             instruction: "-".into(),
             lines: None,
             regex: None,
@@ -2536,6 +2642,7 @@ mod tests {
     fn edit_lines_multi_file_returns_usage_in_json_and_plain_modes() {
         let multi = Command::Edit {
             files: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+            filename: None,
             instruction: "rename".into(),
             lines: Some("1:5".into()),
             regex: None,
@@ -2572,6 +2679,7 @@ mod tests {
 
         let single = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
+            filename: None,
             instruction: "rename".into(),
             lines: Some("1:5".into()),
             regex: None,
@@ -3331,6 +3439,7 @@ mod tests {
         for instruction in ["", "   \t\n  "] {
             let cmd = Command::Edit {
                 files: vec![PathBuf::from("a.rs")],
+                filename: None,
                 instruction: instruction.into(),
                 lines: None,
                 regex: None,
@@ -3600,5 +3709,157 @@ mod tests {
             p.finish();
         }
         assert!(empty_buf.is_empty());
+    }
+
+    #[test]
+    fn edit_and_fill_stdin_usage_validation() {
+        let make_edit = |files: Vec<&str>,
+                         filename: Option<&str>,
+                         instruction: &str,
+                         write: bool,
+                         verify: Option<&str>| Command::Edit {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            filename: filename.map(PathBuf::from),
+            instruction: instruction.into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: ApplyArgs {
+                write,
+                verify: verify.map(str::to_string),
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
+        };
+        let make_fill = |files: Vec<&str>,
+                         filename: Option<&str>,
+                         write: bool,
+                         verify: Option<&str>| Command::Fill {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            filename: filename.map(PathBuf::from),
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            apply: ApplyArgs {
+                write,
+                verify: verify.map(str::to_string),
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
+        };
+
+        let invalid_cases: Vec<(Command, bool, &str)> = vec![
+            (
+                make_edit(vec!["-"], None, "add comment", false, None),
+                true,
+                "edit - needs target source on stdin",
+            ),
+            (
+                make_edit(vec!["-"], None, "-", false, None),
+                false,
+                "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin",
+            ),
+            (
+                make_edit(vec!["-", "a.rs"], None, "add comment", false, None),
+                false,
+                "edit cannot combine stdin (`-`) with other file paths",
+            ),
+            (
+                make_edit(vec!["-"], None, "add comment", true, None),
+                false,
+                "edit with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_edit(vec!["-"], None, "add comment", false, Some("true")),
+                false,
+                "edit with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_edit(vec!["a.rs"], Some("b.rs"), "add comment", false, None),
+                false,
+                "--filename can only be used when reading from stdin (`-`)",
+            ),
+            (
+                make_edit(vec!["-"], Some(""), "add comment", false, None),
+                false,
+                "--filename must not be empty",
+            ),
+            (
+                make_fill(vec!["-"], None, false, None),
+                true,
+                "fill - needs target source on stdin",
+            ),
+            (
+                make_fill(vec!["-", "a.rs"], None, false, None),
+                false,
+                "fill cannot combine stdin (`-`) with other file paths",
+            ),
+            (
+                make_fill(vec!["-"], None, true, None),
+                false,
+                "fill with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_fill(vec!["-"], None, false, Some("true")),
+                false,
+                "fill with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_fill(vec!["a.rs"], Some("b.rs"), false, None),
+                false,
+                "--filename can only be used when reading from stdin (`-`)",
+            ),
+        ];
+
+        for (cmd, is_tty, expected) in invalid_cases {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], expected);
+
+            stdout.clear();
+            assert_eq!(
+                check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("mercury: {expected}\n")
+            );
+        }
+
+        // Valid piped stdin invocations pass usage checks.
+        for valid in [
+            make_edit(vec!["-"], Some("src/lib.rs"), "add comment", false, None),
+            make_edit(vec!["-"], None, "add comment", false, None),
+            make_fill(vec!["-"], Some("src/lib.rs"), false, None),
+            make_fill(vec!["-"], None, false, None),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&valid, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+        }
     }
 }
