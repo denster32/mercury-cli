@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
@@ -232,6 +232,41 @@ impl VerifyOptions {
     }
 }
 
+/// Shared shutdown channel carrying the POSIX signal exit code (`130` for
+/// `SIGINT`, `143` for `SIGTERM`) once a termination signal is received.
+pub type ShutdownRx = watch::Receiver<Option<u8>>;
+
+pub(crate) fn signal_label(code: u8) -> &'static str {
+    match code {
+        130 => "SIGINT",
+        143 => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+pub(crate) fn shutdown_signal(rx: Option<&ShutdownRx>) -> Option<u8> {
+    rx.and_then(|r| *r.borrow())
+}
+
+pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
+    match rx.as_mut() {
+        Some(rx) => {
+            if let Some(code) = *rx.borrow() {
+                return code;
+            }
+            loop {
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(code) = *rx.borrow_and_update() {
+                    return code;
+                }
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
@@ -246,6 +281,7 @@ pub struct RunOptions {
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
     pub undo_command: Option<String>,
+    pub shutdown: Option<ShutdownRx>,
 }
 
 impl RunOptions {
@@ -1032,7 +1068,25 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
+    run_verify_with_shutdown(command, timeout, None).await
+}
+
+pub async fn run_verify_with_shutdown(
+    command: &str,
+    timeout: Duration,
+    mut shutdown: Option<ShutdownRx>,
+) -> VerifyReport {
     let started = Instant::now();
+    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+        return VerifyReport {
+            command: command.into(),
+            passed: false,
+            exit_code: None,
+            duration_ms: 0,
+            output_tail: format!("interrupted by {}", signal_label(sig)),
+            revert_errors: Vec::new(),
+        };
+    }
     #[cfg(windows)]
     let mut cmd = {
         // `arg` would escape inner quotes as `\"`, which cmd.exe doesn't understand,
@@ -1093,8 +1147,23 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
         }
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Err(_) => {
+    enum WaitOutcome {
+        TimedOut,
+        Shutdown(u8),
+        Finished(std::io::Result<std::process::ExitStatus>),
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        sig = wait_for_shutdown(&mut shutdown) => WaitOutcome::Shutdown(sig),
+        res = tokio::time::timeout(timeout, child.wait()) => match res {
+            Ok(status) => WaitOutcome::Finished(status),
+            Err(_) => WaitOutcome::TimedOut,
+        },
+    };
+
+    match outcome {
+        WaitOutcome::TimedOut => {
             terminate_process_group(&mut child).await;
             let drain_deadline = tokio::time::Instant::now() + VERIFY_DRAIN_GRACE;
             let (stdout_lines, stderr_lines) = tokio::join!(
@@ -1117,7 +1186,20 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 revert_errors: Vec::new(),
             }
         }
-        Ok(Err(e)) => {
+        WaitOutcome::Shutdown(sig) => {
+            terminate_process_group(&mut child).await;
+            stdout_task.abort();
+            stderr_task.abort();
+            VerifyReport {
+                command: command.into(),
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_tail: format!("interrupted by {}", signal_label(sig)),
+                revert_errors: Vec::new(),
+            }
+        }
+        WaitOutcome::Finished(Err(e)) => {
             stdout_task.abort();
             stderr_task.abort();
             VerifyReport {
@@ -1129,7 +1211,7 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 revert_errors: Vec::new(),
             }
         }
-        Ok(Ok(status)) => {
+        WaitOutcome::Finished(Ok(status)) => {
             let stdout_lines = stdout_task.await.unwrap_or_default();
             let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
@@ -1310,7 +1392,8 @@ async fn verify_and_rollback(
         return None;
     }
     let cmd = opts.verify.as_deref()?;
-    let mut report = run_verify(cmd, opts.verify_timeout).await;
+    let mut report =
+        run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
     if !report.passed {
@@ -1368,6 +1451,15 @@ where
         .filter(|(_, (_, report))| report.ok && report.changed)
         .map(|(i, _)| i)
         .collect();
+    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+        let msg = format!("interrupted by {}", signal_label(sig));
+        for i in to_write {
+            let (_, report) = &mut entries[i];
+            report.ok = false;
+            report.error = Some(msg.clone());
+        }
+        return None;
+    }
     let write_results = {
         let items: Vec<(&Path, &str)> = to_write
             .iter()
@@ -4900,5 +4992,99 @@ fn demo() {
         // Files remain untouched on disk
         assert_eq!(std::fs::read_to_string(&fill_path).unwrap(), fill_orig);
         assert_eq!(std::fs::read_to_string(&edit_path).unwrap(), edit_orig);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_verify_with_shutdown_terminates_process_group_on_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("verify.pid");
+        let tmp_pid = dir.path().join("verify.pid.tmp");
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}' && mv '{}' '{}' && wait",
+            tmp_pid.display(),
+            tmp_pid.display(),
+            pid_file.display()
+        );
+        let (tx, rx) = watch::channel(None);
+        let verify_fut = tokio::spawn(async move {
+            run_verify_with_shutdown(&cmd, Duration::from_secs(30), Some(rx)).await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let child_pid: libc::pid_t = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "verify subprocess did not publish its PID in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Trigger SIGTERM shutdown on the watch channel.
+        tx.send(Some(143)).unwrap();
+        let report = verify_fut.await.unwrap();
+        assert!(!report.passed);
+        assert!(
+            report.output_tail.contains("SIGTERM"),
+            "expected SIGTERM in output_tail, got: {:?}",
+            report.output_tail
+        );
+
+        // Descendant process in the verify process group must be gone.
+        // SAFETY: signal 0 only checks process existence.
+        let rc = unsafe { libc::kill(child_pid, 0) };
+        assert_eq!(rc, -1, "verify descendant PID {child_pid} is still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_skips_writes_when_shutdown_already_signaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+
+        let (tx, rx) = watch::channel(Some(143));
+        let _keep_tx = tx;
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 0".into()),
+            verify_timeout: Duration::from_secs(5),
+            concurrency: 1,
+            shutdown: Some(rx),
+            ..Default::default()
+        };
+
+        let mut report = FileReport {
+            path: target.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            meta: None,
+            error: None,
+            error_info: None,
+            dry_run: None,
+            new_content: Some("modified\n".into()),
+            original: Some("original\n".into()),
+        };
+        let mut entries = [(target.as_path(), &mut report)];
+        let verify = commit_staged_writes(&mut entries, &opts).await;
+        assert!(verify.is_none());
+        assert!(!report.ok);
+        assert!(!report.written);
+        assert!(report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("SIGTERM")));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
     }
 }

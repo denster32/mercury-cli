@@ -1345,13 +1345,22 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (stdout, writer_handle) = StdoutWriter::spawn();
     let client = Arc::new(client);
+    let mut shutdown = base.shutdown.clone();
     let base = Arc::new(base);
     let locks = Arc::new(WorkspaceLocks::default());
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let llm_sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
     let mut tasks = JoinSet::new();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = ops::wait_for_shutdown(&mut shutdown) => break,
+            line = lines.next_line() => line?,
+        };
+        let Some(line) = next else {
+            break;
+        };
         while let Some(res) = tasks.try_join_next() {
             res??;
         }
@@ -1370,10 +1379,18 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                 let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
                     let _permit = if is_tool_call {
-                        Some(sem.acquire_owned().await.expect("semaphore open"))
+                        let mut rx = base.shutdown.clone();
+                        tokio::select! {
+                            biased;
+                            _ = ops::wait_for_shutdown(&mut rx) => return Ok(()),
+                            permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
+                        }
                     } else {
                         None
                     };
+                    if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
+                        return Ok(());
+                    }
                     if let Some(reply) = handle_with_locks(
                         &client,
                         &base,
@@ -1396,8 +1413,24 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
         }
     }
 
+    let mut first_err: Option<anyhow::Error> = None;
     while let Some(res) = tasks.join_next().await {
-        res??;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if ops::shutdown_signal(base.shutdown.as_ref()).is_none() && first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.into());
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     drop(stdout);
     writer_handle.await??;

@@ -1,5 +1,6 @@
 # Changelog
 
+- Cooperative OS signal shutdown (`SIGINT` / `SIGTERM` on Unix, `Ctrl-C` on non-Unix) across CLI `edit`, `fill`, `batch`, and `mercury mcp`: active `--verify` process groups are terminated, unverified file edits are atomically rolled back, `.mercury-tmp` staging files are cleaned up, in-flight MCP tasks drain before exit, and `mercury` exits with code `130` (`SIGINT`) or `143` (`SIGTERM`) after cleanup completes (a second signal during cleanup exits promptly).
 All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project follows Semantic Versioning for tagged releases.
