@@ -1,0 +1,400 @@
+//! Stateless polling watch loop state machine for `mercury fill --watch`.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{bail, Result};
+
+use crate::ops::{self, RunReport};
+
+pub const DEFAULT_INTERVAL_MS: u64 = 400;
+pub const MIN_INTERVAL_MS: u64 = 100;
+pub const MAX_WATCH_FILE_BYTES: u64 = 1024 * 1024;
+
+type FileStamp = (Option<SystemTime>, u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggeredFile {
+    pub path: PathBuf,
+    pub hash: u64,
+}
+
+/// Returns true for editor swap/backup/temp files and Mercury's own atomic temp files.
+pub fn is_editor_temp_name(name: &OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s.ends_with(".swp") || s.ends_with('~') || s.ends_with(".tmp") || s.contains(".mercury-tmp.")
+}
+
+pub fn content_hash(content: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    content.len().hash(&mut hasher);
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    (meta.is_file() && meta.len() <= MAX_WATCH_FILE_BYTES)
+        .then(|| (meta.modified().ok(), meta.len()))
+}
+
+fn read_utf8_if_text(path: &Path) -> Option<String> {
+    let ops::TextPrefixOutcome::Text { file, mut buf } = ops::open_and_sniff_text_prefix(path)
+    else {
+        return None;
+    };
+    let rem = (MAX_WATCH_FILE_BYTES as usize).saturating_sub(buf.len()) + 1;
+    file.take(rem as u64).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_WATCH_FILE_BYTES || buf.contains(&0) {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn record_candidate(
+    path: &Path,
+    out: &mut HashMap<PathBuf, FileStamp>,
+    seen_canon: &mut HashSet<PathBuf>,
+) {
+    if path.file_name().is_some_and(is_editor_temp_name) {
+        return;
+    }
+    if let Some(stamp) = file_stamp(path) {
+        if seen_canon.insert(ops::normalize_target_path(path)) {
+            out.insert(path.to_path_buf(), stamp);
+        }
+    }
+}
+
+fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathBuf, FileStamp> {
+    let mut out = HashMap::new();
+    let mut seen_canon = HashSet::new();
+    for root in roots {
+        if root.is_file() {
+            record_candidate(root, &mut out, &mut seen_canon);
+            continue;
+        }
+        if !root.is_dir() {
+            continue;
+        }
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(!include_ignored)
+            .follow_links(false)
+            .parents(!include_ignored)
+            .ignore(false)
+            .git_ignore(!include_ignored)
+            .git_global(!include_ignored)
+            .git_exclude(!include_ignored)
+            .require_git(false)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || !e.file_type().is_some_and(|ft| ft.is_dir())
+                    || !ops::is_skipped_dir(e.file_name())
+            });
+        for entry in builder.build().flatten() {
+            if entry.file_type().is_some_and(|ft| ft.is_file()) {
+                record_candidate(entry.path(), &mut out, &mut seen_canon);
+            }
+        }
+    }
+    out
+}
+
+pub struct WatchState {
+    roots: Vec<PathBuf>,
+    include_ignored: bool,
+    marker: String,
+    seen: HashMap<PathBuf, FileStamp>,
+    pending: HashMap<PathBuf, u64>,
+    suppressed: HashMap<PathBuf, u64>,
+}
+
+impl WatchState {
+    pub fn new(roots: Vec<PathBuf>, include_ignored: bool, marker: String) -> Result<Self> {
+        for root in &roots {
+            if !root.exists() {
+                bail!("watch path does not exist: {}", root.display());
+            }
+        }
+        let seen = scan_watched_paths(&roots, include_ignored);
+        Ok(Self {
+            roots,
+            include_ignored,
+            marker,
+            seen,
+            pending: HashMap::new(),
+            suppressed: HashMap::new(),
+        })
+    }
+
+    pub fn tracked_count(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Poll watched paths once. Changes enter `pending` and are dispatched after
+    /// one quiet poll cycle (debounce). Files without `marker` are skipped silently.
+    pub fn poll(&mut self) -> Vec<TriggeredFile> {
+        let current = scan_watched_paths(&self.roots, self.include_ignored);
+        self.seen.retain(|p, _| current.contains_key(p));
+        self.pending.retain(|p, _| current.contains_key(p));
+        self.suppressed.retain(|p, _| current.contains_key(p));
+
+        let mut ready = Vec::new();
+        for (path, stamp) in current {
+            if self.seen.get(&path) == Some(&stamp) {
+                if let Some(hash) = self.pending.remove(&path) {
+                    ready.push(TriggeredFile { path, hash });
+                }
+                continue;
+            }
+            self.seen.insert(path.clone(), stamp);
+            let Some(content) = read_utf8_if_text(&path) else {
+                self.pending.remove(&path);
+                continue;
+            };
+            let hash = content_hash(&content);
+            if self.suppressed.get(&path) == Some(&hash) {
+                self.pending.remove(&path);
+                continue;
+            }
+            self.suppressed.remove(&path);
+            if content.contains(&self.marker) {
+                self.pending.insert(path, hash);
+            } else {
+                self.pending.remove(&path);
+            }
+        }
+        ready.sort_by(|a, b| a.path.cmp(&b.path));
+        ready
+    }
+
+    /// Record post-run metadata and content hashes to suppress self-triggers on
+    /// writes/reverts and repeat failures on unchanged invalid-marker files.
+    pub fn record_report(&mut self, triggered: &[TriggeredFile], report: &RunReport) {
+        for (trig, rep) in triggered.iter().zip(report.files.iter()) {
+            if rep.written || rep.reverted {
+                if let Some(stamp) = file_stamp(&trig.path) {
+                    self.seen.insert(trig.path.clone(), stamp);
+                }
+            }
+            let hash = if rep.written && !rep.reverted {
+                rep.new_content
+                    .as_deref()
+                    .map(content_hash)
+                    .or_else(|| read_utf8_if_text(&trig.path).map(|s| content_hash(&s)))
+            } else if rep.reverted || !rep.ok {
+                Some(trig.hash)
+            } else {
+                None
+            };
+            if let Some(h) = hash {
+                self.suppressed.insert(trig.path.clone(), h);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::FileReport;
+    use crate::provider::Usage;
+
+    fn dummy_report(
+        path: &Path,
+        ok: bool,
+        written: bool,
+        reverted: bool,
+        new_content: Option<&str>,
+    ) -> RunReport {
+        RunReport {
+            ok,
+            dry_run: false,
+            files: vec![FileReport {
+                path: path.display().to_string(),
+                ok,
+                changed: written,
+                written,
+                reverted,
+                diff: String::new(),
+                error: (!ok).then(|| "invalid marker".to_string()),
+                meta: None,
+                dry_run: None,
+                new_content: new_content.map(str::to_string),
+                original: None,
+            }],
+            verify: None,
+            usage: Usage::default(),
+            wall_ms: 1,
+        }
+    }
+
+    #[test]
+    fn editor_temp_name_filtering() {
+        assert!(is_editor_temp_name(OsStr::new("foo.rs.swp")));
+        assert!(is_editor_temp_name(OsStr::new("foo.rs~")));
+        assert!(is_editor_temp_name(OsStr::new("draft.tmp")));
+        assert!(is_editor_temp_name(OsStr::new(".mercury-tmp.123")));
+        assert!(is_editor_temp_name(OsStr::new(
+            ".foo.rs.mercury-tmp.1234.0011223344556677"
+        )));
+        assert!(!is_editor_temp_name(OsStr::new("main.rs")));
+        assert!(!is_editor_temp_name(OsStr::new("template.txt")));
+    }
+
+    #[test]
+    fn poll_detects_new_file_after_one_quiet_cycle_and_skips_no_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = WatchState::new(
+            vec![dir.path().to_path_buf()],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+
+        // File without marker is ignored silently.
+        std::fs::write(dir.path().join("plain.rs"), "fn main() {}\n").unwrap();
+        assert!(state.poll().is_empty());
+        assert!(state.poll().is_empty());
+
+        // File with marker enters pending on first poll, triggers on next quiet poll.
+        let target = dir.path().join("hole.rs");
+        std::fs::write(&target, "fn f() {\n    // MERCURY:FILL return 1\n}\n").unwrap();
+        assert!(state.poll().is_empty(), "first poll should debounce");
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, target);
+        // Subsequent quiet polls should not re-trigger.
+        assert!(state.poll().is_empty());
+    }
+
+    #[test]
+    fn debounce_resets_on_consecutive_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = WatchState::new(
+            vec![dir.path().to_path_buf()],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+
+        let target = dir.path().join("edit.rs");
+        std::fs::write(&target, "// MERCURY:FILL v1\n").unwrap();
+        assert!(state.poll().is_empty());
+
+        // Save again with different size before quiet cycle finishes -> resets debounce.
+        std::fs::write(&target, "// MERCURY:FILL version two longer\n").unwrap();
+        assert!(
+            state.poll().is_empty(),
+            "consecutive save must reset debounce"
+        );
+
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, target);
+        assert_eq!(
+            ready[0].hash,
+            content_hash("// MERCURY:FILL version two longer\n")
+        );
+    }
+
+    #[test]
+    fn ignores_gitignore_binary_temp_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        let mut state = WatchState::new(
+            vec![dir.path().to_path_buf()],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+
+        // Ignored by .gitignore
+        std::fs::write(dir.path().join("ignored.rs"), "// MERCURY:FILL\n").unwrap();
+        // Editor temp files
+        std::fs::write(dir.path().join("a.rs.swp"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(dir.path().join("a.rs~"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(dir.path().join("a.tmp"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(
+            dir.path().join(".a.rs.mercury-tmp.1.abc"),
+            "// MERCURY:FILL\n",
+        )
+        .unwrap();
+        // Binary file containing NUL byte
+        std::fs::write(dir.path().join("bin.dat"), b"\0MERCURY:FILL\n").unwrap();
+        // File larger than 1 MB
+        let mut big = "// MERCURY:FILL\n".to_string();
+        big.push_str(&"a".repeat(MAX_WATCH_FILE_BYTES as usize + 16));
+        std::fs::write(dir.path().join("huge.rs"), big).unwrap();
+
+        assert!(state.poll().is_empty());
+        assert!(state.poll().is_empty());
+
+        // With include_ignored = true, ignored.rs IS picked up.
+        let mut state_inc = WatchState::new(
+            vec![dir.path().to_path_buf()],
+            true,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("ignored.rs"), "// MERCURY:FILL updated\n").unwrap();
+        assert!(state_inc.poll().is_empty());
+        let ready = state_inc.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, dir.path().join("ignored.rs"));
+    }
+
+    #[test]
+    fn suppresses_self_write_and_repeat_failure_until_content_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = WatchState::new(
+            vec![dir.path().to_path_buf()],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+
+        let target = dir.path().join("self_write.rs");
+        std::fs::write(&target, "// MERCURY:FILL\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+
+        // Simulate ops::run_jobs writing content that even still contains the marker text
+        // (e.g. a comment mentioning MERCURY:FILL) -> must NOT re-trigger.
+        let filled = "// filled MERCURY:FILL done\n";
+        std::fs::write(&target, filled).unwrap();
+        let report = dummy_report(&target, true, true, false, Some(filled));
+        state.record_report(&ready, &report);
+
+        assert!(state.poll().is_empty());
+        assert!(state.poll().is_empty());
+
+        // Simulate invalid marker failure -> suppressed until content changes.
+        let bad = "let x = 1; // MERCURY:FILL\n";
+        std::fs::write(&target, bad).unwrap();
+        assert!(state.poll().is_empty());
+        let ready_bad = state.poll();
+        assert_eq!(ready_bad.len(), 1);
+        let fail_report = dummy_report(&target, false, false, false, None);
+        state.record_report(&ready_bad, &fail_report);
+
+        // Even if touched/rewritten with same content, suppressed hash blocks re-trigger.
+        std::fs::write(&target, bad).unwrap();
+        assert!(state.poll().is_empty());
+        assert!(state.poll().is_empty());
+
+        // Fixing the file (different content hash) clears suppression and triggers.
+        std::fs::write(&target, "// MERCURY:FILL fixed\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready_fixed = state.poll();
+        assert_eq!(ready_fixed.len(), 1);
+    }
+}

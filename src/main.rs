@@ -22,6 +22,7 @@ use mercury::ops::{
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
+use mercury::watch::{self, WatchState};
 use mercury::UsageError;
 
 /// Exit codes are part of the agent-facing contract.
@@ -183,7 +184,8 @@ enum Command {
     },
     /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
     Fill {
-        #[arg(required = true)]
+        /// Files to fill (or files/directories to watch when --watch is set; defaults to `.` with --watch).
+        #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
@@ -193,7 +195,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding --context directories/globs or --watch directories.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -204,6 +206,12 @@ enum Command {
         no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Poll files/directories for saves containing the fill marker and run fills automatically.
+        #[arg(long)]
+        watch: bool,
+        /// Polling interval in milliseconds for --watch (default: 400, minimum: 100).
+        #[arg(long, default_value_t = watch::DEFAULT_INTERVAL_MS)]
+        interval_ms: u64,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -524,12 +532,24 @@ fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
 }
 
 fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+    print_report_with_json_mode(ctx, report, write, false)
+}
+
+fn print_report_with_json_mode(
+    ctx: &Ctx,
+    report: &RunReport,
+    write: bool,
+    compact_json: bool,
+) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(report).unwrap_or_default()
-        );
+        let encoded = if compact_json {
+            serde_json::to_string(report)
+        } else {
+            serde_json::to_string_pretty(report)
+        };
+        println!("{}", encoded.unwrap_or_default());
+        let _ = std::io::stdout().flush();
     } else {
         for f in &report.files {
             if let Some(e) = &f.error {
@@ -1099,29 +1119,44 @@ async fn run(cli: Cli) -> Result<u8> {
             system,
             no_instructions,
             max_tokens,
+            watch,
+            interval_ms,
             apply,
         } => {
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            let task = FileTask::Fill {
+                marker: Some(marker.clone()),
+                hint,
+                system,
+                no_instructions,
+            };
+            if watch {
+                let roots = if files.is_empty() {
+                    vec![PathBuf::from(".")]
+                } else {
+                    files
+                };
+                return run_fill_watch(
+                    &ctx,
+                    WatchState::new(roots, include_ignored, marker)?,
+                    Duration::from_millis(interval_ms),
+                    task,
+                    apply,
+                    ctx_files,
+                    max_tokens,
+                )
+                .await;
+            }
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Fill {
-                        marker: Some(marker.clone()),
-                        hint: hint.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, jobs, apply, ctx_files, max_tokens).await
         }
         Command::Batch {
             file,
@@ -1381,17 +1416,13 @@ fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
         .join(", ")
 }
 
-async fn run_file_jobs(
+fn file_run_options(
     ctx: &Ctx,
-    jobs: Vec<FileJob>,
-    apply: ApplyArgs,
+    verify: &VerifyOptions,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
-) -> Result<u8> {
-    let verify = apply.into_verify_options();
-    let write = verify.effective_write();
-    let client = ctx.client()?;
-    let opts = RunOptions {
+) -> RunOptions {
+    RunOptions {
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
@@ -1401,9 +1432,98 @@ async fn run_file_jobs(
         skip_safety_guards: false,
         ..Default::default()
     }
-    .with_overrides(&ExecOverrides::default(), Some(&verify));
-    let report = ops::run_jobs(&client, &jobs, &opts).await;
-    Ok(print_report(ctx, &report, write))
+    .with_overrides(&ExecOverrides::default(), Some(verify))
+}
+
+async fn run_file_jobs(
+    ctx: &Ctx,
+    jobs: Vec<FileJob>,
+    apply: ApplyArgs,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    let verify = apply.into_verify_options();
+    let opts = file_run_options(ctx, &verify, context, max_tokens);
+    let report = ops::run_jobs(&ctx.client()?, &jobs, &opts).await;
+    Ok(print_report(ctx, &report, verify.effective_write()))
+}
+
+fn is_budget_error(err: Option<&str>) -> bool {
+    err.is_some_and(|e| e.contains("spend limit exceeded") || e.contains("spend limit reached"))
+}
+
+async fn run_fill_watch(
+    ctx: &Ctx,
+    mut state: WatchState,
+    interval: Duration,
+    task: FileTask,
+    apply: ApplyArgs,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    let verify = apply.into_verify_options();
+    let write = verify.effective_write();
+    let client = ctx.client()?;
+    let opts = file_run_options(ctx, &verify, context, max_tokens);
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop_tx.send(true);
+        }
+    });
+    ctx.stats(&format!(
+        "watching {} file(s) every {}ms (Ctrl+C to stop)",
+        state.tracked_count(),
+        interval.as_millis()
+    ));
+    let (mut cycles, mut budget_stopped) = (0usize, false);
+    while !*stop_rx.borrow() {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop_rx.changed() => continue,
+        }
+        let triggered = state.poll();
+        if triggered.is_empty() {
+            continue;
+        }
+        if client.ledger.check().is_err() {
+            budget_stopped = true;
+            break;
+        }
+        let jobs: Vec<FileJob> = triggered
+            .iter()
+            .map(|t| FileJob {
+                path: t.path.clone(),
+                task: task.clone(),
+            })
+            .collect();
+        let report = ops::run_jobs(&client, &jobs, &opts).await;
+        state.record_report(&triggered, &report);
+        cycles += 1;
+        print_report_with_json_mode(ctx, &report, write, true);
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        if client.ledger.check().is_err()
+            || report
+                .files
+                .iter()
+                .any(|f| is_budget_error(f.error.as_deref()))
+        {
+            budget_stopped = true;
+            break;
+        }
+    }
+    signal_task.abort();
+    let reason = if budget_stopped {
+        "spend limit reached"
+    } else {
+        "stopped"
+    };
+    ctx.stats(&format!(
+        "watch {reason}: {cycles} cycle(s) · spent ${:.4}",
+        client.ledger.spent()
+    ));
+    Ok(exit::OK)
 }
 
 #[derive(Serialize)]
@@ -2048,6 +2168,9 @@ fn check_usage(
             if tasks::validate_lines_target_count(lines.as_deref(), files.len()).is_err() =>
         {
             tasks::MULTI_FILE_LINES_ERR
+        }
+        Command::Fill { interval_ms, .. } if *interval_ms < watch::MIN_INTERVAL_MS => {
+            "--interval-ms must be at least 100"
         }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>

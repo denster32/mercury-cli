@@ -65,6 +65,7 @@ mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # ex
 # Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
 mercury fill src/parse.rs src/format.rs --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
 
 # Gen: free-form generation (prompt from the argument or stdin).
 mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
