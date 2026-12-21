@@ -793,7 +793,8 @@ async fn run_init(
     if let Some(host) = mcp {
         let cfg = Config::load(config_path.as_deref())?;
         let (report, preview_diff) =
-            mcp_setup::run_mcp_setup(host, global, force, dry_run, &cfg).await?;
+            mcp_setup::run_mcp_setup(host, global, force, dry_run, &cfg, config_path.as_deref())
+                .await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else if dry_run {
@@ -2139,12 +2140,11 @@ fn check_usage(
         return Some(emit_usage_error(msg, emit_json, stdout, stderr));
     }
     let msg = match command {
-        Command::Init { global: true, .. } if has_config => {
-            "init cannot combine --config with --global"
-        }
-        Command::Init { mcp: Some(_), .. } if has_config => {
-            "init cannot combine --config with --mcp"
-        }
+        Command::Init {
+            global: true,
+            mcp: None,
+            ..
+        } if has_config => "init cannot combine --config with --global",
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
@@ -3446,11 +3446,28 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             check_usage(&mcp_init, false, false, true, &mut stdout, &mut stderr),
-            Some(exit::USAGE)
+            None
         );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        let mcp_global_init = Command::Init {
+            global: true,
+            force: false,
+            mcp: Some(McpHost::Claude),
+        };
         assert_eq!(
-            String::from_utf8(stderr).unwrap(),
-            "mercury: init cannot combine --config with --mcp\n"
+            check_usage(
+                &mcp_global_init,
+                false,
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            None
         );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 }

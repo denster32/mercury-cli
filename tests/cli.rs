@@ -15523,6 +15523,279 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
 }
 
 #[cfg(unix)]
+#[test]
+fn init_mcp_tightens_existing_0644_user_wide_configs_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let claude_global = home.join(".claude.json");
+    let cursor_global = home.join(".cursor").join("mcp.json");
+
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(cursor_global.parent().unwrap()).unwrap();
+    std::fs::write(
+        &codex_cfg,
+        "[mcp_servers.other]\ncommand = \"/usr/bin/other\"\nargs = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &claude_global,
+        "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"/usr/bin/other\", \"args\": [] }\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cursor_global,
+        "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"/usr/bin/other\", \"args\": [] }\n  }\n}\n",
+    )
+    .unwrap();
+
+    for path in [&codex_cfg, &claude_global, &cursor_global] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("ZENMUX_API_KEY", "sk-existing-secret")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Dry-run must not modify existing 0o644 permissions.
+    for args in [
+        &["init", "--mcp", "codex", "--dry-run"][..],
+        &["init", "--mcp", "claude", "--global", "--dry-run"][..],
+        &["init", "--mcp", "cursor", "--global", "--dry-run"][..],
+    ] {
+        make_cmd().args(args).assert().success();
+    }
+    for path in [&codex_cfg, &claude_global, &cursor_global] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o644,
+            "dry-run must not alter permissions for {}",
+            path.display()
+        );
+    }
+
+    // Real updates tighten all three pre-existing 0o644 configs to 0o600.
+    for args in [
+        &["init", "--mcp", "codex"][..],
+        &["init", "--mcp", "claude", "--global"][..],
+        &["init", "--mcp", "cursor", "--global"][..],
+    ] {
+        make_cmd().args(args).assert().success();
+    }
+    for path in [&codex_cfg, &claude_global, &cursor_global] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0o600 after updating {}, got {mode:o}",
+            path.display()
+        );
+    }
+
+    // No-op rerun (changed: false) performs no write and must not alter permissions.
+    std::fs::set_permissions(&codex_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let noop_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let noop_json: Value = serde_json::from_slice(&noop_out.stdout).unwrap();
+    assert_eq!(noop_json["changed"], false);
+    assert_eq!(noop_json["written"], false);
+    let noop_mode = std::fs::metadata(&codex_cfg).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        noop_mode, 0o644,
+        "changed=false rerun must not alter permissions"
+    );
+}
+
+#[test]
+fn init_mcp_with_explicit_config_forwards_resolved_mercury_config_and_custom_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let cfg_dir = dir.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let custom_cfg = cfg_dir.join("custom.toml");
+    std::fs::write(
+        &custom_cfg,
+        r#"[providers.custom]
+base_url = "https://custom.example.com/v1"
+model = "custom-model"
+api_key_env = "CUSTOM_MCP_TOKEN"
+"#,
+    )
+    .unwrap();
+
+    let ambient_cfg = dir.path().join("ambient.toml");
+    std::fs::write(
+        &ambient_cfg,
+        r#"[providers.ambient]
+base_url = "https://ambient.example.com/v1"
+model = "ambient-model"
+api_key_env = "AMBIENT_TOKEN"
+"#,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let expected_resolved = std::fs::canonicalize(&custom_cfg).unwrap();
+    #[cfg(not(unix))]
+    let expected_resolved = custom_cfg.clone();
+    let expected_resolved_str = expected_resolved.to_string_lossy().into_owned();
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_PROFILE")
+            .env_remove("MERCURY_CONFIG")
+            .env("CUSTOM_MCP_TOKEN", "custom-secret-value");
+        cmd
+    };
+
+    // 1. Project-scoped claude with relative --config resolves against CWD, keeps
+    //    secret as host env reference, and writes literal MERCURY_CONFIG.
+    let proj_out = make_cmd()
+        .args([
+            "init",
+            "--mcp",
+            "claude",
+            "--config",
+            "./configs/custom.toml",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let proj_report: Value = serde_json::from_slice(&proj_out.stdout).unwrap();
+    assert_eq!(proj_report["ok"], true);
+    assert_eq!(proj_report["written"], true);
+    assert_eq!(
+        proj_report["env_keys"],
+        json!(["CUSTOM_MCP_TOKEN", "MERCURY_CONFIG"])
+    );
+    let proj_mcp: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        proj_mcp["mcpServers"]["mercury"]["env"]["CUSTOM_MCP_TOKEN"],
+        "${CUSTOM_MCP_TOKEN}"
+    );
+    assert_eq!(
+        proj_mcp["mcpServers"]["mercury"]["env"]["MERCURY_CONFIG"],
+        expected_resolved_str
+    );
+
+    // 2. --global claude with --config overrides ambient MERCURY_CONFIG and writes
+    //    literal API key + resolved MERCURY_CONFIG.
+    let global_out = make_cmd()
+        .env("MERCURY_CONFIG", &ambient_cfg)
+        .env("AMBIENT_TOKEN", "ambient-secret")
+        .args([
+            "init",
+            "--mcp",
+            "claude",
+            "--global",
+            "--config",
+            "configs/custom.toml",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let global_report: Value = serde_json::from_slice(&global_out.stdout).unwrap();
+    assert_eq!(global_report["ok"], true);
+    assert_eq!(global_report["written"], true);
+    assert_eq!(
+        global_report["env_keys"],
+        json!(["CUSTOM_MCP_TOKEN", "MERCURY_CONFIG"])
+    );
+    let claude_global: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["CUSTOM_MCP_TOKEN"],
+        "custom-secret-value"
+    );
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["MERCURY_CONFIG"],
+        expected_resolved_str
+    );
+
+    // 3. --global cursor with absolute --config works without ambient env vars.
+    let cursor_out = make_cmd()
+        .args([
+            "init",
+            "--mcp",
+            "cursor",
+            "--global",
+            "--config",
+            custom_cfg.to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cursor_report: Value = serde_json::from_slice(&cursor_out.stdout).unwrap();
+    assert_eq!(cursor_report["ok"], true);
+    assert_eq!(cursor_report["written"], true);
+    let cursor_global: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".cursor").join("mcp.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cursor_global["mcpServers"]["mercury"]["env"]["CUSTOM_MCP_TOKEN"],
+        "custom-secret-value"
+    );
+    assert_eq!(
+        cursor_global["mcpServers"]["mercury"]["env"]["MERCURY_CONFIG"],
+        custom_cfg.to_string_lossy().as_ref()
+    );
+
+    // 4. Plain `init --config ... --global` without --mcp still fails with exit code 2.
+    let conflict = make_cmd()
+        .args(["init", "--config", "configs/custom.toml", "--global"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("init cannot combine --config with --global"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+}
+
+#[cfg(unix)]
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
