@@ -178,7 +178,7 @@ Use an absolute `mercury` binary path in `command` if your MCP client runs with 
 
 ## Configuration
 
-`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`); `mercury init --mcp <claude|codex|cursor|vscode|windsurf|gemini|zed>` registers `mercury mcp` in the host's MCP config (and accepts `--config <PATH>`, with or without `--global`, to load custom providers and forward `MERCURY_CONFIG`). Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
+`mercury init` writes `./.mercury.toml` (in an interactive TTY, runs a guided setup wizard for `local`, `zenmux`, `openrouter`, or `custom` providers without storing raw API keys; pass `--non-interactive` / `--yes` / `-y`, `--json`, `--quiet`, or run non-interactively to write the static starter template); `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`); `mercury init --mcp <claude|codex|cursor|vscode|windsurf|gemini|zed>` registers `mercury mcp` in the host's MCP config (and accepts `--config <PATH>`, with or without `--global`, to load custom providers and forward `MERCURY_CONFIG`). Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
 
 ```toml
 default = "auto"                          # or a provider name
