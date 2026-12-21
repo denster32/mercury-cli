@@ -15687,7 +15687,7 @@ api_key_env = "AMBIENT_TOKEN"
             "--mcp",
             "claude",
             "--config",
-            "configs/custom.toml",
+            "./configs/custom.toml",
             "--json",
         ])
         .assert()

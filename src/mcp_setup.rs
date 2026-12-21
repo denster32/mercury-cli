@@ -168,13 +168,14 @@ struct PlannedWrite {
 }
 
 fn resolve_config_path(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        Ok(env::current_dir()
+        env::current_dir()
             .context("cannot determine current working directory")?
-            .join(path))
-    }
+            .join(path)
+    };
+    Ok(joined.components().collect())
 }
 
 /// Plan (and unless `dry_run`, atomically write) the `mercury` MCP server entry
@@ -903,5 +904,29 @@ BETA_TOKEN = "neighbor-table-secret"
         assert!(!json_force.preview_diff.contains("sk-mercury-2"));
         assert!(json_force.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
         assert!(json_force.preview_diff.contains(REDACTED_VALUE));
+    }
+
+    #[test]
+    fn resolve_config_path_normalizes_relative_and_absolute_paths() {
+        let cwd = env::current_dir().unwrap();
+        let expected = cwd.join("configs").join("custom.toml");
+        let expected_str = expected.to_string_lossy().into_owned();
+
+        assert_eq!(
+            resolve_config_path(Path::new("configs/custom.toml"))
+                .unwrap()
+                .to_string_lossy(),
+            expected_str
+        );
+        assert_eq!(
+            resolve_config_path(Path::new("./configs/./custom.toml"))
+                .unwrap()
+                .to_string_lossy(),
+            expected_str
+        );
+        assert_eq!(
+            resolve_config_path(&expected).unwrap().to_string_lossy(),
+            expected_str
+        );
     }
 }
