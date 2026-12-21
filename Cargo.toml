@@ -32,7 +32,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "process", "time", "fs", "sync", "net", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "process", "signal", "time", "fs", "sync", "net"] }
 toml = "0.8"
 toml_edit = "0.22"
 

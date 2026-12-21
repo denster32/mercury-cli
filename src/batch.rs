@@ -21,7 +21,8 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 use crate::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
+    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
+    VerifyReport,
 };
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
@@ -603,8 +604,67 @@ pub async fn run_with_report_and_control(
         "skipped due to --fail-fast",
         None,
         control,
+        None::<fn(ProgressEvent)>,
     )
     .await
+}
+
+/// Like [`run_with_report`], invoking `on_progress` as each job resolves
+/// (including jobs skipped due to `--fail-fast`).
+pub async fn run_with_report_with_progress<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    on_progress: P,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
+    run_with_report_and_control_with_progress(
+        client,
+        jobs,
+        opts,
+        BatchControl::default(),
+        on_progress,
+    )
+    .await
+}
+
+/// Like [`run_with_report_and_control`], also invoking `on_progress` as each job resolves.
+pub async fn run_with_report_and_control_with_progress<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    control: BatchControl,
+    on_progress: P,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
+    run_with_report_inner(
+        client,
+        jobs,
+        opts,
+        None,
+        "skipped due to --fail-fast",
+        None,
+        control,
+        Some(on_progress),
+    )
+    .await
+}
+
+fn job_progress_label(job: &Job) -> String {
+    match job {
+        Job::File { id, job, .. } => match id {
+            Value::String(s) if !s.is_empty() => s.clone(),
+            _ => job.path.display().to_string(),
+        },
+        Job::Gen { id, .. } => match id {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        },
+    }
 }
 
 enum JobOutcome {
@@ -669,11 +729,13 @@ pub(crate) async fn run_with_report_and_normalized(
         fail_fast_reason,
         permits,
         BatchControl::default(),
+        None::<fn(ProgressEvent)>,
     )
     .await
 }
 
-async fn run_with_report_inner(
+#[allow(clippy::too_many_arguments)]
+async fn run_with_report_inner<P>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
@@ -681,7 +743,11 @@ async fn run_with_report_inner(
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
     control: BatchControl,
-) -> BatchReport {
+    mut on_progress: Option<P>,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
     let base_per_job = RunOptions {
         write: false,
         verify: None,
@@ -726,6 +792,10 @@ async fn run_with_report_inner(
     let checkpoint = control.checkpoint;
     let mut replayed = control.replayed;
     let fail_fast = opts.fail_fast;
+    let labels: Vec<String> = jobs.iter().map(job_progress_label).collect();
+    let total = labels.len();
+    let mut completed = 0usize;
+    let mut failed_count = 0usize;
 
     let mut outcomes: Vec<Option<JobOutcome>> = (0..n).map(|_| None).collect();
     let mut pending = Vec::with_capacity(n);
@@ -748,6 +818,7 @@ async fn run_with_report_inner(
                                     "reading {} for checkpoint apply: {e}",
                                     job.path.display()
                                 ));
+                                report.error_info = Some(crate::ErrorInfo::io());
                             }
                         }
                     }
@@ -758,164 +829,203 @@ async fn run_with_report_inner(
                     }
                 }
             };
+            completed += 1;
+            if !outcome.is_ok() {
+                failed_count += 1;
+            }
+            if let Some(cb) = on_progress.as_mut() {
+                cb(ProgressEvent {
+                    completed,
+                    total,
+                    failed: failed_count,
+                    label: labels.get(idx).cloned().unwrap_or_default(),
+                });
+            }
             outcomes[idx] = Some(outcome);
         } else {
             pending.push((idx, job, dup));
         }
     }
 
-    let pending_outcomes: Vec<(usize, JobOutcome)> = ops::run_unordered_in_order_with_stop(
-        pending,
-        concurrency,
-        &stop,
-        |(idx, job, dup)| {
-            let mut per_job = base_per_job.clone();
-            let stop = Arc::clone(&stop);
-            let sem = Arc::clone(&sem);
-            let checkpoint = checkpoint.clone();
-            async move {
-                let raw_line = job.raw_line().to_string();
-                let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
-                        json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
-                    ),
-                    Job::File {
-                        id,
-                        job,
-                        context,
-                        include_ignored,
-                        max_tokens,
-                        temperature,
-                        profile,
-                        ..
-                    } => match client.with_optional_profile(profile.as_deref()) {
-                        Err(e) => JobOutcome::Json(
-                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                        ),
-                        Ok(job_client) => {
-                            let ctx_res = if context.is_empty() {
-                                Ok(Vec::new())
-                            } else {
-                                ops::read_context_with_options(
-                                    &context,
-                                    ops::ContextOptions { include_ignored },
-                                )
-                                .await
-                            };
-                            match ctx_res {
-                                Err(e) => JobOutcome::Json(
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                ),
-                                Ok(ctx) => {
-                                    per_job.context.extend(ctx);
-                                    let overrides = ExecOverrides {
-                                        max_tokens,
-                                        temperature,
-                                        profile: None,
-                                    };
-                                    per_job = per_job.with_overrides(&overrides, None);
-                                    let path = job.path.clone();
-                                    let mut report = ops::run_jobs_with_normalized(
-                                        &job_client,
-                                        &[job],
-                                        &per_job,
-                                        None,
-                                        Some(Arc::clone(&sem)),
+    let pending_outcomes: Vec<(usize, JobOutcome)> =
+        ops::run_unordered_in_order_with_stop_and_progress(
+            pending,
+            concurrency,
+            &stop,
+            |(idx, job, dup)| {
+                let mut per_job = base_per_job.clone();
+                let stop = Arc::clone(&stop);
+                let sem = Arc::clone(&sem);
+                let checkpoint = checkpoint.clone();
+                async move {
+                    let raw_line = job.raw_line().to_string();
+                    let outcome = match job {
+                        Job::File { id, .. } if dup.is_some() => JobOutcome::Json(job_error_json(
+                            &id,
+                            dup.map(|e| e.to_string()).unwrap_or_default(),
+                            &crate::ErrorInfo::usage(),
+                        )),
+                        Job::File {
+                            id,
+                            job,
+                            context,
+                            include_ignored,
+                            max_tokens,
+                            temperature,
+                            profile,
+                            ..
+                        } => match client.with_optional_profile(profile.as_deref()) {
+                            Err(e) => JobOutcome::Json(job_error_json(
+                                &id,
+                                format!("{e:#}"),
+                                &crate::ErrorInfo::from_anyhow(&e),
+                            )),
+                            Ok(job_client) => {
+                                let ctx_res = if context.is_empty() {
+                                    Ok(Vec::new())
+                                } else {
+                                    ops::read_context_with_options(
+                                        &context,
+                                        ops::ContextOptions { include_ignored },
                                     )
-                                    .await;
-                                    let file = report.files.remove(0);
-                                    JobOutcome::File {
-                                        id,
-                                        path,
-                                        report: Box::new(file),
+                                    .await
+                                };
+                                match ctx_res {
+                                    Err(e) => JobOutcome::Json(job_error_json(
+                                        &id,
+                                        format!("{e:#}"),
+                                        &crate::ErrorInfo::from_anyhow(&e),
+                                    )),
+                                    Ok(ctx) => {
+                                        per_job.context.extend(ctx);
+                                        let overrides = ExecOverrides {
+                                            max_tokens,
+                                            temperature,
+                                            profile: None,
+                                        };
+                                        per_job = per_job.with_overrides(&overrides, None);
+                                        let path = job.path.clone();
+                                        let mut report = ops::run_jobs_with_normalized(
+                                            &job_client,
+                                            &[job],
+                                            &per_job,
+                                            None,
+                                            Some(Arc::clone(&sem)),
+                                        )
+                                        .await;
+                                        let file = report.files.remove(0);
+                                        JobOutcome::File {
+                                            id,
+                                            path,
+                                            report: Box::new(file),
+                                        }
                                     }
                                 }
                             }
-                        }
-                    },
-                    Job::Gen {
-                        id,
-                        mut req,
-                        no_instructions,
-                        profile,
-                        ..
-                    } => match client.with_optional_profile(profile.as_deref()) {
-                        Err(e) => JobOutcome::Json(
-                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                        ),
-                        Ok(job_client) => {
-                            if !no_instructions && req.instructions.is_none() {
-                                req.instructions = opts.instructions.clone();
-                            }
-                            if !opts.context.is_empty() {
-                                req.context.extend(opts.context.iter().cloned());
-                            }
-                            let merged = opts.with_overrides(
-                                &ExecOverrides {
-                                    max_tokens: req.max_tokens,
-                                    temperature: req.temperature,
-                                    profile: None,
-                                },
-                                None,
-                            );
-                            req.temperature = merged.temperature;
-                            req.max_tokens = merged.max_tokens;
-                            let v = if opts.dry_run {
-                                match DryRunPreview::for_gen(&job_client, &req) {
-                                    Ok(preview) => json!({
-                                        "id": id,
-                                        "ok": true,
-                                        "dry_run": preview,
-                                    }),
-                                    Err(e) => {
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                    }
+                        },
+                        Job::Gen {
+                            id,
+                            mut req,
+                            no_instructions,
+                            profile,
+                            ..
+                        } => match client.with_optional_profile(profile.as_deref()) {
+                            Err(e) => JobOutcome::Json(job_error_json(
+                                &id,
+                                format!("{e:#}"),
+                                &crate::ErrorInfo::from_anyhow(&e),
+                            )),
+                            Ok(job_client) => {
+                                if !no_instructions && req.instructions.is_none() {
+                                    req.instructions = opts.instructions.clone();
                                 }
-                            } else {
-                                let _permit = sem.acquire().await.expect("semaphore open");
-                                let res = tasks::generate(&job_client, &req).await;
-                                drop(_permit);
-                                match res {
-                                    Ok(r) => json!({
-                                        "id": id, "ok": !r.truncated, "output": r.output,
-                                        "truncated": r.truncated, "meta": r.meta
-                                    }),
-                                    Err(e) => {
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                    }
+                                if !opts.context.is_empty() {
+                                    req.context.extend(opts.context.iter().cloned());
                                 }
-                            };
-                            JobOutcome::Json(v)
-                        }
-                    },
+                                let merged = opts.with_overrides(
+                                    &ExecOverrides {
+                                        max_tokens: req.max_tokens,
+                                        temperature: req.temperature,
+                                        profile: None,
+                                    },
+                                    None,
+                                );
+                                req.temperature = merged.temperature;
+                                req.max_tokens = merged.max_tokens;
+                                let v = if opts.dry_run {
+                                    match DryRunPreview::for_gen(&job_client, &req) {
+                                        Ok(preview) => json!({
+                                            "id": id,
+                                            "ok": true,
+                                            "dry_run": preview,
+                                        }),
+                                        Err(e) => job_error_json(
+                                            &id,
+                                            format!("{e:#}"),
+                                            &crate::ErrorInfo::from_anyhow(&e),
+                                        ),
+                                    }
+                                } else {
+                                    let _permit = sem.acquire().await.expect("semaphore open");
+                                    let res = tasks::generate(&job_client, &req).await;
+                                    drop(_permit);
+                                    match res {
+                                        Ok(r) => json!({
+                                            "id": id, "ok": !r.truncated, "output": r.output,
+                                            "truncated": r.truncated, "meta": r.meta
+                                        }),
+                                        Err(e) => job_error_json(
+                                            &id,
+                                            format!("{e:#}"),
+                                            &crate::ErrorInfo::from_anyhow(&e),
+                                        ),
+                                    }
+                                };
+                                JobOutcome::Json(v)
+                            }
+                        },
+                    };
+                    if let Some(ckpt) = &checkpoint {
+                        let rec = outcome.to_checkpoint_record(idx, raw_line);
+                        ckpt.append(&rec);
+                    }
+                    if fail_fast && !outcome.is_ok() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    (idx, outcome)
+                }
+            },
+            |(idx, job, _dup)| {
+                let reason = if interrupted.load(Ordering::Acquire) {
+                    "interrupted by SIGINT"
+                } else {
+                    fail_fast_reason
                 };
-                if let Some(ckpt) = &checkpoint {
-                    let rec = outcome.to_checkpoint_record(idx, raw_line);
-                    ckpt.append(&rec);
+                (
+                    idx,
+                    JobOutcome::Json(job_error_json(
+                        job.id(),
+                        reason,
+                        &crate::ErrorInfo::cancelled(),
+                    )),
+                )
+            },
+            on_progress.as_mut().map(|cb| {
+                move |_pending_idx: usize, (orig_idx, outcome): &(usize, JobOutcome)| {
+                    completed += 1;
+                    if !outcome.is_ok() {
+                        failed_count += 1;
+                    }
+                    cb(ProgressEvent {
+                        completed,
+                        total,
+                        failed: failed_count,
+                        label: labels.get(*orig_idx).cloned().unwrap_or_default(),
+                    });
                 }
-                if fail_fast && !outcome.is_ok() {
-                    stop.store(true, Ordering::Release);
-                }
-                (idx, outcome)
-            }
-        },
-        |(idx, job, _dup)| {
-            let reason = if interrupted.load(Ordering::Acquire) {
-                "interrupted by SIGINT"
-            } else {
-                fail_fast_reason
-            };
-            (
-                idx,
-                JobOutcome::Json(json!({
-                    "id": job.id().clone(),
-                    "ok": false,
-                    "error": reason
-                })),
-            )
-        },
-    )
-    .await;
+            }),
+        )
+        .await;
 
     for (idx, outcome) in pending_outcomes {
         outcomes[idx] = Some(outcome);
@@ -957,6 +1067,12 @@ async fn run_with_report_inner(
         .collect();
 
     BatchReport { results, verify }
+}
+
+fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {
+    let mut v = info.to_error_envelope(&msg.into());
+    v["id"] = id.clone();
+    v
 }
 
 /// Run all jobs; returns one JSON value per job in input order.
@@ -2318,6 +2434,76 @@ mod tests {
         assert!(
             err.chain().any(|c| c.is::<UsageError>()),
             "expected UsageError on input mismatch, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_with_report_with_progress_emits_once_per_job_including_fail_fast_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("ok.rs");
+        std::fs::write(&ok_file, "fn main() {}\n").unwrap();
+        let missing_file = dir.path().join("missing.rs");
+
+        let server = crate::test_support::MockServer::start_concurrent_with_handler(|_n, _body| {
+            (
+                200,
+                crate::test_support::ok_completion_body("fn main() { println!(\"ok\"); }\n"),
+            )
+        });
+
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let input = [
+            json!({ "id": "ok-edit", "op": "edit", "file": ok_file, "instruction": "update" }),
+            json!({ "id": "bad-edit", "op": "edit", "file": missing_file, "instruction": "update" }),
+            json!({ "id": "skipped-gen", "op": "gen", "prompt": "never runs" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let jobs = parse(&input).await.unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            fail_fast: true,
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let report = run_with_report_with_progress(&client, jobs, &opts, |ev| {
+            events.push(ev);
+        })
+        .await;
+
+        assert_eq!(report.results.len(), 3);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events,
+            vec![
+                ProgressEvent {
+                    completed: 1,
+                    total: 3,
+                    failed: 0,
+                    label: "ok-edit".to_string(),
+                },
+                ProgressEvent {
+                    completed: 2,
+                    total: 3,
+                    failed: 1,
+                    label: "bad-edit".to_string(),
+                },
+                ProgressEvent {
+                    completed: 3,
+                    total: 3,
+                    failed: 2,
+                    label: "skipped-gen".to_string(),
+                },
+            ]
         );
     }
 }
