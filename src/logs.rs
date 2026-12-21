@@ -1,11 +1,14 @@
 //! Append-only JSONL request log and query/statistics helpers for `mercury logs`.
 
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, LazyLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -13,11 +16,20 @@ use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LogContentMode;
-use crate::provider::redact_secret;
 use crate::UsageError;
 
 /// Default number of entries shown by `mercury logs` when `-n/--limit` is omitted.
 pub const DEFAULT_LIMIT: usize = 20;
+
+/// Chunk size used when reading seekable log files backward from EOF.
+const TAIL_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Maximum backward timestamp skew tolerated before stopping a reverse `--since` scan early.
+const OUT_OF_ORDER_GRACE_MS: i64 = 2 * 60 * 60 * 1000;
+
+/// Number of consecutive valid timestamps below the grace threshold required before stopping
+/// a reverse `--since` scan early.
+const CONSECUTIVE_OLD_STOP_THRESHOLD: usize = 8;
 
 /// Where a logged model request originated.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,7 +91,204 @@ pub struct LogEntry {
     pub response: Option<String>,
 }
 
+const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
+const WRITER_BUF_CAPACITY: usize = 64 * 1024;
+const MAX_BATCH_SIZE: usize = 256;
+
+enum WriterMsg {
+    Line(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+struct OpenLogFile {
+    writer: BufWriter<File>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn warn_once(path: &Path, quiet: bool, warned: &AtomicBool, msg: std::fmt::Arguments<'_>) {
+    if !quiet && !warned.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "mercury: warning: failed to write request log {}: {msg}",
+            path.display()
+        );
+    }
+}
+
+struct LogWriter {
+    path: PathBuf,
+    quiet: bool,
+    warned: Arc<AtomicBool>,
+    open: Option<OpenLogFile>,
+}
+
+impl LogWriter {
+    fn new(path: PathBuf, quiet: bool, warned: Arc<AtomicBool>) -> Self {
+        Self {
+            path,
+            quiet,
+            warned,
+            open: None,
+        }
+    }
+
+    fn warn(&self, err: &anyhow::Error) {
+        warn_once(
+            &self.path,
+            self.quiet,
+            &self.warned,
+            format_args!("{err:#}"),
+        );
+    }
+
+    /// Detect if the target file was removed or replaced (e.g. `mercury logs clear`
+    /// or log rotation) and drop the stale handle so the next write reopens cleanly.
+    fn validate_open_handle(&mut self) {
+        let Some(handle) = &self.open else {
+            return;
+        };
+        let still_same = match fs::metadata(&self.path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.is_file() && meta.dev() == handle.dev && meta.ino() == handle.ino
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = handle;
+                    meta.is_file()
+                }
+            }
+            Err(_) => false,
+        };
+        if !still_same {
+            self.open = None;
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<()> {
+        if self.open.is_none() {
+            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating log directory {}", parent.display()))?;
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts
+                .open(&self.path)
+                .with_context(|| format!("opening log file {}", self.path.display()))?;
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("reading metadata for {}", self.path.display()))?;
+                (meta.dev(), meta.ino())
+            };
+            self.open = Some(OpenLogFile {
+                writer: BufWriter::with_capacity(WRITER_BUF_CAPACITY, file),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            });
+        }
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &[u8]) {
+        let res = self.ensure_open().and_then(|()| {
+            self.open
+                .as_mut()
+                .expect("opened")
+                .writer
+                .write_all(line)
+                .with_context(|| format!("appending to log file {}", self.path.display()))
+        });
+        if let Err(err) = res {
+            self.open = None;
+            self.warn(&err);
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(handle) = &mut self.open {
+            if let Err(err) = handle
+                .writer
+                .flush()
+                .with_context(|| format!("flushing log file {}", self.path.display()))
+            {
+                self.open = None;
+                self.warn(&err);
+            }
+        }
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<WriterMsg>) {
+        while let Ok(first) = rx.recv() {
+            let mut checked = false;
+            let mut dirty = false;
+            let mut acks: Vec<SyncSender<()>> = Vec::new();
+            let mut count = 0usize;
+            let mut disconnected = false;
+            let mut next = Some(first);
+
+            while let Some(msg) = next.take() {
+                match msg {
+                    WriterMsg::Line(line) => {
+                        if !checked {
+                            self.validate_open_handle();
+                            checked = true;
+                        }
+                        self.write_line(&line);
+                        dirty = true;
+                    }
+                    WriterMsg::Flush(ack) => {
+                        acks.push(ack);
+                        break;
+                    }
+                }
+                count += 1;
+                if count >= MAX_BATCH_SIZE {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(m) => next = Some(m),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+
+            if dirty || !acks.is_empty() {
+                self.flush();
+            }
+            for ack in acks {
+                let _ = ack.send(());
+            }
+            if disconnected {
+                break;
+            }
+        }
+        self.flush();
+    }
+}
+
 /// Thread-safe append-only JSONL logger shared across CLI commands and MCP calls.
+///
+/// Entries are serialized on the calling thread and handed off over a bounded
+/// channel to a dedicated background writer thread so callers never block on
+/// filesystem I/O.
 #[derive(Debug)]
 pub struct RequestLogger {
     path: PathBuf,
@@ -87,8 +296,9 @@ pub struct RequestLogger {
     content_mode: LogContentMode,
     max_chars: usize,
     quiet: bool,
-    write_lock: Mutex<()>,
-    warned: AtomicBool,
+    tx: Option<SyncSender<WriterMsg>>,
+    worker: Option<JoinHandle<()>>,
+    warned: Arc<AtomicBool>,
 }
 
 impl RequestLogger {
@@ -99,14 +309,51 @@ impl RequestLogger {
         max_chars: usize,
         quiet: bool,
     ) -> Self {
+        Self::with_capacity(
+            path,
+            source,
+            content_mode,
+            max_chars,
+            quiet,
+            DEFAULT_CHANNEL_CAPACITY,
+        )
+    }
+
+    fn with_capacity(
+        path: PathBuf,
+        source: LogSource,
+        content_mode: LogContentMode,
+        max_chars: usize,
+        quiet: bool,
+        capacity: usize,
+    ) -> Self {
+        let warned = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let writer = LogWriter::new(path.clone(), quiet, Arc::clone(&warned));
+        let spawn_res = thread::Builder::new()
+            .name("mercury-log-writer".into())
+            .spawn(move || writer.run(rx));
+        let (tx, worker) = match spawn_res {
+            Ok(handle) => (Some(tx), Some(handle)),
+            Err(err) => {
+                warn_once(
+                    &path,
+                    quiet,
+                    &warned,
+                    format_args!("spawning log writer thread: {err}"),
+                );
+                (None, None)
+            }
+        };
         Self {
             path,
             source,
             content_mode,
             max_chars,
             quiet,
-            write_lock: Mutex::new(()),
-            warned: AtomicBool::new(false),
+            tx,
+            worker,
+            warned,
         }
     }
 
@@ -118,90 +365,175 @@ impl RequestLogger {
         self.source
     }
 
+    pub fn content_mode(&self) -> LogContentMode {
+        self.content_mode
+    }
+
+    /// Number of leading characters needed to safely redact secrets and regex
+    /// tokens that start before `self.max_chars` in `LogContentMode::Preview`.
+    pub fn preview_window_chars(&self, secrets: &[String]) -> usize {
+        if self.max_chars == 0 {
+            return 0;
+        }
+        let max_secret_chars = secrets
+            .iter()
+            .filter(|s| s.len() >= 4)
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(0);
+        self.max_chars
+            .saturating_add(max_secret_chars)
+            .saturating_add(256)
+    }
+
     /// Format optional prompt or response text according to `content_mode`,
     /// redacting secrets before any truncation or persistence.
     pub fn capture_text(&self, raw: &str, secrets: &[String]) -> Option<String> {
         match self.content_mode {
             LogContentMode::None => None,
             LogContentMode::Preview => {
-                let redacted = redact_text(raw, secrets);
-                Some(truncate_chars(&redacted, self.max_chars))
+                if self.max_chars == 0 {
+                    return Some(String::new());
+                }
+                let window = self.preview_window_chars(secrets);
+                let (prefix, input_truncated) = slice_prefix_chars(raw, window);
+                let redacted = redact_text(prefix, secrets);
+                Some(truncate_chars_with_ellipsis(
+                    &redacted,
+                    self.max_chars,
+                    input_truncated,
+                ))
             }
             LogContentMode::Full => Some(redact_text(raw, secrets)),
         }
     }
 
-    /// Append one JSONL record atomically. Fails open: on I/O error, prints at
-    /// most one warning to stderr (unless `--quiet`) and never returns an error.
+    /// Enqueue one JSONL record for background writing. Fails open: never runs
+    /// filesystem syscalls on the calling thread, never blocks on a full queue,
+    /// and prints at most one warning to stderr (unless `--quiet`).
     pub fn record(&self, entry: &LogEntry) {
-        if let Err(e) = self.append_entry(entry) {
-            if !self.quiet && !self.warned.swap(true, Ordering::Relaxed) {
-                eprintln!(
-                    "mercury: warning: failed to write request log {}: {e:#}",
-                    self.path.display()
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let mut line = match serde_json::to_vec(entry) {
+            Ok(v) => v,
+            Err(err) => {
+                warn_once(
+                    &self.path,
+                    self.quiet,
+                    &self.warned,
+                    format_args!("serializing log entry: {err}"),
+                );
+                return;
+            }
+        };
+        line.push(b'\n');
+        match tx.try_send(WriterMsg::Line(line)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                warn_once(
+                    &self.path,
+                    self.quiet,
+                    &self.warned,
+                    format_args!("request log queue full; dropping entries"),
+                );
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                warn_once(
+                    &self.path,
+                    self.quiet,
+                    &self.warned,
+                    format_args!("request log writer disconnected"),
                 );
             }
         }
     }
 
-    fn append_entry(&self, entry: &LogEntry) -> Result<()> {
-        let mut line = serde_json::to_vec(entry).context("serializing log entry")?;
-        line.push(b'\n');
-
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating log directory {}", parent.display()))?;
+    /// Wait until all previously enqueued entries have been written and flushed
+    /// to the OS.
+    pub fn flush(&self) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
         }
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&self.path)
-            .with_context(|| format!("opening log file {}", self.path.display()))?;
-        file.write_all(&line)
-            .with_context(|| format!("appending to log file {}", self.path.display()))?;
-        Ok(())
     }
 }
 
-/// Redact configured provider API keys and common secret token patterns.
-pub fn redact_text(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_string();
-    for secret in secrets {
-        out = redact_secret(out, Some(secret.as_str()));
+impl Drop for RequestLogger {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
+}
+
+/// Redact configured provider API keys, URL credentials, and common secret token patterns.
+pub fn redact_text(text: &str, secrets: &[String]) -> String {
+    let mut out = Cow::Borrowed(text);
+    for secret in secrets {
+        if secret.len() >= 4 && out.contains(secret.as_str()) {
+            out = Cow::Owned(out.replace(secret.as_str(), "[REDACTED]"));
+        }
+    }
+
+    static URL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>"'`]+"#).expect("valid url regex"));
+    if let Cow::Owned(replaced) = URL_RE.replace_all(&out, |caps: &regex_lite::Captures<'_>| {
+        let matched = caps.get(0).map_or("", |m| m.as_str());
+        let trimmed = matched.trim_end_matches(['.', ',', ';', ':', '!', ')', ']', '}']);
+        let suffix = &matched[trimmed.len()..];
+        format!("{}{}", crate::config::redact_url(trimmed), suffix)
+    }) {
+        out = Cow::Owned(replaced);
+    }
+
     static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
     });
-    out = BEARER_RE.replace_all(&out, "${1}[REDACTED]").into_owned();
+    if let Cow::Owned(replaced) = BEARER_RE.replace_all(&out, "${1}[REDACTED]") {
+        out = Cow::Owned(replaced);
+    }
 
     static KEY_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:sk|rk|pk)-(?:or-v1-|proj-|ant-)?[A-Za-z0-9_-]{12,}\b")
             .expect("valid key prefix regex")
     });
-    out = KEY_PREFIX_RE.replace_all(&out, "[REDACTED]").into_owned();
+    if let Cow::Owned(replaced) = KEY_PREFIX_RE.replace_all(&out, "[REDACTED]") {
+        out = Cow::Owned(replaced);
+    }
 
     static HEADER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)((?:x-api-key|api[_-]?key)\s*[:=]\s*)[A-Za-z0-9._~+/=-]{8,}")
             .expect("valid header key regex")
     });
-    HEADER_KEY_RE
-        .replace_all(&out, "${1}[REDACTED]")
-        .into_owned()
+    if let Cow::Owned(replaced) = HEADER_KEY_RE.replace_all(&out, "${1}[REDACTED]") {
+        out = Cow::Owned(replaced);
+    }
+
+    out.into_owned()
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+fn slice_prefix_chars(s: &str, max_chars: usize) -> (&str, bool) {
+    if let Some((idx, _)) = s.char_indices().nth(max_chars) {
+        (&s[..idx], true)
+    } else {
+        (s, false)
+    }
+}
+
+fn truncate_chars_with_ellipsis(s: &str, max_chars: usize, force_ellipsis: bool) -> String {
     if max_chars == 0 {
         return String::new();
     }
     let mut iter = s.char_indices();
     if let Some((idx, _)) = iter.nth(max_chars) {
         format!("{}…", &s[..idx])
+    } else if force_ellipsis {
+        format!("{s}…")
     } else {
         s.to_string()
     }
@@ -387,32 +719,51 @@ pub struct LogFilter<'a> {
     pub limit: Option<usize>,
 }
 
+impl LogFilter<'_> {
+    fn has_header_filter(&self) -> bool {
+        self.since_ms.is_some()
+            || self.provider.is_some_and(|p| p != "auto")
+            || self.model.is_some()
+    }
+
+    fn matches(&self, provider: &str, model: &str, timestamp: &str) -> bool {
+        let parsed_ts = if self.since_ms.is_some() {
+            parse_utc_timestamp_ms(timestamp)
+        } else {
+            None
+        };
+        self.matches_with_parsed_ts(provider, model, parsed_ts)
+    }
+
+    fn matches_with_parsed_ts(&self, provider: &str, model: &str, parsed_ts: Option<i64>) -> bool {
+        if let Some(p) = self.provider.filter(|p| *p != "auto") {
+            if provider != p {
+                return false;
+            }
+        }
+        if let Some(m) = self.model {
+            if model != m {
+                return false;
+            }
+        }
+        if let Some(cutoff) = self.since_ms {
+            let Some(ts) = parsed_ts else {
+                return false;
+            };
+            if ts < cutoff {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Filter entries by provider, model, and timestamp cutoff, then take the most
 /// recent `limit` entries (preserving chronological order).
 pub fn filter_entries(entries: Vec<LogEntry>, filter: &LogFilter<'_>) -> Vec<LogEntry> {
     let mut matched: Vec<LogEntry> = entries
         .into_iter()
-        .filter(|e| {
-            if let Some(p) = filter.provider.filter(|p| *p != "auto") {
-                if e.provider != p {
-                    return false;
-                }
-            }
-            if let Some(m) = filter.model {
-                if e.model != m {
-                    return false;
-                }
-            }
-            if let Some(cutoff) = filter.since_ms {
-                let Some(ts) = parse_utc_timestamp_ms(&e.timestamp) else {
-                    return false;
-                };
-                if ts < cutoff {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|e| filter.matches(&e.provider, &e.model, &e.timestamp))
         .collect();
 
     if let Some(limit) = filter.limit {
@@ -422,6 +773,400 @@ pub fn filter_entries(entries: Vec<LogEntry>, filter: &LogFilter<'_>) -> Vec<Log
         }
     }
     matched
+}
+
+/// Lightweight projection of [`LogEntry`] for `--stats` queries.
+/// Includes `source` and `diffusion` to preserve exact malformed-line rejection
+/// while letting serde skip `prompt`, `response`, `error`, and `finish_reason`
+/// without heap allocation.
+#[derive(Debug, Deserialize)]
+struct StatsRow {
+    timestamp: String,
+    #[allow(dead_code)]
+    source: LogSource,
+    provider: String,
+    model: String,
+    #[allow(dead_code)]
+    diffusion: bool,
+    latency_ms: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    fell_back_from: Vec<String>,
+    status: LogStatus,
+}
+
+struct StatsSample<'a> {
+    provider: &'a str,
+    status: LogStatus,
+    fell_back: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_usd: Option<f64>,
+    latency_ms: u64,
+}
+
+#[derive(Default)]
+struct StatsAcc {
+    calls: u64,
+    ok: u64,
+    errors: u64,
+    fallbacks: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_usd: f64,
+    latency_sum: u64,
+}
+
+impl StatsAcc {
+    fn add(&mut self, s: &StatsSample<'_>) {
+        self.calls += 1;
+        match s.status {
+            LogStatus::Ok => self.ok += 1,
+            LogStatus::Error => self.errors += 1,
+        }
+        if s.fell_back {
+            self.fallbacks += 1;
+        }
+        self.prompt_tokens += s.prompt_tokens;
+        self.completion_tokens += s.completion_tokens;
+        if let Some(c) = s.cost_usd {
+            if c.is_finite() && c > 0.0 {
+                self.cost_usd += c;
+            }
+        }
+        self.latency_sum = self.latency_sum.saturating_add(s.latency_ms);
+    }
+
+    fn finish(self) -> AggregateStats {
+        let avg_latency_ms = self.latency_sum.checked_div(self.calls).unwrap_or(0);
+        AggregateStats {
+            calls: self.calls,
+            ok: self.ok,
+            errors: self.errors,
+            fallbacks: self.fallbacks,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cost_usd: self.cost_usd,
+            avg_latency_ms,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StatsCollector {
+    total: StatsAcc,
+    by_provider: BTreeMap<String, StatsAcc>,
+}
+
+impl StatsCollector {
+    fn add(&mut self, s: StatsSample<'_>) {
+        self.total.add(&s);
+        if let Some(acc) = self.by_provider.get_mut(s.provider) {
+            acc.add(&s);
+        } else {
+            let mut acc = StatsAcc::default();
+            acc.add(&s);
+            self.by_provider.insert(s.provider.to_string(), acc);
+        }
+    }
+
+    fn add_row(&mut self, r: &StatsRow) {
+        self.add(StatsSample {
+            provider: &r.provider,
+            status: r.status,
+            fell_back: !r.fell_back_from.is_empty(),
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: r.completion_tokens,
+            cost_usd: r.cost_usd,
+            latency_ms: r.latency_ms,
+        });
+    }
+
+    fn finish(self) -> LogStatsReport {
+        let providers = self
+            .by_provider
+            .into_iter()
+            .map(|(provider, acc)| ProviderStats {
+                provider,
+                stats: acc.finish(),
+            })
+            .collect();
+        LogStatsReport {
+            total: self.total.finish(),
+            providers,
+        }
+    }
+}
+
+fn open_log_file_optional(path: &Path) -> Result<Option<fs::File>> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading log file {}", path.display())),
+    }
+}
+
+fn for_each_line_forward<R: Read>(
+    reader: R,
+    path: &Path,
+    mut on_line: impl FnMut(&str),
+) -> Result<()> {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .with_context(|| format!("reading line from {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            on_line(trimmed);
+        }
+    }
+    Ok(())
+}
+
+/// Read lines backward from `file_len` in 64 KiB chunks.
+/// `on_line` returns `Ok(true)` to continue scanning earlier lines or `Ok(false)` to stop.
+fn for_each_line_reverse<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    mut on_line: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<()> {
+    let mut pos = file_len;
+    let mut buf = vec![0u8; TAIL_CHUNK_SIZE];
+    // Holds partial leading bytes of a line spanning chunk boundaries, stored in reverse order
+    // so prepending earlier chunks is O(chunk_len) instead of quadratic for huge lines.
+    let mut carry_rev: Vec<u8> = Vec::new();
+
+    while pos > 0 {
+        let chunk_len = usize::try_from(pos.min(TAIL_CHUNK_SIZE as u64)).unwrap_or(TAIL_CHUNK_SIZE);
+        pos -= chunk_len as u64;
+        reader
+            .seek(SeekFrom::Start(pos))
+            .with_context(|| format!("seeking log file {}", path.display()))?;
+        reader
+            .read_exact(&mut buf[..chunk_len])
+            .with_context(|| format!("reading log file {}", path.display()))?;
+
+        let mut end = chunk_len;
+        let mut saw_newline = false;
+        while let Some(nl) = buf[..end].iter().rposition(|&b| b == b'\n') {
+            let segment = &buf[nl + 1..end];
+            if !saw_newline {
+                saw_newline = true;
+                if carry_rev.is_empty() {
+                    if !on_line(segment)? {
+                        return Ok(());
+                    }
+                } else {
+                    carry_rev.extend(segment.iter().rev());
+                    carry_rev.reverse();
+                    let keep_going = on_line(&carry_rev)?;
+                    carry_rev.clear();
+                    if !keep_going {
+                        return Ok(());
+                    }
+                }
+            } else if !on_line(segment)? {
+                return Ok(());
+            }
+            end = nl;
+        }
+        carry_rev.extend(buf[..end].iter().rev());
+    }
+
+    if !carry_rev.is_empty() {
+        carry_rev.reverse();
+        let _ = on_line(&carry_rev)?;
+    }
+    Ok(())
+}
+
+/// Lightweight borrowed header used to pre-filter lines during reverse scans
+/// before deserializing full [`LogEntry`] or [`StatsRow`] payloads.
+#[derive(Deserialize)]
+struct LogLineHeader<'a> {
+    #[serde(borrow)]
+    timestamp: Cow<'a, str>,
+    #[serde(borrow)]
+    provider: Cow<'a, str>,
+    #[serde(borrow)]
+    model: Cow<'a, str>,
+}
+
+fn read_reverse_matching_seekable<R, T>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    filter: &LogFilter<'_>,
+) -> Result<Vec<T>>
+where
+    R: Read + Seek,
+    T: serde::de::DeserializeOwned,
+{
+    if filter.limit == Some(0) || file_len == 0 {
+        return Ok(Vec::new());
+    }
+    let stop_cutoff = filter
+        .since_ms
+        .map(|ms| ms.saturating_sub(OUT_OF_ORDER_GRACE_MS));
+    let use_header_prefilter = filter.has_header_filter();
+    let mut consecutive_old = 0usize;
+    let mut collected = match filter.limit {
+        Some(limit) => Vec::with_capacity(limit.min(1024)),
+        None => Vec::new(),
+    };
+    for_each_line_reverse(reader, file_len, path, |line_bytes| {
+        let line = std::str::from_utf8(line_bytes)
+            .with_context(|| format!("reading line from {}", path.display()))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        if use_header_prefilter {
+            let Ok(header) = serde_json::from_str::<LogLineHeader<'_>>(trimmed) else {
+                return Ok(true);
+            };
+            let parsed_ts = if filter.since_ms.is_some() {
+                parse_utc_timestamp_ms(header.timestamp.as_ref())
+            } else {
+                None
+            };
+            if let (Some(stop_ms), Some(ts)) = (stop_cutoff, parsed_ts) {
+                if ts < stop_ms {
+                    consecutive_old += 1;
+                    if consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
+                        return Ok(false);
+                    }
+                } else {
+                    consecutive_old = 0;
+                }
+            }
+            if !filter.matches_with_parsed_ts(
+                header.provider.as_ref(),
+                header.model.as_ref(),
+                parsed_ts,
+            ) {
+                return Ok(true);
+            }
+        }
+        if let Ok(item) = serde_json::from_str::<T>(trimmed) {
+            collected.push(item);
+            if let Some(limit) = filter.limit {
+                if collected.len() >= limit {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    collected.reverse();
+    Ok(collected)
+}
+
+fn query_reverse_records<T, F>(path: &Path, filter: &LogFilter<'_>, matches: F) -> Result<Vec<T>>
+where
+    T: serde::de::DeserializeOwned,
+    F: Fn(&T) -> bool,
+{
+    if filter.limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let Some(mut file) = open_log_file_optional(path)? else {
+        return Ok(Vec::new());
+    };
+    if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
+        return read_reverse_matching_seekable(&mut file, file_len, path, filter);
+    }
+    // Fallback for non-seekable paths (e.g. FIFOs/streams).
+    if let Some(limit) = filter.limit {
+        let mut ring: VecDeque<T> = VecDeque::with_capacity(limit.min(1024));
+        for_each_line_forward(file, path, |trimmed| {
+            if let Ok(item) = serde_json::from_str::<T>(trimmed) {
+                if matches(&item) {
+                    if ring.len() == limit {
+                        ring.pop_front();
+                    }
+                    ring.push_back(item);
+                }
+            }
+        })?;
+        return Ok(ring.into_iter().collect());
+    }
+    let mut matched = Vec::new();
+    for_each_line_forward(file, path, |trimmed| {
+        if let Ok(item) = serde_json::from_str::<T>(trimmed) {
+            if matches(&item) {
+                matched.push(item);
+            }
+        }
+    })?;
+    Ok(matched)
+}
+
+/// Query matching log entries directly from `path`.
+/// When `filter.limit` or `filter.since_ms` is set on a seekable file, reads backward from
+/// EOF in 64 KiB chunks and stops early once `limit` entries are collected or timestamps cross
+/// the bounded out-of-order grace cutoff, returning matches in chronological order.
+pub fn query_entries(path: &Path, filter: &LogFilter<'_>) -> Result<Vec<LogEntry>> {
+    if filter.limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    if filter.limit.is_some() || filter.since_ms.is_some() {
+        return query_reverse_records(path, filter, |e: &LogEntry| {
+            filter.matches(&e.provider, &e.model, &e.timestamp)
+        });
+    }
+    let Some(file) = open_log_file_optional(path)? else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for_each_line_forward(file, path, |trimmed| {
+        if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
+            if filter.matches(&entry.provider, &entry.model, &entry.timestamp) {
+                entries.push(entry);
+            }
+        }
+    })?;
+    Ok(entries)
+}
+
+/// Stream and aggregate log statistics directly from `path` without materializing
+/// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`).
+pub fn query_stats(path: &Path, filter: &LogFilter<'_>) -> Result<LogStatsReport> {
+    if filter.limit == Some(0) {
+        return Ok(StatsCollector::default().finish());
+    }
+    if filter.limit.is_some() || filter.since_ms.is_some() {
+        let rows: Vec<StatsRow> = query_reverse_records(path, filter, |r: &StatsRow| {
+            filter.matches(&r.provider, &r.model, &r.timestamp)
+        })?;
+        let mut collector = StatsCollector::default();
+        for row in &rows {
+            collector.add_row(row);
+        }
+        return Ok(collector.finish());
+    }
+    let Some(file) = open_log_file_optional(path)? else {
+        return Ok(StatsCollector::default().finish());
+    };
+    let mut collector = StatsCollector::default();
+    for_each_line_forward(file, path, |trimmed| {
+        if let Ok(row) = serde_json::from_str::<StatsRow>(trimmed) {
+            if filter.matches(&row.provider, &row.model, &row.timestamp) {
+                collector.add_row(&row);
+            }
+        }
+    })?;
+    Ok(collector.finish())
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -451,73 +1196,19 @@ pub struct LogStatsReport {
 
 /// Aggregate call counts, token usage, USD spend, latency, and fallbacks.
 pub fn compute_stats(entries: &[LogEntry]) -> LogStatsReport {
-    #[derive(Default)]
-    struct Acc {
-        calls: u64,
-        ok: u64,
-        errors: u64,
-        fallbacks: u64,
-        prompt_tokens: u64,
-        completion_tokens: u64,
-        cost_usd: f64,
-        latency_sum: u64,
+    let mut collector = StatsCollector::default();
+    for e in entries {
+        collector.add(StatsSample {
+            provider: &e.provider,
+            status: e.status,
+            fell_back: !e.fell_back_from.is_empty(),
+            prompt_tokens: e.prompt_tokens,
+            completion_tokens: e.completion_tokens,
+            cost_usd: e.cost_usd,
+            latency_ms: e.latency_ms,
+        });
     }
-    impl Acc {
-        fn add(&mut self, e: &LogEntry) {
-            self.calls += 1;
-            match e.status {
-                LogStatus::Ok => self.ok += 1,
-                LogStatus::Error => self.errors += 1,
-            }
-            if !e.fell_back_from.is_empty() {
-                self.fallbacks += 1;
-            }
-            self.prompt_tokens += e.prompt_tokens;
-            self.completion_tokens += e.completion_tokens;
-            if let Some(c) = e.cost_usd {
-                if c.is_finite() && c > 0.0 {
-                    self.cost_usd += c;
-                }
-            }
-            self.latency_sum = self.latency_sum.saturating_add(e.latency_ms);
-        }
-        fn finish(self) -> AggregateStats {
-            let avg_latency_ms = self.latency_sum.checked_div(self.calls).unwrap_or(0);
-            AggregateStats {
-                calls: self.calls,
-                ok: self.ok,
-                errors: self.errors,
-                fallbacks: self.fallbacks,
-                prompt_tokens: self.prompt_tokens,
-                completion_tokens: self.completion_tokens,
-                cost_usd: self.cost_usd,
-                avg_latency_ms,
-            }
-        }
-    }
-
-    let mut total = Acc::default();
-    let mut by_provider: BTreeMap<String, Acc> = BTreeMap::new();
-    for entry in entries {
-        total.add(entry);
-        by_provider
-            .entry(entry.provider.clone())
-            .or_default()
-            .add(entry);
-    }
-
-    let providers = by_provider
-        .into_iter()
-        .map(|(provider, acc)| ProviderStats {
-            provider,
-            stats: acc.finish(),
-        })
-        .collect();
-
-    LogStatsReport {
-        total: total.finish(),
-        providers,
-    }
+    collector.finish()
 }
 
 /// Format log entries as a compact human-readable table.
@@ -681,6 +1372,23 @@ mod tests {
     }
 
     #[test]
+    fn redact_text_redacts_url_userinfo_and_secret_query_params() {
+        let input = "Check base_url `https://alice:pass123@api.example.com/v1?token=tok999&api_key=key888&model=llada`. Also see (http://bob:pw@[::1]:30000/v1?access_token=abc&v=1) and https://example.com/v1?model=ok.";
+        let out = redact_text(input, &[]);
+        assert!(!out.contains("alice"));
+        assert!(!out.contains("pass123"));
+        assert!(!out.contains("tok999"));
+        assert!(!out.contains("key888"));
+        assert!(!out.contains("bob"));
+        assert!(!out.contains("pw@"));
+        assert!(!out.contains("access_token=abc"));
+        assert_eq!(
+            out,
+            "Check base_url `https://[REDACTED]@api.example.com/v1?token=[REDACTED]&api_key=[REDACTED]&model=llada`. Also see (http://[REDACTED]@[::1]:30000/v1?access_token=[REDACTED]&v=1) and https://example.com/v1?model=ok."
+        );
+    }
+
+    #[test]
     fn filter_and_stats_aggregate_correctly() {
         let mut e1 = sample_entry("zenmux", "llada", "2026-12-18T10:00:00.000Z", true);
         e1.fell_back_from = vec!["local".into()];
@@ -735,9 +1443,77 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        logger.flush();
 
         let entries = read_entries(&path).unwrap();
         assert_eq!(entries.len(), 16);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn logger_drop_flushes_all_entries_and_unused_logger_is_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let unused_path = dir.path().join("never-created").join("logs.jsonl");
+        {
+            let _unused = RequestLogger::new(
+                unused_path.clone(),
+                LogSource::Cli,
+                LogContentMode::None,
+                0,
+                true,
+            );
+        }
+        assert!(
+            !unused_path.exists(),
+            "unused logger should not create log file"
+        );
+
+        let path = dir.path().join("drop-flush").join("logs.jsonl");
+        {
+            let logger =
+                RequestLogger::new(path.clone(), LogSource::Mcp, LogContentMode::None, 0, true);
+            for i in 0..32 {
+                let mut e = sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true);
+                e.latency_ms = i;
+                logger.record(&e);
+            }
+            // No explicit flush(); Drop must drain and flush all entries.
+        }
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 32);
+    }
+
+    #[test]
+    fn logger_recreates_file_after_removal_with_0600_on_unix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs.jsonl");
+        let logger =
+            RequestLogger::new(path.clone(), LogSource::Mcp, LogContentMode::None, 0, true);
+
+        let mut e1 = sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true);
+        e1.latency_ms = 11;
+        logger.record(&e1);
+        logger.flush();
+        assert_eq!(read_entries(&path).unwrap().len(), 1);
+
+        // Simulate `mercury logs clear` unlinking the file while logger is active.
+        fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+
+        let mut e2 = sample_entry("stub", "m", "2026-12-18T12:00:01.000Z", true);
+        e2.latency_ms = 22;
+        logger.record(&e2);
+        logger.flush();
+
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].latency_ms, 22);
 
         #[cfg(unix)]
         {
@@ -761,5 +1537,685 @@ mod tests {
         // Must not panic or return error.
         logger.record(&entry);
         logger.record(&entry);
+        logger.flush();
+    }
+
+    #[test]
+    fn logger_fails_open_when_channel_saturates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saturated.jsonl");
+        let (tx, _rx) = mpsc::sync_channel(2);
+        let warned = Arc::new(AtomicBool::new(false));
+        let logger = RequestLogger {
+            path,
+            source: LogSource::Cli,
+            content_mode: LogContentMode::None,
+            max_chars: 0,
+            quiet: false,
+            tx: Some(tx),
+            worker: None,
+            warned: Arc::clone(&warned),
+        };
+        let entry = sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true);
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            logger.record(&entry);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "record() must not block when the bounded channel is saturated"
+        );
+        assert!(
+            warned.load(Ordering::Relaxed),
+            "saturating the channel should record a warning once"
+        );
+    }
+
+    #[test]
+    fn capture_text_handles_none_zero_and_full_modes() {
+        let secrets = vec!["my-secret-value-1234".to_string()];
+        let none_logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::None,
+            64,
+            true,
+        );
+        assert_eq!(none_logger.content_mode(), LogContentMode::None);
+        assert_eq!(none_logger.capture_text("hello world", &secrets), None);
+
+        let zero_preview = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            0,
+            true,
+        );
+        assert_eq!(zero_preview.preview_window_chars(&secrets), 0);
+        assert_eq!(
+            zero_preview.capture_text("my-secret-value-1234", &secrets),
+            Some(String::new())
+        );
+
+        let full_logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Full,
+            8,
+            true,
+        );
+        let long = format!("prefix {} suffix {}", secrets[0], "x".repeat(1024));
+        let full = full_logger.capture_text(&long, &secrets).unwrap();
+        assert!(!full.contains(&secrets[0]));
+        assert!(full.contains("[REDACTED]"));
+        assert_eq!(
+            full.len(),
+            long.len() - secrets[0].len() + "[REDACTED]".len()
+        );
+    }
+
+    #[test]
+    fn capture_text_preview_redacts_secrets_and_tokens_spanning_cutoff() {
+        let secret = "configured-super-secret-token-9876543210".to_string();
+        let secrets = vec![secret.clone()];
+        let logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            24,
+            true,
+        );
+
+        // Configured secret starts before max_chars (24) and ends after it.
+        let raw_secret = format!("key={} tail {}", secret, "z".repeat(1024));
+        let out_secret = logger.capture_text(&raw_secret, &secrets).unwrap();
+        assert!(out_secret.starts_with("key=[REDACTED] tail "));
+        assert!(!out_secret.contains("configured-super"));
+        assert!(out_secret.ends_with('…'));
+
+        // Bearer token spans the max_chars boundary.
+        let raw_bearer = format!("auth: Bearer tok_0123456789abcdef {}", "a".repeat(1024));
+        let out_bearer = logger.capture_text(&raw_bearer, &[]).unwrap();
+        assert!(out_bearer.starts_with("auth: Bearer [REDACTED]"));
+        assert!(!out_bearer.contains("tok_0123"));
+        assert!(out_bearer.ends_with('…'));
+
+        // sk-or-v1- key prefix spans the max_chars boundary.
+        let raw_sk = format!("use sk-or-v1-abcdef1234567890xyz {}", "b".repeat(1024));
+        let out_sk = logger.capture_text(&raw_sk, &[]).unwrap();
+        assert!(out_sk.starts_with("use [REDACTED] "));
+        assert!(!out_sk.contains("sk-or-v1"));
+        assert!(out_sk.ends_with('…'));
+
+        // x-api-key header token spans the max_chars boundary.
+        let raw_hdr = format!("x-api-key: secret_header_token_9999 {}", "c".repeat(1024));
+        let out_hdr = logger.capture_text(&raw_hdr, &[]).unwrap();
+        assert!(out_hdr.starts_with("x-api-key: [REDACTED] "));
+        assert!(!out_hdr.contains("secret_header"));
+        assert!(out_hdr.ends_with('…'));
+    }
+
+    #[test]
+    fn capture_text_preview_preserves_ellipsis_on_secret_shortening_and_utf8() {
+        let long_secret = "S".repeat(120);
+        let secrets = vec![long_secret.clone()];
+        let logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            40,
+            true,
+        );
+        // Window is 40 + 120 + 256 = 416 chars. Four 120-char secrets exceed the
+        // window while redacting the prefix down to <= 40 chars.
+        let raw = format!("{long_secret}{long_secret}{long_secret}{long_secret}");
+        let out = logger.capture_text(&raw, &secrets).unwrap();
+        assert!(!out.contains(&long_secret));
+        assert!(out.ends_with('…'));
+
+        // Multi-byte UTF-8 characters crossing both max_chars and window boundaries.
+        let utf8_logger = RequestLogger::new(
+            PathBuf::from("unused.jsonl"),
+            LogSource::Cli,
+            LogContentMode::Preview,
+            10,
+            true,
+        );
+        let utf8_raw = "🚀é漢".repeat(200);
+        let utf8_out = utf8_logger.capture_text(&utf8_raw, &[]).unwrap();
+        assert_eq!(utf8_out.chars().count(), 11); // 10 chars + trailing ellipsis
+        assert!(utf8_out.ends_with('…'));
+    }
+
+    fn write_jsonl_lines(path: &Path, lines: &[&str], eol: &str, trailing_eol: bool) {
+        let mut content = lines.join(eol);
+        if trailing_eol && !lines.is_empty() {
+            content.push_str(eol);
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn assert_query_parity(path: &Path, filter: &LogFilter<'_>) {
+        let expected_entries = filter_entries(read_entries(path).unwrap(), filter);
+        let actual_entries = query_entries(path, filter).unwrap();
+        assert_eq!(actual_entries, expected_entries, "query_entries mismatch");
+
+        let expected_stats = compute_stats(&expected_entries);
+        let actual_stats = query_stats(path, filter).unwrap();
+        assert_eq!(actual_stats, expected_stats, "query_stats mismatch");
+    }
+
+    #[test]
+    fn query_entries_and_stats_parity_on_empty_missing_and_zero_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.jsonl");
+        let empty = dir.path().join("empty.jsonl");
+        fs::write(&empty, b"").unwrap();
+
+        for path in [&missing, &empty] {
+            for limit in [None, Some(0), Some(20)] {
+                assert_query_parity(
+                    path,
+                    &LogFilter {
+                        provider: None,
+                        model: None,
+                        since_ms: None,
+                        limit,
+                    },
+                );
+            }
+        }
+
+        // Non-empty file with limit: Some(0) must return empty without scanning.
+        let populated = dir.path().join("populated.jsonl");
+        let e = sample_entry("zenmux", "llada", "2026-12-18T12:00:00.000Z", true);
+        let line = serde_json::to_string(&e).unwrap();
+        write_jsonl_lines(&populated, &[&line], "\n", true);
+        assert_query_parity(
+            &populated,
+            &LogFilter {
+                provider: None,
+                model: None,
+                since_ms: None,
+                limit: Some(0),
+            },
+        );
+    }
+
+    #[test]
+    fn query_entries_and_stats_parity_on_complex_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut e1 = sample_entry("zenmux", "llada", "2026-12-18T10:00:00.000Z", true);
+        e1.prompt = Some("alpha".into());
+        e1.fell_back_from = vec!["local".into()];
+
+        // Out-of-order older timestamp after a newer entry (clock skew / concurrent append).
+        let mut e2 = sample_entry("openrouter", "deepseek", "2026-12-18T11:30:00.000Z", false);
+        e2.cost_usd = Some(0.0125);
+        e2.latency_ms = 450;
+
+        let mut e3 = sample_entry("zenmux", "llada", "2026-12-18T10:45:00.000Z", true);
+        // Oversized line (> 64 KiB) with multi-byte UTF-8 characters spanning chunk boundaries.
+        let big_utf8 = "日本語🚀éü—".repeat(12_000);
+        assert!(big_utf8.len() > TAIL_CHUNK_SIZE * 2);
+        e3.prompt = Some(big_utf8.clone());
+        e3.response = Some(big_utf8);
+        e3.latency_ms = 250;
+
+        let mut e4 = sample_entry("zenmux", "other-model", "2026-12-18T11:15:00.000Z", true);
+        e4.cost_usd = None;
+
+        // Invalid timestamp (excluded when since_ms is set, included otherwise).
+        let e5 = sample_entry("zenmux", "llada", "not-a-timestamp", true);
+
+        let mut e6 = sample_entry("openrouter", "deepseek", "2026-12-18T11:45:00.000Z", true);
+        e6.fell_back_from = vec!["zenmux".into()];
+
+        let s1 = serde_json::to_string(&e1).unwrap();
+        let s2 = serde_json::to_string(&e2).unwrap();
+        let s3 = serde_json::to_string(&e3).unwrap();
+        let s4 = serde_json::to_string(&e4).unwrap();
+        let s5 = serde_json::to_string(&e5).unwrap();
+        let s6 = serde_json::to_string(&e6).unwrap();
+
+        // Corrupt JSON lines, blank lines, and lines missing required `source` or `diffusion`.
+        let missing_source = r#"{"timestamp":"2026-12-18T11:50:00.000Z","provider":"zenmux","model":"llada","diffusion":true,"latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok"}"#;
+        let missing_diffusion = r#"{"timestamp":"2026-12-18T11:51:00.000Z","source":"cli","provider":"zenmux","model":"llada","latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok"}"#;
+
+        let raw_lines = [
+            "",
+            s1.as_str(),
+            "{not valid json",
+            s2.as_str(),
+            missing_source,
+            s3.as_str(),
+            "   ",
+            s4.as_str(),
+            missing_diffusion,
+            s5.as_str(),
+            s6.as_str(),
+        ];
+
+        for (name, eol, trailing) in [
+            ("lf_trailing.jsonl", "\n", true),
+            ("crlf_no_trailing.jsonl", "\r\n", false),
+        ] {
+            let path = dir.path().join(name);
+            write_jsonl_lines(&path, &raw_lines, eol, trailing);
+
+            let since_1030 = parse_utc_timestamp_ms("2026-12-18T10:30:00.000Z");
+            let filters = [
+                LogFilter {
+                    provider: None,
+                    model: None,
+                    since_ms: None,
+                    limit: None,
+                },
+                LogFilter {
+                    provider: Some("auto"),
+                    model: None,
+                    since_ms: None,
+                    limit: Some(3),
+                },
+                LogFilter {
+                    provider: Some("zenmux"),
+                    model: Some("llada"),
+                    since_ms: since_1030,
+                    limit: Some(2),
+                },
+                LogFilter {
+                    provider: None,
+                    model: None,
+                    since_ms: since_1030,
+                    limit: Some(4),
+                },
+                LogFilter {
+                    provider: Some("openrouter"),
+                    model: None,
+                    since_ms: None,
+                    limit: Some(1),
+                },
+            ];
+            for filter in &filters {
+                assert_query_parity(&path, filter);
+            }
+        }
+    }
+
+    #[test]
+    fn query_entries_tail_reads_only_trailing_chunks_on_large_log() {
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: usize,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl<R: Seek> Seek for CountingReader<R> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.jsonl");
+
+        // Write invalid UTF-8 at byte 0 followed by ~500 KiB of valid entries (> 7 chunks).
+        // A full scan from byte 0 would fail on the invalid UTF-8 line, whereas a tail query
+        // for the last 20 entries must stop in the trailing chunks without ever reading byte 0.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\xff\xfe\xfd\n");
+        let payload = "x".repeat(512);
+        let total_entries = 800_u64;
+        for i in 0..total_entries {
+            let mut e = sample_entry("zenmux", "llada", "2026-12-18T12:00:00.000Z", true);
+            e.latency_ms = i;
+            e.prompt = Some(payload.clone());
+            serde_json::to_writer(&mut raw, &e).unwrap();
+            raw.push(b'\n');
+        }
+        assert!(raw.len() > TAIL_CHUNK_SIZE * 6);
+        fs::write(&path, &raw).unwrap();
+
+        // Confirm read_entries fails at byte 0.
+        assert!(read_entries(&path).is_err());
+
+        // Confirm query_entries with limit 20 succeeds and returns the exact last 20 entries.
+        let filter = LogFilter {
+            provider: None,
+            model: None,
+            since_ms: None,
+            limit: Some(20),
+        };
+        let tail = query_entries(&path, &filter).unwrap();
+        assert_eq!(tail.len(), 20);
+        let latencies: Vec<u64> = tail.iter().map(|e| e.latency_ms).collect();
+        let expected: Vec<u64> = (total_entries - 20..total_entries).collect();
+        assert_eq!(latencies, expected);
+
+        // Also measure exact bytes read via CountingReader on the seekable tail reader.
+        let file = fs::File::open(&path).unwrap();
+        let file_len = file.metadata().unwrap().len();
+        let mut counting = CountingReader {
+            inner: file,
+            bytes_read: 0,
+        };
+        let tail_counted: Vec<LogEntry> =
+            read_reverse_matching_seekable(&mut counting, file_len, &path, &filter).unwrap();
+        assert_eq!(tail_counted.len(), 20);
+        assert!(
+            counting.bytes_read <= TAIL_CHUNK_SIZE * 2,
+            "expected tail scan to read at most 2 chunks ({} bytes), read {} of {} bytes",
+            TAIL_CHUNK_SIZE * 2,
+            counting.bytes_read,
+            file_len
+        );
+    }
+
+    #[test]
+    fn query_since_parity_across_grace_window_corrupt_and_oversized_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("since_parity.jsonl");
+
+        // Cutoff is 2026-12-18T12:00:00.000Z; grace window reaches down to 10:00:00.000Z.
+        let since_1200 = parse_utc_timestamp_ms("2026-12-18T12:00:00.000Z");
+
+        // Entries older than the grace window before the recent window.
+        let mut old_entries = Vec::new();
+        for i in 0..12_u64 {
+            let mut e = sample_entry(
+                "zenmux",
+                "llada",
+                &format!("2026-12-18T08:{:02}:00.000Z", i),
+                true,
+            );
+            e.latency_ms = 50 + i;
+            old_entries.push(serde_json::to_string(&e).unwrap());
+        }
+
+        // In-window entry followed by out-of-order entries within the 2-hour grace window,
+        // isolated stale entries (< CONSECUTIVE_OLD_STOP_THRESHOLD), invalid timestamps,
+        // corrupt JSON, missing required fields, and an oversized multi-byte UTF-8 entry.
+        let mut in_window_early =
+            sample_entry("openrouter", "deepseek", "2026-12-18T12:05:00.000Z", true);
+        in_window_early.cost_usd = Some(0.015);
+        in_window_early.latency_ms = 310;
+
+        let mut grace_skew = sample_entry("zenmux", "llada", "2026-12-18T10:15:00.000Z", true);
+        grace_skew.latency_ms = 220;
+
+        let stale_isolated = sample_entry("zenmux", "llada", "2026-12-18T07:00:00.000Z", true);
+
+        let invalid_ts = sample_entry("openrouter", "deepseek", "invalid-timestamp", true);
+
+        let mut oversized_in_window =
+            sample_entry("zenmux", "llada", "2026-12-18T12:10:00.000Z", true);
+        let big_utf8 = "日本語🚀éü—".repeat(12_000);
+        assert!(big_utf8.len() > TAIL_CHUNK_SIZE * 2);
+        oversized_in_window.prompt = Some(big_utf8.clone());
+        oversized_in_window.response = Some(big_utf8);
+        oversized_in_window.cost_usd = Some(0.025);
+
+        let mut escaped_model = sample_entry(
+            "openrouter",
+            "deepseek/r1\"escaped",
+            "2026-12-18T12:20:00.000Z",
+            false,
+        );
+        escaped_model.cost_usd = Some(0.005);
+
+        let missing_source = r#"{"timestamp":"2026-12-18T12:25:00.000Z","provider":"openrouter","model":"deepseek","diffusion":true,"latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok"}"#;
+        let missing_diffusion = r#"{"timestamp":"2026-12-18T12:26:00.000Z","source":"cli","provider":"openrouter","model":"deepseek","latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok"}"#;
+
+        let s_early = serde_json::to_string(&in_window_early).unwrap();
+        let s_grace = serde_json::to_string(&grace_skew).unwrap();
+        let s_stale = serde_json::to_string(&stale_isolated).unwrap();
+        let s_invalid_ts = serde_json::to_string(&invalid_ts).unwrap();
+        let s_oversized = serde_json::to_string(&oversized_in_window).unwrap();
+        let s_escaped = serde_json::to_string(&escaped_model).unwrap();
+
+        let mut lines: Vec<&str> = old_entries.iter().map(String::as_str).collect();
+        lines.extend([
+            s_early.as_str(),
+            "{corrupt json",
+            "",
+            s_grace.as_str(),
+            s_stale.as_str(),
+            s_invalid_ts.as_str(),
+            s_oversized.as_str(),
+            missing_source,
+            missing_diffusion,
+            "   ",
+            s_escaped.as_str(),
+        ]);
+        write_jsonl_lines(&path, &lines, "\n", true);
+
+        let filters = [
+            LogFilter {
+                provider: None,
+                model: None,
+                since_ms: since_1200,
+                limit: None,
+            },
+            LogFilter {
+                provider: None,
+                model: None,
+                since_ms: since_1200,
+                limit: Some(20),
+            },
+            LogFilter {
+                provider: None,
+                model: None,
+                since_ms: since_1200,
+                limit: Some(2),
+            },
+            LogFilter {
+                provider: Some("openrouter"),
+                model: None,
+                since_ms: since_1200,
+                limit: None,
+            },
+            LogFilter {
+                provider: Some("openrouter"),
+                model: Some("deepseek/r1\"escaped"),
+                since_ms: since_1200,
+                limit: Some(5),
+            },
+            LogFilter {
+                provider: Some("zenmux"),
+                model: Some("llada"),
+                since_ms: since_1200,
+                limit: Some(20),
+            },
+        ];
+        for filter in &filters {
+            assert_query_parity(&path, filter);
+        }
+    }
+
+    #[test]
+    fn query_since_reads_only_trailing_chunks_on_large_log() {
+        struct CountingReader<R> {
+            inner: R,
+            bytes_read: usize,
+        }
+        impl<R: Read> Read for CountingReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+        impl<R: Seek> Seek for CountingReader<R> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large_since.jsonl");
+
+        // Write invalid UTF-8 at byte 0 followed by ~500 KiB of old entries (> 6 chunks)
+        // and 5 recent entries. A full scan from byte 0 fails on the invalid UTF-8 line,
+        // whereas reverse `--since` scans must stop after crossing the grace threshold.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\xff\xfe\xfd\n");
+        let payload = "x".repeat(512);
+        for i in 0..800_u64 {
+            let mut e = sample_entry("zenmux", "llada", "2026-12-17T06:00:00.000Z", true);
+            e.latency_ms = i;
+            e.prompt = Some(payload.clone());
+            serde_json::to_writer(&mut raw, &e).unwrap();
+            raw.push(b'\n');
+        }
+        let mut expected_recent = Vec::new();
+        for i in 0..5_u64 {
+            let mut e = sample_entry(
+                if i % 2 == 0 { "openrouter" } else { "zenmux" },
+                "llada",
+                &format!("2026-12-18T12:{:02}:00.000Z", i),
+                true,
+            );
+            e.latency_ms = 1000 + i;
+            e.prompt = Some(payload.clone());
+            serde_json::to_writer(&mut raw, &e).unwrap();
+            raw.push(b'\n');
+            expected_recent.push(e);
+        }
+        assert!(raw.len() > TAIL_CHUNK_SIZE * 6);
+        fs::write(&path, &raw).unwrap();
+
+        // Confirm full forward scan fails at byte 0.
+        assert!(read_entries(&path).is_err());
+
+        let since_1130 = parse_utc_timestamp_ms("2026-12-18T11:30:00.000Z");
+
+        // 1) `--stats --since` (`limit: None`) must succeed without reading byte 0.
+        let stats_filter = LogFilter {
+            provider: None,
+            model: None,
+            since_ms: since_1130,
+            limit: None,
+        };
+        let stats = query_stats(&path, &stats_filter).unwrap();
+        assert_eq!(stats, compute_stats(&expected_recent));
+
+        let file = fs::File::open(&path).unwrap();
+        let file_len = file.metadata().unwrap().len();
+        let mut counting_stats = CountingReader {
+            inner: file,
+            bytes_read: 0,
+        };
+        let stats_rows: Vec<StatsRow> =
+            read_reverse_matching_seekable(&mut counting_stats, file_len, &path, &stats_filter)
+                .unwrap();
+        assert_eq!(stats_rows.len(), 5);
+        assert!(
+            counting_stats.bytes_read <= TAIL_CHUNK_SIZE * 2,
+            "expected --stats --since to read at most 2 chunks ({} bytes), read {} of {} bytes",
+            TAIL_CHUNK_SIZE * 2,
+            counting_stats.bytes_read,
+            file_len
+        );
+
+        // 2) Sparse `--since --limit 20 --provider openrouter` (only 3 matches) must also stop early.
+        let sparse_filter = LogFilter {
+            provider: Some("openrouter"),
+            model: None,
+            since_ms: since_1130,
+            limit: Some(20),
+        };
+        let sparse_entries = query_entries(&path, &sparse_filter).unwrap();
+        let expected_openrouter: Vec<LogEntry> = expected_recent
+            .iter()
+            .filter(|e| e.provider == "openrouter")
+            .cloned()
+            .collect();
+        assert_eq!(sparse_entries, expected_openrouter);
+
+        let file2 = fs::File::open(&path).unwrap();
+        let mut counting_sparse = CountingReader {
+            inner: file2,
+            bytes_read: 0,
+        };
+        let sparse_counted: Vec<LogEntry> =
+            read_reverse_matching_seekable(&mut counting_sparse, file_len, &path, &sparse_filter)
+                .unwrap();
+        assert_eq!(sparse_counted, expected_openrouter);
+        assert!(
+            counting_sparse.bytes_read <= TAIL_CHUNK_SIZE * 2,
+            "expected sparse --since --limit to read at most 2 chunks ({} bytes), read {} of {} bytes",
+            TAIL_CHUNK_SIZE * 2,
+            counting_sparse.bytes_read,
+            file_len
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_entries_and_stats_fallback_on_non_seekable_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("stream.jsonl");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in a temporary directory.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let mut expected = Vec::new();
+        let mut payload = String::new();
+        for i in 0..6_u64 {
+            let mut e = sample_entry("zenmux", "llada", "2026-12-18T12:00:00.000Z", i % 2 == 0);
+            e.latency_ms = 100 + i;
+            payload.push_str(&serde_json::to_string(&e).unwrap());
+            payload.push('\n');
+            expected.push(e);
+        }
+
+        let fifo_writer = fifo.clone();
+        let writer_payload = payload.clone();
+        let writer = std::thread::spawn(move || {
+            fs::write(&fifo_writer, writer_payload).unwrap();
+        });
+        let filter = LogFilter {
+            provider: None,
+            model: None,
+            since_ms: None,
+            limit: Some(3),
+        };
+        let got = query_entries(&fifo, &filter).unwrap();
+        writer.join().unwrap();
+        assert_eq!(got, expected[3..].to_vec());
+
+        let fifo_writer2 = fifo.clone();
+        let writer_payload2 = payload.clone();
+        let writer2 = std::thread::spawn(move || {
+            fs::write(&fifo_writer2, writer_payload2).unwrap();
+        });
+        let stats = query_stats(&fifo, &filter).unwrap();
+        writer2.join().unwrap();
+        assert_eq!(stats, compute_stats(&expected[3..]));
+
+        // Also verify `--since` with `limit: None` falls back cleanly on a non-seekable FIFO.
+        let since_filter = LogFilter {
+            provider: None,
+            model: None,
+            since_ms: parse_utc_timestamp_ms("2026-12-18T11:59:00.000Z"),
+            limit: None,
+        };
+        let fifo_writer3 = fifo.clone();
+        let writer3 = std::thread::spawn(move || {
+            fs::write(&fifo_writer3, payload).unwrap();
+        });
+        let stats_since = query_stats(&fifo, &since_filter).unwrap();
+        writer3.join().unwrap();
+        assert_eq!(stats_since, compute_stats(&expected));
     }
 }

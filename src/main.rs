@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,7 +85,7 @@ struct Global {
     )]
     verbose: bool,
     /// Stop issuing requests once this invocation has spent this many USD.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, allow_hyphen_values = true, value_parser = parse_max_cost)]
     max_cost: Option<f64>,
     /// Max concurrent requests.
     #[arg(short = 'j', long, global = true)]
@@ -137,7 +137,7 @@ enum Command {
         schema: Option<String>,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, or --output.
+        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, --output, or --dry-run.
         #[arg(long, conflicts_with_all = ["code", "schema"])]
         stream: bool,
         /// Write generated output atomically to this file (refuses truncated or empty output).
@@ -330,8 +330,15 @@ fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
         let Some((k, v)) = item.split_once('=') else {
             return Err(UsageError::new(format!("--extra expects KEY=VALUE, got `{item}`")).into());
         };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(UsageError::new(format!(
+                "--extra expects non-empty KEY in KEY=VALUE, got `{item}`"
+            ))
+            .into());
+        }
         let value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()));
-        map.insert(k.trim().to_string(), value);
+        map.insert(key.to_string(), value);
     }
     Ok(map)
 }
@@ -349,7 +356,7 @@ struct Ctx {
 
 impl Ctx {
     fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
-        if self.g.no_log || no_log_env() || !self.cfg.logging.enabled {
+        if self.g.no_log || config::no_log_env() || !self.cfg.logging.enabled {
             return None;
         }
         let path = self.cfg.resolve_log_path()?;
@@ -367,8 +374,8 @@ impl Ctx {
     }
 
     fn client_with_source(&self, source: LogSource) -> Result<Client> {
-        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
+        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         for (_, p) in candidates.iter_mut() {
             p.apply_model_override(self.g.model.as_deref());
         }
@@ -445,6 +452,20 @@ fn print_verify_status(verify: Option<&VerifyReport>) {
     write_verify_status(verify, &mut std::io::stderr());
 }
 
+async fn write_failed_out(
+    path: Option<&Path>,
+    dry_run: bool,
+    raw_lines: &[String],
+    results: &[Value],
+) -> Option<anyhow::Error> {
+    let path = path.filter(|_| !dry_run)?;
+    let content = batch::failed_jsonl(raw_lines, results);
+    ops::write_atomic(path, &content)
+        .await
+        .with_context(|| format!("writing --failed-out {}", path.display()))
+        .err()
+}
+
 fn is_length_truncation_error(err: Option<&str>) -> bool {
     err.is_some_and(|e| e.contains("finish_reason=length"))
 }
@@ -472,15 +493,6 @@ fn classify_exit(
 
 fn no_color_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
-}
-
-fn no_log_env() -> bool {
-    std::env::var("MERCURY_NO_LOG").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
@@ -587,6 +599,116 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandCapabilities {
+    name: &'static str,
+    dry_run: bool,
+    json: bool,
+}
+
+const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
+    CommandCapabilities {
+        name: "gen",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "edit",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "fill",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "batch",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "mcp",
+        dry_run: true,
+        json: false,
+    },
+    CommandCapabilities {
+        name: "doctor",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "bench",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "providers",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "config",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "init",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "logs",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "completions",
+        dry_run: false,
+        json: false,
+    },
+];
+
+fn command_capabilities(name: &str) -> Option<&'static CommandCapabilities> {
+    COMMAND_CAPABILITIES.iter().find(|cap| cap.name == name)
+}
+
+impl Command {
+    fn subcommand_name(&self) -> &'static str {
+        match self {
+            Command::Gen { .. } => "gen",
+            Command::Edit { .. } => "edit",
+            Command::Fill { .. } => "fill",
+            Command::Batch { .. } => "batch",
+            Command::Mcp { .. } => "mcp",
+            Command::Doctor => "doctor",
+            Command::Bench { .. } => "bench",
+            Command::Providers => "providers",
+            Command::Config { .. } => "config",
+            Command::Init { .. } => "init",
+            Command::Logs { .. } => "logs",
+            Command::Completions { .. } => "completions",
+        }
+    }
+
+    fn capabilities(&self) -> &'static CommandCapabilities {
+        command_capabilities(self.subcommand_name())
+            .expect("every Command variant must have an entry in COMMAND_CAPABILITIES")
+    }
+}
+
+fn add_arg_recursive(mut cmd: clap::Command, arg: &clap::Arg) -> clap::Command {
+    cmd = cmd.arg(arg.clone());
+    let sub_names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for sub_name in sub_names {
+        cmd = cmd.mut_subcommand(&sub_name, |sub| add_arg_recursive(sub, arg));
+    }
+    cmd
+}
+
 fn cli_command() -> clap::Command {
     let mut cmd = Cli::command();
     let hidden_dry_run = cmd
@@ -601,10 +723,42 @@ fn cli_command() -> clap::Command {
         .expect("global --json arg must exist")
         .clone()
         .hide(true);
-    for name in ["providers", "doctor", "mcp", "completions", "bench"] {
-        cmd = cmd.mut_subcommand(name, |sub| sub.arg(hidden_dry_run.clone()));
+    for cap in COMMAND_CAPABILITIES {
+        if !cap.dry_run {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_dry_run));
+        }
+        if !cap.json {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_json));
+        }
     }
-    cmd.mut_subcommand("completions", |sub| sub.arg(hidden_json.clone()))
+    cmd
+}
+
+/// Build a command tree for `clap_complete` where `--dry-run` and `--json` are only attached to
+/// subcommands whose `COMMAND_CAPABILITIES` entry allows them (`clap_complete` ignores `hide(true)`).
+fn completions_command() -> clap::Command {
+    let mut cmd = Cli::command()
+        .mut_arg("dry_run", |a| a.global(false))
+        .mut_arg("json", |a| a.global(false));
+    let sub_dry_run = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "dry_run")
+        .expect("global --dry-run arg must exist")
+        .clone();
+    let sub_json = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "json")
+        .expect("global --json arg must exist")
+        .clone();
+    for cap in COMMAND_CAPABILITIES {
+        if cap.dry_run {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_dry_run));
+        }
+        if cap.json {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_json));
+        }
+    }
+    cmd
 }
 
 async fn run_init(
@@ -617,7 +771,10 @@ async fn run_init(
     quiet: bool,
 ) -> Result<u8> {
     if let Some(host) = mcp {
-        let (report, preview_diff) = mcp_setup::run_mcp_setup(host, global, force, dry_run).await?;
+        let cfg = Config::load(config_path.as_deref())?;
+        let (report, preview_diff) =
+            mcp_setup::run_mcp_setup(host, global, force, dry_run, &cfg, config_path.as_deref())
+                .await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else if dry_run {
@@ -646,6 +803,13 @@ async fn run_init(
             println!("wrote {} (mcp: {})", report.path, report.host);
         } else {
             println!("{} already up to date (mcp: {})", report.path, report.host);
+        }
+        if !json && !quiet && report.env_keys.is_empty() {
+            println!(
+                "\nNote: no provider environment variables were forwarded.\nNext steps:\n  1. Export a provider key or local server URL:\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
+                report.host,
+                if global { " --global" } else { "" },
+            );
         }
         return Ok(exit::OK);
     }
@@ -702,7 +866,12 @@ async fn run(cli: Cli) -> Result<u8> {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut cli_command(), "mercury", &mut std::io::stdout());
+            clap_complete::generate(
+                shell,
+                &mut completions_command(),
+                "mercury",
+                &mut std::io::stdout(),
+            );
             return Ok(exit::OK);
         }
         _ => {}
@@ -784,20 +953,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
             };
             if ctx.g.dry_run {
-                let (messages, chat_opts) = tasks::prepare_gen(&req);
-                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
-                let preview = DryRunPreview {
-                    estimate,
-                    lines: None,
-                    line: None,
-                    messages,
-                };
+                let preview = DryRunPreview::for_gen(&client, &req)?;
                 if ctx.g.json {
-                    let mut val = serde_json::to_value(&preview)?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("ok".into(), json!(true));
-                        obj.insert("dry_run".into(), json!(true));
-                    }
+                    let val = preview.to_json_envelope()?;
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
                     println!("{}", fmt_dry_run_summary("gen", &preview));
@@ -974,6 +1132,9 @@ async fn run(cli: Cli) -> Result<u8> {
             fail_fast,
             apply,
         } => {
+            if let Some(path) = failed_out.as_deref() {
+                ops::validate_output_path(path)?;
+            }
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -1002,34 +1163,40 @@ async fn run(cli: Cli) -> Result<u8> {
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
-            if let Some(path) = failed_out.as_deref().filter(|_| !ctx.g.dry_run) {
-                let content = batch::failed_jsonl(&raw_lines, &report.results);
-                ops::write_atomic(path, &content)
-                    .await
-                    .with_context(|| format!("writing --failed-out {}", path.display()))?;
-            }
             let failed = report
                 .results
                 .iter()
                 .filter(|r| !r["ok"].as_bool().unwrap_or(false))
                 .count();
-            if ctx.g.json {
-                // One object, like `edit --json`: verify lands in the payload, not on stderr.
-                let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
-                let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
-                if ctx.g.dry_run {
-                    body["dry_run"] = json!(true);
-                }
-                if let Some(v) = &report.verify {
-                    body["verify"] = serde_json::to_value(v)?;
+            let failed_out_err = if ctx.g.json {
+                let err = write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await;
+                // One object, like `edit --json`: verify and any --failed-out error land in the payload, not on stderr.
+                let (mut body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+                if let Some(e) = &err {
+                    body["ok"] = json!(false);
+                    body["error"] = json!(format!("{e:#}"));
                 }
                 println!("{}", serde_json::to_string_pretty(&body)?);
+                err
             } else {
                 for r in &report.results {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref());
-            }
+                write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await
+            };
             if ctx.g.dry_run {
                 let est_cost = report
                     .results
@@ -1046,6 +1213,12 @@ async fn run(cli: Cli) -> Result<u8> {
                     started.elapsed().as_secs_f64(),
                     client.ledger.spent()
                 ));
+            }
+            if let Some(err) = failed_out_err {
+                if !ctx.g.json {
+                    eprintln!("mercury: error: {err:#}");
+                }
+                return Ok(exit::ERROR);
             }
             let any_ok = report
                 .results
@@ -1072,9 +1245,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 .providers
                 .iter()
                 .map(|(name, p)| {
+                    let profile_params: std::collections::BTreeMap<_, _> = p
+                        .profiles
+                        .iter()
+                        .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                        .collect();
                     json!({
                         "name": name,
-                        "base_url": p.base_url,
+                        "base_url": config::redact_url(&p.base_url),
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
@@ -1084,8 +1262,8 @@ async fn run(cli: Cli) -> Result<u8> {
                         "price_out_per_mtok": p.price_out_per_mtok,
                         "request_usage_cost": p.request_usage_cost,
                         "timeout_secs": p.timeout_secs,
-                        "extra": p.extra,
-                        "profile_params": p.profiles,
+                        "extra": config::redact_toml_map(&p.extra),
+                        "profile_params": profile_params,
                     })
                 })
                 .collect();
@@ -1143,7 +1321,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         status,
                         if p.diffusion { "diffusion" } else { "autoreg" },
                         p.model,
-                        p.base_url,
+                        config::redact_url(&p.base_url),
                         meta.join("  "),
                     );
                     if !p.profiles.is_empty() {
@@ -1152,14 +1330,16 @@ async fn run(cli: Cli) -> Result<u8> {
                     }
                     if verbose {
                         if !p.extra.is_empty() {
-                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
+                            let redacted_extra = config::redact_toml_map(&p.extra);
+                            println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
                         }
                         for (prof_name, fields) in &p.profiles {
                             if !fields.is_empty() {
+                                let redacted_fields = config::redact_toml_map(fields);
                                 println!(
                                     "{:<12} profile {prof_name}: {}",
                                     "",
-                                    format_toml_map(fields)
+                                    format_toml_map(&redacted_fields)
                                 );
                             }
                         }
@@ -1195,7 +1375,7 @@ fn format_provider_pricing(p: &config::Provider) -> String {
     }
 }
 
-fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
     map.iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
@@ -1332,6 +1512,61 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 .unwrap_or_else(|| "none".to_string()),
             src("max_cost_usd")
         );
+        let log_src = |k: &str| {
+            report
+                .logging
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\nlogging:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.logging.enabled,
+            log_src("enabled")
+        );
+        println!(
+            "  path:        {}  [{}]",
+            report.logging.path.as_deref().unwrap_or("(unavailable)"),
+            log_src("path")
+        );
+        println!(
+            "  content:     {}  [{}]",
+            report.logging.content,
+            log_src("content")
+        );
+        println!(
+            "  max_chars:   {}  [{}]",
+            report.logging.max_chars,
+            log_src("max_chars")
+        );
+        if report.instructions.configured {
+            let source_tag = report
+                .instructions
+                .source
+                .map(|s| format!("  [{s}]"))
+                .unwrap_or_default();
+            println!(
+                "\ninstructions:{}  ({} chars)",
+                source_tag, report.instructions.char_count
+            );
+            if let Some(file) = &report.instructions.file {
+                println!("  file:        {file}");
+            }
+            if ctx.g.verbose {
+                if let Some(text) = &report.instructions.text {
+                    println!("  text:");
+                    for line in text.lines() {
+                        println!("    {line}");
+                    }
+                }
+            } else if let Some(preview) = &report.instructions.preview {
+                println!("  preview:     {preview}");
+            }
+        } else {
+            println!("\ninstructions:  none");
+        }
         println!("\nproviders:");
         for p in report.providers.values() {
             let status = if p.ready {
@@ -1426,7 +1661,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             let mut row = json!({
                 "name": name,
                 "model": provider.model,
-                "base_url": provider.base_url,
+                "base_url": config::redact_url(&provider.base_url),
                 "diffusion": provider.diffusion
             });
             let mut ok = false;
@@ -1599,24 +1834,20 @@ fn run_logs(
         Some(raw) => Some(logs::parse_since(raw, logs::now_epoch_ms())?),
         None => None,
     };
-    let entries = logs::read_entries(&path)?;
     let effective_limit = if stats {
         limit
     } else {
         Some(limit.unwrap_or(logs::DEFAULT_LIMIT))
     };
-    let filtered = logs::filter_entries(
-        entries,
-        &LogFilter {
-            provider: ctx.g.provider.as_deref(),
-            model: ctx.g.model.as_deref(),
-            since_ms,
-            limit: effective_limit,
-        },
-    );
+    let filter = LogFilter {
+        provider: ctx.g.provider.as_deref(),
+        model: ctx.g.model.as_deref(),
+        since_ms,
+        limit: effective_limit,
+    };
 
     if stats {
-        let report = logs::compute_stats(&filtered);
+        let report = logs::query_stats(&path, &filter)?;
         if ctx.g.json {
             println!(
                 "{}",
@@ -1630,17 +1861,20 @@ fn run_logs(
         } else {
             print!("{}", logs::format_stats(&report));
         }
-    } else if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "path": path.display().to_string(),
-                "entries": filtered,
-            }))?
-        );
     } else {
-        print!("{}", logs::format_entries(&filtered));
+        let filtered = logs::query_entries(&path, &filter)?;
+        if ctx.g.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "entries": filtered,
+                }))?
+            );
+        } else {
+            print!("{}", logs::format_entries(&filtered));
+        }
     }
     Ok(exit::OK)
 }
@@ -1668,12 +1902,69 @@ where
     false
 }
 
-fn non_empty_marker(s: &str) -> Result<String, &'static str> {
-    if s.trim().is_empty() {
-        Err("marker cannot be empty or whitespace-only")
-    } else {
-        Ok(s.to_string())
+fn is_mcp_invocation<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "mcp" {
+            return true;
+        }
+        if matches!(
+            arg.to_str(),
+            Some(
+                "-p" | "--provider"
+                    | "-m"
+                    | "--model"
+                    | "--config"
+                    | "--max-cost"
+                    | "-j"
+                    | "--concurrency"
+                    | "-t"
+                    | "--temperature"
+                    | "--extra"
+                    | "--profile"
+                    | "--color"
+            )
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if !arg.to_string_lossy().starts_with('-') {
+            return false;
+        }
     }
+    false
+}
+
+fn should_emit_json_parse_error<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let collected: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    has_json_flag(&collected) && !is_mcp_invocation(&collected)
+}
+
+fn parse_max_cost(s: &str) -> Result<f64, String> {
+    let value: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid value `{s}`: must be a finite number greater than 0"))?;
+    config::validate_positive_usd(value, "--max-cost").map_err(|e| e.to_string())
+}
+
+fn non_empty_marker(s: &str) -> Result<String, String> {
+    tasks::validate_fill_marker(s).map_err(|e| e.to_string())?;
+    Ok(s.to_string())
 }
 
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
@@ -1695,19 +1986,14 @@ fn check_dry_run(
     if !dry_run {
         return None;
     }
-    let msg = match command {
-        Command::Init { mcp: None, .. }
-        | Command::Providers
-        | Command::Config { .. }
-        | Command::Doctor
-        | Command::Completions { .. }
-        | Command::Bench { .. }
-        | Command::Logs { .. } => {
+    let msg =
+        if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
             "--dry-run is only supported for gen, edit, fill, batch, mcp, and init --mcp"
-        }
-        Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
-        _ => return None,
-    };
+        } else if matches!(command, Command::Gen { stream: true, .. }) {
+            "--dry-run cannot be combined with --stream"
+        } else {
+            return None;
+        };
     Some(emit_usage_error(msg, json, stdout, stderr))
 }
 
@@ -1719,18 +2005,28 @@ fn check_usage(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
+    if json && !command.capabilities().json {
+        let (msg, emit_json) = match command {
+            Command::Mcp { .. } => (
+                "mcp serves JSON-RPC 2.0 on stdout; it cannot be combined with --json",
+                false,
+            ),
+            Command::Completions { .. } => (
+                "completions prints a shell script; it cannot be combined with --json",
+                true,
+            ),
+            _ => ("--json is not supported for this command", true),
+        };
+        return Some(emit_usage_error(msg, emit_json, stdout, stderr));
+    }
     let msg = match command {
-        Command::Init { global: true, .. } if has_config => {
-            "init cannot combine --config with --global"
-        }
-        Command::Init { mcp: Some(_), .. } if has_config => {
-            "init cannot combine --config with --mcp"
-        }
+        Command::Init {
+            global: true,
+            mcp: None,
+            ..
+        } if has_config => "init cannot combine --config with --global",
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
-        }
-        Command::Completions { .. } if json => {
-            "completions prints a shell script; it cannot be combined with --json"
         }
         Command::Gen { prompt, .. }
             if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
@@ -1759,6 +2055,15 @@ fn check_usage(
             "batch needs a JSONL file or jobs on stdin"
         }
         Command::Bench { runs: 0 } => "--runs must be at least 1",
+        Command::Logs {
+            action: Some(action),
+            limit,
+            since,
+            stats,
+        } if limit.is_some() || since.is_some() || *stats => match action {
+            LogsAction::Path => "logs path cannot be combined with --limit, --since, or --stats",
+            LogsAction::Clear => "logs clear cannot be combined with --limit, --since, or --stats",
+        },
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -1797,7 +2102,7 @@ async fn main() -> ExitCode {
             if !err.use_stderr() {
                 err.exit();
             }
-            if has_json_flag(std::env::args_os()) {
+            if should_emit_json_parse_error(std::env::args_os()) {
                 return ExitCode::from(emit_usage_error(
                     err.to_string().trim(),
                     true,
@@ -1826,6 +2131,14 @@ async fn main() -> ExitCode {
         &mut std::io::stderr(),
     ) {
         return ExitCode::from(code);
+    }
+    if let Err(e) = parse_extra(&cli.global.extra) {
+        return ExitCode::from(emit_usage_error(
+            &format!("{e:#}"),
+            cli.global.json,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ));
     }
     let json = cli.global.json;
     match run(cli).await {
@@ -2379,11 +2692,27 @@ mod tests {
                 mcp: None,
             },
             Command::Providers,
+            Command::Config { action: None },
+            Command::Config {
+                action: Some(ConfigCommand::Path),
+            },
             Command::Doctor,
             Command::Completions {
                 shell: clap_complete::Shell::Bash,
             },
             Command::Bench { runs: 1 },
+            Command::Logs {
+                action: None,
+                limit: None,
+                since: None,
+                stats: false,
+            },
+            Command::Logs {
+                action: Some(LogsAction::Clear),
+                limit: None,
+                since: None,
+                stats: false,
+            },
         ];
         for cmd in &disallowed {
             let mut stdout = Vec::new();
@@ -2475,6 +2804,182 @@ mod tests {
             check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
             None
         );
+    }
+
+    #[test]
+    fn command_capabilities_table_covers_all_subcommands_and_cli_command_is_valid() {
+        let cmd = cli_command();
+        cmd.clone().debug_assert();
+        let comp_cmd = completions_command();
+        comp_cmd.clone().debug_assert();
+
+        let mut clap_names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
+        let mut table_names: Vec<&str> = COMMAND_CAPABILITIES.iter().map(|c| c.name).collect();
+        clap_names.sort_unstable();
+        table_names.sort_unstable();
+        assert_eq!(
+            clap_names, table_names,
+            "COMMAND_CAPABILITIES must match every top-level clap subcommand 1-to-1"
+        );
+
+        fn assert_flag_visibility_recursive(
+            sub: &clap::Command,
+            cap: &CommandCapabilities,
+            path: &str,
+        ) {
+            let dry_run_hidden = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "dry_run")
+                .is_some_and(|a| a.is_hide_set());
+            assert_eq!(
+                dry_run_hidden, !cap.dry_run,
+                "{path}: --dry-run hidden={dry_run_hidden}, expected {}",
+                !cap.dry_run
+            );
+            let json_hidden = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "json")
+                .is_some_and(|a| a.is_hide_set());
+            assert_eq!(
+                json_hidden, !cap.json,
+                "{path}: --json hidden={json_hidden}, expected {}",
+                !cap.json
+            );
+            for nested in sub.get_subcommands() {
+                let nested_path = format!("{path} {}", nested.get_name());
+                assert_flag_visibility_recursive(nested, cap, &nested_path);
+            }
+        }
+
+        for cap in COMMAND_CAPABILITIES {
+            let sub = cmd
+                .find_subcommand(cap.name)
+                .unwrap_or_else(|| panic!("missing subcommand {}", cap.name));
+            assert_flag_visibility_recursive(sub, cap, cap.name);
+        }
+    }
+
+    #[test]
+    fn mcp_rejects_json_on_stderr_without_touching_stdout() {
+        let cmd = Command::Mcp {
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(
+            stdout.is_empty(),
+            "mcp --json must never write to stdout, got: {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let err = std::str::from_utf8(&stderr).unwrap();
+        assert!(
+            err.contains("JSON-RPC") && err.contains("--json"),
+            "unexpected stderr: {err}"
+        );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn should_emit_json_parse_error_suppresses_mcp_stdout() {
+        assert!(!should_emit_json_parse_error([
+            "mercury", "mcp", "--json", "--bogus"
+        ]));
+        assert!(!should_emit_json_parse_error([
+            "mercury", "--json", "mcp", "--bogus"
+        ]));
+        assert!(should_emit_json_parse_error([
+            "mercury",
+            "--provider",
+            "mcp",
+            "--json",
+            "gen",
+            "--bogus"
+        ]));
+        assert!(should_emit_json_parse_error([
+            "mercury",
+            "--json",
+            "completions",
+            "bogus"
+        ]));
+    }
+
+    #[test]
+    fn logs_path_and_clear_reject_filter_flags() {
+        for action in [LogsAction::Path, LogsAction::Clear] {
+            let ok_cmd = Command::Logs {
+                action: Some(action.clone()),
+                limit: None,
+                since: None,
+                stats: false,
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+
+            let bad_cases = [
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: Some(5),
+                    since: None,
+                    stats: false,
+                },
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: None,
+                    since: Some("24h".into()),
+                    stats: false,
+                },
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: None,
+                    since: None,
+                    stats: true,
+                },
+            ];
+            for bad in &bad_cases {
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(bad, false, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stdout.is_empty());
+                assert!(std::str::from_utf8(&stderr)
+                    .unwrap()
+                    .contains("cannot be combined with --limit, --since, or --stats"));
+
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(bad, false, true, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stderr.is_empty());
+                let v: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(v["ok"], false);
+                assert!(v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot be combined with --limit, --since, or --stats"));
+            }
+        }
     }
 
     #[test]
@@ -2579,6 +3084,46 @@ mod tests {
             "expected UsageError in chain, got: {err:#}"
         );
         assert!(err.to_string().contains("KEY=VALUE"));
+    }
+
+    #[test]
+    fn parse_extra_returns_usage_error_when_key_is_empty() {
+        for bad in ["=1", " =1", "\t =true"] {
+            let err = parse_extra(&[bad.to_string()]).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain for {bad:?}, got: {err:#}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("--extra"), "got: {msg}");
+            assert!(msg.contains("KEY"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    fn cli_validates_max_cost_flag() {
+        for bad in ["0", "-1", "nan", "inf", "-inf"] {
+            let err_gen = Cli::try_parse_from(["mercury", "--max-cost", bad, "gen", "hi"])
+                .err()
+                .unwrap_or_else(|| panic!("expected --max-cost {bad} to fail on gen"))
+                .to_string();
+            assert!(
+                err_gen.contains("finite number greater than 0"),
+                "for {bad}, got: {err_gen}"
+            );
+
+            let err_bench = Cli::try_parse_from(["mercury", "bench", "--max-cost", bad])
+                .err()
+                .unwrap_or_else(|| panic!("expected --max-cost {bad} to fail on bench"))
+                .to_string();
+            assert!(
+                err_bench.contains("finite number greater than 0"),
+                "for {bad}, got: {err_bench}"
+            );
+        }
+
+        let ok = Cli::try_parse_from(["mercury", "--max-cost", "0.25", "gen", "hi"]).unwrap();
+        assert_eq!(ok.global.max_cost, Some(0.25));
     }
 
     #[test]
@@ -2778,11 +3323,28 @@ mod tests {
         let mut stderr = Vec::new();
         assert_eq!(
             check_usage(&mcp_init, false, false, true, &mut stdout, &mut stderr),
-            Some(exit::USAGE)
+            None
         );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        let mcp_global_init = Command::Init {
+            global: true,
+            force: false,
+            mcp: Some(McpHost::Claude),
+        };
         assert_eq!(
-            String::from_utf8(stderr).unwrap(),
-            "mercury: init cannot combine --config with --mcp\n"
+            check_usage(
+                &mcp_global_init,
+                false,
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            None
         );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
     }
 }

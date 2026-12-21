@@ -258,6 +258,16 @@ pub enum LogContentMode {
     Full,
 }
 
+impl std::fmt::Display for LogContentMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Preview => "preview",
+            Self::Full => "full",
+        })
+    }
+}
+
 /// Partial `[logging]` table from a config file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -417,6 +427,44 @@ fn local_url_env() -> Option<String> {
     non_empty_env("MERCURY_LOCAL_URL")
 }
 
+/// Returns true when `MERCURY_NO_LOG` is set to a truthy value (`1`, `true`, `yes`, `on`).
+pub fn no_log_env() -> bool {
+    env::var("MERCURY_NO_LOG").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn log_file_env() -> Option<String> {
+    non_empty_env("MERCURY_LOG_FILE")
+}
+
+/// Returns true when a USD budget limit is a finite number strictly greater than 0.
+pub fn is_valid_positive_usd(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+/// Validate that a USD budget limit is a finite number strictly greater than 0.
+pub fn validate_positive_usd(value: f64, label: &str) -> Result<f64> {
+    if !is_valid_positive_usd(value) {
+        bail!("{label} must be a finite number greater than 0");
+    }
+    Ok(value)
+}
+
+fn validate_non_negative_price(name: &str, field: &str, value: Option<f64>) -> Result<()> {
+    if let Some(price) = value {
+        if !price.is_finite() || price < 0.0 {
+            bail!(
+                "provider `{name}` has invalid `{field}`: must be a finite number greater than or equal to 0"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     let base_url = provider.base_url.trim();
     if base_url.is_empty() {
@@ -430,6 +478,11 @@ fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     if provider.model.trim().is_empty() {
         bail!("provider `{name}` has empty `model`");
     }
+    if provider.timeout_secs == Some(0) {
+        bail!("provider `{name}` has invalid `timeout_secs`: must be greater than 0");
+    }
+    validate_non_negative_price(name, "price_in_per_mtok", provider.price_in_per_mtok)?;
+    validate_non_negative_price(name, "price_out_per_mtok", provider.price_out_per_mtok)?;
     Ok(())
 }
 
@@ -655,6 +708,36 @@ fn record_layer_sources(
     if file.max_cost_usd.is_some() {
         setting_sources.insert("max_cost_usd".to_string(), source);
     }
+    if let Some(logging) = &file.logging {
+        if logging.enabled.is_some() {
+            setting_sources.insert("logging.enabled".to_string(), source);
+        }
+        if let Some(p) = &logging.path {
+            if p.as_os_str().is_empty() {
+                setting_sources.insert("logging.path".to_string(), ConfigSource::Preset);
+            } else {
+                setting_sources.insert("logging.path".to_string(), source);
+            }
+        }
+        if logging.content.is_some() {
+            setting_sources.insert("logging.content".to_string(), source);
+        }
+        if logging.max_chars.is_some() {
+            setting_sources.insert("logging.max_chars".to_string(), source);
+        }
+    }
+    if file.instructions.is_some() || file.instructions_file.is_some() {
+        if file.instructions.is_some() {
+            setting_sources.insert("instructions".to_string(), source);
+        } else {
+            setting_sources.remove("instructions");
+        }
+        if file.instructions_file.is_some() {
+            setting_sources.insert("instructions_file".to_string(), source);
+        } else {
+            setting_sources.remove("instructions_file");
+        }
+    }
     for (name, p) in &file.providers {
         setting_sources.insert(format!("providers.{name}"), source);
         let fields = [
@@ -716,11 +799,15 @@ impl Config {
         let env_local_model = env::var("MERCURY_LOCAL_MODEL")
             .ok()
             .filter(|s| !s.is_empty());
+        let env_no_log = no_log_env();
+        let env_log_file = log_file_env();
         Self::from_layers_with_env(
             layers,
             env_provider.as_deref(),
             env_local_url.as_deref(),
             env_local_model.as_deref(),
+            env_no_log,
+            env_log_file.as_deref(),
         )
     }
 
@@ -730,11 +817,15 @@ impl Config {
         let env_local_model = env::var("MERCURY_LOCAL_MODEL")
             .ok()
             .filter(|s| !s.is_empty());
+        let env_no_log = no_log_env();
+        let env_log_file = log_file_env();
         let mut cfg = Self::from_layers_with_env(
             vec![(ConfigSource::Explicit, None, file)],
             env_provider.as_deref(),
             env_local_url.as_deref(),
             env_local_model.as_deref(),
+            env_no_log,
+            env_log_file.as_deref(),
         )?;
         cfg.sources = sources;
         Ok(cfg)
@@ -745,9 +836,20 @@ impl Config {
         env_provider: Option<&str>,
         env_local_url: Option<&str>,
         env_local_model: Option<&str>,
+        env_no_log: bool,
+        env_log_file: Option<&str>,
     ) -> Result<Self> {
         let mut setting_sources = BTreeMap::new();
-        for key in ["default", "fallback", "concurrency", "max_cost_usd"] {
+        for key in [
+            "default",
+            "fallback",
+            "concurrency",
+            "max_cost_usd",
+            "logging.enabled",
+            "logging.path",
+            "logging.content",
+            "logging.max_chars",
+        ] {
             setting_sources.insert(key.to_string(), ConfigSource::Preset);
         }
         let mut providers = presets_with_env(env_local_url, env_local_model);
@@ -797,9 +899,7 @@ impl Config {
         }
 
         if let Some(limit) = merged.max_cost_usd {
-            if !limit.is_finite() || limit <= 0.0 {
-                bail!("config field `max_cost_usd` must be a finite number greater than 0");
-            }
+            validate_positive_usd(limit, "config field `max_cost_usd`")?;
         }
 
         let local_configured = merged.providers.contains_key("local");
@@ -832,12 +932,20 @@ impl Config {
         }
         let logging_over = merged.logging.unwrap_or_default();
         let defaults = LoggingConfig::default();
-        let logging = LoggingConfig {
+        let mut logging = LoggingConfig {
             enabled: logging_over.enabled.unwrap_or(defaults.enabled),
             path: logging_over.path.filter(|p| !p.as_os_str().is_empty()),
             content: logging_over.content.unwrap_or(defaults.content),
             max_chars: logging_over.max_chars.unwrap_or(defaults.max_chars),
         };
+        if env_no_log {
+            logging.enabled = false;
+            setting_sources.insert("logging.enabled".to_string(), ConfigSource::Env);
+        }
+        if let Some(p) = env_log_file.map(str::trim).filter(|s| !s.is_empty()) {
+            logging.path = Some(PathBuf::from(p));
+            setting_sources.insert("logging.path".to_string(), ConfigSource::Env);
+        }
         let instructions_file = merged
             .instructions_file
             .as_deref()
@@ -1044,12 +1152,68 @@ impl Config {
                 (name.clone(), report)
             })
             .collect();
+        let mut logging_field_sources: BTreeMap<String, ConfigSource> =
+            ["enabled", "path", "content", "max_chars"]
+                .iter()
+                .map(|field| {
+                    let src = self
+                        .setting_sources
+                        .get(&format!("logging.{field}"))
+                        .copied()
+                        .unwrap_or(ConfigSource::Preset);
+                    ((*field).to_string(), src)
+                })
+                .collect();
+        let mut logging_enabled = self.logging.enabled;
+        if no_log_env() {
+            logging_enabled = false;
+            logging_field_sources.insert("enabled".to_string(), ConfigSource::Env);
+        }
+        let mut logging_path = self
+            .resolve_log_path()
+            .map(|p| redact_url(&p.display().to_string()));
+        if let Some(p) = log_file_env() {
+            logging_path = Some(redact_url(&p));
+            logging_field_sources.insert("path".to_string(), ConfigSource::Env);
+        }
+        let logging = LoggingReport {
+            enabled: logging_enabled,
+            path: logging_path,
+            content: self.logging.content,
+            max_chars: self.logging.max_chars,
+            field_sources: logging_field_sources,
+        };
+        let instructions_configured =
+            self.instructions.is_some() || self.instructions_file.is_some();
+        let instructions = InstructionsReport {
+            configured: instructions_configured,
+            file: self.instructions_file.as_deref().map(redact_url),
+            char_count: self
+                .instructions
+                .as_deref()
+                .map_or(0, |s| s.chars().count()),
+            preview: self
+                .instructions
+                .as_deref()
+                .map(|s| single_line_preview(s, INSTRUCTIONS_PREVIEW_MAX_CHARS)),
+            text: self.instructions.clone(),
+            source: if instructions_configured {
+                self.setting_sources
+                    .get("instructions")
+                    .or_else(|| self.setting_sources.get("instructions_file"))
+                    .copied()
+            } else {
+                None
+            },
+        };
         ConfigReport {
             default: self.default.clone(),
             fallback: self.fallback.clone(),
             concurrency: self.concurrency,
             max_cost_usd: self.max_cost_usd,
             local_configured: self.is_local_configured(),
+            logging,
+            instructions,
             paths,
             sources,
             setting_sources,
@@ -1059,6 +1223,17 @@ impl Config {
 }
 
 pub const REDACTED: &str = "[REDACTED]";
+const INSTRUCTIONS_PREVIEW_MAX_CHARS: usize = 120;
+
+fn single_line_preview(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut iter = collapsed.char_indices();
+    if let Some((idx, _)) = iter.nth(max_chars) {
+        format!("{}…", &collapsed[..idx])
+    } else {
+        collapsed
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ConfigPathEntry {
@@ -1095,6 +1270,25 @@ pub struct ProviderReport {
     pub field_sources: BTreeMap<String, ConfigSource>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LoggingReport {
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub content: LogContentMode,
+    pub max_chars: usize,
+    pub field_sources: BTreeMap<String, ConfigSource>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct InstructionsReport {
+    pub configured: bool,
+    pub file: Option<String>,
+    pub char_count: usize,
+    pub preview: Option<String>,
+    pub text: Option<String>,
+    pub source: Option<ConfigSource>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigReport {
     pub default: String,
@@ -1102,6 +1296,8 @@ pub struct ConfigReport {
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
     pub local_configured: bool,
+    pub logging: LoggingReport,
+    pub instructions: InstructionsReport,
     pub paths: ConfigPathsReport,
     pub sources: Vec<String>,
     pub setting_sources: BTreeMap<String, ConfigSource>,
@@ -1281,7 +1477,7 @@ fn redact_toml_value(val: &toml::Value) -> serde_json::Value {
     }
 }
 
-fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
+pub fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, serde_json::Value> {
     map.iter()
         .map(|(k, v)| {
             let rv = if is_secret_key(k) {
@@ -1840,6 +2036,8 @@ model = "custom-m"
             Some("openrouter"),
             Some("http://127.0.0.1:40000/v1"),
             None,
+            false,
+            None,
         )
         .unwrap();
 
@@ -1904,6 +2102,8 @@ concurrency = 2
             None,
             None,
             None,
+            false,
+            None,
         )
         .unwrap();
         assert_eq!(cfg.setting_sources["default"], ConfigSource::Explicit);
@@ -1952,6 +2152,8 @@ auth_token = "tok-secret"
             vec![(ConfigSource::Explicit, None, file)],
             None,
             None,
+            None,
+            false,
             None,
         )
         .unwrap();
@@ -2116,6 +2318,8 @@ instructions = "  Keep functions small. "
             ],
             None,
             None,
+            None,
+            false,
             None,
         )
         .unwrap();
@@ -2420,5 +2624,300 @@ fallback = []
         assert!(!cfg.is_provider_ready_for("needs_key", false));
         assert!(!cfg.is_provider_ready_for("needs_key", true));
         assert!(!cfg.is_provider_ready_for("nonexistent", true));
+    }
+
+    #[test]
+    fn inspect_logging_merges_layers_and_tracks_env_overrides() {
+        let global: ConfigFile = toml::from_str(
+            r#"
+[logging]
+enabled = true
+content = "preview"
+max_chars = 1024
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[logging]
+path = "/tmp/project-mercury.jsonl"
+max_chars = 256
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(PathBuf::from("/g/config.toml")),
+                    global.clone(),
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(PathBuf::from("/p/.mercury.toml")),
+                    project.clone(),
+                ),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let report = cfg.inspect(None, None);
+        assert!(report.logging.enabled);
+        assert_eq!(
+            report.logging.path.as_deref(),
+            Some("/tmp/project-mercury.jsonl")
+        );
+        assert_eq!(report.logging.content, LogContentMode::Preview);
+        assert_eq!(report.logging.max_chars, 256);
+        assert_eq!(
+            report.logging.field_sources["enabled"],
+            ConfigSource::Global
+        );
+        assert_eq!(report.logging.field_sources["path"], ConfigSource::Project);
+        assert_eq!(
+            report.logging.field_sources["content"],
+            ConfigSource::Global
+        );
+        assert_eq!(
+            report.logging.field_sources["max_chars"],
+            ConfigSource::Project
+        );
+
+        let cfg_env = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(PathBuf::from("/g/config.toml")),
+                    global,
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(PathBuf::from("/p/.mercury.toml")),
+                    project,
+                ),
+            ],
+            None,
+            None,
+            None,
+            true,
+            Some("https://alice:topsecret@logs.example.com/mercury.jsonl?api_key=tok123"),
+        )
+        .unwrap();
+        let report_env = cfg_env.inspect(None, None);
+        assert!(!report_env.logging.enabled);
+        assert_eq!(
+            report_env.logging.path.as_deref(),
+            Some("https://[REDACTED]@logs.example.com/mercury.jsonl?api_key=[REDACTED]")
+        );
+        assert_eq!(
+            report_env.logging.field_sources["enabled"],
+            ConfigSource::Env
+        );
+        assert_eq!(report_env.logging.field_sources["path"], ConfigSource::Env);
+        assert_eq!(
+            report_env.logging.field_sources["content"],
+            ConfigSource::Global
+        );
+        assert_eq!(
+            report_env.logging.field_sources["max_chars"],
+            ConfigSource::Project
+        );
+    }
+
+    #[test]
+    fn inspect_instructions_replaces_stale_layer_sources_and_truncates_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_dir = dir.path().join("global");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(global_dir.join("global.md"), "Global file rule").unwrap();
+        std::fs::write(project_dir.join("project.md"), "Project file rule").unwrap();
+
+        // Default: no instructions configured, logging defaults are preset.
+        let default_cfg =
+            Config::from_layers_with_env(vec![], None, None, None, false, None).unwrap();
+        let default_report = default_cfg.inspect(None, None);
+        assert!(!default_report.instructions.configured);
+        assert_eq!(default_report.instructions.file, None);
+        assert_eq!(default_report.instructions.char_count, 0);
+        assert_eq!(default_report.instructions.preview, None);
+        assert_eq!(default_report.instructions.text, None);
+        assert_eq!(default_report.instructions.source, None);
+        for key in ["enabled", "path", "content", "max_chars"] {
+            assert_eq!(
+                default_report.logging.field_sources[key],
+                ConfigSource::Preset
+            );
+        }
+
+        // Project inline instructions replaces global instructions_file + inline instructions.
+        let global: ConfigFile = toml::from_str(
+            r#"
+instructions_file = "global.md"
+instructions = "Global inline rule"
+"#,
+        )
+        .unwrap();
+        let long_tail = "é".repeat(140);
+        let project_inline: ConfigFile = toml::from_str(&format!(
+            "instructions = \"Line one.\\n\\nLine two {long_tail}\""
+        ))
+        .unwrap();
+        let cfg_inline = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    global.clone(),
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project_inline,
+                ),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_inline.setting_sources.get("instructions"),
+            Some(&ConfigSource::Project)
+        );
+        assert!(!cfg_inline.setting_sources.contains_key("instructions_file"));
+        let report_inline = cfg_inline.inspect(None, None);
+        assert!(report_inline.instructions.configured);
+        assert_eq!(report_inline.instructions.file, None);
+        assert_eq!(
+            report_inline.instructions.source,
+            Some(ConfigSource::Project)
+        );
+        let preview = report_inline.instructions.preview.as_deref().unwrap();
+        assert!(!preview.contains('\n'));
+        assert!(preview.starts_with("Line one. Line two "));
+        assert!(preview.ends_with('…'));
+        assert_eq!(preview.chars().count(), INSTRUCTIONS_PREVIEW_MAX_CHARS + 1);
+        assert!(report_inline
+            .instructions
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Line one.\n\nLine two "));
+
+        // Project instructions_file replaces global inline instructions without stale source.
+        let project_file: ConfigFile =
+            toml::from_str(r#"instructions_file = "project.md""#).unwrap();
+        let cfg_file = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    global,
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project_file,
+                ),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!cfg_file.setting_sources.contains_key("instructions"));
+        assert_eq!(
+            cfg_file.setting_sources.get("instructions_file"),
+            Some(&ConfigSource::Project)
+        );
+        let report_file = cfg_file.inspect(None, None);
+        assert!(report_file.instructions.configured);
+        assert_eq!(
+            report_file.instructions.file.as_deref(),
+            Some(project_dir.join("project.md").to_string_lossy().as_ref())
+        );
+        assert_eq!(report_file.instructions.source, Some(ConfigSource::Project));
+        assert_eq!(
+            report_file.instructions.text.as_deref(),
+            Some("Project file rule")
+        );
+        assert_eq!(
+            report_file.instructions.preview.as_deref(),
+            Some("Project file rule")
+        );
+        assert_eq!(
+            report_file.instructions.char_count,
+            "Project file rule".chars().count()
+        );
+    }
+
+    #[test]
+    fn validate_positive_usd_accepts_positive_and_rejects_invalid() {
+        assert_eq!(validate_positive_usd(0.0001, "--max-cost").unwrap(), 0.0001);
+        assert_eq!(validate_positive_usd(1.5, "--max-cost").unwrap(), 1.5);
+        for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_positive_usd(bad, "--max-cost")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("--max-cost"), "got: {err}");
+            assert!(err.contains("finite number greater than 0"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_provider_checks_timeout_and_price_bounds() {
+        let make_provider = |timeout_secs, price_in, price_out| {
+            let mut file = ConfigFile::default();
+            file.providers.insert(
+                "custom".into(),
+                ProviderOverride {
+                    base_url: Some("https://example.com/v1".into()),
+                    model: Some("m".into()),
+                    timeout_secs,
+                    price_in_per_mtok: price_in,
+                    price_out_per_mtok: price_out,
+                    ..ProviderOverride::default()
+                },
+            );
+            Config::from_file(file, vec![])
+        };
+
+        // Zero pricing and positive timeout are valid (matches local preset).
+        assert!(make_provider(Some(1), Some(0.0), Some(0.0)).is_ok());
+
+        let err = make_provider(Some(0), None, None).unwrap_err().to_string();
+        assert!(
+            err.contains("custom") && err.contains("timeout_secs"),
+            "got: {err}"
+        );
+
+        for bad in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err_in = make_provider(Some(10), Some(bad), Some(0.0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_in.contains("custom") && err_in.contains("price_in_per_mtok"),
+                "got: {err_in}"
+            );
+
+            let err_out = make_provider(Some(10), Some(0.0), Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_out.contains("custom") && err_out.contains("price_out_per_mtok"),
+                "got: {err_out}"
+            );
+        }
     }
 }
