@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use similar::TextDiff;
+use tokio::sync::Semaphore;
 
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
 use crate::UsageError;
@@ -299,6 +300,15 @@ pub fn validate_edit_selectors(
         if name.trim().is_empty() {
             return Err(UsageError::new("symbol name cannot be empty").into());
         }
+    }
+    Ok(())
+}
+
+/// Validate that a fill marker is not empty or whitespace-only, returning
+/// [`UsageError`] on deterministic input errors.
+pub fn validate_fill_marker(marker: &str) -> Result<()> {
+    if marker.trim().is_empty() {
+        return Err(UsageError::new("marker cannot be empty or whitespace-only").into());
     }
     Ok(())
 }
@@ -869,6 +879,45 @@ impl From<&Completion> for Meta {
     }
 }
 
+/// Error carrying completion metadata from provider calls that finished before
+/// a post-LLM check or sibling marker failed.
+#[derive(Debug)]
+pub struct TaskError {
+    pub message: String,
+    pub meta: Meta,
+    /// True when the failure is a cut-off (`finish_reason=length`) completion.
+    pub truncated: bool,
+}
+
+impl TaskError {
+    pub fn new(message: impl Into<String>, meta: Meta) -> Self {
+        Self {
+            message: message.into(),
+            meta,
+            truncated: false,
+        }
+    }
+
+    pub fn truncated(message: impl Into<String>, meta: Meta) -> Self {
+        Self {
+            truncated: true,
+            ..Self::new(message, meta)
+        }
+    }
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+pub(crate) fn error_meta(err: &anyhow::Error) -> Option<&Meta> {
+    err.downcast_ref::<TaskError>().map(|e| &e.meta)
+}
+
 fn completion_budget(input: &str, floor: u32) -> u32 {
     // ~3.5 chars/token, plus headroom for growth; capped to something servers accept.
     let est = (input.len() as f64 / 3.5 * 1.5) as u32 + 256;
@@ -944,20 +993,27 @@ pub struct GenResult {
 #[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
 pub struct TruncatedError;
 
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct TruncatedMessage(pub String);
+
 #[cfg(test)]
 thread_local! {
-    static SCHEMA_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCHEMA_COMPILE_COUNT: std::cell::RefCell<Arc<std::sync::atomic::AtomicUsize>> =
+        std::cell::RefCell::new(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     static EXTRACT_JSON_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_schema_compile_count() {
-    SCHEMA_COMPILE_COUNT.with(|c| c.set(0));
+    SCHEMA_COMPILE_COUNT.with(|c| {
+        c.replace(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    });
 }
 
 #[cfg(test)]
 pub(crate) fn schema_compile_count() -> usize {
-    SCHEMA_COMPILE_COUNT.with(std::cell::Cell::get)
+    SCHEMA_COMPILE_COUNT.with(|c| c.borrow().load(std::sync::atomic::Ordering::SeqCst))
 }
 
 #[cfg(test)]
@@ -974,7 +1030,9 @@ fn extract_json_parse_count() -> usize {
 /// network/file resolution disabled at the crate level).
 pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
     #[cfg(test)]
-    SCHEMA_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+    SCHEMA_COMPILE_COUNT.with(|c| {
+        c.borrow().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
 
     if !schema.is_object() {
         bail!("schema must be a JSON object");
@@ -1025,6 +1083,36 @@ impl SchemaInput {
             Self::Object(map) => CompiledSchema::from_value(Value::Object(map)),
             Self::String(s) => load_compiled_schema(&s),
         }
+    }
+
+    /// Resolve this input into a reusable [`CompiledSchema`] on Tokio's blocking pool.
+    pub async fn resolve_compiled_async(self) -> Result<CompiledSchema> {
+        #[cfg(test)]
+        let counter = SCHEMA_COMPILE_COUNT.with(|c| Arc::clone(&c.borrow()));
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                struct Restore(Option<Arc<std::sync::atomic::AtomicUsize>>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        if let Some(prev) = self.0.take() {
+                            SCHEMA_COMPILE_COUNT.with(|c| {
+                                c.replace(prev);
+                            });
+                        }
+                    }
+                }
+                let prev = SCHEMA_COMPILE_COUNT.with(|c| c.replace(counter));
+                let _restore = Restore(Some(prev));
+                self.resolve_compiled()
+            }
+            #[cfg(not(test))]
+            {
+                self.resolve_compiled()
+            }
+        })
+        .await
+        .context("schema resolution task panicked")?
     }
 }
 
@@ -1529,12 +1617,21 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     let display = req.path.display().to_string();
     let prepared = prepare_edit(req)?;
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
+    let meta = Meta::from(&c);
     if c.truncated() {
-        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol.");
+        return Err(TaskError::truncated(
+            format!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol."),
+            meta,
+        )
+        .into());
     }
     let body = extract_code(&c.text);
     if body.trim().is_empty() && !req.original.trim().is_empty() && prepared.splice.is_none() {
-        bail!("{display}: model returned an empty file; refusing to apply");
+        return Err(TaskError::new(
+            format!("{display}: model returned an empty file; refusing to apply"),
+            meta,
+        )
+        .into());
     }
     let eol = detect_line_ending(req.original);
     let body = normalize_line_endings(&body, eol);
@@ -1550,12 +1647,11 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
         }
     };
     if !req.skip_safety_guards {
-        check_edit_guards(req, &new_content)?;
+        if let Err(e) = check_edit_guards(req, &new_content) {
+            return Err(TaskError::new(format!("{e:#}"), meta).into());
+        }
     }
-    Ok(EditOutcome {
-        new_content,
-        meta: Meta::from(&c),
-    })
+    Ok(EditOutcome { new_content, meta })
 }
 
 // ---------------------------------------------------------------- fill
@@ -1595,9 +1691,7 @@ pub struct PreparedFill<'a> {
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
-    if req.marker.trim().is_empty() {
-        bail!("{display}: marker cannot be empty or whitespace-only");
-    }
+    validate_fill_marker(req.marker).map_err(|e| UsageError::new(format!("{display}: {e}")))?;
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -1701,48 +1795,131 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
-    fill_with_concurrency(client, req, crate::ops::RunOptions::default().concurrency).await
+    fill_with_concurrency(
+        client,
+        req,
+        crate::ops::RunOptions::default().concurrency,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn fill_with_concurrency(
     client: &Client,
     req: &FillRequest<'_>,
     concurrency: usize,
+    permits: Option<Arc<Semaphore>>,
 ) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
     let prepared = prepare_fill(req)?;
     let multi = prepared.holes.len() > 1;
+    struct HoleResult {
+        completion: Option<Completion>,
+        outcome: std::result::Result<String, String>,
+        truncated: bool,
+        source: Option<anyhow::Error>,
+    }
+
     let hole_results =
         crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {
             let hole = &prepared.holes[i];
             let display = &display;
+            let permits = permits.clone();
             async move {
                 let loc = if multi {
                     format!("{display}:{}", hole.line)
                 } else {
                     display.clone()
                 };
-                let c = client.chat(&hole.messages, &hole.opts).await?;
+                let _permit = match permits {
+                    Some(sem) => Some(sem.acquire_owned().await.expect("semaphore open")),
+                    None => None,
+                };
+                let c = client.chat(&hole.messages, &hole.opts).await;
+                drop(_permit);
+                let c = match c {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let msg = if multi {
+                            format!("{loc}: {e:#}")
+                        } else {
+                            format!("{e:#}")
+                        };
+                        return HoleResult {
+                            completion: None,
+                            outcome: Err(msg),
+                            truncated: false,
+                            source: Some(e.into()),
+                        };
+                    }
+                };
                 if c.truncated() {
-                    bail!(
-                        "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
-                    );
+                    return HoleResult {
+                        completion: Some(c),
+                        outcome: Err(format!(
+                            "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
+                        )),
+                        truncated: true,
+                        source: None,
+                    };
                 }
                 let filled = extract_code(&c.text);
                 if filled.trim().is_empty() {
-                    return Err(anyhow!("{loc}: model returned an empty fill"));
+                    return HoleResult {
+                        completion: Some(c),
+                        outcome: Err(format!("{loc}: model returned an empty fill")),
+                        truncated: false,
+                        source: None,
+                    };
                 }
-                Ok((filled, c))
+                HoleResult {
+                    completion: Some(c),
+                    outcome: Ok(filled),
+                    truncated: false,
+                    source: None,
+                }
             }
         })
         .await;
 
     let mut completions = Vec::with_capacity(hole_results.len());
     let mut filled_snippets = Vec::with_capacity(hole_results.len());
+    let mut errors = Vec::new();
+    let mut any_truncated = false;
+    let mut first_source = None;
     for res in hole_results {
-        let (filled, c) = res?;
-        filled_snippets.push(filled);
-        completions.push(c);
+        if let Some(c) = res.completion {
+            completions.push(c);
+        }
+        any_truncated |= res.truncated;
+        if first_source.is_none() {
+            first_source = res.source;
+        }
+        match res.outcome {
+            Ok(filled) => filled_snippets.push(filled),
+            Err(msg) => errors.push(msg),
+        }
+    }
+
+    if !errors.is_empty() {
+        let message = errors.join("\n");
+        if !completions.is_empty() {
+            let meta = aggregate_meta(&completions);
+            let err = if any_truncated {
+                TaskError::truncated(message, meta)
+            } else {
+                TaskError::new(message, meta)
+            };
+            return Err(err.into());
+        }
+        // A lone provider failure keeps its original error so callers can
+        // classify it (rate limit, timeout, budget, ...).
+        if let (Some(src), 1) = (first_source, errors.len()) {
+            if !multi {
+                return Err(src);
+            }
+        }
+        return Err(anyhow!(message));
     }
 
     let eol = detect_line_ending(req.original);
@@ -3290,6 +3467,35 @@ export function target() {
     }
 
     #[test]
+    fn validate_fill_marker_checks_empty_and_preserves_usage_error() {
+        assert!(validate_fill_marker(DEFAULT_FILL_MARKER).is_ok());
+        assert!(validate_fill_marker("TODO:FILL").is_ok());
+        for bad in ["", " ", "\t\n"] {
+            let err = validate_fill_marker(bad).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()), "got: {err:#}");
+            assert!(err.to_string().contains("empty"), "got: {err}");
+
+            let prep_err = prepare_fill(&FillRequest {
+                path: Path::new("a.rs"),
+                original: "fn main() {}\n",
+                marker: bad,
+                hint: None,
+                context: &[],
+                instructions: None,
+                system: None,
+                temperature: None,
+                max_tokens: None,
+            })
+            .err()
+            .expect("empty/whitespace marker should fail");
+            assert!(
+                prep_err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain, got: {prep_err:#}"
+            );
+        }
+    }
+
+    #[test]
     fn prepare_fill_collects_multiple_markers_with_independent_indents_and_hints() {
         let prepared = prepare_fill(&FillRequest {
             path: Path::new("a.rs"),
@@ -3786,5 +3992,213 @@ def after():
             err.contains("unterminated declaration for symbol `Broken`"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn fill_multi_marker_aggregates_errors_in_line_order_and_preserves_meta() {
+        let server = crate::test_support::MockServer::start_with_handler(|_, body| {
+            let (content, finish, prompt_tok, comp_tok) =
+                if body.contains("What belongs in the hole: hint-first") {
+                    ("```rs\n\n```", "stop", 10, 5)
+                } else if body.contains("What belongs in the hole: hint-second") {
+                    ("```rs\nlet ok = 2;\n```", "stop", 20, 15)
+                } else {
+                    ("```rs\nlet cut = 3", "length", 30, 25)
+                };
+            (
+                200,
+                json!({
+                    "model": "test-model",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": finish,
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tok,
+                        "completion_tokens": comp_tok,
+                    }
+                }),
+            )
+        });
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let original = "\
+fn demo() {
+    // MERCURY:FILL hint-first
+    let mid = 0;
+    // MERCURY:FILL hint-second
+    let end = 0;
+    // MERCURY:FILL hint-third
+}
+";
+        let err = fill(
+            &client,
+            &FillRequest {
+                path: Path::new("test.rs"),
+                original,
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                context: &[],
+                instructions: None,
+                system: None,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        let pos_line2 = msg
+            .find("test.rs:2: model returned an empty fill")
+            .unwrap_or_else(|| panic!("missing line 2 error in: {msg}"));
+        let pos_line6 = msg
+            .find("test.rs:6: fill output was cut off (finish_reason=length)")
+            .unwrap_or_else(|| panic!("missing line 6 error in: {msg}"));
+        assert!(
+            pos_line2 < pos_line6,
+            "expected errors in line order, got: {msg}"
+        );
+        assert!(
+            !msg.contains("test.rs:4:"),
+            "succeeded marker should not appear in errors: {msg}"
+        );
+
+        let meta = error_meta(&err).expect("expected aggregated Meta on failed fill");
+        assert_eq!(meta.usage.prompt_tokens, 60);
+        assert_eq!(meta.usage.completion_tokens, 45);
+    }
+
+    #[tokio::test]
+    async fn fill_multi_marker_all_provider_errors_has_no_meta() {
+        let server = crate::test_support::MockServer::start(|_| (400, json!({"error": "bad"})));
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let original =
+            "fn f() {\n    // MERCURY:FILL one\n    let x = 1;\n    // MERCURY:FILL two\n}\n";
+        let err = fill(
+            &client,
+            &FillRequest {
+                path: Path::new("bad.rs"),
+                original,
+                marker: DEFAULT_FILL_MARKER,
+                hint: None,
+                context: &[],
+                instructions: None,
+                system: None,
+                temperature: None,
+                max_tokens: None,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        let msg = format!("{err:#}");
+        let pos2 = msg
+            .find("bad.rs:2:")
+            .unwrap_or_else(|| panic!("missing line 2 error in: {msg}"));
+        let pos4 = msg
+            .find("bad.rs:4:")
+            .unwrap_or_else(|| panic!("missing line 4 error in: {msg}"));
+        assert!(pos2 < pos4, "expected line order, got: {msg}");
+        assert!(
+            error_meta(&err).is_none(),
+            "expected no Meta when no provider call succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_post_llm_failures_preserve_meta_while_pre_llm_errors_do_not() {
+        let orig = "use std::fs;\nfn main() {}\n";
+
+        // Truncated response
+        let server = crate::test_support::MockServer::start(|_| {
+            (
+                200,
+                json!({
+                    "model": "test-model",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "```rs\nfn main(" },
+                        "finish_reason": "length",
+                    }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 34 }
+                }),
+            )
+        });
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("finish_reason=length"));
+        let meta = error_meta(&err).expect("expected Meta on truncated edit");
+        assert_eq!(meta.usage.prompt_tokens, 12);
+        assert_eq!(meta.usage.completion_tokens, 34);
+
+        // Empty whole-file response
+        let server = crate::test_support::MockServer::start(|_| {
+            (
+                200,
+                json!({
+                    "model": "test-model",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "```rs\n\n```" },
+                        "finish_reason": "stop",
+                    }],
+                    "usage": { "prompt_tokens": 14, "completion_tokens": 2 }
+                }),
+            )
+        });
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("empty file"));
+        let meta = error_meta(&err).expect("expected Meta on empty edit");
+        assert_eq!(meta.usage.prompt_tokens, 14);
+        assert_eq!(meta.usage.completion_tokens, 2);
+
+        // Safety-guard rejection
+        let server = crate::test_support::MockServer::start(|_| {
+            (
+                200,
+                json!({
+                    "model": "test-model",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "```rs\n// ... existing code ...\nfn main() {}\n```"
+                        },
+                        "finish_reason": "stop",
+                    }],
+                    "usage": { "prompt_tokens": 18, "completion_tokens": 9 }
+                }),
+            )
+        });
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("placeholder marker"));
+        let meta = error_meta(&err).expect("expected Meta on safety-guard edit failure");
+        assert_eq!(meta.usage.prompt_tokens, 18);
+        assert_eq!(meta.usage.completion_tokens, 9);
+
+        // Pre-LLM provider error has no Meta
+        let server = crate::test_support::MockServer::start(|_| (400, json!({"error": "bad"})));
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let err = edit(
+            &client,
+            &make_req(Path::new("a.rs"), orig, "edit", None, false),
+        )
+        .await
+        .unwrap_err();
+        assert!(error_meta(&err).is_none());
     }
 }
