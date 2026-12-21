@@ -15521,3 +15521,140 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     );
     assert_eq!(stub.count(), 32);
 }
+
+#[test]
+fn non_tty_edit_fill_and_batch_emit_no_ansi_progress_and_accept_no_progress_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_file = dir.path().join("edit.rs");
+    let fill_file = dir.path().join("fill.rs");
+    std::fs::write(&edit_file, "fn main() {}\n").unwrap();
+    std::fs::write(&fill_file, "fn fill() {\n    // MERCURY:FILL return 1\n}\n").unwrap();
+
+    let stub = Stub::start(|req, _n| {
+        let prompt = req["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        if prompt.contains("MERCURY:FILL") {
+            (200, reply("```rust\n    let x = 1;\n```"))
+        } else {
+            (200, reply("fn main() { println!(\"hi\"); }\n"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Non-TTY `edit` without `--no-progress`: no ANSI clear escapes on stderr.
+    let edit_out = mercury(dir.path(), &cfg)
+        .args(["edit", edit_file.to_str().unwrap(), "-i", "add print"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let edit_stderr = String::from_utf8(edit_out.stderr).unwrap();
+    assert!(
+        !edit_stderr.contains("\x1b[2K"),
+        "unexpected ANSI in stderr: {edit_stderr:?}"
+    );
+    assert!(
+        !edit_stderr.contains('\r'),
+        "unexpected CR in stderr: {edit_stderr:?}"
+    );
+
+    // Global `--no-progress` accepted before subcommand on `fill`.
+    let fill_out = mercury(dir.path(), &cfg)
+        .args(["--no-progress", "fill", fill_file.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let fill_stderr = String::from_utf8(fill_out.stderr).unwrap();
+    assert!(
+        !fill_stderr.contains("\x1b[2K"),
+        "unexpected ANSI in stderr: {fill_stderr:?}"
+    );
+    assert!(
+        !fill_stderr.contains('\r'),
+        "unexpected CR in stderr: {fill_stderr:?}"
+    );
+
+    // Global `--no-progress` accepted after subcommand on `batch`.
+    let jobs = format!(
+        "{}\n{}\n",
+        json!({ "id": "e1", "op": "edit", "file": edit_file, "instruction": "add print" }),
+        json!({ "id": "f1", "op": "fill", "file": fill_file }),
+    );
+    let batch_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--no-progress"])
+        .write_stdin(jobs)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let batch_stdout = String::from_utf8(batch_out.stdout).unwrap();
+    let batch_stderr = String::from_utf8(batch_out.stderr).unwrap();
+    assert!(
+        !batch_stderr.contains("\x1b[2K"),
+        "unexpected ANSI in stderr: {batch_stderr:?}"
+    );
+    assert!(
+        !batch_stderr.contains('\r'),
+        "unexpected CR in stderr: {batch_stderr:?}"
+    );
+    let lines: Vec<Value> = batch_stdout
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSONL line"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["id"], "f1");
+    assert_eq!(lines[1]["ok"], true);
+}
+
+#[test]
+fn batch_no_progress_with_json_and_fail_fast_preserves_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok_file = dir.path().join("ok.rs");
+    let missing_file = dir.path().join("missing.rs");
+    std::fs::write(&ok_file, "fn main() {}\n").unwrap();
+
+    let stub = Stub::start(|_req, _n| (200, reply("fn main() { println!(\"ok\"); }\n")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let jobs = format!(
+        "{}\n{}\n{}\n",
+        json!({ "id": "j1", "op": "edit", "file": ok_file, "instruction": "add print" }),
+        json!({ "id": "j2", "op": "edit", "file": missing_file, "instruction": "add print" }),
+        json!({ "id": "j3", "op": "gen", "prompt": "skipped" }),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "batch", "--json", "--fail-fast", "--no-progress"])
+        .write_stdin(jobs)
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !stderr.contains("\x1b[2K"),
+        "unexpected ANSI in stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains('\r'),
+        "unexpected CR in stderr: {stderr:?}"
+    );
+
+    let body: Value = serde_json::from_slice(&out.stdout).expect("valid batch --json output");
+    assert_eq!(body["ok"], false);
+    let results = body["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["id"], "j1");
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["id"], "j2");
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[2]["id"], "j3");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["error"], "skipped due to --fail-fast");
+}

@@ -17,8 +17,8 @@ use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
-    VerifyReport,
+    self, DryRunPreview, ExecOverrides, FileJob, FileTask, ProgressEvent, RunOptions, RunReport,
+    VerifyOptions, VerifyReport,
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
@@ -110,6 +110,9 @@ struct Global {
     /// Disable persisting request records to the JSONL log file for this invocation. Respects MERCURY_NO_LOG.
     #[arg(long, global = true)]
     no_log: bool,
+    /// Disable live progress updates on stderr.
+    #[arg(long, global = true)]
+    no_progress: bool,
 }
 
 #[derive(Subcommand)]
@@ -500,6 +503,122 @@ fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
         ColorChoice::Always => true,
         ColorChoice::Never => false,
         ColorChoice::Auto => is_tty && !no_color,
+    }
+}
+
+const MAX_PROGRESS_LABEL_CHARS: usize = 40;
+
+fn should_show_progress(
+    is_tty: bool,
+    quiet: bool,
+    json: bool,
+    verbose: bool,
+    no_progress: bool,
+) -> bool {
+    is_tty && !quiet && !json && !verbose && !no_progress
+}
+
+fn truncate_progress_label(label: &str, max_chars: usize) -> String {
+    let clean: String = label
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    let char_count = trimmed.chars().count();
+    if char_count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - 3;
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let tail: String = trimmed.chars().skip(char_count - keep).collect();
+        format!("...{tail}")
+    } else {
+        let head: String = trimmed.chars().take(keep).collect();
+        format!("{head}...")
+    }
+}
+
+fn format_progress_line(event: &ProgressEvent, elapsed: Duration) -> String {
+    let pct = event
+        .completed
+        .saturating_mul(100)
+        .checked_div(event.total)
+        .unwrap_or(0);
+    let label = truncate_progress_label(&event.label, MAX_PROGRESS_LABEL_CHARS);
+    if label.is_empty() {
+        format!(
+            "mercury: {}/{} ({pct}%) · {} failed · {:.1}s",
+            event.completed,
+            event.total,
+            event.failed,
+            elapsed.as_secs_f64()
+        )
+    } else {
+        format!(
+            "mercury: {}/{} ({pct}%) · {} failed · {:.1}s · {label}",
+            event.completed,
+            event.total,
+            event.failed,
+            elapsed.as_secs_f64()
+        )
+    }
+}
+
+struct TtyProgress<W: Write> {
+    enabled: bool,
+    started: std::time::Instant,
+    rendered: bool,
+    writer: W,
+}
+
+impl TtyProgress<std::io::Stderr> {
+    fn stderr(ctx: &Ctx) -> Self {
+        let enabled = should_show_progress(
+            std::io::stderr().is_terminal(),
+            ctx.g.quiet,
+            ctx.g.json,
+            ctx.g.verbose,
+            ctx.g.no_progress,
+        );
+        Self::with_writer(enabled, std::time::Instant::now(), std::io::stderr())
+    }
+}
+
+impl<W: Write> TtyProgress<W> {
+    fn with_writer(enabled: bool, started: std::time::Instant, writer: W) -> Self {
+        Self {
+            enabled,
+            started,
+            rendered: false,
+            writer,
+        }
+    }
+
+    fn update(&mut self, event: &ProgressEvent) {
+        if !self.enabled || event.total == 0 {
+            return;
+        }
+        let line = format_progress_line(event, self.started.elapsed());
+        let _ = write!(self.writer, "\r\x1b[2K{line}");
+        let _ = self.writer.flush();
+        self.rendered = true;
+    }
+
+    fn finish(&mut self) {
+        if self.rendered {
+            let _ = write!(self.writer, "\r\x1b[2K");
+            let _ = self.writer.flush();
+            self.rendered = false;
+        }
+    }
+}
+
+impl<W: Write> Drop for TtyProgress<W> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -1161,7 +1280,12 @@ async fn run(cli: Cli) -> Result<u8> {
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
-            let report = batch::run_with_report(&client, jobs, &opts).await;
+            let mut progress = TtyProgress::stderr(&ctx);
+            let report = batch::run_with_report_with_progress(&client, jobs, &opts, |event| {
+                progress.update(&event);
+            })
+            .await;
+            progress.finish();
             let failed = report
                 .results
                 .iter()
@@ -1402,7 +1526,12 @@ async fn run_file_jobs(
         ..Default::default()
     }
     .with_overrides(&ExecOverrides::default(), Some(&verify));
-    let report = ops::run_jobs(&client, &jobs, &opts).await;
+    let mut progress = TtyProgress::stderr(ctx);
+    let report = ops::run_jobs_with_progress(&client, &jobs, &opts, |event| {
+        progress.update(&event);
+    })
+    .await;
+    progress.finish();
     Ok(print_report(ctx, &report, write))
 }
 
@@ -3329,5 +3458,111 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "mercury: init cannot combine --config with --mcp\n"
         );
+    }
+
+    #[test]
+    fn progress_suppression_requires_tty_and_no_conflicting_flags() {
+        assert!(should_show_progress(true, false, false, false, false));
+        assert!(!should_show_progress(false, false, false, false, false));
+        assert!(!should_show_progress(true, true, false, false, false));
+        assert!(!should_show_progress(true, false, true, false, false));
+        assert!(!should_show_progress(true, false, false, true, false));
+        assert!(!should_show_progress(true, false, false, false, true));
+    }
+
+    #[test]
+    fn progress_label_truncates_long_paths_ids_and_newlines_safely() {
+        assert_eq!(truncate_progress_label("src/main.rs", 40), "src/main.rs");
+        assert_eq!(
+            truncate_progress_label("line1\nline2\rline3", 40),
+            "line1 line2 line3"
+        );
+        let long_path = "a/very/deeply/nested/directory/structure/with/file.rs";
+        let truncated_path = truncate_progress_label(long_path, 20);
+        assert_eq!(truncated_path.chars().count(), 20);
+        assert!(truncated_path.starts_with("..."));
+        assert!(truncated_path.ends_with("with/file.rs"));
+
+        let long_id = "job-identifier-with-unicode-🦀-suffix-that-is-very-long";
+        let truncated_id = truncate_progress_label(long_id, 20);
+        assert_eq!(truncated_id.chars().count(), 20);
+        assert!(truncated_id.ends_with("..."));
+    }
+
+    #[test]
+    fn progress_line_formats_counts_percent_failures_elapsed_and_label() {
+        let ev = ProgressEvent {
+            completed: 3,
+            total: 10,
+            failed: 1,
+            label: "src/ops.rs".to_string(),
+        };
+        let line = format_progress_line(&ev, Duration::from_millis(1250));
+        assert_eq!(line, "mercury: 3/10 (30%) · 1 failed · 1.2s · src/ops.rs");
+    }
+
+    #[test]
+    fn tty_progress_renders_and_clears_on_finish_without_duplicate_drop_clear() {
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut p = TtyProgress::with_writer(true, std::time::Instant::now(), &mut buf);
+            p.update(&ProgressEvent {
+                completed: 1,
+                total: 2,
+                failed: 0,
+                label: "a.rs".to_string(),
+            });
+            p.finish();
+        }
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.starts_with("\r\x1b[2Kmercury: 1/2 (50%) · 0 failed · "));
+        assert!(out.contains(" · a.rs"));
+        assert!(out.ends_with("\r\x1b[2K"));
+        assert_eq!(out.matches("\r\x1b[2K").count(), 2);
+    }
+
+    #[test]
+    fn tty_progress_clears_on_drop_and_skips_when_disabled_or_empty() {
+        let mut dropped_buf: Vec<u8> = Vec::new();
+        {
+            let mut p = TtyProgress::with_writer(true, std::time::Instant::now(), &mut dropped_buf);
+            p.update(&ProgressEvent {
+                completed: 1,
+                total: 1,
+                failed: 1,
+                label: "err.rs".to_string(),
+            });
+            // Drop without explicit finish() must still clear the stderr line.
+        }
+        let dropped_out = String::from_utf8(dropped_buf).unwrap();
+        assert!(dropped_out.ends_with("\r\x1b[2K"));
+        assert_eq!(dropped_out.matches("\r\x1b[2K").count(), 2);
+
+        let mut disabled_buf: Vec<u8> = Vec::new();
+        {
+            let mut p =
+                TtyProgress::with_writer(false, std::time::Instant::now(), &mut disabled_buf);
+            p.update(&ProgressEvent {
+                completed: 1,
+                total: 2,
+                failed: 0,
+                label: "a.rs".to_string(),
+            });
+            p.finish();
+        }
+        assert!(disabled_buf.is_empty());
+
+        let mut empty_buf: Vec<u8> = Vec::new();
+        {
+            let mut p = TtyProgress::with_writer(true, std::time::Instant::now(), &mut empty_buf);
+            p.update(&ProgressEvent {
+                completed: 0,
+                total: 0,
+                failed: 0,
+                label: String::new(),
+            });
+            p.finish();
+        }
+        assert!(empty_buf.is_empty());
     }
 }
