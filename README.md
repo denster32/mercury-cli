@@ -52,9 +52,10 @@ mercury doctor
 ## Commands
 
 ```bash
-# Edit: one instruction, any number of files, run in parallel. Prints a diff by default.
+# Edit: one instruction, any number of files, directories, or globs, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
+mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write   # native .gitignore-aware glob & directory expansion (add --include-ignored for ignored/hidden files)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
@@ -62,8 +63,9 @@ mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # aut
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
 mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
 
-# Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
+# Fill: put one or more `MERCURY:FILL <hint>` lines across files, directories, or globs and fill them in parallel (directories/globs skip unmarked files).
 mercury fill src/parse.rs src/format.rs --write
+mercury fill src/ --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
 
 # Gen: free-form generation (prompt from the argument or stdin).

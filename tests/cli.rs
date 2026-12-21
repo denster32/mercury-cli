@@ -15521,3 +15521,281 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     );
     assert_eq!(stub.count(), 32);
 }
+
+#[test]
+fn cli_edit_expands_globs_directories_respects_gitignore_and_validates_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    std::fs::create_dir_all(root.join("src/target")).unwrap();
+    std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(root.join("src/nested/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join("src/ignored.rs"), "fn ignored() {}\n").unwrap();
+    std::fs::write(root.join("src/target/gen.rs"), "fn gen() {}\n").unwrap();
+    std::fs::write(root.join("src/blob.rs"), [0u8, 1, 2, 3]).unwrap();
+    std::fs::write(root.join("app/[id]/page.tsx"), "export const x = 1;\n").unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\n// updated\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Quoted recursive glob expands .gitignore-filtered text files and skips binaries/target.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "src/**/*.rs", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/nested/b.rs"]);
+
+    // 2. Directory expansion + --include-ignored includes gitignored file, still skips target/ and binary.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "src", "--include-ignored", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/ignored.rs", "src/nested/b.rs"]);
+
+    // 3. Literal file with brackets works as a literal path.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "app/[id]/page.tsx", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["files"][0]["path"].as_str().unwrap().replace('\\', "/"),
+        "app/[id]/page.tsx"
+    );
+
+    // 4. --lines with a directory/glob expanding to >=2 files fails with exit code 2 before any LLM call.
+    let before = stub.count();
+    let out = mercury(root, &cfg)
+        .args([
+            "--json",
+            "edit",
+            "src/**/*.rs",
+            "--lines",
+            "1:1",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(stub.count(), before);
+
+    // 5. Invalid glob fails with exit code 2 before any LLM call.
+    mercury(root, &cfg)
+        .args(["edit", "[z-a].rs", "-i", "update"])
+        .assert()
+        .code(2);
+    assert_eq!(stub.count(), before);
+}
+
+#[test]
+fn cli_fill_expands_directories_globs_skips_unmarked_and_keeps_explicit_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/sub")).unwrap();
+    std::fs::write(
+        root.join("src/marked.rs"),
+        "fn a() {\n    // MERCURY:FILL return 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/unmarked.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/sub/custom.rs"),
+        "fn c() {\n    // CUSTOM:FILL return 2\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nlet x = 1;\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Directory fill skips unmarked files and writes only the marked file.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src", "--write"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/marked.rs"]);
+    assert!(std::fs::read_to_string(root.join("src/marked.rs"))
+        .unwrap()
+        .contains("let x = 1;"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/unmarked.rs")).unwrap(),
+        "fn b() {}\n"
+    );
+
+    // 2. Glob fill with custom --marker matches only the custom-marked file.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src/**/*.rs", "--marker", "CUSTOM:FILL"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["files"][0]["path"].as_str().unwrap().replace('\\', "/"),
+        "src/sub/custom.rs"
+    );
+
+    // 3. Directory with zero matching markers fails before any LLM call.
+    let before = stub.count();
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src", "--marker", "NONE:HERE"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("NONE:HERE"));
+    assert_eq!(stub.count(), before);
+
+    // 4. Explicit literal unmarked file still fails strictly.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src/unmarked.rs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
+    assert_eq!(stub.count(), before);
+}
+
+#[test]
+fn mcp_edit_and_fill_expand_directories_globs_and_validate_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/a.rs"),
+        "fn a() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("pkg/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join("pkg/ignored.rs"), "fn ign() {}\n").unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nlet ok = true;\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg/**/*.rs"],"instruction":"update"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg"],"instruction":"update","include_ignored":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg"],"instruction":"update","lines":"1:1"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"pkg","write":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["pkg/b.rs"]}}}),
+    ];
+    let mut stdin = String::new();
+    for req in &requests {
+        stdin.push_str(&req.to_string());
+        stdin.push('\n');
+    }
+
+    let out = mercury(root, &cfg)
+        .arg("mcp")
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing response for id {id}: {responses:?}"))
+    };
+
+    // id 1: glob edit expands pkg/a.rs and pkg/b.rs (skips ignored.rs).
+    let r1 = by_id(1);
+    assert_eq!(r1["result"]["isError"], false, "r1={r1}");
+    let r1_paths: Vec<String> = r1["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(r1_paths, vec!["pkg/a.rs", "pkg/b.rs"]);
+
+    // id 2: directory edit with include_ignored includes pkg/ignored.rs.
+    let r2 = by_id(2);
+    assert_eq!(r2["result"]["isError"], false, "r2={r2}");
+    let r2_paths: Vec<String> = r2["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(r2_paths, vec!["pkg/a.rs", "pkg/b.rs", "pkg/ignored.rs"]);
+
+    // id 3: lines with multi-file directory returns JSON-RPC InvalidParams (-32602).
+    let r3 = by_id(3);
+    assert_eq!(r3["error"]["code"], -32602, "r3={r3}");
+
+    // id 4: mercury_fill with directory `file` skips unmarked pkg/b.rs and writes pkg/a.rs.
+    let r4 = by_id(4);
+    assert_eq!(r4["result"]["isError"], false, "r4={r4}");
+    let r4_files = r4["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap();
+    assert_eq!(r4_files.len(), 1);
+    assert_eq!(
+        r4_files[0]["path"].as_str().unwrap().replace('\\', "/"),
+        "pkg/a.rs"
+    );
+    assert_eq!(r4_files[0]["written"], true);
+
+    // id 5: explicit unmarked file in mercury_fill still reports missing marker error.
+    let r5 = by_id(5);
+    assert_eq!(r5["result"]["isError"], true, "r5={r5}");
+    assert!(r5["result"]["structuredContent"]["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
+}

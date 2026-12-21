@@ -144,8 +144,9 @@ enum Command {
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
+    /// Apply one instruction to one or more files, directories, or globs (in parallel). Prints diffs unless --write.
     Edit {
+        /// Target file, directory, or glob patterns to edit.
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// The change to make (`-` reads it from stdin).
@@ -163,7 +164,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the edit system prompt.
@@ -181,8 +182,9 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel).
     Fill {
+        /// Target file, directory, or glob patterns to fill.
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// What belongs in each hole (else: text after the marker on its line).
@@ -193,7 +195,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -1065,6 +1067,15 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tasks::validate_lines_target_count(lines.as_deref(), files.len())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -1101,6 +1112,15 @@ async fn run(cli: Cli) -> Result<u8> {
             max_tokens,
             apply,
         } => {
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    fill_marker: Some(marker.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
