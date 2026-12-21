@@ -387,18 +387,24 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
-        if self.g.no_log || config::no_log_env() || !self.cfg.logging.enabled {
-            return None;
+    fn logging_enabled(&self) -> bool {
+        !self.g.no_log && !config::no_log_env() && self.cfg.logging.enabled
+    }
+
+    fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
+        if !self.logging_enabled() {
+            return Ok(None);
         }
-        let path = self.cfg.resolve_log_path()?;
-        Some(Arc::new(RequestLogger::new(
+        let Some(path) = self.cfg.resolve_log_path()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(RequestLogger::new(
             path,
             source,
             self.cfg.logging.content,
             self.cfg.logging.max_chars,
             self.g.quiet,
-        )))
+        ))))
     }
 
     fn client(&self) -> Result<Client> {
@@ -412,7 +418,7 @@ impl Ctx {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
+        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source)?);
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -2104,7 +2110,7 @@ fn run_logs(
 ) -> Result<u8> {
     let path = ctx
         .cfg
-        .resolve_log_path()
+        .resolve_log_path()?
         .context("cannot resolve request log path (set MERCURY_LOG_FILE or HOME)")?;
 
     match action {
@@ -2167,33 +2173,76 @@ fn run_logs(
     };
 
     if stats {
-        let report = logs::query_stats(&path, &filter)?;
-        if ctx.g.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "path": path.display().to_string(),
-                    "total": report.total,
-                    "providers": report.providers,
-                }))?
+        let res = logs::query_stats_with_diagnostics(&path, &filter)?;
+        let report = res.data;
+        let diag = logs::LogDiagnostics {
+            path: &path,
+            logging_enabled: ctx.logging_enabled(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            matched_entries: report.total.calls as usize,
+            skipped_lines: res.skipped_lines,
+        };
+        if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
+            eprintln!(
+                "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+                diag.skipped_lines,
+                path.display()
             );
+        }
+        if ctx.g.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path.display().to_string()));
+            obj.insert("logging_enabled".into(), json!(diag.logging_enabled));
+            obj.insert("exists".into(), json!(diag.exists));
+            obj.insert("total_entries".into(), json!(diag.total_entries));
+            obj.insert("skipped_lines".into(), json!(diag.skipped_lines));
+            if let Some(reason) = diag.empty_reason() {
+                obj.insert("empty_reason".into(), json!(reason));
+            }
+            obj.insert("total".into(), json!(report.total));
+            obj.insert("providers".into(), json!(report.providers));
+            println!("{}", serde_json::to_string_pretty(&obj)?);
         } else {
-            print!("{}", logs::format_stats(&report));
+            print!("{}", logs::format_stats_with_diagnostics(&report, &diag));
         }
     } else {
-        let filtered = logs::query_entries(&path, &filter)?;
-        if ctx.g.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "path": path.display().to_string(),
-                    "entries": filtered,
-                }))?
+        let res = logs::query_entries_with_diagnostics(&path, &filter)?;
+        let filtered = res.data;
+        let diag = logs::LogDiagnostics {
+            path: &path,
+            logging_enabled: ctx.logging_enabled(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            matched_entries: filtered.len(),
+            skipped_lines: res.skipped_lines,
+        };
+        if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
+            eprintln!(
+                "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+                diag.skipped_lines,
+                path.display()
             );
+        }
+        if ctx.g.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path.display().to_string()));
+            obj.insert("logging_enabled".into(), json!(diag.logging_enabled));
+            obj.insert("exists".into(), json!(diag.exists));
+            obj.insert("total_entries".into(), json!(diag.total_entries));
+            obj.insert("skipped_lines".into(), json!(diag.skipped_lines));
+            if let Some(reason) = diag.empty_reason() {
+                obj.insert("empty_reason".into(), json!(reason));
+            }
+            obj.insert("entries".into(), json!(filtered));
+            println!("{}", serde_json::to_string_pretty(&obj)?);
         } else {
-            print!("{}", logs::format_entries(&filtered));
+            print!(
+                "{}",
+                logs::format_entries_with_diagnostics(&filtered, &diag)
+            );
         }
     }
     Ok(exit::OK)
