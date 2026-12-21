@@ -2922,10 +2922,13 @@ max_chars = 256
         .unwrap();
         let report = cfg.inspect(None, None);
         assert!(report.logging.enabled);
-        assert_eq!(
-            report.logging.path.as_deref(),
-            Some("/tmp/project-mercury.jsonl")
-        );
+        // `/tmp/...` is root-relative (not absolute) on Windows, so it resolves
+        // against the declaring config's directory there.
+        let expected_path =
+            resolve_relative_path("/tmp/project-mercury.jsonl", Some(Path::new("/p")))
+                .display()
+                .to_string();
+        assert_eq!(report.logging.path.as_deref(), Some(expected_path.as_str()));
         assert_eq!(report.logging.content, LogContentMode::Preview);
         assert_eq!(report.logging.max_chars, 256);
         assert_eq!(
