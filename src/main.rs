@@ -22,7 +22,7 @@ use mercury::ops::{
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
-use mercury::UsageError;
+use mercury::{ErrorInfo, UsageError};
 
 /// Exit codes are part of the agent-facing contract.
 mod exit {
@@ -466,12 +466,14 @@ async fn write_failed_out(
         .err()
 }
 
-fn is_length_truncation_error(err: Option<&str>) -> bool {
-    err.is_some_and(|e| e.contains("finish_reason=length"))
+fn is_length_truncation_error(error_code: Option<&str>, err: Option<&str>) -> bool {
+    error_code == Some("output_truncated")
+        || err.is_some_and(|e| e.contains("finish_reason=length"))
 }
 
 fn is_batch_result_truncated(r: &Value) -> bool {
-    r["truncated"].as_bool().unwrap_or(false) || is_length_truncation_error(r["error"].as_str())
+    r["truncated"].as_bool().unwrap_or(false)
+        || is_length_truncation_error(r["error_code"].as_str(), r["error"].as_str())
 }
 
 fn classify_exit(
@@ -592,10 +594,12 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         ));
     }
     let any_ok = report.files.iter().any(|f| f.ok);
-    let any_truncated = report
-        .files
-        .iter()
-        .any(|f| is_length_truncation_error(f.error.as_deref()));
+    let any_truncated = report.files.iter().any(|f| {
+        is_length_truncation_error(
+            f.error_info.as_ref().map(|e| e.error_code.as_str()),
+            f.error.as_deref(),
+        )
+    });
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
@@ -1968,7 +1972,7 @@ fn non_empty_marker(s: &str) -> Result<String, String> {
 
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
-        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+        let _ = writeln!(stdout, "{}", ErrorInfo::usage().to_error_envelope(msg));
     } else {
         let _ = writeln!(stderr, "mercury: {msg}");
     }
@@ -2079,12 +2083,13 @@ fn handle_run_error(
     if e.chain().any(|cause| cause.is::<UsageError>()) {
         return emit_usage_error(&msg, json, stdout, stderr);
     }
+    let info = ErrorInfo::from_anyhow(e);
     if json {
-        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+        let _ = writeln!(stdout, "{}", info.to_error_envelope(&msg));
     } else {
         let _ = writeln!(stderr, "mercury: error: {msg}");
     }
-    if e.chain().any(|cause| cause.is::<tasks::TruncatedError>()) {
+    if info.error_code == "output_truncated" {
         exit::PARTIAL
     } else {
         exit::ERROR
@@ -2589,18 +2594,25 @@ mod tests {
 
     #[test]
     fn truncation_helpers_detect_gen_flag_and_finish_reason_length() {
-        assert!(is_length_truncation_error(Some(
-            "model output truncated (finish_reason=length)"
-        )));
-        assert!(!is_length_truncation_error(Some("network error")));
-        assert!(!is_length_truncation_error(None));
+        assert!(is_length_truncation_error(Some("output_truncated"), None));
+        assert!(is_length_truncation_error(
+            None,
+            Some("model output truncated (finish_reason=length)")
+        ));
+        assert!(!is_length_truncation_error(
+            Some("server_error"),
+            Some("network error")
+        ));
+        assert!(!is_length_truncation_error(None, None));
 
         let gen_truncated = json!({ "id": "g1", "ok": false, "truncated": true });
+        let edit_truncated_code = json!({ "id": "e0", "ok": false, "error_code": "output_truncated", "error": "cut off" });
         let edit_truncated =
             json!({ "id": "e1", "ok": false, "error": "truncated: finish_reason=length" });
         let normal_err = json!({ "id": "e2", "ok": false, "error": "boom" });
 
         assert!(is_batch_result_truncated(&gen_truncated));
+        assert!(is_batch_result_truncated(&edit_truncated_code));
         assert!(is_batch_result_truncated(&edit_truncated));
         assert!(!is_batch_result_truncated(&normal_err));
 

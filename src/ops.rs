@@ -317,6 +317,8 @@ pub struct FileReport {
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(flatten)]
+    pub error_info: Option<crate::ErrorInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,7 +371,7 @@ impl RunReport {
     }
 }
 
-fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
+fn failed(path: &Path, err: impl std::fmt::Display, info: Option<crate::ErrorInfo>) -> FileReport {
     FileReport {
         path: path.display().to_string(),
         ok: false,
@@ -378,6 +380,7 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         reverted: false,
         diff: String::new(),
         error: Some(err.to_string()),
+        error_info: info,
         meta: None,
         dry_run: None,
         new_content: None,
@@ -519,21 +522,38 @@ async fn run_one(
 ) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
-        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+        Err(e) => {
+            return failed(
+                &job.path,
+                format!("{}: {e}", job.path.display()),
+                Some(crate::ErrorInfo::io()),
+            )
+        }
     };
     let request = match build_file_request(job, &original, opts) {
         Ok(req) => req,
-        Err(e) => return failed(&job.path, format!("{e:#}")),
+        Err(e) => {
+            return failed(
+                &job.path,
+                format!("{e:#}"),
+                Some(crate::ErrorInfo::from_anyhow(&e)),
+            )
+        }
     };
     if opts.dry_run {
         return match dry_run_one(client, &request) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
+                error_info: None,
                 dry_run: Some(preview),
-                ..failed(&job.path, "")
+                ..failed(&job.path, "", None)
             },
-            Err(e) => failed(&job.path, format!("{e:#}")),
+            Err(e) => failed(
+                &job.path,
+                format!("{e:#}"),
+                Some(crate::ErrorInfo::from_anyhow(&e)),
+            ),
         };
     }
     let result = match request {
@@ -550,7 +570,11 @@ async fn run_one(
         }
     };
     match result {
-        Err(e) => failed(&job.path, format!("{e:#}")),
+        Err(e) => failed(
+            &job.path,
+            format!("{e:#}"),
+            Some(crate::ErrorInfo::from_anyhow(&e)),
+        ),
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
@@ -566,6 +590,7 @@ async fn run_one(
                 written: false,
                 reverted: false,
                 error: None,
+                error_info: None,
                 meta: Some(meta),
                 dry_run: None,
                 new_content: Some(new_content),
@@ -1229,6 +1254,7 @@ where
             Err(e) => {
                 report.ok = false;
                 report.error = Some(format!("{e:#}"));
+                report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
             }
         }
     }
@@ -1261,6 +1287,7 @@ where
                 } else if let Some(err) = outcome.failed.get(*path) {
                     report.ok = false;
                     report.error = Some(format!("rollback failed: {err}"));
+                    report.error_info = Some(crate::ErrorInfo::io());
                 }
             }
         }
@@ -1338,7 +1365,7 @@ where
         let sem = Arc::clone(&sem);
         async move {
             match dup {
-                Some(e) => failed(&jobs[i].path, e),
+                Some(e) => failed(&jobs[i].path, e, Some(crate::ErrorInfo::usage())),
                 None => run_one(client, &jobs[i], opts, &sem).await,
             }
         }
@@ -2576,6 +2603,7 @@ mod tests {
                 reverted: false,
                 diff: String::new(),
                 error: None,
+                error_info: None,
                 meta: None,
                 dry_run: None,
                 new_content: Some(new.to_string()),

@@ -954,6 +954,10 @@ pub struct GenResult {
 #[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
 pub struct TruncatedError;
 
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct TruncatedMessage(pub String);
+
 #[cfg(test)]
 thread_local! {
     static SCHEMA_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1540,7 +1544,10 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     let prepared = prepare_edit(req)?;
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     if c.truncated() {
-        bail!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol.");
+        return Err(TruncatedMessage(format!(
+            "{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol."
+        ))
+        .into());
     }
     let body = extract_code(&c.text);
     if body.trim().is_empty() && !req.original.trim().is_empty() && prepared.splice.is_none() {
@@ -1746,9 +1753,10 @@ pub(crate) async fn fill_with_concurrency(
                 drop(_permit);
                 let c = c?;
                 if c.truncated() {
-                    bail!(
+                    return Err(TruncatedMessage(format!(
                         "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
-                    );
+                    ))
+                    .into());
                 }
                 let filled = extract_code(&c.text);
                 if filled.trim().is_empty() {
