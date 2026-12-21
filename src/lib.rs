@@ -12,6 +12,7 @@ pub mod batch;
 pub mod bench;
 pub mod config;
 pub mod init_wizard;
+pub mod keys;
 pub mod logs;
 pub mod mcp;
 pub mod mcp_setup;

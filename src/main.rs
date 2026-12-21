@@ -14,6 +14,7 @@ use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::init_wizard;
+use mercury::keys::{self, KeySource};
 use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
@@ -153,9 +154,9 @@ enum Command {
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
+    /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
-        /// Target file paths (`-` reads a single file from stdin and writes the edited code to stdout).
+        /// Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -176,7 +177,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the edit system prompt.
@@ -194,9 +195,9 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel), or `-` to filter stdin to stdout.
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file paths (`-` reads a single file from stdin and writes the filled code to stdout; or files/directories to watch when --watch is set, defaulting to `.`).
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files/directories to watch when --watch is set, defaulting to `.`).
         #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -210,7 +211,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories/globs or --watch directories.
+        /// Include .gitignore-ignored and hidden files when expanding target, --context, or --watch directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -297,6 +298,11 @@ enum Command {
         #[arg(long)]
         stats: bool,
     },
+    /// Manage stored provider API keys in a 0o600 user file.
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+    },
     /// Restore files modified by the most recent write run in this workspace.
     Undo {
         /// Overwrite files even if they changed on disk after mercury wrote them.
@@ -309,6 +315,24 @@ enum Command {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+enum KeysAction {
+    /// Save an API key for a provider or environment variable name (prompts with hidden input, or reads piped stdin).
+    Set {
+        /// Provider name (e.g. zenmux, openrouter) or environment variable name (e.g. ZENMUX_API_KEY).
+        name: String,
+    },
+    /// List stored API keys with masked previews and active source status.
+    List,
+    /// Remove a stored API key by provider or environment variable name.
+    Remove {
+        /// Provider name (e.g. zenmux, openrouter) or environment variable name (e.g. ZENMUX_API_KEY).
+        name: String,
+    },
+    /// Print the resolved key store file path and whether it exists.
+    Path,
 }
 
 #[derive(Subcommand, Clone, Debug)]
@@ -851,6 +875,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         json: true,
     },
     CommandCapabilities {
+        name: "keys",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
         name: "undo",
         dry_run: true,
         json: true,
@@ -880,6 +909,7 @@ impl Command {
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
+            Command::Keys { .. } => "keys",
             Command::Undo { .. } => "undo",
             Command::Completions { .. } => "completions",
         }
@@ -1053,7 +1083,7 @@ async fn run_init(
         println!("wrote {}", path.display());
         if !quiet {
             println!(
-                "\nNext steps:\n  1. Set a provider key or local server URL (or uncomment a provider in {}):\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
+                "\nNext steps:\n  1. Save a provider key once (or export env vars / uncomment a provider in {}):\n     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n     mercury keys set openrouter    # fast autoregressive fallback\n     export ZENMUX_API_KEY=...      # or set via environment variable\n     export OPENROUTER_API_KEY=...  # or set via environment variable\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
                 path.display()
             );
         }
@@ -1084,6 +1114,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Keys {
+            action: KeysAction::Path,
+        } => return run_keys_path(cli.global.json),
         Command::Undo { force } => {
             return run_undo(
                 force,
@@ -1302,7 +1335,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let task = FileTask::Edit {
                 instruction,
-                lines,
+                lines: lines.clone(),
                 regex,
                 symbol,
                 system,
@@ -1320,6 +1353,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
             }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tasks::validate_lines_target_count(lines.as_deref(), files.len())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -1378,6 +1420,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
             }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    fill_marker: Some(marker.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -1539,6 +1590,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                         "model": p.model,
                         "diffusion": p.diffusion,
                         "api_key_env": p.api_key_env,
+                        "api_key_source": p.api_key_source(),
                         "profiles": p.profiles.keys().collect::<Vec<_>>(),
                         "ready": ctx.cfg.is_provider_ready(name),
                         "price_in_per_mtok": p.price_in_per_mtok,
@@ -1572,7 +1624,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     .iter()
                     .map(|(name, p)| {
                         let status = if ctx.cfg.is_provider_ready(name) {
-                            "ready".to_string()
+                            match p.api_key_source() {
+                                Some(KeySource::Store) => "ready (keys)".to_string(),
+                                _ => "ready".to_string(),
+                            }
                         } else if name == "local" && !ctx.cfg.is_local_configured() {
                             "not configured".to_string()
                         } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty())
@@ -1643,6 +1698,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             since,
             stats,
         } => run_logs(&ctx, action, limit, since.as_deref(), stats),
+        Command::Keys { action } => run_keys(&ctx, action).await,
         Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
@@ -2040,10 +2096,14 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             );
             let mut details = Vec::new();
             match &p.api_key_env {
-                Some(env_name) => details.push(format!(
-                    "auth: ${env_name} ({})",
-                    if p.api_key_set { "set" } else { "unset" }
-                )),
+                Some(env_name) => {
+                    let state = match p.api_key_source {
+                        Some(KeySource::Env) => "set",
+                        Some(KeySource::Store) => "set via keys.json",
+                        None => "unset",
+                    };
+                    details.push(format!("auth: ${env_name} ({state})"));
+                }
                 None => details.push("auth: none".to_string()),
             }
             if let Some(t) = p.timeout_secs {
@@ -2104,6 +2164,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
         ),
     );
+    if !ctx.g.json {
+        if let Some(keys_path) = keys::default_keys_path().filter(|p| p.is_file()) {
+            println!("keys file:    {}", keys_path.display());
+        }
+    }
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
     let probes = targets.into_iter().map(|(name, mut provider)| {
@@ -2117,6 +2182,9 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "base_url": config::redact_url(&provider.base_url),
                 "diffusion": provider.diffusion
             });
+            if let Some(src) = provider.api_key_source() {
+                row["api_key_source"] = json!(src);
+            }
             let mut ok = false;
             if let Some((status, detail)) = ctx
                 .cfg
@@ -2190,7 +2258,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
 }
 
 fn print_no_provider_hints() {
-    println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
+    println!("\nNo provider answered. Quickest fixes:\n  mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n  mercury keys set openrouter    # fast autoregressive fallback\n  export ZENMUX_API_KEY=...      # or set via environment variable\n  export OPENROUTER_API_KEY=...  # or set via environment variable\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
 }
 
 async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
@@ -2373,6 +2441,162 @@ fn run_logs(
         }
     }
     Ok(exit::OK)
+}
+
+fn run_keys_path(json_out: bool) -> Result<u8> {
+    let path = keys::default_keys_path()
+        .context("cannot resolve key store path (set MERCURY_KEYS_FILE or HOME)")?;
+    let exists = path.is_file();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "exists": exists,
+            }))?
+        );
+    } else {
+        println!(
+            "{}  ({})",
+            path.display(),
+            if exists { "exists" } else { "missing" }
+        );
+    }
+    Ok(exit::OK)
+}
+
+async fn run_keys(ctx: &Ctx, action: KeysAction) -> Result<u8> {
+    let path = keys::default_keys_path()
+        .context("cannot resolve key store path (set MERCURY_KEYS_FILE or HOME)")?;
+    match action {
+        KeysAction::Path => unreachable!("handled before config load"),
+        KeysAction::Set { name } => {
+            let resolved = keys::resolve_key_name(&ctx.cfg, &name)?;
+            let secret = keys::read_secret_from_stdin(&resolved.key)?;
+            let masked = keys::mask_secret(&secret);
+            let mut stored = keys::load_keys(&path)?;
+            stored.insert(resolved.key.clone(), secret);
+            keys::save_keys(&path, &stored).await?;
+            if ctx.g.json {
+                let mut payload = json!({
+                    "ok": true,
+                    "key": resolved.key,
+                    "path": path.display().to_string(),
+                    "masked": masked,
+                });
+                if let Some(ref provider) = resolved.provider {
+                    payload["provider"] = json!(provider);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if let Some(ref provider) = resolved.provider {
+                println!(
+                    "saved {} (provider: {provider}) in {}",
+                    resolved.key,
+                    path.display()
+                );
+            } else {
+                println!("saved {} in {}", resolved.key, path.display());
+            }
+            Ok(exit::OK)
+        }
+        KeysAction::List => {
+            let exists = path.is_file();
+            let stored = keys::load_keys(&path)?;
+            let mut rows = Vec::with_capacity(stored.len());
+            for (key_name, secret) in &stored {
+                let masked = keys::mask_secret(secret);
+                let env_set = std::env::var(key_name)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                let active_source = if env_set {
+                    KeySource::Env
+                } else {
+                    KeySource::Store
+                };
+                let providers: Vec<String> = ctx
+                    .cfg
+                    .providers
+                    .iter()
+                    .filter(|(_, p)| p.api_key_env.as_deref() == Some(key_name.as_str()))
+                    .map(|(pname, _)| pname.clone())
+                    .collect();
+                rows.push(json!({
+                    "key": key_name,
+                    "masked": masked,
+                    "providers": providers,
+                    "active_source": active_source,
+                    "overridden_by_env": env_set,
+                }));
+            }
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "exists": exists,
+                        "keys": rows,
+                    }))?
+                );
+            } else if rows.is_empty() {
+                println!("no stored keys ({})", path.display());
+            } else {
+                let name_width = rows
+                    .iter()
+                    .filter_map(|r| r["key"].as_str().map(str::len))
+                    .max()
+                    .unwrap_or(18)
+                    .max(18);
+                for row in &rows {
+                    let key_name = row["key"].as_str().unwrap_or("");
+                    let masked = row["masked"].as_str().unwrap_or("****");
+                    let overridden = row["overridden_by_env"].as_bool().unwrap_or(false);
+                    let status = if overridden {
+                        format!("overridden by ${key_name}")
+                    } else {
+                        "active (store)".to_string()
+                    };
+                    let providers: Vec<&str> = row["providers"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let prov_str = if providers.is_empty() {
+                        String::new()
+                    } else {
+                        format!("   providers: {}", providers.join(", "))
+                    };
+                    println!("{key_name:<name_width$}  {masked:<12}  {status}{prov_str}");
+                }
+            }
+            Ok(exit::OK)
+        }
+        KeysAction::Remove { name } => {
+            let resolved = keys::resolve_key_name(&ctx.cfg, &name)?;
+            let mut stored = keys::load_keys(&path)?;
+            let removed = stored.remove(&resolved.key).is_some();
+            if removed {
+                keys::save_keys(&path, &stored).await?;
+            }
+            if ctx.g.json {
+                let mut payload = json!({
+                    "ok": true,
+                    "key": resolved.key,
+                    "path": path.display().to_string(),
+                    "removed": removed,
+                });
+                if let Some(ref provider) = resolved.provider {
+                    payload["provider"] = json!(provider);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if removed {
+                println!("removed {} from {}", resolved.key, path.display());
+            } else {
+                println!("no stored key {} in {}", resolved.key, path.display());
+            }
+            Ok(exit::OK)
+        }
+    }
 }
 
 fn println_if(cond: bool, s: &str) {
