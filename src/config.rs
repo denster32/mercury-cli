@@ -363,6 +363,12 @@ pub struct ConfigFile {
     /// Path to a file containing persistent instructions (resolved relative to this config file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
+    /// Refuse to write if any target file has uncommitted or untracked git changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_clean_git: Option<bool>,
+    /// Save pre-write undo snapshots on `--write` runs (default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<bool>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -402,6 +408,8 @@ pub struct Config {
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -605,6 +613,12 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
         base.instructions = over.instructions;
         base.instructions_file = over.instructions_file;
     }
+    if over.require_clean_git.is_some() {
+        base.require_clean_git = over.require_clean_git;
+    }
+    if over.undo.is_some() {
+        base.undo = over.undo;
+    }
     for (name, override_cfg) in over.providers {
         match base.providers.entry(name) {
             Entry::Occupied(mut e) => e.get_mut().merge(override_cfg),
@@ -613,6 +627,18 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
             }
         }
     }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(PathBuf::from)
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
@@ -624,15 +650,26 @@ pub fn global_config_path() -> Option<PathBuf> {
             return Some(PathBuf::from(xdg).join("mercury").join("config.toml"));
         }
     }
-    let home = env::var("HOME")
-        .ok()
-        .or_else(|| env::var("USERPROFILE").ok())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("mercury")
-            .join("config.toml"),
-    )
+    let home = home_dir()?;
+    Some(home.join(".config").join("mercury").join("config.toml"))
+}
+
+/// Default state directory following `XDG_STATE_HOME` or `$HOME/.local/state/mercury`
+/// (`%USERPROFILE%\.local\state\mercury` on Windows).
+pub fn default_state_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("mercury"));
+        }
+    }
+    let home = home_dir()?;
+    Some(home.join(".local").join("state").join("mercury"))
+}
+
+/// Default undo snapshot directory (`$XDG_STATE_HOME/mercury/undo` or
+/// `$HOME/.local/state/mercury/undo`).
+pub fn default_undo_dir() -> Option<PathBuf> {
+    default_state_dir().map(|dir| dir.join("undo"))
 }
 
 /// Default JSONL request log path following `MERCURY_LOG_FILE`, `XDG_STATE_HOME`,
@@ -643,21 +680,7 @@ pub fn default_log_path() -> Option<PathBuf> {
             return Some(PathBuf::from(p));
         }
     }
-    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury").join("logs.jsonl"));
-        }
-    }
-    let home = env::var("HOME")
-        .ok()
-        .or_else(|| env::var("USERPROFILE").ok())?;
-    Some(
-        PathBuf::from(home)
-            .join(".local")
-            .join("state")
-            .join("mercury")
-            .join("logs.jsonl"),
-    )
+    default_state_dir().map(|dir| dir.join("logs.jsonl"))
 }
 
 pub fn find_project_config(start: &Path) -> Option<PathBuf> {
@@ -677,12 +700,12 @@ fn resolve_relative_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
-    let mut out = match base_dir {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
-        _ => PathBuf::new(),
+    let Some(dir) = base_dir.filter(|d| !d.as_os_str().is_empty()) else {
+        return path.to_path_buf();
     };
+    let mut out = dir.to_path_buf();
     for component in path.components() {
-        if matches!(component, std::path::Component::CurDir) && !out.as_os_str().is_empty() {
+        if matches!(component, std::path::Component::CurDir) {
             continue;
         }
         out.push(component);
@@ -690,18 +713,73 @@ fn resolve_relative_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     out
 }
 
+fn expand_tilde_with_home(raw: &str, home: Option<&Path>, field: &str) -> Result<Option<PathBuf>> {
+    let rest = if raw == "~" {
+        Some("")
+    } else {
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    };
+    let Some(rest) = rest else {
+        return Ok(None);
+    };
+    let home = home.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot expand `{raw}` in {field}: neither HOME nor USERPROFILE is set (set HOME/USERPROFILE or use an absolute or relative path)"
+        )
+    })?;
+    let rest = rest.trim_start_matches(['/', '\\']);
+    if rest.is_empty() {
+        Ok(Some(home.to_path_buf()))
+    } else {
+        Ok(Some(resolve_relative_path(rest, Some(home))))
+    }
+}
+
+fn resolve_config_path_with_home(
+    raw: &str,
+    base_dir: Option<&Path>,
+    home: Option<&Path>,
+    field: &str,
+) -> Result<PathBuf> {
+    if let Some(expanded) = expand_tilde_with_home(raw, home, field)? {
+        return Ok(expanded);
+    }
+    Ok(resolve_relative_path(raw, base_dir))
+}
+
+fn resolve_config_path(raw: &str, base_dir: Option<&Path>, field: &str) -> Result<PathBuf> {
+    let home = home_dir();
+    resolve_config_path_with_home(raw, base_dir, home.as_deref(), field)
+}
+
+fn resolve_layer_paths(cfg: &mut ConfigFile, base_dir: Option<&Path>) -> Result<()> {
+    if let Some(raw) = cfg.instructions_file.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let resolved = resolve_config_path(trimmed, base_dir, "instructions_file")?;
+            cfg.instructions_file = Some(resolved.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(logging) = cfg.logging.as_mut() {
+        if let Some(raw_path) = logging.path.as_ref() {
+            let raw = raw_path.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                logging.path = None;
+            } else {
+                logging.path = Some(resolve_config_path(trimmed, base_dir, "[logging].path")?);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_file(path: &Path) -> Result<ConfigFile> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
     let mut cfg: ConfigFile =
         toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
-    if let Some(raw) = cfg.instructions_file.as_deref() {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let resolved = resolve_relative_path(trimmed, path.parent());
-            cfg.instructions_file = Some(resolved.to_string_lossy().into_owned());
-        }
-    }
+    resolve_layer_paths(&mut cfg, path.parent())?;
     Ok(cfg)
 }
 
@@ -751,6 +829,12 @@ fn record_layer_sources(
         } else {
             setting_sources.remove("instructions_file");
         }
+    }
+    if file.require_clean_git.is_some() {
+        setting_sources.insert("require_clean_git".to_string(), source);
+    }
+    if file.undo.is_some() {
+        setting_sources.insert("undo".to_string(), source);
     }
     for (name, p) in &file.providers {
         setting_sources.insert(format!("providers.{name}"), source);
@@ -859,6 +943,8 @@ impl Config {
             "fallback",
             "concurrency",
             "max_cost_usd",
+            "require_clean_git",
+            "undo",
             "logging.enabled",
             "logging.path",
             "logging.content",
@@ -895,16 +981,9 @@ impl Config {
         let mut merged = ConfigFile::default();
         let mut sources = Vec::new();
         for (layer_source, path, mut layer_file) in layers {
-            // Resolve a relative `instructions_file` against the config file that declares it.
-            if let (Some(raw), Some(dir)) = (
-                layer_file.instructions_file.as_deref().map(str::trim),
-                path.as_deref().and_then(Path::parent),
-            ) {
-                if !raw.is_empty() {
-                    let resolved = resolve_relative_path(raw, Some(dir));
-                    layer_file.instructions_file = Some(resolved.to_string_lossy().into_owned());
-                }
-            }
+            // Resolve tilde and relative paths (`instructions_file`, `[logging].path`)
+            // against the config file that declares them.
+            resolve_layer_paths(&mut layer_file, path.as_deref().and_then(Path::parent))?;
             record_layer_sources(&mut setting_sources, &layer_file, layer_source);
             merge(&mut merged, layer_file);
             if let Some(p) = path {
@@ -957,15 +1036,22 @@ impl Config {
             setting_sources.insert("logging.enabled".to_string(), ConfigSource::Env);
         }
         if let Some(p) = env_log_file.map(str::trim).filter(|s| !s.is_empty()) {
-            logging.path = Some(PathBuf::from(p));
+            logging.path = Some(resolve_config_path(p, None, "MERCURY_LOG_FILE")?);
             setting_sources.insert("logging.path".to_string(), ConfigSource::Env);
         }
-        let instructions_file = merged
+        let instructions_file = match merged
             .instructions_file
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|raw| resolve_relative_path(raw, sources.last().and_then(|p| p.parent())));
+        {
+            Some(raw) => Some(resolve_config_path(
+                raw,
+                sources.last().and_then(|p| p.parent()),
+                "instructions_file",
+            )?),
+            None => None,
+        };
         let file_instructions = match &instructions_file {
             Some(path) => {
                 let text = std::fs::read_to_string(path)
@@ -999,6 +1085,8 @@ impl Config {
             logging,
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
+            require_clean_git: merged.require_clean_git.unwrap_or(false),
+            undo: merged.undo.unwrap_or(true),
             providers,
             sources,
             local_configured,
@@ -1007,16 +1095,25 @@ impl Config {
     }
 
     /// Resolve the effective JSONL log path: `MERCURY_LOG_FILE` > `[logging].path` > default state path.
-    pub fn resolve_log_path(&self) -> Option<PathBuf> {
+    pub fn resolve_log_path(&self) -> Result<Option<PathBuf>> {
         if let Ok(p) = env::var("MERCURY_LOG_FILE") {
-            if !p.trim().is_empty() {
-                return Some(PathBuf::from(p));
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(resolve_config_path(
+                    trimmed,
+                    None,
+                    "MERCURY_LOG_FILE",
+                )?));
             }
         }
         if let Some(p) = &self.logging.path {
-            return Some(p.clone());
+            let raw = p.to_string_lossy();
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(resolve_config_path(trimmed, None, "[logging].path")?));
+            }
         }
-        default_log_path()
+        Ok(default_log_path())
     }
 
     pub fn is_local_configured(&self) -> bool {
@@ -1124,7 +1221,14 @@ impl Config {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        let top_keys = ["default", "fallback", "concurrency", "max_cost_usd"];
+        let top_keys = [
+            "default",
+            "fallback",
+            "concurrency",
+            "max_cost_usd",
+            "require_clean_git",
+            "undo",
+        ];
         let setting_sources = top_keys
             .iter()
             .filter_map(|k| self.setting_sources.get(*k).map(|v| ((*k).to_string(), *v)))
@@ -1188,9 +1292,13 @@ impl Config {
         }
         let mut logging_path = self
             .resolve_log_path()
+            .ok()
+            .flatten()
             .map(|p| redact_url(&p.display().to_string()));
         if let Some(p) = log_file_env() {
-            logging_path = Some(redact_url(&p));
+            if logging_path.is_none() {
+                logging_path = Some(redact_url(&p));
+            }
             logging_field_sources.insert("path".to_string(), ConfigSource::Env);
         }
         let logging = LoggingReport {
@@ -1228,6 +1336,8 @@ impl Config {
             fallback: self.fallback.clone(),
             concurrency: self.concurrency,
             max_cost_usd: self.max_cost_usd,
+            require_clean_git: self.require_clean_git,
+            undo: self.undo,
             local_configured: self.is_local_configured(),
             logging,
             instructions,
@@ -1314,6 +1424,8 @@ pub struct ConfigReport {
     pub fallback: Vec<String>,
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub local_configured: bool,
     pub logging: LoggingReport,
     pub instructions: InstructionsReport,
@@ -2643,6 +2755,148 @@ fallback = []
         assert!(!cfg.is_provider_ready_for("needs_key", false));
         assert!(!cfg.is_provider_ready_for("needs_key", true));
         assert!(!cfg.is_provider_ready_for("nonexistent", true));
+    }
+
+    #[test]
+    fn expand_tilde_and_relative_config_paths() {
+        let home = PathBuf::from("/fake/home");
+        let base = PathBuf::from("/repo/dir");
+
+        assert_eq!(
+            resolve_config_path_with_home("~", Some(&home), Some(&home), "[logging].path").unwrap(),
+            home
+        );
+        assert_eq!(
+            resolve_config_path_with_home(
+                "~/.local/state/mercury/logs.jsonl",
+                Some(&base),
+                Some(&home),
+                "[logging].path",
+            )
+            .unwrap(),
+            home.join(".local/state/mercury/logs.jsonl")
+        );
+        assert_eq!(
+            resolve_config_path_with_home(
+                "~\\logs.jsonl",
+                Some(&base),
+                Some(&home),
+                "MERCURY_LOG_FILE",
+            )
+            .unwrap(),
+            home.join("logs.jsonl")
+        );
+        // `~other/` must not expand to the current user's home directory.
+        assert_eq!(
+            resolve_config_path_with_home(
+                "~other/logs.jsonl",
+                Some(&base),
+                Some(&home),
+                "[logging].path",
+            )
+            .unwrap(),
+            base.join("~other/logs.jsonl")
+        );
+        assert_eq!(
+            resolve_config_path_with_home(
+                ".mercury/logs.jsonl",
+                Some(&base),
+                Some(&home),
+                "[logging].path",
+            )
+            .unwrap(),
+            base.join(".mercury/logs.jsonl")
+        );
+
+        let err = resolve_config_path_with_home(
+            "~/.local/state/mercury/logs.jsonl",
+            Some(&base),
+            None,
+            "[logging].path",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("HOME"), "{err}");
+        assert!(err.contains("USERPROFILE"), "{err}");
+        assert!(err.contains("[logging].path"), "{err}");
+    }
+
+    #[test]
+    fn layered_logging_path_resolves_against_declaring_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let global_dir = dir.path().join("global");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let global: ConfigFile = toml::from_str(
+            r#"[logging]
+path = "global-logs.jsonl"
+"#,
+        )
+        .unwrap();
+        let project_only_content: ConfigFile = toml::from_str(
+            r#"[logging]
+content = "preview"
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    global.clone(),
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project_only_content,
+                ),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.logging.path.as_deref(),
+            Some(global_dir.join("global-logs.jsonl").as_path())
+        );
+
+        let project_override: ConfigFile = toml::from_str(
+            r#"[logging]
+path = ".mercury/logs.jsonl"
+"#,
+        )
+        .unwrap();
+        let cfg2 = Config::from_layers_with_env(
+            vec![
+                (
+                    ConfigSource::Global,
+                    Some(global_dir.join("config.toml")),
+                    global,
+                ),
+                (
+                    ConfigSource::Project,
+                    Some(project_dir.join(".mercury.toml")),
+                    project_override,
+                ),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg2.logging.path.as_deref(),
+            Some(project_dir.join(".mercury/logs.jsonl").as_path())
+        );
     }
 
     #[test]

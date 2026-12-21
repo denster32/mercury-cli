@@ -37,6 +37,10 @@ pub enum McpHost {
     Claude,
     Codex,
     Cursor,
+    Vscode,
+    Windsurf,
+    Gemini,
+    Zed,
 }
 
 impl McpHost {
@@ -45,27 +49,83 @@ impl McpHost {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Cursor => "cursor",
+            Self::Vscode => "vscode",
+            Self::Windsurf => "windsurf",
+            Self::Gemini => "gemini",
+            Self::Zed => "zed",
+        }
+    }
+
+    /// Returns true when the target config file is user-scoped (rather than a
+    /// project-scoped file that may be committed to version control).
+    pub fn is_user_scoped(self, global: bool) -> bool {
+        global || matches!(self, Self::Codex | Self::Windsurf)
+    }
+
+    /// Returns the JSON root object key for JSON-configured MCP hosts, or `None`
+    /// for TOML-configured hosts (`Codex`).
+    pub fn json_root_key(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => None,
+            Self::Vscode => Some("servers"),
+            Self::Zed => Some("context_servers"),
+            Self::Claude | Self::Cursor | Self::Windsurf | Self::Gemini => Some("mcpServers"),
         }
     }
 
     pub fn config_path(self, global: bool) -> Result<PathBuf> {
+        self.config_path_with(global, |name| env::var(name).ok())
+    }
+
+    fn config_path_with<F>(self, global: bool, get_var: F) -> Result<PathBuf>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         match self {
-            Self::Codex => Ok(home_dir()?.join(".codex").join("config.toml")),
-            Self::Cursor if global => Ok(home_dir()?.join(".cursor").join("mcp.json")),
+            Self::Codex => Ok(home_dir_with(&get_var)?.join(".codex").join("config.toml")),
+            Self::Cursor if global => Ok(home_dir_with(&get_var)?.join(".cursor").join("mcp.json")),
             Self::Cursor => Ok(PathBuf::from(".cursor").join("mcp.json")),
-            Self::Claude if global => Ok(home_dir()?.join(".claude.json")),
+            Self::Claude if global => Ok(home_dir_with(&get_var)?.join(".claude.json")),
             Self::Claude => Ok(PathBuf::from(".mcp.json")),
+            Self::Vscode if global => bail!(
+                "init --mcp vscode does not support --global (VS Code user MCP paths vary by OS; use project-scoped .vscode/mcp.json)"
+            ),
+            Self::Vscode => Ok(PathBuf::from(".vscode").join("mcp.json")),
+            Self::Windsurf => Ok(home_dir_with(&get_var)?
+                .join(".codeium")
+                .join("windsurf")
+                .join("mcp_config.json")),
+            Self::Gemini if global => Ok(home_dir_with(&get_var)?
+                .join(".gemini")
+                .join("settings.json")),
+            Self::Gemini => Ok(PathBuf::from(".gemini").join("settings.json")),
+            Self::Zed if global => Ok(xdg_config_dir_with(&get_var)?
+                .join("zed")
+                .join("settings.json")),
+            Self::Zed => Ok(PathBuf::from(".zed").join("settings.json")),
         }
     }
 }
 
-fn home_dir() -> Result<PathBuf> {
-    env::var("HOME")
-        .ok()
+fn home_dir_with<F>(get_var: &F) -> Result<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get_var("HOME")
         .filter(|s| !s.is_empty())
-        .or_else(|| env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+        .or_else(|| get_var("USERPROFILE").filter(|s| !s.is_empty()))
         .map(PathBuf::from)
         .context("cannot locate a home directory")
+}
+
+fn xdg_config_dir_with<F>(get_var: &F) -> Result<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = get_var("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    Ok(home_dir_with(get_var)?.join(".config"))
 }
 
 /// Return the set of configured provider API key environment variable names.
@@ -108,30 +168,37 @@ where
     forwarded
 }
 
-/// Project-scoped host files (`.mcp.json`, `.cursor/mcp.json`) are often committed,
-/// so API keys are written there as references the host expands at launch
-/// (`${NAME}` for Claude Code, `${env:NAME}` for Cursor), never as literal values.
-/// User-wide configs (`--global`, and Codex's `~/.codex/config.toml`) keep the values.
+/// Project-scoped host files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`,
+/// `.gemini/settings.json`, `.zed/settings.json`) are often committed, so API keys
+/// are never written there as literal values: Claude Code and Gemini CLI expand
+/// `${NAME}`, Cursor and VS Code expand `${env:NAME}`, and Zed omits secret keys so
+/// they are inherited from the shell environment. User-wide configs (`--global`,
+/// Codex's `~/.codex/config.toml`, and Windsurf's `~/.codeium/windsurf/mcp_config.json`)
+/// keep the literal values.
 pub fn scope_forwarded_env(
     host: McpHost,
     global: bool,
     env_vars: BTreeMap<String, String>,
     secret_vars: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
-    if global || host == McpHost::Codex {
+    if host.is_user_scoped(global) {
         return env_vars;
     }
     env_vars
         .into_iter()
-        .map(|(name, value)| {
+        .filter_map(|(name, value)| {
             if !is_secret_var(&name, secret_vars) {
-                return (name, value);
+                return Some((name, value));
             }
             let reference = match host {
-                McpHost::Cursor => format!("${{env:{name}}}"),
-                McpHost::Claude | McpHost::Codex => format!("${{{name}}}"),
+                McpHost::Cursor | McpHost::Vscode => format!("${{env:{name}}}"),
+                McpHost::Claude | McpHost::Gemini => format!("${{{name}}}"),
+                McpHost::Zed => return None,
+                McpHost::Codex | McpHost::Windsurf => {
+                    unreachable!("user-scoped hosts return early")
+                }
             };
-            (name, reference)
+            Some((name, reference))
         })
         .collect()
 }
@@ -167,6 +234,17 @@ struct PlannedWrite {
     changed: bool,
 }
 
+fn resolve_config_path(path: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("cannot determine current working directory")?
+            .join(path)
+    };
+    Ok(joined.components().collect())
+}
+
 /// Plan (and unless `dry_run`, atomically write) the `mercury` MCP server entry
 /// into the target host config file. Returns the structured report and a
 /// secret-redacted unified diff for `--dry-run` display.
@@ -176,6 +254,7 @@ pub async fn run_mcp_setup(
     force: bool,
     dry_run: bool,
     config: &Config,
+    config_path: Option<&Path>,
 ) -> Result<(McpSetupReport, String)> {
     let path = host.config_path(global)?;
     let command = env::current_exe()
@@ -183,8 +262,15 @@ pub async fn run_mcp_setup(
         .to_string_lossy()
         .into_owned();
     let secret_vars = configured_secret_env_vars(config);
-    let forwarded_env =
-        scope_forwarded_env(host, global, collect_forwarded_env(config), &secret_vars);
+    let mut raw_env = collect_forwarded_env(config);
+    if let Some(explicit_config) = config_path {
+        let resolved = resolve_config_path(explicit_config)?;
+        raw_env.insert(
+            "MERCURY_CONFIG".to_string(),
+            resolved.to_string_lossy().into_owned(),
+        );
+    }
+    let forwarded_env = scope_forwarded_env(host, global, raw_env, &secret_vars);
 
     let existing = match tokio::fs::read_to_string(&path).await {
         Ok(text) => Some(text),
@@ -192,17 +278,20 @@ pub async fn run_mcp_setup(
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
 
-    let plan = match host {
-        McpHost::Codex => {
-            plan_toml_merge(&path, existing.as_deref(), &command, &forwarded_env, force)?
-        }
-        McpHost::Cursor | McpHost::Claude => {
-            plan_json_merge(&path, existing.as_deref(), &command, &forwarded_env, force)?
-        }
+    let plan = match host.json_root_key() {
+        None => plan_toml_merge(&path, existing.as_deref(), &command, &forwarded_env, force)?,
+        Some(root_key) => plan_json_merge(
+            &path,
+            existing.as_deref(),
+            root_key,
+            &command,
+            &forwarded_env,
+            force,
+        )?,
     };
 
     let written = if !dry_run && plan.changed {
-        if global || host == McpHost::Codex {
+        if host.is_user_scoped(global) {
             ops::write_atomic_private(&path, &plan.rendered).await?;
         } else {
             ops::write_atomic(&path, &plan.rendered).await?;
@@ -310,12 +399,10 @@ fn redact_toml_server_envs(
 
 fn redact_json_server_envs(
     root: &mut JsonMap<String, JsonValue>,
+    root_key: &str,
     mercury_new_env: Option<&BTreeMap<String, String>>,
 ) {
-    let Some(servers) = root
-        .get_mut("mcpServers")
-        .and_then(JsonValue::as_object_mut)
-    else {
+    let Some(servers) = root.get_mut(root_key).and_then(JsonValue::as_object_mut) else {
         return;
     };
     for (server_name, server_val) in servers.iter_mut() {
@@ -439,6 +526,7 @@ fn plan_toml_merge(
 fn plan_json_merge(
     path: &Path,
     existing: Option<&str>,
+    root_key: &str,
     command: &str,
     env_vars: &BTreeMap<String, String>,
     force: bool,
@@ -455,10 +543,10 @@ fn plan_json_merge(
     let mut before = root.clone();
     let desired = serde_json::to_value(make_entry(command, env_vars))?;
     let servers = root
-        .entry("mcpServers".to_string())
+        .entry(root_key.to_string())
         .or_insert_with(|| JsonValue::Object(JsonMap::new()))
         .as_object_mut()
-        .with_context(|| format!("{}: `mcpServers` must be a JSON object", path.display()))?;
+        .with_context(|| format!("{}: `{root_key}` must be a JSON object", path.display()))?;
 
     let changed = match servers.get("mercury") {
         Some(cur) if *cur == desired => false,
@@ -477,7 +565,7 @@ fn plan_json_merge(
     rendered.push('\n');
 
     let preview_diff = if changed {
-        redact_json_server_envs(&mut before, Some(env_vars));
+        redact_json_server_envs(&mut before, root_key, Some(env_vars));
         let before_str = if before.is_empty() {
             String::new()
         } else {
@@ -486,7 +574,7 @@ fn plan_json_merge(
                 serde_json::to_string_pretty(&JsonValue::Object(before)).unwrap_or_default()
             )
         };
-        redact_json_server_envs(&mut root, None);
+        redact_json_server_envs(&mut root, root_key, None);
         let after_str = format!(
             "{}\n",
             serde_json::to_string_pretty(&JsonValue::Object(root)).unwrap_or_default()
@@ -582,8 +670,15 @@ args = ["serve"]
         env.insert("OPENROUTER_API_KEY".into(), "or-secret-123".into());
 
         let p = Path::new("/tmp/mcp.json");
-        let plan =
-            plan_json_merge(p, Some(existing), "/usr/local/bin/mercury", &env, false).unwrap();
+        let plan = plan_json_merge(
+            p,
+            Some(existing),
+            "mcpServers",
+            "/usr/local/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
         assert!(plan.changed);
         assert!(!plan.preview_diff.contains("or-secret-123"));
         assert!(plan.preview_diff.contains(REDACTED_VALUE));
@@ -607,6 +702,7 @@ args = ["serve"]
         let second = plan_json_merge(
             p,
             Some(&plan.rendered),
+            "mcpServers",
             "/usr/local/bin/mercury",
             &env,
             false,
@@ -614,9 +710,16 @@ args = ["serve"]
         .unwrap();
         assert!(!second.changed);
 
-        let err = plan_json_merge(p, Some(&plan.rendered), "/other/mercury", &env, false)
-            .err()
-            .expect("expected conflict error");
+        let err = plan_json_merge(
+            p,
+            Some(&plan.rendered),
+            "mcpServers",
+            "/other/mercury",
+            &env,
+            false,
+        )
+        .err()
+        .expect("expected conflict error");
         assert!(err.to_string().contains("--force"));
     }
 
@@ -733,7 +836,8 @@ args = ["serve"]
     fn json_merge_omits_env_when_empty() {
         let p = Path::new("/tmp/mcp.json");
         let env = BTreeMap::new();
-        let plan = plan_json_merge(p, None, "/usr/local/bin/mercury", &env, false).unwrap();
+        let plan =
+            plan_json_merge(p, None, "mcpServers", "/usr/local/bin/mercury", &env, false).unwrap();
         let parsed: JsonValue = serde_json::from_str(&plan.rendered).unwrap();
         assert!(parsed["mcpServers"]["mercury"].get("env").is_none());
     }
@@ -864,8 +968,15 @@ BETA_TOKEN = "neighbor-table-secret"
   }
 }"#;
         let p_json = Path::new("/tmp/claude.json");
-        let json_plan =
-            plan_json_merge(p_json, Some(json_existing), "/bin/mercury", &env, false).unwrap();
+        let json_plan = plan_json_merge(
+            p_json,
+            Some(json_existing),
+            "mcpServers",
+            "/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
         assert!(json_plan.changed);
         assert!(!json_plan.preview_diff.contains("neighbor-json-secret"));
         assert!(!json_plan.preview_diff.contains("sk-mercury-1"));
@@ -874,6 +985,7 @@ BETA_TOKEN = "neighbor-table-secret"
         let json_force = plan_json_merge(
             p_json,
             Some(&json_plan.rendered),
+            "mcpServers",
             "/bin/mercury",
             &env2,
             true,
@@ -885,5 +997,277 @@ BETA_TOKEN = "neighbor-table-secret"
         assert!(!json_force.preview_diff.contains("sk-mercury-2"));
         assert!(json_force.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
         assert!(json_force.preview_diff.contains(REDACTED_VALUE));
+    }
+
+    #[test]
+    fn resolve_config_path_normalizes_relative_and_absolute_paths() {
+        let cwd = env::current_dir().unwrap();
+        let expected = cwd.join("configs").join("custom.toml");
+        let expected_str = expected.to_string_lossy().into_owned();
+
+        assert_eq!(
+            resolve_config_path(Path::new("configs/custom.toml"))
+                .unwrap()
+                .to_string_lossy(),
+            expected_str
+        );
+        assert_eq!(
+            resolve_config_path(Path::new("./configs/./custom.toml"))
+                .unwrap()
+                .to_string_lossy(),
+            expected_str
+        );
+        assert_eq!(
+            resolve_config_path(&expected).unwrap().to_string_lossy(),
+            expected_str
+        );
+    }
+
+    #[test]
+    fn config_paths_for_all_hosts_and_xdg_fallback() {
+        let env_with_xdg = |name: &str| match name {
+            "HOME" => Some("/home/tester".to_string()),
+            "XDG_CONFIG_HOME" => Some("/custom/xdg".to_string()),
+            _ => None,
+        };
+        let env_without_xdg = |name: &str| match name {
+            "HOME" => Some("/home/tester".to_string()),
+            _ => None,
+        };
+
+        assert_eq!(
+            McpHost::Vscode
+                .config_path_with(false, env_with_xdg)
+                .unwrap(),
+            PathBuf::from(".vscode/mcp.json")
+        );
+        let vscode_global_err = McpHost::Vscode
+            .config_path_with(true, env_with_xdg)
+            .unwrap_err();
+        assert!(vscode_global_err.to_string().contains("--global"));
+
+        assert_eq!(
+            McpHost::Windsurf
+                .config_path_with(false, env_with_xdg)
+                .unwrap(),
+            PathBuf::from("/home/tester/.codeium/windsurf/mcp_config.json")
+        );
+        assert_eq!(
+            McpHost::Windsurf
+                .config_path_with(true, env_with_xdg)
+                .unwrap(),
+            PathBuf::from("/home/tester/.codeium/windsurf/mcp_config.json")
+        );
+
+        assert_eq!(
+            McpHost::Gemini
+                .config_path_with(false, env_with_xdg)
+                .unwrap(),
+            PathBuf::from(".gemini/settings.json")
+        );
+        assert_eq!(
+            McpHost::Gemini
+                .config_path_with(true, env_with_xdg)
+                .unwrap(),
+            PathBuf::from("/home/tester/.gemini/settings.json")
+        );
+
+        assert_eq!(
+            McpHost::Zed.config_path_with(false, env_with_xdg).unwrap(),
+            PathBuf::from(".zed/settings.json")
+        );
+        assert_eq!(
+            McpHost::Zed.config_path_with(true, env_with_xdg).unwrap(),
+            PathBuf::from("/custom/xdg/zed/settings.json")
+        );
+        assert_eq!(
+            McpHost::Zed
+                .config_path_with(true, env_without_xdg)
+                .unwrap(),
+            PathBuf::from("/home/tester/.config/zed/settings.json")
+        );
+    }
+
+    #[test]
+    fn scope_forwarded_env_for_vscode_windsurf_gemini_and_zed() {
+        let env: BTreeMap<String, String> = [
+            ("OPENROUTER_API_KEY", "or-secret"),
+            ("CORP_AUTH_TOKEN", "corp-token-secret"),
+            ("MERCURY_LOCAL_URL", "http://127.0.0.1:30000/v1"),
+            ("MERCURY_PROVIDER", "custom"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let secret_vars: BTreeSet<String> = ["CORP_AUTH_TOKEN".to_string()].into_iter().collect();
+
+        let vscode = scope_forwarded_env(McpHost::Vscode, false, env.clone(), &secret_vars);
+        assert_eq!(vscode["OPENROUTER_API_KEY"], "${env:OPENROUTER_API_KEY}");
+        assert_eq!(vscode["CORP_AUTH_TOKEN"], "${env:CORP_AUTH_TOKEN}");
+        assert_eq!(vscode["MERCURY_LOCAL_URL"], "http://127.0.0.1:30000/v1");
+        assert_eq!(vscode["MERCURY_PROVIDER"], "custom");
+
+        let gemini = scope_forwarded_env(McpHost::Gemini, false, env.clone(), &secret_vars);
+        assert_eq!(gemini["OPENROUTER_API_KEY"], "${OPENROUTER_API_KEY}");
+        assert_eq!(gemini["CORP_AUTH_TOKEN"], "${CORP_AUTH_TOKEN}");
+        assert_eq!(gemini["MERCURY_PROVIDER"], "custom");
+
+        let zed = scope_forwarded_env(McpHost::Zed, false, env.clone(), &secret_vars);
+        assert!(!zed.contains_key("OPENROUTER_API_KEY"));
+        assert!(!zed.contains_key("CORP_AUTH_TOKEN"));
+        assert_eq!(zed["MERCURY_LOCAL_URL"], "http://127.0.0.1:30000/v1");
+        assert_eq!(zed["MERCURY_PROVIDER"], "custom");
+
+        for (host, global) in [
+            (McpHost::Windsurf, false),
+            (McpHost::Windsurf, true),
+            (McpHost::Gemini, true),
+            (McpHost::Zed, true),
+        ] {
+            let scoped = scope_forwarded_env(host, global, env.clone(), &secret_vars);
+            assert_eq!(scoped["OPENROUTER_API_KEY"], "or-secret");
+            assert_eq!(scoped["CORP_AUTH_TOKEN"], "corp-token-secret");
+        }
+    }
+
+    #[test]
+    fn json_merge_supports_servers_and_context_servers_root_keys() {
+        for (root_key, path_str) in [
+            ("servers", "/tmp/.vscode/mcp.json"),
+            ("context_servers", "/tmp/.zed/settings.json"),
+        ] {
+            let existing = format!(
+                r#"{{
+  "editor.fontSize": 14,
+  "{root_key}": {{
+    "neighbor": {{
+      "command": "neighbor-mcp",
+      "args": [],
+      "env": {{
+        "NEIGHBOR_KEY": "neighbor-secret-value"
+      }}
+    }}
+  }}
+}}"#
+            );
+            let mut env = BTreeMap::new();
+            env.insert("OPENROUTER_API_KEY".into(), "or-secret-1".into());
+            let p = Path::new(path_str);
+
+            let plan = plan_json_merge(
+                p,
+                Some(&existing),
+                root_key,
+                "/usr/local/bin/mercury",
+                &env,
+                false,
+            )
+            .unwrap();
+            assert!(plan.changed);
+            assert!(!plan.preview_diff.contains("neighbor-secret-value"));
+            assert!(!plan.preview_diff.contains("or-secret-1"));
+            assert!(plan.preview_diff.contains(REDACTED_VALUE));
+
+            let parsed: JsonValue = serde_json::from_str(&plan.rendered).unwrap();
+            assert_eq!(parsed["editor.fontSize"], 14);
+            assert_eq!(parsed[root_key]["neighbor"]["command"], "neighbor-mcp");
+            assert_eq!(
+                parsed[root_key]["mercury"]["command"],
+                "/usr/local/bin/mercury"
+            );
+            assert_eq!(
+                parsed[root_key]["mercury"]["args"],
+                serde_json::json!(["mcp"])
+            );
+            assert_eq!(
+                parsed[root_key]["mercury"]["env"]["OPENROUTER_API_KEY"],
+                "or-secret-1"
+            );
+
+            // Idempotent rerun.
+            let second = plan_json_merge(
+                p,
+                Some(&plan.rendered),
+                root_key,
+                "/usr/local/bin/mercury",
+                &env,
+                false,
+            )
+            .unwrap();
+            assert!(!second.changed);
+
+            // Conflict without --force.
+            let err = plan_json_merge(
+                p,
+                Some(&plan.rendered),
+                root_key,
+                "/opt/bin/mercury",
+                &env,
+                false,
+            )
+            .err()
+            .expect("expected conflict error");
+            assert!(err.to_string().contains("--force"));
+
+            // Overwrite with --force redacts both previous and new secrets.
+            let mut env2 = BTreeMap::new();
+            env2.insert("OPENROUTER_API_KEY".into(), "or-secret-2".into());
+            let forced = plan_json_merge(
+                p,
+                Some(&plan.rendered),
+                root_key,
+                "/opt/bin/mercury",
+                &env2,
+                true,
+            )
+            .unwrap();
+            assert!(forced.changed);
+            assert!(!forced.preview_diff.contains("neighbor-secret-value"));
+            assert!(!forced.preview_diff.contains("or-secret-1"));
+            assert!(!forced.preview_diff.contains("or-secret-2"));
+            assert!(forced.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
+            assert!(forced.preview_diff.contains(REDACTED_VALUE));
+        }
+    }
+
+    #[test]
+    fn mcp_setup_preview_diffs_normalize_absolute_paths_without_double_slashes() {
+        let env = BTreeMap::new();
+        let toml_plan = plan_toml_merge(
+            Path::new("/tmp/codex/config.toml"),
+            None,
+            "/usr/local/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
+        assert!(
+            toml_plan
+                .preview_diff
+                .starts_with("--- a/tmp/codex/config.toml\n+++ b/tmp/codex/config.toml\n"),
+            "unexpected TOML diff header:\n{}",
+            toml_plan.preview_diff
+        );
+        assert!(!toml_plan.preview_diff.contains("a//"));
+        assert!(!toml_plan.preview_diff.contains("b//"));
+
+        let json_plan = plan_json_merge(
+            Path::new("/tmp/cursor/mcp.json"),
+            None,
+            "mcpServers",
+            "/usr/local/bin/mercury",
+            &env,
+            false,
+        )
+        .unwrap();
+        assert!(
+            json_plan
+                .preview_diff
+                .starts_with("--- a/tmp/cursor/mcp.json\n+++ b/tmp/cursor/mcp.json\n"),
+            "unexpected JSON diff header:\n{}",
+            json_plan.preview_diff
+        );
+        assert!(!json_plan.preview_diff.contains("a//"));
+        assert!(!json_plan.preview_diff.contains("b//"));
     }
 }

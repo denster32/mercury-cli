@@ -1,5 +1,10 @@
 # mercury
 
+# Undo: restore files from the most recent write run in this workspace (edit/fill/batch).
+mercury undo                                                       # restores files atomically; refuses if files changed on disk since mercury wrote them
+mercury undo --dry-run --json                                      # preview paths that would be restored without touching disk
+mercury undo --force                                               # override post-write drift checks and restore anyway
+
 **A fast, cheap code worker that other AI agents call.**
 
 Frontier agents (Claude Code, Codex, Cursor, your own scripts) are great at deciding *what* to change and slow, expensive ways to type it out. `mercury` is the hand they delegate the typing to: mechanical edits across many files, infilling a hole, boilerplate, fixtures, bulk fan-out. It runs on **diffusion LLMs**, which generate a whole span in parallel instead of one token at a time, so a full-file rewrite comes back in about a second for a fraction of the price.
@@ -11,7 +16,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` tools.
-- **Safe by default.** Shows diffs unless you pass `--write`. `--verify CMD` rolls back *every* file if the check fails. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write`. `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -58,13 +63,15 @@ mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
-mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions)
+mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --no-undo skips undo snapshots)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
 mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
+cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # stdin filter mode: writes edited code to stdout (stats on stderr)
 
 # Fill: put one or more `MERCURY:FILL <hint>` lines across one or more files and fill them in parallel.
 mercury fill src/parse.rs src/format.rs --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument or stdin).
 mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
@@ -93,7 +100,7 @@ mercury mcp
 mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
-Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, `undo`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), `--no-progress` (disable live ANSI stderr progress updates on TTY `edit`/`fill`/`batch` runs; also suppressed automatically under non-TTY, `--quiet`, `--json`, and `--verbose`), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -115,18 +122,27 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |
+| 130 | Interrupted by `SIGINT` (active verify stopped and changes rolled back) |
+| 143 | Terminated by `SIGTERM` (active verify stopped and changes rolled back) |
+
+Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
 
 ## Use it from an agent
 
 Register `mercury mcp` automatically with a single command (resolves the absolute `mercury` binary path, forwards any set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, `MERCURY_LOCAL_URL`, or `MERCURY_LOCAL_MODEL` environment variables, and merges idempotently):
 
-In project-scoped files (`.mcp.json`, `.cursor/mcp.json`), API keys are written as references the host expands at launch (`${OPENROUTER_API_KEY}` for Claude Code, `${env:OPENROUTER_API_KEY}` for Cursor), never as literal values; `--global` and Codex configs store the values.
+In project-scoped files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`, `.zed/settings.json`), API keys are never written as literal values (`${OPENROUTER_API_KEY}` for Claude Code and Gemini CLI, `${env:OPENROUTER_API_KEY}` for Cursor and VS Code, and omitted for Zed so it inherits them from the shell); `--global`, Codex, and Windsurf configs store the values.
 
 ```bash
 mercury init --mcp claude              # writes .mcp.json (or ~/.claude.json with --global)
 mercury init --mcp codex               # writes ~/.codex/config.toml
 mercury init --mcp cursor              # writes .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
+mercury init --mcp vscode              # writes .vscode/mcp.json (project-scoped only)
+mercury init --mcp windsurf            # writes ~/.codeium/windsurf/mcp_config.json
+mercury init --mcp gemini              # writes .gemini/settings.json (or ~/.gemini/settings.json with --global)
+mercury init --mcp zed                 # writes .zed/settings.json (or ~/.config/zed/settings.json with --global)
 mercury init --mcp cursor --dry-run    # preview target path and redacted diff without writing
+mercury init --mcp claude --config custom.toml  # load custom providers and forward MERCURY_CONFIG (works with --global)
 ```
 
 Pass `--force` to overwrite a differing existing `mercury` entry, or `--json` for a structured report (`ok`, `host`, `path`, `command`, `env_keys`, `dry_run`, without echoing secret values).
@@ -166,23 +182,25 @@ ZENMUX_API_KEY = "your-zenmux-key"
 }
 ```
 
-Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
+Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `context`/`code` aliases, `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`, and `-32602` pre-flight validation), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
 
 ## Configuration
 
-`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`); `mercury init --mcp <claude|codex|cursor>` registers `mercury mcp` in the host's MCP config. Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
+`mercury init` writes `./.mercury.toml` (in an interactive TTY, runs a guided setup wizard for `local`, `zenmux`, `openrouter`, or `custom` providers without storing raw API keys; pass `--non-interactive` / `--yes` / `-y`, `--json`, `--quiet`, or run non-interactively to write the static starter template); `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`); `mercury init --mcp <claude|codex|cursor|vscode|windsurf|gemini|zed>` registers `mercury mcp` in the host's MCP config (and accepts `--config <PATH>`, with or without `--global`, to load custom providers and forward `MERCURY_CONFIG`). Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
 
 ```toml
 default = "auto"                          # or a provider name
 fallback = ["local", "zenmux", "openrouter"]
 concurrency = 8
 max_cost_usd = 0.50
+require_clean_git = false                 # refuse --write if target files have uncommitted/untracked git changes
+undo = true                               # save pre-write undo snapshots under $XDG_STATE_HOME/mercury/undo/
 instructions = "Use anyhow::Context for IO errors."  # optional inline project rules
-instructions_file = "CONVENTIONS.md"                 # optional file resolved relative to this config
+instructions_file = "CONVENTIONS.md"                 # optional file (`~/` or resolved relative to this config)
 
 [logging]
 enabled = true                            # append-only JSONL log inspected via `mercury logs`
-# path = "~/.local/state/mercury/logs.jsonl"
+# path = "~/.local/state/mercury/logs.jsonl" # `~/` expands via HOME/USERPROFILE; relative paths resolve against this config
 content = "none"                          # default: metadata only; "preview" | "full" also store text
 max_chars = 512                           # preview cap when content = "preview"
 
