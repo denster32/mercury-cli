@@ -762,13 +762,15 @@ async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result
     .await;
     write_result.with_context(|| format!("writing temp file for {}", target.display()))?;
 
-    if let Ok(meta) = tokio::fs::metadata(&target).await {
-        if meta.is_file() {
-            tokio::fs::set_permissions(guard.path(), meta.permissions())
-                .await
-                .with_context(|| {
-                    format!("setting permissions on temp file for {}", target.display())
-                })?;
+    if !private {
+        if let Ok(meta) = tokio::fs::metadata(&target).await {
+            if meta.is_file() {
+                tokio::fs::set_permissions(guard.path(), meta.permissions())
+                    .await
+                    .with_context(|| {
+                        format!("setting permissions on temp file for {}", target.display())
+                    })?;
+            }
         }
     }
 

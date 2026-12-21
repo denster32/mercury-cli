@@ -31,8 +31,8 @@ cargo install --git https://github.com/denster32/mercury-cli
 | Preset | What it is | Setup |
 |---|---|---|
 | `local` | Your own diffusion LLM server (default model `inclusionAI/LLaDA2.1-mini`, Apache-2.0) | `export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1` |
-| `zenmux` | Hosted LLaDA 2.1 flash diffusion LLM ($0.28 / $2.85 per M tokens in/out) | `export ZENMUX_API_KEY=...` |
-| `openrouter` | Fast, cheap autoregressive fallback (`deepseek/deepseek-v4-flash` by default; OpenRouter lists no diffusion models right now) | `export OPENROUTER_API_KEY=...` |
+| `zenmux` | Hosted LLaDA 2.1 flash diffusion LLM ($0.28 / $2.85 per M tokens in/out) | `mercury keys set zenmux` (or `export ZENMUX_API_KEY=...`) |
+| `openrouter` | Fast, cheap autoregressive fallback (`deepseek/deepseek-v4-flash` by default; OpenRouter lists no diffusion models right now) | `mercury keys set openrouter` (or `export OPENROUTER_API_KEY=...`) |
 
 Run a local diffusion model with SGLang (needs a GPU):
 
@@ -85,6 +85,7 @@ mercury config                                                     # show merged
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
+mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
 # Agents: run as an MCP tool server (add --dry-run for read-only preview mode).
@@ -203,7 +204,7 @@ api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`. Process environment variables always take precedence over keys stored via `mercury keys set`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
