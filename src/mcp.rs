@@ -3153,8 +3153,9 @@ mod tests {
         );
         drop(guard);
 
-        // Once the expanded file lock is released, the call proceeds (and fails on the stub endpoint).
-        let reply = tokio::time::timeout(Duration::from_secs(2), handle)
+        // Once the expanded file lock is released, the call proceeds (and fails on the stub
+        // endpoint). Windows can take ~2s to report a refused localhost connection.
+        let reply = tokio::time::timeout(Duration::from_secs(15), handle)
             .await
             .expect("call should proceed after lock release")
             .unwrap()
