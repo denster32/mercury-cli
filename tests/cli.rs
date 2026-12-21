@@ -195,6 +195,7 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .env_remove("MERCURY_LOCAL_URL")
         .env_remove("MERCURY_PROFILE")
         .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
+        .env("MERCURY_KEYS_FILE", dir.join(".mercury-test-keys.json"))
         .env_remove("MERCURY_NO_LOG")
         .env_remove("MERCURY_VERBOSE");
     cmd
@@ -2573,8 +2574,14 @@ model = "local-model"
     assert!(providers[0]["latency_ms"].as_u64().is_some());
     assert_eq!(providers[2]["reply"], "ok");
     assert!(providers[1]["detail"].as_str().is_some());
-    assert_eq!(providers[3]["detail"], "set $OPENROUTER_API_KEY");
-    assert_eq!(providers[4]["detail"], "set $ZENMUX_API_KEY");
+    assert_eq!(
+        providers[3]["detail"],
+        "set $OPENROUTER_API_KEY or run `mercury keys set OPENROUTER_API_KEY`"
+    );
+    assert_eq!(
+        providers[4]["detail"],
+        "set $ZENMUX_API_KEY or run `mercury keys set ZENMUX_API_KEY`"
+    );
 
     // Plain-text output also preserves alphabetical order.
     let plain = mercury(dir.path(), &cfg)
@@ -17077,6 +17084,284 @@ api_key_env = "AMBIENT_TOKEN"
 }
 
 #[test]
+fn cli_edit_expands_globs_directories_respects_gitignore_and_validates_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    std::fs::create_dir_all(root.join("src/target")).unwrap();
+    std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(root.join("src/nested/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join("src/ignored.rs"), "fn ignored() {}\n").unwrap();
+    std::fs::write(root.join("src/target/gen.rs"), "fn gen() {}\n").unwrap();
+    std::fs::write(root.join("src/blob.rs"), [0u8, 1, 2, 3]).unwrap();
+    std::fs::write(root.join("app/[id]/page.tsx"), "export const x = 1;\n").unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\n// updated\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Quoted recursive glob expands .gitignore-filtered text files and skips binaries/target.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "src/**/*.rs", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/nested/b.rs"]);
+
+    // 2. Directory expansion + --include-ignored includes gitignored file, still skips target/ and binary.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "src", "--include-ignored", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/ignored.rs", "src/nested/b.rs"]);
+
+    // 3. Literal file with brackets works as a literal path.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "app/[id]/page.tsx", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["files"][0]["path"].as_str().unwrap().replace('\\', "/"),
+        "app/[id]/page.tsx"
+    );
+
+    // 4. --lines with a directory/glob expanding to >=2 files fails with exit code 2 before any LLM call.
+    let before = stub.count();
+    let out = mercury(root, &cfg)
+        .args([
+            "--json",
+            "edit",
+            "src/**/*.rs",
+            "--lines",
+            "1:1",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(stub.count(), before);
+
+    // 5. Invalid glob fails with exit code 2 before any LLM call.
+    mercury(root, &cfg)
+        .args(["edit", "[z-a].rs", "-i", "update"])
+        .assert()
+        .code(2);
+    assert_eq!(stub.count(), before);
+}
+
+#[test]
+fn cli_fill_expands_directories_globs_skips_unmarked_and_keeps_explicit_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/sub")).unwrap();
+    std::fs::write(
+        root.join("src/marked.rs"),
+        "fn a() {\n    // MERCURY:FILL return 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/unmarked.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/sub/custom.rs"),
+        "fn c() {\n    // CUSTOM:FILL return 2\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nlet x = 1;\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Directory fill skips unmarked files and writes only the marked file.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src", "--write"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/marked.rs"]);
+    assert!(std::fs::read_to_string(root.join("src/marked.rs"))
+        .unwrap()
+        .contains("let x = 1;"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/unmarked.rs")).unwrap(),
+        "fn b() {}\n"
+    );
+
+    // 2. Glob fill with custom --marker matches only the custom-marked file.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src/**/*.rs", "--marker", "CUSTOM:FILL"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["files"][0]["path"].as_str().unwrap().replace('\\', "/"),
+        "src/sub/custom.rs"
+    );
+
+    // 3. Directory with zero matching markers fails before any LLM call.
+    let before = stub.count();
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src", "--marker", "NONE:HERE"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("NONE:HERE"));
+    assert_eq!(stub.count(), before);
+
+    // 4. Explicit literal unmarked file still fails strictly.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src/unmarked.rs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
+    assert_eq!(stub.count(), before);
+}
+
+#[test]
+fn mcp_edit_and_fill_expand_directories_globs_and_validate_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/a.rs"),
+        "fn a() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("pkg/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join("pkg/ignored.rs"), "fn ign() {}\n").unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nlet ok = true;\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg/**/*.rs"],"instruction":"update"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg"],"instruction":"update","include_ignored":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg"],"instruction":"update","lines":"1:1"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"pkg","write":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["pkg/b.rs"]}}}),
+    ];
+    let mut stdin = String::new();
+    for req in &requests {
+        stdin.push_str(&req.to_string());
+        stdin.push('\n');
+    }
+
+    let out = mercury(root, &cfg)
+        .arg("mcp")
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing response for id {id}: {responses:?}"))
+    };
+
+    // id 1: glob edit expands pkg/a.rs and pkg/b.rs (skips ignored.rs).
+    let r1 = by_id(1);
+    assert_eq!(r1["result"]["isError"], false, "r1={r1}");
+    let r1_paths: Vec<String> = r1["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(r1_paths, vec!["pkg/a.rs", "pkg/b.rs"]);
+
+    // id 2: directory edit with include_ignored includes pkg/ignored.rs.
+    let r2 = by_id(2);
+    assert_eq!(r2["result"]["isError"], false, "r2={r2}");
+    let r2_paths: Vec<String> = r2["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(r2_paths, vec!["pkg/a.rs", "pkg/b.rs", "pkg/ignored.rs"]);
+
+    // id 3: lines with multi-file directory returns JSON-RPC InvalidParams (-32602).
+    let r3 = by_id(3);
+    assert_eq!(r3["error"]["code"], -32602, "r3={r3}");
+
+    // id 4: mercury_fill with directory `file` skips unmarked pkg/b.rs and writes pkg/a.rs.
+    let r4 = by_id(4);
+    assert_eq!(r4["result"]["isError"], false, "r4={r4}");
+    let r4_files = r4["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap();
+    assert_eq!(r4_files.len(), 1);
+    assert_eq!(
+        r4_files[0]["path"].as_str().unwrap().replace('\\', "/"),
+        "pkg/a.rs"
+    );
+    assert_eq!(r4_files[0]["written"], true);
+
+    // id 5: explicit unmarked file in mercury_fill still reports missing marker error.
+    let r5 = by_id(5);
+    assert_eq!(r5["result"]["isError"], true, "r5={r5}");
+    assert!(r5["result"]["structuredContent"]["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
+}
+
+#[test]
 fn fill_multi_marker_failure_aggregates_errors_exits_partial_and_reports_usage() {
     let dir = tempfile::tempdir().unwrap();
     let orig = "\
@@ -18548,4 +18833,405 @@ fn require_clean_git_blocks_dirty_targets_and_allows_clean_targets() {
             .replace("\r\n", "\n"),
         "fn tracked() -> i32 { 2 }\n"
     );
+}
+
+#[test]
+fn keys_set_list_remove_path_and_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    let keys_dir = dir.path().join("isolated-keys");
+    let keys_file = keys_dir.join("keys.json");
+
+    // 1. `keys path` before creating the file
+    let path_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "path", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let path_json: Value = serde_json::from_slice(&path_out.stdout).unwrap();
+    assert_eq!(path_json["ok"], true);
+    assert_eq!(path_json["path"], keys_file.display().to_string());
+    assert_eq!(path_json["exists"], false);
+
+    let path_text = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let path_stdout = String::from_utf8(path_text.stdout).unwrap();
+    assert!(path_stdout.contains(&keys_file.display().to_string()));
+    assert!(path_stdout.contains("missing"));
+
+    // 2. `keys set zenmux` via piped stdin creates 0o700 dir and 0o600 keys.json
+    let raw_secret = "sk-test-1234";
+    let set_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["keys", "set", "zenmux", "--json"])
+        .write_stdin(format!("{raw_secret}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let set_stdout = String::from_utf8(set_out.stdout).unwrap();
+    assert!(
+        !set_stdout.contains(raw_secret),
+        "keys set --json leaked raw secret: {set_stdout}"
+    );
+    let set_json: Value = serde_json::from_str(&set_stdout).unwrap();
+    assert_eq!(set_json["ok"], true);
+    assert_eq!(set_json["key"], "ZENMUX_API_KEY");
+    assert_eq!(set_json["provider"], "zenmux");
+    assert_eq!(set_json["path"], keys_file.display().to_string());
+    assert_eq!(set_json["masked"], "sk-...1234");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&keys_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "expected 0700 parent dir");
+        let file_mode = std::fs::metadata(&keys_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "expected 0600 keys.json");
+    }
+
+    // 3. `keys path` now reports exists: true
+    let path_after = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "path", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let path_after_json: Value = serde_json::from_slice(&path_after.stdout).unwrap();
+    assert_eq!(path_after_json["exists"], true);
+
+    // 4. `providers` and `config show` see zenmux as ready via stored key
+    let prov_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["providers", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let prov_stdout = String::from_utf8(prov_json_out.stdout).unwrap();
+    assert!(!prov_stdout.contains(raw_secret));
+    let prov_json: Value = serde_json::from_str(&prov_stdout).unwrap();
+    let zen = prov_json["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "zenmux")
+        .unwrap();
+    assert_eq!(zen["ready"], true);
+    assert_eq!(zen["api_key_source"], "store");
+
+    let prov_text_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let prov_text = String::from_utf8(prov_text_out.stdout).unwrap();
+    let zen_line = prov_text.lines().find(|l| l.starts_with("zenmux")).unwrap();
+    assert!(
+        zen_line.contains("ready (keys)"),
+        "expected `ready (keys)` in providers line: {zen_line}"
+    );
+
+    let cfg_show_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["config", "show"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cfg_show_text = String::from_utf8(cfg_show_out.stdout).unwrap();
+    assert!(!cfg_show_text.contains(raw_secret));
+    assert!(
+        cfg_show_text.contains("auth: $ZENMUX_API_KEY (set via keys.json)"),
+        "expected stored key indicator in config show:\n{cfg_show_text}"
+    );
+
+    let cfg_show_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["config", "show", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cfg_show_json: Value = serde_json::from_slice(&cfg_show_json_out.stdout).unwrap();
+    assert_eq!(cfg_show_json["providers"]["zenmux"]["api_key_set"], true);
+    assert_eq!(
+        cfg_show_json["providers"]["zenmux"]["api_key_source"],
+        "store"
+    );
+    assert_eq!(cfg_show_json["providers"]["zenmux"]["ready"], true);
+
+    // 5. `keys list` and `keys list --json` mask secrets and show env override status
+    let list_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["keys", "list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let list_stdout = String::from_utf8(list_json_out.stdout).unwrap();
+    assert!(
+        !list_stdout.contains(raw_secret),
+        "keys list --json leaked raw secret"
+    );
+    let list_json: Value = serde_json::from_str(&list_stdout).unwrap();
+    assert_eq!(list_json["ok"], true);
+    assert_eq!(list_json["exists"], true);
+    let keys_arr = list_json["keys"].as_array().unwrap();
+    assert_eq!(keys_arr.len(), 1);
+    assert_eq!(keys_arr[0]["key"], "ZENMUX_API_KEY");
+    assert_eq!(keys_arr[0]["masked"], "sk-...1234");
+    assert_eq!(keys_arr[0]["active_source"], "store");
+    assert_eq!(keys_arr[0]["overridden_by_env"], false);
+    assert_eq!(keys_arr[0]["providers"], json!(["zenmux"]));
+
+    let list_env_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env("ZENMUX_API_KEY", "sk-env-override-9999")
+        .args(["keys", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let list_env_text = String::from_utf8(list_env_out.stdout).unwrap();
+    assert!(!list_env_text.contains(raw_secret));
+    assert!(!list_env_text.contains("sk-env-override-9999"));
+    assert!(list_env_text.contains("ZENMUX_API_KEY"));
+    assert!(list_env_text.contains("sk-...1234"));
+    assert!(list_env_text.contains("overridden by $ZENMUX_API_KEY"));
+
+    // 6. `keys remove zenmux` removes atomically, and removing again is idempotent (exit 0)
+    let rm_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "remove", "zenmux", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let rm_json: Value = serde_json::from_slice(&rm_out.stdout).unwrap();
+    assert_eq!(rm_json["ok"], true);
+    assert_eq!(rm_json["key"], "ZENMUX_API_KEY");
+    assert_eq!(rm_json["provider"], "zenmux");
+    assert_eq!(rm_json["removed"], true);
+
+    let rm_again_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "remove", "zenmux", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let rm_again_json: Value = serde_json::from_slice(&rm_again_out.stdout).unwrap();
+    assert_eq!(rm_again_json["ok"], true);
+    assert_eq!(rm_again_json["removed"], false);
+}
+
+#[test]
+fn keys_env_precedence_and_log_and_verbose_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys_file = dir.path().join("keys.json");
+    let log_file = dir.path().join("requests.jsonl");
+
+    // Capture incoming Authorization headers in a tiny local HTTP stub.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen_auth);
+    let stored_secret = "sk-stored-secret-abcd";
+    let env_secret = "sk-env-override-wxyz";
+
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                } else if lower.starts_with("authorization:") {
+                    auth = line
+                        .split_once(':')
+                        .map(|(_, v)| v.trim().to_string())
+                        .unwrap_or_default();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).ok();
+            let hit = {
+                let mut g = seen_bg.lock().unwrap();
+                g.push(auth.clone());
+                g.len()
+            };
+            // On hit 3, return 401 echoing the bearer token so we verify verbose/log redaction.
+            let (status, resp) = if hit == 3 {
+                (
+                    401,
+                    json!({ "error": { "message": format!("bad token {stored_secret}") } }),
+                )
+            } else {
+                (200, reply("ok"))
+            };
+            let text = resp.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+default = "zenmux"
+[logging]
+enabled = true
+content = "full"
+
+[providers.zenmux]
+base_url = "{url}"
+model = "stub-zenmux"
+api_key_env = "ZENMUX_API_KEY"
+"#
+        ),
+    );
+
+    // Save stored key via `mercury keys set zenmux`.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "set", "zenmux"])
+        .write_stdin(format!("{stored_secret}\n"))
+        .assert()
+        .success();
+
+    // Hit 1: no env var -> uses stored key from keys.json.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["gen", "hello"])
+        .assert()
+        .success();
+
+    // Hit 2: ZENMUX_API_KEY env var set -> overrides stored key.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env("ZENMUX_API_KEY", env_secret)
+        .args(["gen", "hello"])
+        .assert()
+        .success();
+
+    // Hit 3: 401 error echoing stored_secret with --verbose -> redacted in stderr and logs.
+    let err_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .env_remove("ZENMUX_API_KEY")
+        .args(["-v", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(
+        !stderr.contains(stored_secret),
+        "verbose stderr leaked stored secret: {stderr}"
+    );
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log_text.contains(stored_secret),
+        "request log leaked stored secret: {log_text}"
+    );
+    assert!(
+        !log_text.contains(env_secret),
+        "request log leaked env secret: {log_text}"
+    );
+
+    let auths = seen_auth.lock().unwrap().clone();
+    assert_eq!(auths.len(), 3);
+    assert_eq!(auths[0], format!("Bearer {stored_secret}"));
+    assert_eq!(auths[1], format!("Bearer {env_secret}"));
+    assert_eq!(auths[2], format!("Bearer {stored_secret}"));
+}
+
+#[test]
+fn keys_usage_errors_and_loose_permission_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    let keys_file = dir.path().join("keys.json");
+
+    // Empty stdin -> exit code 2
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "set", "zenmux"])
+        .write_stdin("   \n")
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("API key cannot be empty"));
+
+    // Provider without api_key_env (`local`) -> exit code 2
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "set", "local"])
+        .write_stdin("sk-ignored-1234\n")
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("does not use an API key"));
+
+    // `--dry-run` is rejected with exit code 2
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .args(["keys", "list", "--dry-run"])
+        .assert()
+        .code(2);
+
+    // Loose permissions on Unix warn on stderr while keeping `--json` stdout valid
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&keys_file, "{\"ZENMUX_API_KEY\": \"sk-loose-9876\"}\n").unwrap();
+        std::fs::set_permissions(&keys_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let out = mercury(dir.path(), &cfg)
+            .env("MERCURY_KEYS_FILE", &keys_file)
+            .args(["keys", "list", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("expected 0600"),
+            "expected loose-permission warning on stderr, got: {stderr}"
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
+    }
 }
