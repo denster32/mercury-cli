@@ -4739,9 +4739,10 @@ fn mcp_profiles_switch_without_leaking_and_reject_unknown() {
     assert_eq!(b2["steps"], 8);
     assert_eq!(b2["block_length"], 4);
 
-    let r7 = &by_id(7)["result"];
-    assert_eq!(r7["isError"], true);
-    let err7 = r7["content"][0]["text"].as_str().unwrap();
+    let r7 = by_id(7);
+    assert!(r7.get("result").is_none(), "got: {r7}");
+    assert_eq!(r7["error"]["code"], -32602, "got: {r7}");
+    let err7 = r7["error"]["message"].as_str().unwrap();
     assert!(err7.contains("unknown profile `turbo`"), "got: {err7}");
     assert!(err7.contains("dllm.fast"), "got: {err7}");
 }
@@ -6528,15 +6529,18 @@ fn mcp_generate_streaming_does_not_block_concurrent_ping() {
         reply_frame["result"]["structuredContent"]["output"],
         "chunk1chunk2"
     );
-    assert_eq!(notes.len(), 2);
-    assert_eq!(notes[0]["method"], "notifications/progress");
-    assert_eq!(notes[0]["params"]["progressToken"], "stream-1");
-    assert_eq!(notes[0]["params"]["progress"], 1);
-    assert_eq!(notes[0]["params"]["message"], "chunk1");
-    assert_eq!(notes[1]["method"], "notifications/progress");
-    assert_eq!(notes[1]["params"]["progressToken"], "stream-1");
-    assert_eq!(notes[1]["params"]["progress"], 2);
-    assert_eq!(notes[1]["params"]["message"], "chunk2");
+    assert!(
+        !notes.is_empty(),
+        "expected at least one progress notification"
+    );
+    let mut streamed = String::new();
+    for (idx, note) in notes.iter().enumerate() {
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "stream-1");
+        assert_eq!(note["params"]["progress"], (idx + 1) as u64);
+        streamed.push_str(note["params"]["message"].as_str().unwrap());
+    }
+    assert_eq!(streamed, "chunk1chunk2");
 
     reader_handle.join().unwrap();
     assert!(child.wait().unwrap().success());
@@ -8335,9 +8339,10 @@ fn mcp_supports_verify_timeout_flag_per_call_overrides_and_schema_file_paths() {
         r#"{"answer":"ok"}"#
     );
 
-    // 4: missing schema file path failed without hitting provider
-    assert_eq!(replies[3]["result"]["isError"], true);
-    assert!(replies[3]["result"]["content"][0]["text"]
+    // 4: missing schema file path failed with -32602 without hitting provider
+    assert!(replies[3].get("result").is_none(), "got: {}", replies[3]);
+    assert_eq!(replies[3]["error"]["code"], -32602, "got: {}", replies[3]);
+    assert!(replies[3]["error"]["message"]
         .as_str()
         .unwrap_or("")
         .contains("not found"));
@@ -9554,8 +9559,9 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
     );
 
     let r3 = frames.iter().find(|r| r["id"] == 3).unwrap();
-    assert_eq!(r3["result"]["isError"], true);
-    assert!(r3["result"]["content"][0]["text"]
+    assert!(r3.get("result").is_none(), "got: {r3}");
+    assert_eq!(r3["error"]["code"], -32602, "got: {r3}");
+    assert!(r3["error"]["message"]
         .as_str()
         .unwrap()
         .contains("invalid JSON schema"));
@@ -15978,4 +15984,459 @@ api_key_env = "AMBIENT_TOKEN"
         "unexpected stderr: {}",
         String::from_utf8_lossy(&conflict.stderr)
     );
+}
+
+#[test]
+fn fill_multi_marker_failure_aggregates_errors_exits_partial_and_reports_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "\
+fn demo() {
+    // MERCURY:FILL marker-empty
+    let a = 1;
+    // MERCURY:FILL marker-ok
+    let b = 2;
+    // MERCURY:FILL marker-trunc
+}
+";
+    std::fs::write(dir.path().join("multi.rs"), orig).unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("What belongs in the hole: marker-empty") {
+            (200, reply("```rs\n\n```"))
+        } else if prompt.contains("What belongs in the hole: marker-ok") {
+            (200, reply("```rs\nlet ok = 42;\n```"))
+        } else {
+            let mut r = reply("```rs\nlet cut = 99");
+            r["choices"][0]["finish_reason"] = json!("length");
+            (200, r)
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // JSON mode: exit 4 (PARTIAL), both failing markers in line order, full usage preserved.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "multi.rs", "--write"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], false);
+    let err = report["files"][0]["error"].as_str().unwrap();
+    let pos_empty = err
+        .find("multi.rs:2: model returned an empty fill")
+        .unwrap_or_else(|| panic!("missing line 2 error: {err}"));
+    let pos_trunc = err
+        .find("multi.rs:6: fill output was cut off (finish_reason=length)")
+        .unwrap_or_else(|| panic!("missing line 6 error: {err}"));
+    assert!(
+        pos_empty < pos_trunc,
+        "expected marker errors in line order, got: {err}"
+    );
+    assert_eq!(report["files"][0]["meta"]["usage"]["prompt_tokens"], 300);
+    assert_eq!(
+        report["files"][0]["meta"]["usage"]["completion_tokens"],
+        150
+    );
+    assert_eq!(report["usage"]["prompt_tokens"], 300);
+    assert_eq!(report["usage"]["completion_tokens"], 150);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("multi.rs")).unwrap(),
+        orig
+    );
+
+    // Human mode: stderr prints both marker errors and the combined usage summary.
+    let out = mercury(dir.path(), &cfg)
+        .args(["fill", "multi.rs", "--write"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("multi.rs:2: model returned an empty fill"));
+    assert!(stderr.contains("multi.rs:6: fill output was cut off (finish_reason=length)"));
+    assert!(
+        stderr.contains("300 in + 150 out tok"),
+        "expected stderr usage stats on failed fill, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("multi.rs")).unwrap(),
+        orig
+    );
+}
+
+#[test]
+fn fill_multi_marker_two_succeed_one_fails_reports_partial_usage_and_stderr_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "\
+fn demo() {
+    // MERCURY:FILL marker-1
+    // MERCURY:FILL marker-2
+    // MERCURY:FILL marker-3
+}
+";
+    std::fs::write(dir.path().join("three.rs"), orig).unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("What belongs in the hole: marker-3") {
+            (200, reply("```rs\n\n```"))
+        } else {
+            (200, reply("```rs\nlet x = 1;\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "three.rs", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], false);
+    assert!(report["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("three.rs:4: model returned an empty fill"));
+    assert_eq!(report["files"][0]["meta"]["usage"]["prompt_tokens"], 300);
+    assert_eq!(
+        report["files"][0]["meta"]["usage"]["completion_tokens"],
+        150
+    );
+    assert_eq!(report["usage"]["prompt_tokens"], 300);
+    assert_eq!(report["usage"]["completion_tokens"], 150);
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("300 in + 150 out tok"),
+        "expected stderr usage stats, got:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("three.rs")).unwrap(),
+        orig
+    );
+}
+
+#[test]
+fn edit_post_llm_failures_preserve_usage_while_pre_llm_keeps_meta_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "use std::fs;\nfn main() {}\n";
+    std::fs::write(dir.path().join("a.rs"), orig).unwrap();
+    std::fs::write(dir.path().join("nomarker.rs"), orig).unwrap();
+
+    // 1. Truncated edit -> exit 4, meta + usage preserved
+    let trunc_stub = Stub::start(|_, _| {
+        let mut r = reply("```rs\nfn main(");
+        r["choices"][0]["finish_reason"] = json!("length");
+        (200, r)
+    });
+    let trunc_cfg = stub_config(dir.path(), &trunc_stub.url);
+    let out = mercury(dir.path(), &trunc_cfg)
+        .args(["--json", "edit", "a.rs", "-i", "update", "--write"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["meta"]["usage"]["prompt_tokens"], 100);
+    assert_eq!(report["files"][0]["meta"]["usage"]["completion_tokens"], 50);
+    assert_eq!(report["usage"]["prompt_tokens"], 100);
+    assert_eq!(report["usage"]["completion_tokens"], 50);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        orig
+    );
+
+    // 2. Empty edit -> exit 1, meta + usage preserved
+    let empty_stub = Stub::start(|_, _| (200, reply("```rs\n\n```")));
+    let empty_cfg = stub_config(dir.path(), &empty_stub.url);
+    let out = mercury(dir.path(), &empty_cfg)
+        .args(["--json", "edit", "a.rs", "-i", "update", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["meta"]["usage"]["prompt_tokens"], 100);
+    assert_eq!(report["usage"]["completion_tokens"], 50);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        orig
+    );
+
+    // 3. Safety-guard rejection -> exit 1, meta + usage preserved
+    let guard_stub = Stub::start(|_, _| {
+        (
+            200,
+            reply("```rs\n// ... existing code ...\nfn main() {}\n```"),
+        )
+    });
+    let guard_cfg = stub_config(dir.path(), &guard_stub.url);
+    let out = mercury(dir.path(), &guard_cfg)
+        .args(["--json", "edit", "a.rs", "-i", "update", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["meta"]["usage"]["prompt_tokens"], 100);
+    assert_eq!(report["usage"]["completion_tokens"], 50);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        orig
+    );
+
+    // 4. Pre-LLM failures (missing file, missing marker) keep meta: None and usage: 0
+    for args in [
+        vec!["--json", "edit", "missing.rs", "-i", "update"],
+        vec!["--json", "fill", "nomarker.rs"],
+    ] {
+        let out = mercury(dir.path(), &guard_cfg)
+            .args(&args)
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["files"][0].get("meta").is_none(),
+            "expected meta omitted for {args:?}, got: {report}"
+        );
+        assert_eq!(report["usage"]["prompt_tokens"], 0);
+        assert_eq!(report["usage"]["completion_tokens"], 0);
+    }
+}
+
+#[test]
+fn mcp_and_batch_fill_failure_preserve_partial_usage_and_marker_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let orig = "\
+fn demo() {
+    // MERCURY:FILL ok-one
+    // MERCURY:FILL fail-empty
+}
+";
+    std::fs::write(dir.path().join("f.rs"), orig).unwrap();
+
+    let stub = Stub::start(|req, _| {
+        if user_prompt(req).contains("What belongs in the hole: fail-empty") {
+            (200, reply("```rs\n\n```"))
+        } else {
+            (200, reply("```rs\nlet a = 1;\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Batch JSONL preserves FileReport.meta and marker error.
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch"])
+        .write_stdin(r#"{"id":"b1","op":"fill","file":"f.rs"}"#)
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let line = String::from_utf8(out.stdout).unwrap();
+    let row: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(row["id"], "b1");
+    assert_eq!(row["ok"], false);
+    assert!(row["error"]
+        .as_str()
+        .unwrap()
+        .contains("f.rs:3: model returned an empty fill"));
+    assert_eq!(row["meta"]["usage"]["prompt_tokens"], 200);
+    assert_eq!(row["meta"]["usage"]["completion_tokens"], 100);
+
+    // MCP mercury_fill preserves FileReport.meta, RunReport.usage, and marker error.
+    let stdin = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"f.rs"}}}),
+    );
+    let out = mercury(dir.path(), &cfg)
+        .args(["mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let call_resp = &responses[1];
+    assert_eq!(call_resp["result"]["isError"], true);
+    let payload: Value =
+        serde_json::from_str(call_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["ok"], false);
+    assert!(payload["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("f.rs:3: model returned an empty fill"));
+    assert_eq!(payload["files"][0]["meta"]["usage"]["prompt_tokens"], 200);
+    assert_eq!(
+        payload["files"][0]["meta"]["usage"]["completion_tokens"],
+        100
+    );
+    assert_eq!(payload["usage"]["prompt_tokens"], 200);
+    assert_eq!(payload["usage"]["completion_tokens"], 100);
+}
+
+#[test]
+fn mcp_concurrent_streaming_generate_keeps_ping_latency_low_and_orders_progress_before_reply() {
+    use std::collections::HashMap;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let delta_count = 200usize;
+    let deltas: Vec<String> = (0..delta_count).map(|i| format!("w{i} ")).collect();
+    let expected_text: String = deltas.concat();
+    let sse_body = {
+        let refs: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        sse(&refs, "stop")
+    };
+
+    let stub = Stub::start(move |_, _| (200, sse_body.clone()));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&cfg)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["-j", "8", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let _ = frame_tx.send((Instant::now(), frame));
+        }
+    });
+
+    // Warm up the server with an initial ping so startup time is excluded.
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1000, "method": "ping"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let (_, warmup) = frame_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("warmup ping reply");
+    assert_eq!(warmup["id"], 1000);
+
+    let stream_count = 8u64;
+    for id in 1..=stream_count {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": { "prompt": format!("stream-{id}") },
+                    "_meta": { "progressToken": format!("tok-{id}") }
+                }
+            })
+        )
+        .unwrap();
+    }
+    let ping_sent = Instant::now();
+    for ping_id in 1001..=1004u64 {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": ping_id, "method": "ping"})
+        )
+        .unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let mut ping_latencies = Vec::new();
+    let mut progress_by_token: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut replies_seen: HashMap<u64, Value> = HashMap::new();
+
+    while let Ok((arrived_at, frame)) = frame_rx.recv_timeout(Duration::from_secs(10)) {
+        if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+            let token = frame["params"]["progressToken"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let call_id: u64 = token.strip_prefix("tok-").unwrap().parse().unwrap();
+            assert!(
+                !replies_seen.contains_key(&call_id),
+                "progress notification for {token} arrived after final reply"
+            );
+            progress_by_token.entry(token).or_default().push(frame);
+        } else if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+            if id >= 1001 {
+                assert_eq!(frame["result"], json!({}));
+                ping_latencies.push(arrived_at.duration_since(ping_sent));
+            } else {
+                replies_seen.insert(id, frame);
+            }
+        }
+    }
+
+    reader_handle.join().unwrap();
+    assert!(child.wait().unwrap().success());
+
+    assert_eq!(ping_latencies.len(), 4);
+    for latency in &ping_latencies {
+        assert!(
+            *latency < Duration::from_secs(2),
+            "concurrent ping latency too high: {latency:?}"
+        );
+    }
+
+    assert_eq!(replies_seen.len(), stream_count as usize);
+    for id in 1..=stream_count {
+        let reply = &replies_seen[&id];
+        assert_eq!(reply["result"]["isError"], false, "reply {id}: {reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["output"],
+            expected_text
+        );
+
+        let token = format!("tok-{id}");
+        let notes = progress_by_token
+            .get(&token)
+            .expect("expected progress notifications for token");
+        assert!(
+            !notes.is_empty() && notes.len() < delta_count,
+            "expected coalesced progress frames for {token}, got {}",
+            notes.len()
+        );
+        let mut combined = String::new();
+        for (idx, note) in notes.iter().enumerate() {
+            assert_eq!(note["params"]["progress"], (idx + 1) as u64);
+            combined.push_str(note["params"]["message"].as_str().unwrap());
+        }
+        assert_eq!(combined, expected_text);
+    }
 }

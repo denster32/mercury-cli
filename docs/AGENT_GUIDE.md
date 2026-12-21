@@ -143,7 +143,7 @@ ZENMUX_API_KEY = "your-zenmux-key"
 
 ### Tool schemas
 
-Note the parameter names that differ from CLI flags: MCP uses `context_files` (CLI: `-c` / `--context`) and `code_only` (CLI: `--code`).
+Note the parameter names that differ from CLI flags: MCP accepts both `context_files` and its alias `context` (CLI: `-c` / `--context`), and `mercury_generate` accepts both `code_only` and its alias `code` (CLI: `--code`). Passing both a primary key and its alias in the same call is rejected with JSON-RPC `-32602`. Deterministic caller mistakes (unknown `profile`, invalid context globs, invalid/missing JSON `schema`, empty `jobs: []`, or invalid argument combinations) return JSON-RPC `-32602` (`Invalid params`), while runtime I/O or provider errors (such as a missing context file) return `result.isError: true`.
 
 #### `mercury_edit`
 
@@ -157,6 +157,7 @@ Apply one instruction to one or more files in parallel.
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit (CLI: `--max-tokens`). |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
@@ -180,6 +181,7 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `hint` | `string` | no | — | What belongs in each hole (otherwise uses text after the marker on its line). |
 | `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per hole for the fill. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
@@ -201,9 +203,11 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `system` | `string` | no | — | System prompt. |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`; alias: `code`). |
-| `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
+| `code` | `boolean` | no | `false` | Alias for `code_only` (conflicts with `schema`; cannot be combined with `code_only`). |
+| `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only` / `code`; CLI: `--schema`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
@@ -211,12 +215,13 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 
 #### `mercury_batch`
 
-Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` exposes a discriminated `oneOf` schema for `jobs` (`op: "edit" | "fill" | "gen"`, with `additionalProperties: false` and aliases `context_files` / `code_only`), and invalid job entries return JSON-RPC `-32602` errors referencing `jobs[index]`.
+Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` exposes a discriminated `oneOf` schema for `jobs` (`minItems: 1`, `op: "edit" | "fill" | "gen"`, with `additionalProperties: false` and aliases `context_files` / `code_only`), and empty `jobs` or invalid job entries return JSON-RPC `-32602` errors referencing `jobs[index]`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `jobs` | `object[]` | yes | — | Discriminated `oneOf` job objects: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `id`, `lines`/`regex`/`symbol` (`edit`), `marker`/`hint` (`fill`), `code`/`code_only`/`schema` (`gen`), `context`/`context_files`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, `profile`, and `skip_safety_guards` (`edit`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns shared by all jobs in this batch (alias: `context`; CLI: `-c` / `--context`). Merged with per-job context without duplicating identical paths. |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding batch-level `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
