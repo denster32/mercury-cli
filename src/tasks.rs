@@ -5,7 +5,7 @@
 //! regenerating a complete file or region is its sweet spot.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -164,11 +164,122 @@ fn match_trailing_newline(original: &str, mut new: String) -> String {
     new
 }
 
+fn find_git_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = if start.is_file() {
+        start.parent()?
+    } else {
+        start
+    };
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut resolved) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        cursor = parent;
+    }
+    None
+}
+
+fn strip_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_path = canonicalize_best_effort(path)?;
+    canon_path
+        .strip_prefix(&canon_root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+fn clean_diff_segments(raw: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    let stripped = slash.strip_prefix("//?/").unwrap_or(&slash);
+    let trimmed = stripped.trim_start_matches('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(parts.last(), Some(last) if *last != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        trimmed.to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn normalize_diff_path_with_roots(raw: &str, roots: &[&Path]) -> String {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        for root in roots {
+            if let Some(rel) = strip_root(path, root) {
+                return clean_diff_segments(&rel.to_string_lossy());
+            }
+        }
+    }
+    clean_diff_segments(raw)
+}
+
+/// Normalize a path for unified diff headers (`a/<path>` / `b/<path>`):
+/// resolve in-repo or in-cwd absolute paths to relative paths, convert
+/// backslashes to `/`, strip leading `./` segments, and strip leading `/`
+/// from out-of-tree absolute paths so `a//` never appears.
+pub fn normalize_diff_path(path: &str) -> String {
+    let cwd = std::env::current_dir().ok();
+    let p = Path::new(path);
+    let cwd_git = cwd.as_deref().and_then(find_git_root);
+    let path_git = p.is_absolute().then(|| find_git_root(p)).flatten();
+    let mut roots: Vec<&Path> = Vec::with_capacity(3);
+    if let Some(root) = cwd_git.as_deref() {
+        roots.push(root);
+    }
+    if let Some(root) = path_git.as_deref() {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if let Some(dir) = cwd.as_deref() {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    }
+    normalize_diff_path_with_roots(path, &roots)
+}
+
 pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
+    let normalized = normalize_diff_path(path);
     TextDiff::from_lines(old, new)
         .unified_diff()
         .context_radius(3)
-        .header(&format!("a/{path}"), &format!("b/{path}"))
+        .header(&format!("a/{normalized}"), &format!("b/{normalized}"))
         .to_string()
 }
 
@@ -885,6 +996,8 @@ impl From<&Completion> for Meta {
 pub struct TaskError {
     pub message: String,
     pub meta: Meta,
+    /// True when the failure is a cut-off (`finish_reason=length`) completion.
+    pub truncated: bool,
 }
 
 impl TaskError {
@@ -892,6 +1005,14 @@ impl TaskError {
         Self {
             message: message.into(),
             meta,
+            truncated: false,
+        }
+    }
+
+    pub fn truncated(message: impl Into<String>, meta: Meta) -> Self {
+        Self {
+            truncated: true,
+            ..Self::new(message, meta)
         }
     }
 }
@@ -982,6 +1103,10 @@ pub struct GenResult {
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("model output was cut off (finish_reason=length); refusing truncated JSON")]
 pub struct TruncatedError;
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct TruncatedMessage(pub String);
 
 #[cfg(test)]
 thread_local! {
@@ -1605,7 +1730,7 @@ pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome>
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     let meta = Meta::from(&c);
     if c.truncated() {
-        return Err(TaskError::new(
+        return Err(TaskError::truncated(
             format!("{display}: model output was cut off (finish_reason=length); file left untouched. Try --lines, --regex, or --symbol."),
             meta,
         )
@@ -1802,6 +1927,8 @@ pub(crate) async fn fill_with_concurrency(
     struct HoleResult {
         completion: Option<Completion>,
         outcome: std::result::Result<String, String>,
+        truncated: bool,
+        source: Option<anyhow::Error>,
     }
 
     let hole_results =
@@ -1832,6 +1959,8 @@ pub(crate) async fn fill_with_concurrency(
                         return HoleResult {
                             completion: None,
                             outcome: Err(msg),
+                            truncated: false,
+                            source: Some(e.into()),
                         };
                     }
                 };
@@ -1841,6 +1970,8 @@ pub(crate) async fn fill_with_concurrency(
                         outcome: Err(format!(
                             "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
                         )),
+                        truncated: true,
+                        source: None,
                     };
                 }
                 let filled = extract_code(&c.text);
@@ -1848,11 +1979,15 @@ pub(crate) async fn fill_with_concurrency(
                     return HoleResult {
                         completion: Some(c),
                         outcome: Err(format!("{loc}: model returned an empty fill")),
+                        truncated: false,
+                        source: None,
                     };
                 }
                 HoleResult {
                     completion: Some(c),
                     outcome: Ok(filled),
+                    truncated: false,
+                    source: None,
                 }
             }
         })
@@ -1861,9 +1996,15 @@ pub(crate) async fn fill_with_concurrency(
     let mut completions = Vec::with_capacity(hole_results.len());
     let mut filled_snippets = Vec::with_capacity(hole_results.len());
     let mut errors = Vec::new();
+    let mut any_truncated = false;
+    let mut first_source = None;
     for res in hole_results {
         if let Some(c) = res.completion {
             completions.push(c);
+        }
+        any_truncated |= res.truncated;
+        if first_source.is_none() {
+            first_source = res.source;
         }
         match res.outcome {
             Ok(filled) => filled_snippets.push(filled),
@@ -1874,7 +2015,20 @@ pub(crate) async fn fill_with_concurrency(
     if !errors.is_empty() {
         let message = errors.join("\n");
         if !completions.is_empty() {
-            return Err(TaskError::new(message, aggregate_meta(&completions)).into());
+            let meta = aggregate_meta(&completions);
+            let err = if any_truncated {
+                TaskError::truncated(message, meta)
+            } else {
+                TaskError::new(message, meta)
+            };
+            return Err(err.into());
+        }
+        // A lone provider failure keeps its original error so callers can
+        // classify it (rate limit, timeout, budget, ...).
+        if let (Some(src), 1) = (first_source, errors.len()) {
+            if !multi {
+                return Err(src);
+            }
         }
         return Err(anyhow!(message));
     }
@@ -4157,5 +4311,78 @@ fn demo() {
         .await
         .unwrap_err();
         assert!(error_meta(&err).is_none());
+    }
+
+    #[test]
+    fn normalize_diff_path_handles_relative_dot_backslash_and_absolute_paths() {
+        assert_eq!(
+            normalize_diff_path_with_roots("src/foo.rs", &[]),
+            "src/foo.rs"
+        );
+        assert_eq!(
+            normalize_diff_path_with_roots("./src/foo.rs", &[]),
+            "src/foo.rs"
+        );
+        assert_eq!(
+            normalize_diff_path_with_roots("././src/./foo.rs", &[]),
+            "src/foo.rs"
+        );
+        assert_eq!(
+            normalize_diff_path_with_roots(r"src\foo.rs", &[]),
+            "src/foo.rs"
+        );
+        assert_eq!(
+            normalize_diff_path_with_roots(r".\src\foo.rs", &[]),
+            "src/foo.rs"
+        );
+        assert_eq!(normalize_diff_path_with_roots("-", &[]), "-");
+        assert_eq!(
+            normalize_diff_path_with_roots("/tmp/codex/config.toml", &[]),
+            "tmp/codex/config.toml"
+        );
+        assert_eq!(
+            normalize_diff_path_with_roots("///tmp/codex/config.toml", &[]),
+            "tmp/codex/config.toml"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let file_in_repo = repo.join("src").join("foo.rs");
+        std::fs::create_dir_all(file_in_repo.parent().unwrap()).unwrap();
+        std::fs::write(&file_in_repo, "fn a() {}\n").unwrap();
+
+        assert_eq!(
+            normalize_diff_path_with_roots(
+                &file_in_repo.display().to_string(),
+                &[repo.as_path(), sub.as_path()]
+            ),
+            "src/foo.rs"
+        );
+
+        let diff = unified_diff(
+            &file_in_repo.display().to_string(),
+            "fn a() {}\n",
+            "fn b() {}\n",
+        );
+        assert!(
+            diff.starts_with("--- a/src/foo.rs\n+++ b/src/foo.rs\n"),
+            "unexpected diff headers:\n{diff}"
+        );
+
+        let dot_diff = unified_diff("./src/foo.rs", "fn a() {}\n", "fn b() {}\n");
+        assert!(
+            dot_diff.starts_with("--- a/src/foo.rs\n+++ b/src/foo.rs\n"),
+            "unexpected dot-relative diff headers:\n{dot_diff}"
+        );
+
+        let out_of_tree = dir.path().join("outside").join("config.toml");
+        let out_diff = unified_diff(&out_of_tree.display().to_string(), "a = 1\n", "a = 2\n");
+        assert!(
+            !out_diff.contains("a//") && !out_diff.contains("b//"),
+            "out-of-tree diff should not contain double slashes:\n{out_diff}"
+        );
     }
 }

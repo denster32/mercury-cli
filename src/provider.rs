@@ -1,5 +1,6 @@
 //! OpenAI-compatible chat client with timeouts, jittered retries, `Retry-After`
 //! support, provider fallback and a shared spend ledger.
+#![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -88,6 +89,7 @@ pub enum ProviderError {
         model: String,
         api_key_env: Option<String>,
         structured_output_rejection: bool,
+        retry_after_ms: Option<u64>,
     },
     #[error("{provider}: {}", fmt_malformed(base_url, detail))]
     Malformed {
@@ -1211,6 +1213,10 @@ impl Client {
             fell_back_from: c.fell_back_from.clone(),
             status: crate::logs::LogStatus::Ok,
             error: None,
+            error_code: None,
+            retryable: None,
+            http_status: None,
+            retry_after_ms: None,
             prompt,
             response,
         });
@@ -1226,6 +1232,7 @@ impl Client {
             &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
             512,
         );
+        let info = crate::ErrorInfo::from_provider(err);
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
@@ -1240,6 +1247,10 @@ impl Client {
             fell_back_from: ctx.fell_back_from,
             status: crate::logs::LogStatus::Error,
             error: Some(summary),
+            error_code: Some(info.error_code),
+            retryable: Some(info.retryable),
+            http_status: info.http_status,
+            retry_after_ms: info.retry_after_ms,
             prompt,
             response: None,
         });
@@ -1785,6 +1796,7 @@ impl Client {
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
                         structured_output_rejection,
+                        retry_after_ms: wait.map(|d| d.as_millis() as u64),
                     };
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
@@ -2368,6 +2380,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(!e.is_transport());
         assert!(!e.is_structured_output_rejection());
@@ -2379,6 +2392,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: true,
+            retry_after_ms: None,
         };
         assert!(!e.is_transport());
         assert!(e.is_structured_output_rejection());
@@ -2390,6 +2404,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(e.is_transport());
         let e = ProviderError::UnpricedBudget {
@@ -2835,6 +2850,7 @@ mod tests {
                 model: "inclusionai/llada2.1-flash".into(),
                 api_key_env: Some("ZENMUX_API_KEY".into()),
                 structured_output_rejection: false,
+                retry_after_ms: None,
             }
             .to_string()
         };
@@ -2983,6 +2999,7 @@ mod tests {
                         model: "m".into(),
                         api_key_env: Some("ZENMUX_API_KEY".into()),
                         structured_output_rejection: false,
+                        retry_after_ms: None,
                     },
                 ),
             ],
@@ -3929,6 +3946,7 @@ mod tests {
             model: "llada".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         let http_msg = http_404.to_string();
         assert!(!http_msg.contains("alice"));
@@ -3974,6 +3992,7 @@ mod tests {
             model: "llada".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(clean
             .to_string()
