@@ -44,7 +44,7 @@ mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, request logs, and shell completions
 mercury init                         # writes ./.mercury.toml (or --global, or --config PATH)
-mercury init --mcp codex --dry-run   # or claude / cursor (add --global for user-wide config)
+mercury init --mcp codex --dry-run   # or claude / cursor / vscode / windsurf / gemini / zed (add --global where supported)
 mercury providers                                 # or `mercury providers --verbose` (-v) to show extra & profile params
 mercury config                                                     # merged settings, [logging], instructions (-v for full text), sources, and redacted providers (default: show)
 mercury config show --json
@@ -93,12 +93,16 @@ Useful flags:
 
 Automated setup (resolves the absolute `mercury` binary path via `current_exe()`, forwards any set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, `MERCURY_LOCAL_URL`, or `MERCURY_LOCAL_MODEL` env vars, writes atomically, and preserves existing servers):
 
-In project-scoped files (`.mcp.json`, `.cursor/mcp.json`), API keys are written as references the host expands at launch (`${OPENROUTER_API_KEY}` for Claude Code, `${env:OPENROUTER_API_KEY}` for Cursor), never as literal values; `--global` and Codex configs store the values.
+In project-scoped files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`, `.zed/settings.json`), API keys are never written as literal values (`${OPENROUTER_API_KEY}` for Claude Code and Gemini CLI, `${env:OPENROUTER_API_KEY}` for Cursor and VS Code, and omitted for Zed so it inherits them from the shell); `--global`, Codex, and Windsurf configs store the values.
 
 ```bash
 mercury init --mcp claude              # .mcp.json (or ~/.claude.json with --global)
 mercury init --mcp codex               # ~/.codex/config.toml
 mercury init --mcp cursor              # .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
+mercury init --mcp vscode              # .vscode/mcp.json (project-scoped only)
+mercury init --mcp windsurf            # ~/.codeium/windsurf/mcp_config.json
+mercury init --mcp gemini              # .gemini/settings.json (or ~/.gemini/settings.json with --global)
+mercury init --mcp zed                 # .zed/settings.json (or ~/.config/zed/settings.json with --global)
 mercury init --mcp cursor --dry-run    # preview changes with redacted secrets
 mercury init --mcp codex --json        # structured JSON report (never echoes secret values)
 mercury init --mcp claude --config custom.toml  # load custom providers and forward MERCURY_CONFIG (works with --global)
@@ -147,7 +151,7 @@ ZENMUX_API_KEY = "your-zenmux-key"
 
 ### Tool schemas
 
-Note the parameter names that differ from CLI flags: MCP uses `context_files` (CLI: `-c` / `--context`) and `code_only` (CLI: `--code`).
+Note the parameter names that differ from CLI flags: MCP accepts both `context_files` and its alias `context` (CLI: `-c` / `--context`), and `mercury_generate` accepts both `code_only` and its alias `code` (CLI: `--code`). Passing both a primary key and its alias in the same call is rejected with JSON-RPC `-32602`. Deterministic caller mistakes (unknown `profile`, invalid context globs, invalid/missing JSON `schema`, empty `jobs: []`, or invalid argument combinations) return JSON-RPC `-32602` (`Invalid params`), while runtime I/O or provider errors (such as a missing context file) return `result.isError: true`.
 
 #### `mercury_edit`
 
@@ -161,6 +165,7 @@ Apply one instruction to one or more files in parallel.
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit (CLI: `--max-tokens`). |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
@@ -184,6 +189,7 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `hint` | `string` | no | — | What belongs in each hole (otherwise uses text after the marker on its line). |
 | `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per hole for the fill. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
@@ -205,9 +211,11 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `system` | `string` | no | — | System prompt. |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
+| `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
 | `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
 | `code_only` | `boolean` | no | `false` | Return only the code from the first fenced block (CLI: `--code`; alias: `code`). |
-| `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only`; CLI: `--schema`). |
+| `code` | `boolean` | no | `false` | Alias for `code_only` (conflicts with `schema`; cannot be combined with `code_only`). |
+| `schema` | `object \| string` | no | — | Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with `code_only` / `code`; CLI: `--schema`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
@@ -215,7 +223,7 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 
 #### `mercury_batch`
 
-Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` exposes a discriminated `oneOf` schema for `jobs` (`op: "edit" | "fill" | "gen"`, with `additionalProperties: false` and aliases `context_files` / `code_only`), and invalid job entries return JSON-RPC `-32602` errors referencing `jobs[index]`.
+Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` exposes a discriminated `oneOf` schema for `jobs` (`minItems: 1`, `op: "edit" | "fill" | "gen"`, with `additionalProperties: false` and aliases `context_files` / `code_only`), and empty `jobs` or invalid job entries return JSON-RPC `-32602` errors referencing `jobs[index]`.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

@@ -253,13 +253,13 @@ enum Command {
     },
     /// Write a starter config (./.mercury.toml, --config PATH, or the global config with --global), or register mercury in an MCP host config with --mcp.
     Init {
-        /// Write to the global config path (~/.config/mercury/config.toml, ~/.cursor/mcp.json, or ~/.claude.json).
+        /// Write to the global config path (~/.config/mercury/config.toml, ~/.claude.json, ~/.cursor/mcp.json, ~/.gemini/settings.json, or ~/.config/zed/settings.json; not supported with --mcp vscode).
         #[arg(long)]
         global: bool,
         /// Overwrite an existing config file or differing `mercury` MCP server entry.
         #[arg(long)]
         force: bool,
-        /// Register `mercury mcp` in a host MCP config (claude, codex, or cursor).
+        /// Register `mercury mcp` in a host MCP config (claude, codex, cursor, vscode, windsurf, gemini, or zed).
         #[arg(long, value_enum, value_name = "HOST")]
         mcp: Option<McpHost>,
     },
@@ -2150,6 +2150,13 @@ fn check_usage(
             mcp: None,
             ..
         } if has_config => "init cannot combine --config with --global",
+        Command::Init {
+            global: true,
+            mcp: Some(McpHost::Vscode),
+            ..
+        } => {
+            "init --mcp vscode does not support --global (VS Code user MCP paths vary by OS; use project-scoped .vscode/mcp.json)"
+        }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
