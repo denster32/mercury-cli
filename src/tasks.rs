@@ -960,18 +960,21 @@ pub(crate) struct TruncatedMessage(pub String);
 
 #[cfg(test)]
 thread_local! {
-    static SCHEMA_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCHEMA_COMPILE_COUNT: std::cell::RefCell<Arc<std::sync::atomic::AtomicUsize>> =
+        std::cell::RefCell::new(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     static EXTRACT_JSON_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_schema_compile_count() {
-    SCHEMA_COMPILE_COUNT.with(|c| c.set(0));
+    SCHEMA_COMPILE_COUNT.with(|c| {
+        c.replace(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    });
 }
 
 #[cfg(test)]
 pub(crate) fn schema_compile_count() -> usize {
-    SCHEMA_COMPILE_COUNT.with(std::cell::Cell::get)
+    SCHEMA_COMPILE_COUNT.with(|c| c.borrow().load(std::sync::atomic::Ordering::SeqCst))
 }
 
 #[cfg(test)]
@@ -988,7 +991,9 @@ fn extract_json_parse_count() -> usize {
 /// network/file resolution disabled at the crate level).
 pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
     #[cfg(test)]
-    SCHEMA_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+    SCHEMA_COMPILE_COUNT.with(|c| {
+        c.borrow().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
 
     if !schema.is_object() {
         bail!("schema must be a JSON object");
@@ -1039,6 +1044,36 @@ impl SchemaInput {
             Self::Object(map) => CompiledSchema::from_value(Value::Object(map)),
             Self::String(s) => load_compiled_schema(&s),
         }
+    }
+
+    /// Resolve this input into a reusable [`CompiledSchema`] on Tokio's blocking pool.
+    pub async fn resolve_compiled_async(self) -> Result<CompiledSchema> {
+        #[cfg(test)]
+        let counter = SCHEMA_COMPILE_COUNT.with(|c| Arc::clone(&c.borrow()));
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                struct Restore(Option<Arc<std::sync::atomic::AtomicUsize>>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        if let Some(prev) = self.0.take() {
+                            SCHEMA_COMPILE_COUNT.with(|c| {
+                                c.replace(prev);
+                            });
+                        }
+                    }
+                }
+                let prev = SCHEMA_COMPILE_COUNT.with(|c| c.replace(counter));
+                let _restore = Restore(Some(prev));
+                self.resolve_compiled()
+            }
+            #[cfg(not(test))]
+            {
+                self.resolve_compiled()
+            }
+        })
+        .await
+        .context("schema resolution task panicked")?
     }
 }
 

@@ -167,6 +167,17 @@ struct PlannedWrite {
     changed: bool,
 }
 
+fn resolve_config_path(path: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .context("cannot determine current working directory")?
+            .join(path)
+    };
+    Ok(joined.components().collect())
+}
+
 /// Plan (and unless `dry_run`, atomically write) the `mercury` MCP server entry
 /// into the target host config file. Returns the structured report and a
 /// secret-redacted unified diff for `--dry-run` display.
@@ -176,6 +187,7 @@ pub async fn run_mcp_setup(
     force: bool,
     dry_run: bool,
     config: &Config,
+    config_path: Option<&Path>,
 ) -> Result<(McpSetupReport, String)> {
     let path = host.config_path(global)?;
     let command = env::current_exe()
@@ -183,8 +195,15 @@ pub async fn run_mcp_setup(
         .to_string_lossy()
         .into_owned();
     let secret_vars = configured_secret_env_vars(config);
-    let forwarded_env =
-        scope_forwarded_env(host, global, collect_forwarded_env(config), &secret_vars);
+    let mut raw_env = collect_forwarded_env(config);
+    if let Some(explicit_config) = config_path {
+        let resolved = resolve_config_path(explicit_config)?;
+        raw_env.insert(
+            "MERCURY_CONFIG".to_string(),
+            resolved.to_string_lossy().into_owned(),
+        );
+    }
+    let forwarded_env = scope_forwarded_env(host, global, raw_env, &secret_vars);
 
     let existing = match tokio::fs::read_to_string(&path).await {
         Ok(text) => Some(text),
@@ -885,5 +904,29 @@ BETA_TOKEN = "neighbor-table-secret"
         assert!(!json_force.preview_diff.contains("sk-mercury-2"));
         assert!(json_force.preview_diff.contains(REDACTED_PREVIOUS_VALUE));
         assert!(json_force.preview_diff.contains(REDACTED_VALUE));
+    }
+
+    #[test]
+    fn resolve_config_path_normalizes_relative_and_absolute_paths() {
+        let cwd = env::current_dir().unwrap();
+        let expected = cwd.join("configs").join("custom.toml");
+        let expected_str = expected.to_string_lossy().into_owned();
+
+        assert_eq!(
+            resolve_config_path(Path::new("configs/custom.toml"))
+                .unwrap()
+                .to_string_lossy(),
+            expected_str
+        );
+        assert_eq!(
+            resolve_config_path(Path::new("./configs/./custom.toml"))
+                .unwrap()
+                .to_string_lossy(),
+            expected_str
+        );
+        assert_eq!(
+            resolve_config_path(&expected).unwrap().to_string_lossy(),
+            expected_str
+        );
     }
 }
