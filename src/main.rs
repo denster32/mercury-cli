@@ -33,6 +33,9 @@ mod exit {
     pub const USAGE: u8 = 2;
     pub const VERIFY_FAILED: u8 = 3;
     pub const PARTIAL: u8 = 4;
+    pub const SIGINT: u8 = 130;
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const SIGTERM: u8 = 143;
 }
 
 #[derive(Parser)]
@@ -40,7 +43,7 @@ mod exit {
     name = "mercury",
     version,
     about = "Fast, cheap code-generation worker for AI agents (diffusion LLMs first, any OpenAI-compatible API as fallback)",
-    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated\n\
+    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated · 130 SIGINT · 143 SIGTERM\n\
 Docs: https://github.com/denster32/mercury-cli#readme"
 )]
 struct Cli {
@@ -380,6 +383,7 @@ fn read_stdin() -> Result<String> {
 struct Ctx {
     cfg: Config,
     g: Global,
+    shutdown: ops::ShutdownRx,
 }
 
 impl Ctx {
@@ -1032,7 +1036,7 @@ async fn run_init(
     Ok(exit::OK)
 }
 
-async fn run(cli: Cli) -> Result<u8> {
+async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
     match cli.command {
         Command::Init {
             global,
@@ -1077,7 +1081,11 @@ async fn run(cli: Cli) -> Result<u8> {
     }
 
     let cfg = Config::load(cli.global.config.as_deref())?;
-    let ctx = Ctx { cfg, g: cli.global };
+    let ctx = Ctx {
+        cfg,
+        g: cli.global,
+        shutdown,
+    };
 
     match cli.command {
         Command::Gen {
@@ -1382,6 +1390,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
                 undo_command: record_undo.then(|| "batch".to_string()),
+                shutdown: Some(ctx.shutdown.clone()),
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
@@ -1464,6 +1473,7 @@ async fn run(cli: Cli) -> Result<u8> {
             base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
+            base.shutdown = Some(ctx.shutdown.clone());
             mcp::serve(client, base).await?;
             Ok(exit::OK)
         }
@@ -1670,6 +1680,7 @@ async fn run_file_jobs(
         max_tokens,
         skip_safety_guards: false,
         undo_command: record_undo.then(|| command_kind.to_string()),
+        shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
     }
     .with_overrides(&ExecOverrides::default(), Some(&verify));
@@ -1703,6 +1714,7 @@ async fn run_stdin_file_job(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
     };
     let report = ops::run_in_memory_job(&client, &job, original, &opts).await;
@@ -2454,6 +2466,62 @@ fn handle_run_error(
     }
 }
 
+#[cfg(unix)]
+async fn wait_unix_signal(
+    sigint: &mut Option<tokio::signal::unix::Signal>,
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+) -> Option<u8> {
+    tokio::select! {
+        res = async {
+            match sigint.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => res.map(|_| exit::SIGINT),
+        res = async {
+            match sigterm.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => res.map(|_| exit::SIGTERM),
+    }
+}
+
+fn spawn_shutdown_listener() -> ops::ShutdownRx {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigint = signal(SignalKind::interrupt()).ok();
+        let sigterm = signal(SignalKind::terminate()).ok();
+        if sigint.is_some() || sigterm.is_some() {
+            tokio::spawn(async move {
+                let mut sigint = sigint;
+                let mut sigterm = sigterm;
+                if let Some(first) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                    let _ = tx.send(Some(first));
+                    // A second signal during cleanup exits promptly to avoid deadlock.
+                    if let Some(second) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                        std::process::exit(i32::from(second));
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = tx.send(Some(exit::SIGINT));
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(i32::from(exit::SIGINT));
+                }
+            }
+        });
+    }
+    rx
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = match cli_command()
@@ -2503,16 +2571,21 @@ async fn main() -> ExitCode {
             &mut std::io::stderr(),
         ));
     }
+    let shutdown = spawn_shutdown_listener();
     let json = cli.global.json;
-    match run(cli).await {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => ExitCode::from(handle_run_error(
-            &e,
-            json,
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        )),
+    let code = match run(cli, shutdown.clone()).await {
+        Ok(code) => code,
+        Err(e) => handle_run_error(&e, json, &mut std::io::stdout(), &mut std::io::stderr()),
+    };
+    if let Some(sig) = *shutdown.borrow() {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // `tokio::io::stdin()` reads on a blocking thread that cannot be
+        // cancelled while stdin remains open; all cleanup and rollback have
+        // already completed above, so exit directly with the signal code.
+        std::process::exit(i32::from(sig));
     }
+    ExitCode::from(code)
 }
 
 #[cfg(test)]

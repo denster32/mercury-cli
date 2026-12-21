@@ -121,6 +121,8 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |
+| 130 | Interrupted by `SIGINT` (active verify stopped and changes rolled back) |
+| 143 | Terminated by `SIGTERM` (active verify stopped and changes rolled back) |
 
 Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
 
