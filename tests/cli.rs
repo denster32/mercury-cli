@@ -13111,6 +13111,305 @@ fn init_mcp_cursor_and_claude_support_project_and_global_configs() {
 }
 
 #[test]
+fn init_mcp_vscode_windsurf_gemini_and_zed_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg_config = dir.path().join("xdg-config");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg_config).unwrap();
+
+    // Seed existing project .vscode/mcp.json with another server.
+    let vscode_local = dir.path().join(".vscode").join("mcp.json");
+    std::fs::create_dir_all(vscode_local.parent().unwrap()).unwrap();
+    std::fs::write(
+        &vscode_local,
+        r#"{"servers":{"existing":{"command":"foo","args":["bar"]}}}"#,
+    )
+    .unwrap();
+
+    // Seed existing project .gemini/settings.json and .zed/settings.json with unrelated keys.
+    let gemini_local = dir.path().join(".gemini").join("settings.json");
+    std::fs::create_dir_all(gemini_local.parent().unwrap()).unwrap();
+    std::fs::write(&gemini_local, r#"{"theme":"dark"}"#).unwrap();
+
+    let zed_local = dir.path().join(".zed").join("settings.json");
+    std::fs::create_dir_all(zed_local.parent().unwrap()).unwrap();
+    std::fs::write(&zed_local, r#"{"tab_size":4}"#).unwrap();
+
+    let secret = "or-secret-key-4242";
+    let local_url = "http://127.0.0.1:30000/v1";
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("OPENROUTER_API_KEY", secret)
+            .env("MERCURY_LOCAL_URL", local_url)
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // 1. VS Code rejects --global as a usage error (exit code 2).
+    let vscode_global_err = make_cmd()
+        .args(["init", "--mcp", "vscode", "--global"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(String::from_utf8_lossy(&vscode_global_err.stderr).contains("--global"));
+
+    // VS Code --dry-run does not modify .vscode/mcp.json and does not leak secret.
+    let vscode_before = std::fs::read_to_string(&vscode_local).unwrap();
+    let vscode_dry = make_cmd()
+        .args(["init", "--mcp", "vscode", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(!String::from_utf8_lossy(&vscode_dry.stdout).contains(secret));
+    assert_eq!(
+        std::fs::read_to_string(&vscode_local).unwrap(),
+        vscode_before
+    );
+
+    // VS Code real write uses "servers" root key and ${env:NAME} secret reference.
+    let vscode_out = make_cmd()
+        .args(["init", "--mcp", "vscode", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let vscode_text = String::from_utf8(vscode_out.stdout).unwrap();
+    assert!(!vscode_text.contains(secret));
+    let vscode_json: Value = serde_json::from_str(&vscode_text).unwrap();
+    assert_eq!(vscode_json["ok"], true);
+    assert_eq!(vscode_json["host"], "vscode");
+    assert_eq!(vscode_json["changed"], true);
+    assert_eq!(vscode_json["written"], true);
+
+    let vscode_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&vscode_local).unwrap()).unwrap();
+    assert_eq!(vscode_file["servers"]["existing"]["command"], "foo");
+    assert_eq!(vscode_file["servers"]["mercury"]["args"], json!(["mcp"]));
+    assert_eq!(
+        vscode_file["servers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        "${env:OPENROUTER_API_KEY}"
+    );
+    assert_eq!(
+        vscode_file["servers"]["mercury"]["env"]["MERCURY_LOCAL_URL"],
+        local_url
+    );
+    assert!(!std::fs::read_to_string(&vscode_local)
+        .unwrap()
+        .contains(secret));
+
+    // VS Code idempotent rerun.
+    let vscode_rerun: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "vscode", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(vscode_rerun["changed"], false);
+    assert_eq!(vscode_rerun["written"], false);
+
+    // 2. Windsurf writes user-scoped ~/.codeium/windsurf/mcp_config.json with literal secret.
+    let windsurf_cfg = home
+        .join(".codeium")
+        .join("windsurf")
+        .join("mcp_config.json");
+    let windsurf_dry = make_cmd()
+        .args(["init", "--mcp", "windsurf", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(!String::from_utf8_lossy(&windsurf_dry.stdout).contains(secret));
+    assert!(!windsurf_cfg.exists());
+
+    let windsurf_out = make_cmd()
+        .args(["init", "--mcp", "windsurf", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let windsurf_text = String::from_utf8(windsurf_out.stdout).unwrap();
+    assert!(!windsurf_text.contains(secret));
+    let windsurf_json: Value = serde_json::from_str(&windsurf_text).unwrap();
+    assert_eq!(windsurf_json["ok"], true);
+    assert_eq!(windsurf_json["host"], "windsurf");
+    assert_eq!(windsurf_json["path"], windsurf_cfg.display().to_string());
+    assert_eq!(windsurf_json["changed"], true);
+    assert_eq!(windsurf_json["written"], true);
+
+    let windsurf_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&windsurf_cfg).unwrap()).unwrap();
+    assert_eq!(
+        windsurf_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        secret
+    );
+
+    let windsurf_rerun: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "windsurf", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(windsurf_rerun["changed"], false);
+    assert_eq!(windsurf_rerun["written"], false);
+
+    // 3. Gemini CLI project-local (.gemini/settings.json) uses ${NAME} and preserves unrelated keys.
+    let gemini_dry = make_cmd()
+        .args(["init", "--mcp", "gemini", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(!String::from_utf8_lossy(&gemini_dry.stdout).contains(secret));
+
+    let gemini_out: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "gemini", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(gemini_out["ok"], true);
+    assert_eq!(gemini_out["host"], "gemini");
+    assert_eq!(gemini_out["changed"], true);
+    assert_eq!(gemini_out["written"], true);
+
+    let gemini_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gemini_local).unwrap()).unwrap();
+    assert_eq!(gemini_file["theme"], "dark");
+    assert_eq!(
+        gemini_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        "${OPENROUTER_API_KEY}"
+    );
+    assert!(!std::fs::read_to_string(&gemini_local)
+        .unwrap()
+        .contains(secret));
+
+    // Gemini CLI global (~/.gemini/settings.json) stores literal secret.
+    let gemini_global = home.join(".gemini").join("settings.json");
+    let gemini_global_out: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "gemini", "--global", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        gemini_global_out["path"],
+        gemini_global.display().to_string()
+    );
+    let gemini_global_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gemini_global).unwrap()).unwrap();
+    assert_eq!(
+        gemini_global_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        secret
+    );
+
+    let gemini_rerun: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "gemini", "--global", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(gemini_rerun["changed"], false);
+    assert_eq!(gemini_rerun["written"], false);
+
+    // 4. Zed project-local (.zed/settings.json) uses "context_servers" and omits secret keys.
+    let zed_dry = make_cmd()
+        .args(["init", "--mcp", "zed", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(!String::from_utf8_lossy(&zed_dry.stdout).contains(secret));
+
+    let zed_out: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "zed", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(zed_out["ok"], true);
+    assert_eq!(zed_out["host"], "zed");
+    assert_eq!(zed_out["env_keys"], json!(["MERCURY_LOCAL_URL"]));
+    assert_eq!(zed_out["changed"], true);
+    assert_eq!(zed_out["written"], true);
+
+    let zed_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&zed_local).unwrap()).unwrap();
+    assert_eq!(zed_file["tab_size"], 4);
+    assert_eq!(
+        zed_file["context_servers"]["mercury"]["args"],
+        json!(["mcp"])
+    );
+    assert!(zed_file["context_servers"]["mercury"]["env"]
+        .get("OPENROUTER_API_KEY")
+        .is_none());
+    assert_eq!(
+        zed_file["context_servers"]["mercury"]["env"]["MERCURY_LOCAL_URL"],
+        local_url
+    );
+    assert!(!std::fs::read_to_string(&zed_local)
+        .unwrap()
+        .contains(secret));
+
+    // Zed global ($XDG_CONFIG_HOME/zed/settings.json) stores literal secret.
+    let zed_global = xdg_config.join("zed").join("settings.json");
+    let zed_global_out: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "zed", "--global", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(zed_global_out["path"], zed_global.display().to_string());
+    let zed_global_file: Value =
+        serde_json::from_str(&std::fs::read_to_string(&zed_global).unwrap()).unwrap();
+    assert_eq!(
+        zed_global_file["context_servers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
+        secret
+    );
+
+    let zed_rerun: Value = serde_json::from_slice(
+        &make_cmd()
+            .args(["init", "--mcp", "zed", "--global", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(zed_rerun["changed"], false);
+    assert_eq!(zed_rerun["written"], false);
+}
+
+#[test]
 fn init_mcp_codex_preserves_comments_blank_lines_and_key_order() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
