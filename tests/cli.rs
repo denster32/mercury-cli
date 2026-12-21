@@ -15521,3 +15521,312 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     );
     assert_eq!(stub.count(), 32);
 }
+
+#[test]
+fn non_tty_stderr_emits_no_progress_across_all_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_a = dir.path().join("a.rs");
+    let edit_b = dir.path().join("b.rs");
+    let fill_a = dir.path().join("fill.rs");
+    std::fs::write(&edit_a, "fn a() {}\n").unwrap();
+    std::fs::write(&edit_b, "fn b() {}\n").unwrap();
+    std::fs::write(&fill_a, "fn f() {\n    // MERCURY:FILL body\n}\n").unwrap();
+
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("Reply with the single word: ok") {
+            (200, reply("ok"))
+        } else if prompt.contains("Rename the function `add` to `sum_pair`") {
+            (
+                200,
+                reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+            )
+        } else {
+            (200, reply("```rust\nfn updated() {}\n```"))
+        }
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["alpha", "beta"]
+[providers.alpha]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = true
+[providers.beta]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = false
+"#,
+            url = stub.url
+        ),
+    );
+
+    let batch_file = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &batch_file,
+        format!(
+            "{}\n{}\n",
+            json!({ "id": "first", "op": "gen", "prompt": "one" }),
+            json!({ "id": "second", "op": "gen", "prompt": "two" }),
+        ),
+    )
+    .unwrap();
+
+    let verify_cmd = if cfg!(windows) {
+        "cmd /C exit 0"
+    } else {
+        "true"
+    };
+    let cases: [&[&str]; 5] = [
+        &[
+            "edit", "a.rs", "b.rs", "-i", "update", "--verify", verify_cmd,
+        ],
+        &["fill", "fill.rs"],
+        &["batch", "jobs.jsonl"],
+        &["bench", "--runs", "1"],
+        &["doctor"],
+    ];
+
+    for args in cases {
+        let out = mercury(dir.path(), &cfg)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains('\r') && !stderr.contains("\x1b["),
+            "non-TTY stderr for {args:?} must not emit CR/ANSI progress: {stderr:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn run_with_pty_stderr(
+    dir: &Path,
+    cfg: &Path,
+    args: &[&str],
+) -> (std::process::ExitStatus, String, String) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::Stdio;
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+
+    let mut master_file = std::fs::File::from(master);
+    let reader = thread::spawn(move || {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match master_file.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    });
+
+    let mut child = {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("mercury"));
+        cmd.current_dir(dir)
+            .arg("--config")
+            .arg(cfg)
+            .args(args)
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_PROFILE")
+            .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_VERBOSE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(slave));
+        cmd.spawn().expect("spawn mercury with pty stderr")
+    };
+
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let status = child.wait().expect("wait mercury");
+    let stderr = reader.join().expect("join pty stderr reader");
+    (status, stdout, stderr)
+}
+
+#[cfg(unix)]
+#[test]
+fn tty_stderr_shows_and_clears_progress_across_all_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(
+        dir.path().join("fill.rs"),
+        "fn f() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("Reply with the single word: ok") {
+            (200, reply("ok"))
+        } else if prompt.contains("Rename the function `add` to `sum_pair`") {
+            (
+                200,
+                reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+            )
+        } else {
+            (200, reply("```rust\nfn updated() {}\n```"))
+        }
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["alpha", "beta"]
+[providers.alpha]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = true
+[providers.beta]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = false
+"#,
+            url = stub.url
+        ),
+    );
+    std::fs::write(
+        dir.path().join("jobs.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({ "id": "first", "op": "gen", "prompt": "one" }),
+            json!({ "id": "second", "op": "gen", "prompt": "two" }),
+        ),
+    )
+    .unwrap();
+
+    // 1. edit + --verify heartbeat
+    let (status, stdout, stderr) = run_with_pty_stderr(
+        dir.path(),
+        &cfg,
+        &[
+            "edit",
+            "a.rs",
+            "b.rs",
+            "-i",
+            "update",
+            "--verify",
+            "sleep 0.35",
+        ],
+    );
+    assert!(status.success(), "edit failed: {stderr:?}");
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("mercury: editing 0/2 files ("),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains("mercury: editing 2/2 files ("),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("mercury: verifying ("), "{stderr:?}");
+    let clear_pos = stderr.rfind("\r\x1b[K").expect("progress line cleared");
+    let stats_pos = stderr
+        .rfind("mercury: verify passed:")
+        .expect("verify status printed");
+    assert!(
+        clear_pos < stats_pos,
+        "progress line must clear before final report: {stderr:?}"
+    );
+
+    // 2. fill
+    let (status, stdout, stderr) = run_with_pty_stderr(dir.path(), &cfg, &["fill", "fill.rs"]);
+    assert!(status.success(), "fill failed: {stderr:?}");
+    assert!(
+        stdout.contains("fn updated() {}"),
+        "unexpected fill diff: {stdout}"
+    );
+    assert!(stderr.contains("mercury: filling 1/1 file ("), "{stderr:?}");
+    assert!(stderr.contains("\r\x1b[K"), "{stderr:?}");
+
+    // 3. batch (deterministic order preserved)
+    let (status, stdout, stderr) = run_with_pty_stderr(dir.path(), &cfg, &["batch", "jobs.jsonl"]);
+    assert!(status.success(), "batch failed: {stderr:?}");
+    let ids: Vec<String> = stdout
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids, vec!["first", "second"]);
+    assert!(stderr.contains("mercury: running 2/2 jobs ("), "{stderr:?}");
+    assert!(stderr.contains("\r\x1b[K"), "{stderr:?}");
+
+    // 4. bench (deterministic provider order preserved)
+    let (status, stdout, stderr) = run_with_pty_stderr(dir.path(), &cfg, &["bench", "--runs", "1"]);
+    assert!(status.success(), "bench failed: {stderr:?}");
+    let alpha_pos = stdout.find("alpha").expect("alpha row");
+    let beta_pos = stdout.find("beta").expect("beta row");
+    assert!(alpha_pos < beta_pos, "bench order changed: {stdout}");
+    assert!(
+        stderr.contains("mercury: benchmarking ") && stderr.contains(" providers ("),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("\r\x1b[K"), "{stderr:?}");
+
+    // 5. doctor (deterministic provider order preserved)
+    let (status, stdout, stderr) = run_with_pty_stderr(dir.path(), &cfg, &["doctor"]);
+    assert!(status.success(), "doctor failed: {stderr:?}");
+    let alpha_pos = stdout.find("alpha").expect("alpha row");
+    let beta_pos = stdout.find("beta").expect("beta row");
+    assert!(alpha_pos < beta_pos, "doctor order changed: {stdout}");
+    assert!(
+        stderr.contains("mercury: probing ") && stderr.contains(" providers ("),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("\r\x1b[K"), "{stderr:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn tty_stderr_progress_suppressed_by_quiet_json_and_verbose() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nfn b() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    for flag in ["--quiet", "--json", "--verbose"] {
+        let (status, _stdout, stderr) = run_with_pty_stderr(
+            dir.path(),
+            &cfg,
+            &[flag, "edit", "a.rs", "-i", "rename a to b"],
+        );
+        assert!(status.success(), "edit {flag} failed: {stderr:?}");
+        assert!(
+            !stderr.contains("\x1b[K") && !stderr.contains("mercury: editing "),
+            "TTY stderr with {flag} must suppress progress: {stderr:?}"
+        );
+    }
+}

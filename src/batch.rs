@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 use crate::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
 };
+use crate::progress::ProgressCounter;
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
 use crate::UsageError;
@@ -455,6 +456,7 @@ pub(crate) async fn run_with_report_and_normalized(
         write: false,
         verify: None,
         concurrency: opts.concurrency,
+        progress: None,
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -487,6 +489,7 @@ pub(crate) async fn run_with_report_and_normalized(
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let stop = AtomicBool::new(false);
     let fail_fast = opts.fail_fast;
+    let counter = ProgressCounter::start(opts.progress.clone(), "running", jobs.len(), "jobs");
     let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
         jobs.into_iter().zip(dups),
         concurrency,
@@ -495,6 +498,7 @@ pub(crate) async fn run_with_report_and_normalized(
             let mut per_job = base_per_job.clone();
             let stop = &stop;
             let sem = Arc::clone(&sem);
+            let counter = &counter;
             async move {
                 let outcome = match job {
                     Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
@@ -626,10 +630,12 @@ pub(crate) async fn run_with_report_and_normalized(
                 if fail_fast && !outcome.is_ok() {
                     stop.store(true, Ordering::Release);
                 }
+                counter.inc();
                 outcome
             }
         },
         |(job, _dup)| {
+            counter.inc();
             JobOutcome::Json(json!({
                 "id": job.id().clone(),
                 "ok": false,
@@ -1964,5 +1970,72 @@ mod tests {
             "expected concurrent execution, got peak={observed_peak}"
         );
         assert_eq!(server.count(), 12);
+    }
+
+    #[tokio::test]
+    async fn batch_emits_job_progress_without_nested_file_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_path = dir.path().join("a.rs");
+        std::fs::write(&edit_path, "fn a() {}\n").unwrap();
+
+        let server = crate::test_support::MockServer::start(|_n| {
+            (
+                200,
+                crate::test_support::ok_completion_body("```rust\nfn b() {}\n```"),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let input = [
+            json!({ "id": "e1", "op": "edit", "file": edit_path, "instruction": "update" }),
+            json!({ "id": "g1", "op": "gen", "prompt": "say hi" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let jobs = parse(&input).await.unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let opts = RunOptions {
+            concurrency: 2,
+            progress: Some(crate::progress::ProgressSink::new(move |ev| {
+                sink_events.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        };
+        let report = run_with_report(&client, jobs, &opts).await;
+        assert_eq!(report.results.len(), 2);
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                crate::progress::ProgressEvent::Progress {
+                    phase: "running",
+                    done: 0,
+                    total: 2,
+                    unit: "jobs",
+                },
+                crate::progress::ProgressEvent::Progress {
+                    phase: "running",
+                    done: 1,
+                    total: 2,
+                    unit: "jobs",
+                },
+                crate::progress::ProgressEvent::Progress {
+                    phase: "running",
+                    done: 2,
+                    total: 2,
+                    unit: "jobs",
+                },
+            ]
+        );
     }
 }

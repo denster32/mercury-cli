@@ -20,6 +20,7 @@ use mercury::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
     VerifyReport,
 };
+use mercury::progress::{self, ProgressCounter, ProgressLine};
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 use mercury::UsageError;
@@ -388,6 +389,15 @@ impl Ctx {
 
     fn concurrency(&self) -> usize {
         self.g.concurrency.unwrap_or(self.cfg.concurrency).max(1)
+    }
+
+    fn progress(&self) -> ProgressLine {
+        ProgressLine::stderr(progress::should_enable(
+            std::io::stderr().is_terminal(),
+            self.g.quiet,
+            self.g.json,
+            self.g.verbose,
+        ))
     }
 
     fn stats(&self, line: &str) {
@@ -1148,6 +1158,7 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let client = ctx.client()?;
             let verify = apply.into_verify_options();
+            let progress = ctx.progress();
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
@@ -1157,11 +1168,13 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                progress: progress.sink(),
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
             let report = batch::run_with_report(&client, jobs, &opts).await;
+            progress.clear();
             let failed = report
                 .results
                 .iter()
@@ -1391,6 +1404,7 @@ async fn run_file_jobs(
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
     let client = ctx.client()?;
+    let progress = ctx.progress();
     let opts = RunOptions {
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
@@ -1399,10 +1413,12 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        progress: progress.sink(),
         ..Default::default()
     }
     .with_overrides(&ExecOverrides::default(), Some(&verify));
     let report = ops::run_jobs(&client, &jobs, &opts).await;
+    progress.clear();
     Ok(print_report(ctx, &report, write))
 }
 
@@ -1651,10 +1667,13 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         ),
     );
     let auto = ctx.cfg.candidates(Some("auto")).ok();
+    let progress = ctx.progress();
+    let counter = ProgressCounter::start(progress.sink(), "probing", targets.len(), "providers");
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
     let probes = targets.into_iter().map(|(name, mut provider)| {
         let auto = &auto;
         let extra = &extra;
+        let counter = &counter;
         async move {
             provider.apply_model_override(ctx.g.model.as_deref());
             let mut row = json!({
@@ -1701,11 +1720,14 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             row["in_auto"] = json!(auto
                 .as_ref()
                 .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
+            counter.inc();
             (name, row, ok)
         }
     });
+    let results = futures::future::join_all(probes).await;
+    progress.clear();
     let mut any_ok = false;
-    for (name, row, ok) in futures::future::join_all(probes).await {
+    for (name, row, ok) in results {
         any_ok |= ok;
         if !ctx.g.json {
             println!(
@@ -1740,6 +1762,7 @@ fn print_no_provider_hints() {
 }
 
 async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
+    let progress = ctx.progress();
     let opts = BenchOptions {
         provider: ctx.g.provider.clone(),
         model: ctx.g.model.clone(),
@@ -1750,8 +1773,10 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         runs,
         verbose: ctx.g.verbose,
         concurrency: ctx.concurrency(),
+        progress: progress.sink(),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
+    progress.clear();
     let (probed, passed, completed) = bench::summarize(&report.providers);
     if ctx.g.json {
         println!("{}", serde_json::to_string_pretty(&report)?);

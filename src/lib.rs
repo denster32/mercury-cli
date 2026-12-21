@@ -15,6 +15,7 @@ pub mod logs;
 pub mod mcp;
 pub mod mcp_setup;
 pub mod ops;
+pub mod progress;
 pub mod provider;
 pub mod tasks;
 #[cfg(test)]

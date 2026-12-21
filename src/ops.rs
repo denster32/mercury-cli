@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 
+use crate::progress::{ProgressCounter, ProgressEvent, ProgressSink};
 use crate::provider::{Client, Message, RequestEstimate, Usage};
 use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
@@ -245,6 +246,7 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
+    pub progress: Option<ProgressSink>,
 }
 
 impl RunOptions {
@@ -947,7 +949,17 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
     Ok(lines)
 }
 
+const VERIFY_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
+    run_verify_with_progress(command, timeout, None).await
+}
+
+pub(crate) async fn run_verify_with_progress(
+    command: &str,
+    timeout: Duration,
+    progress: Option<&ProgressSink>,
+) -> VerifyReport {
     let started = Instant::now();
     #[cfg(windows)]
     let mut cmd = {
@@ -1009,7 +1021,34 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
         }
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
+    let wait_res = {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let wait_fut = child.wait();
+        tokio::pin!(wait_fut);
+        let sleep_fut = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep_fut);
+        let mut ticker = progress.map(|_| {
+            let mut iv = tokio::time::interval(VERIFY_HEARTBEAT_INTERVAL);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv
+        });
+        loop {
+            tokio::select! {
+                res = &mut wait_fut => break Ok(res),
+                _ = &mut sleep_fut => break Err(()),
+                _ = async { ticker.as_mut().expect("ticker guarded").tick().await }, if ticker.is_some() => {
+                    if let Some(p) = progress {
+                        p.emit(ProgressEvent::Phase {
+                            phase: "verifying",
+                            elapsed: started.elapsed(),
+                        });
+                    }
+                }
+            }
+        }
+    };
+
+    match wait_res {
         Err(_) => {
             terminate_process_group(&mut child).await;
             stdout_task.abort();
@@ -1154,7 +1193,8 @@ async fn verify_and_rollback(
         return None;
     }
     let cmd = opts.verify.as_deref()?;
-    let mut report = run_verify(cmd, opts.verify_timeout).await;
+    let mut report =
+        run_verify_with_progress(cmd, opts.verify_timeout, opts.progress.as_ref()).await;
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
     if !report.passed {
@@ -1333,14 +1373,24 @@ where
     };
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
+    let phase = if !jobs.is_empty() && jobs.iter().all(|j| matches!(j.task, FileTask::Fill { .. }))
+    {
+        "filling"
+    } else {
+        "editing"
+    };
+    let counter = ProgressCounter::start(opts.progress.clone(), phase, jobs.len(), "files");
     let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
         let dup = dups[i].clone();
         let sem = Arc::clone(&sem);
+        let counter = &counter;
         async move {
-            match dup {
+            let report = match dup {
                 Some(e) => failed(&jobs[i].path, e),
                 None => run_one(client, &jobs[i], opts, &sem).await,
-            }
+            };
+            counter.inc();
+            report
         }
     })
     .await;
@@ -4318,5 +4368,153 @@ mod order_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn run_jobs_emits_edit_and_fill_progress_and_verify_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+
+        let server = crate::test_support::MockServer::start(|_n| {
+            (
+                200,
+                crate::test_support::ok_completion_body("```rust\nfn updated() {}\n```"),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let opts = RunOptions {
+            write: true,
+            verify: Some(if cfg!(windows) {
+                "ping -n 2 127.0.0.1 > nul".into()
+            } else {
+                "sleep 0.35".into()
+            }),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 2,
+            progress: Some(ProgressSink::new(move |ev| {
+                sink_events.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        };
+        let jobs = vec![
+            FileJob {
+                path: a.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: b.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+        ];
+        let report = run_jobs(&client, &jobs, &opts).await;
+        assert!(report.ok, "expected edit+verify ok: {report:?}");
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded[0],
+            ProgressEvent::Progress {
+                phase: "editing",
+                done: 0,
+                total: 2,
+                unit: "files",
+            }
+        );
+        assert!(recorded.contains(&ProgressEvent::Progress {
+            phase: "editing",
+            done: 1,
+            total: 2,
+            unit: "files",
+        }));
+        assert!(recorded.contains(&ProgressEvent::Progress {
+            phase: "editing",
+            done: 2,
+            total: 2,
+            unit: "files",
+        }));
+        let verify_ticks = recorded
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ProgressEvent::Phase {
+                        phase: "verifying",
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            verify_ticks >= 2,
+            "expected >=2 verifying heartbeat ticks, got {recorded:?}"
+        );
+
+        // Verify fill jobs use the "filling" phase.
+        std::fs::write(&a, "fn a() {\n    // MERCURY:FILL body\n}\n").unwrap();
+        let fill_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fill_sink = Arc::clone(&fill_events);
+        let fill_opts = RunOptions {
+            concurrency: 1,
+            progress: Some(ProgressSink::new(move |ev| {
+                fill_sink.lock().unwrap().push(ev);
+            })),
+            ..Default::default()
+        };
+        let fill_jobs = vec![FileJob {
+            path: a,
+            task: FileTask::Fill {
+                marker: None,
+                hint: None,
+                system: None,
+                no_instructions: false,
+            },
+        }];
+        let fill_report = run_jobs(&client, &fill_jobs, &fill_opts).await;
+        assert!(fill_report.ok);
+        let fill_recorded = fill_events.lock().unwrap().clone();
+        assert_eq!(
+            fill_recorded,
+            vec![
+                ProgressEvent::Progress {
+                    phase: "filling",
+                    done: 0,
+                    total: 1,
+                    unit: "files",
+                },
+                ProgressEvent::Progress {
+                    phase: "filling",
+                    done: 1,
+                    total: 1,
+                    unit: "files",
+                },
+            ]
+        );
     }
 }

@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::config::{self, Config, Provider};
+use crate::progress::{ProgressCounter, ProgressSink};
 use crate::provider::{ChatOptions, Client, Ledger, Message, Usage};
 use crate::tasks;
 
@@ -37,6 +38,7 @@ pub struct BenchOptions {
     pub runs: u32,
     pub verbose: bool,
     pub concurrency: usize,
+    pub progress: Option<ProgressSink>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -189,8 +191,20 @@ pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport>
         config::validate_profile(&targets, pr)?;
     }
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
+    let counter = ProgressCounter::start(
+        opts.progress.clone(),
+        "benchmarking",
+        targets.len(),
+        "providers",
+    );
     let providers = crate::ops::run_unordered_in_order(targets, opts.concurrency, |(n, p)| {
-        probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target)
+        let ledger = Arc::clone(&ledger);
+        let counter = &counter;
+        async move {
+            let row = probe_provider(cfg, n, p, opts, ledger, explicit_target).await;
+            counter.inc();
+            row
+        }
     })
     .await;
     let (probed, passed, _) = summarize(&providers);
@@ -414,5 +428,78 @@ mod tests {
         assert!(lines[3].contains("down-model"));
         assert!(!lines[3].contains("error (0/3)"));
         assert!(lines[3].contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn run_bench_emits_provider_progress_events() {
+        let server = crate::test_support::MockServer::start(|_n| {
+            (
+                200,
+                crate::test_support::ok_completion_body(
+                    "```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```",
+                ),
+            )
+        });
+        let raw_cfg = format!(
+            r#"default = "auto"
+fallback = ["p1", "p2"]
+[providers.p1]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = true
+[providers.p2]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = false
+"#,
+            url = server.url
+        );
+        let mut cfg = Config::from_file(toml::from_str(&raw_cfg).unwrap(), Vec::new()).unwrap();
+        cfg.providers.retain(|k, _| k == "p1" || k == "p2");
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let opts = BenchOptions {
+            provider: None,
+            model: None,
+            profile: None,
+            extra: serde_json::Map::new(),
+            temperature: None,
+            max_cost: None,
+            runs: 1,
+            verbose: false,
+            concurrency: 2,
+            progress: Some(ProgressSink::new(move |ev| {
+                sink_events.lock().unwrap().push(ev);
+            })),
+        };
+        let report = run_bench(&cfg, &opts).await.unwrap();
+        assert!(report.ok);
+        assert_eq!(report.providers.len(), 2);
+
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                crate::progress::ProgressEvent::Progress {
+                    phase: "benchmarking",
+                    done: 0,
+                    total: 2,
+                    unit: "providers",
+                },
+                crate::progress::ProgressEvent::Progress {
+                    phase: "benchmarking",
+                    done: 1,
+                    total: 2,
+                    unit: "providers",
+                },
+                crate::progress::ProgressEvent::Progress {
+                    phase: "benchmarking",
+                    done: 2,
+                    total: 2,
+                    unit: "providers",
+                },
+            ]
+        );
     }
 }
