@@ -951,11 +951,15 @@ async fn call_tool(
                     "`schema` cannot be combined with `code_only`"
                 )));
             }
-            let schema = parsed
-                .schema
-                .map(SchemaInput::resolve_compiled)
-                .transpose()
-                .map_err(McpError::ToolExecution)?;
+            let schema = match parsed.schema {
+                Some(input) => Some(
+                    input
+                        .resolve_compiled_async()
+                        .await
+                        .map_err(McpError::ToolExecution)?,
+                ),
+                None => None,
+            };
             let client = client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
                 .map_err(McpError::ToolExecution)?;
@@ -1307,6 +1311,140 @@ mod tests {
             .unwrap()
             .expect("tools/call should return a response");
         assert_eq!(gen_reply["id"], 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_completes_while_generate_schema_read_blocks_on_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("schema.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let client = Arc::new(client);
+        let base = Arc::new(default_options(4));
+
+        let gen_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "hello",
+                    "schema": fifo.to_string_lossy()
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let gen_task = tokio::spawn(async move { handle(&c, &b, &gen_msg).await });
+
+        // Let gen_task enter SchemaInput::resolve_compiled_async and block in the OS
+        // open() syscall on the blocking pool waiting for a FIFO writer.
+        tokio::task::yield_now().await;
+
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        let ping_reply =
+            tokio::time::timeout(Duration::from_secs(2), handle(&client, &base, &ping_msg))
+                .await
+                .expect("ping must not be blocked by generate schema reading")
+                .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 2, "result": {} })
+        );
+
+        // Unblock the FIFO reader with a valid schema so gen_task finishes cleanly.
+        let schema_json =
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#;
+        let writer = tokio::task::spawn_blocking(move || std::fs::write(&fifo, schema_json));
+        writer.await.unwrap().unwrap();
+        let gen_reply = tokio::time::timeout(Duration::from_secs(2), gen_task)
+            .await
+            .expect("gen_task should finish after FIFO closes")
+            .unwrap()
+            .expect("tools/call should return a response");
+        assert_eq!(gen_reply["id"], 1);
+        assert_eq!(
+            gen_reply["result"]["isError"], false,
+            "unexpected reply: {gen_reply}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_completes_while_batch_schema_read_blocks_on_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("batch_schema.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let (client, _) = crate::test_support::mock_client(r#"{"ok":true}"#);
+        let client = Arc::new(client);
+        let base = Arc::new(default_options(4));
+
+        let batch_msg = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_batch",
+                "arguments": {
+                    "jobs": [
+                        {
+                            "id": "j1",
+                            "op": "gen",
+                            "prompt": "hello",
+                            "schema": fifo.to_string_lossy()
+                        }
+                    ]
+                }
+            }
+        });
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&base);
+        let batch_task = tokio::spawn(async move { handle(&c, &b, &batch_msg).await });
+
+        // Let batch_task enter resolve_cached_schema -> resolve_compiled_async and block
+        // in the OS open() syscall on the blocking pool waiting for a FIFO writer.
+        tokio::task::yield_now().await;
+
+        let ping_msg = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        let ping_reply =
+            tokio::time::timeout(Duration::from_secs(2), handle(&client, &base, &ping_msg))
+                .await
+                .expect("ping must not be blocked by batch schema reading")
+                .expect("ping should return a response");
+        assert_eq!(
+            ping_reply,
+            json!({ "jsonrpc": "2.0", "id": 2, "result": {} })
+        );
+
+        // Unblock the FIFO reader with a valid schema so batch_task finishes cleanly.
+        let schema_json =
+            r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#;
+        let writer = tokio::task::spawn_blocking(move || std::fs::write(&fifo, schema_json));
+        writer.await.unwrap().unwrap();
+        let batch_reply = tokio::time::timeout(Duration::from_secs(2), batch_task)
+            .await
+            .expect("batch_task should finish after FIFO closes")
+            .unwrap()
+            .expect("tools/call should return a response");
+        assert_eq!(batch_reply["id"], 1);
+        assert_eq!(
+            batch_reply["result"]["isError"], false,
+            "unexpected reply: {batch_reply}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2230,6 +2368,61 @@ mod tests {
                 .unwrap_or("")
                 .contains("timed out after 0s"),
             "got: {verify}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    }
+
+    #[tokio::test]
+    async fn mcp_verify_timeout_includes_captured_output_tail_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+
+        let (client, _) = crate::test_support::mock_client("```\nnew\n```");
+        let base = default_options(1);
+
+        let verify_cmd = if cfg!(windows) {
+            "(echo verify-stdout-diag)& (echo verify-stderr-diag 1>&2)& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "echo verify-stdout-diag; echo verify-stderr-diag >&2; sleep 10"
+        };
+
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [file.to_string_lossy()],
+                        "instruction": "update",
+                        "verify": verify_cmd,
+                        "verify_timeout": 1
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], true);
+        let verify = &reply["result"]["structuredContent"]["verify"];
+        assert_eq!(verify["passed"], false);
+        let output_tail = verify["output_tail"].as_str().unwrap_or("");
+        assert!(
+            output_tail.starts_with("timed out after 1s\n"),
+            "expected timeout prefix with newline, got: {output_tail:?}"
+        );
+        assert!(
+            output_tail.contains("verify-stdout-diag"),
+            "expected stdout diagnostic in output_tail, got: {output_tail:?}"
+        );
+        assert!(
+            output_tail.contains("verify-stderr-diag"),
+            "expected stderr diagnostic in output_tail, got: {output_tail:?}"
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
     }

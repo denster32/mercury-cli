@@ -57,7 +57,7 @@ Useful flags:
 - `--profile NAME` (or `MERCURY_PROFILE`): pick a sampler profile defined in config (`mercury providers` lists them)—e.g. `--profile fast` for a cheap first draft and `--profile careful` for a slower, more accurate pass.
 - `--extra KEY=VALUE` (repeatable): merge an extra field into the request body (e.g. `--extra steps=32`; values are parsed as JSON when possible).
 - `--max-cost USD`: stop issuing requests once the invocation spends this many USD.
-- `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH`; cannot be combined with `--global`).
+- `--config PATH`: use an explicit config file instead of global + project config (for `mercury init --config PATH`, writes the starter config to `PATH` and cannot be combined with `--global`; with `init --mcp`, loads custom providers from `PATH` and forwards `MERCURY_CONFIG`, with or without `--global`).
 - `--color auto|always|never`: control ANSI color on unified diffs (`auto` respects `NO_COLOR` and only colors a terminal).
 - `--dry-run`: preview resolved targets, assembled prompts, and worst-case USD cost without sending HTTP requests, modifying files, or running `--verify` (for `edit`, `fill`, `gen`, `batch`, `mcp`, and `init --mcp`).
 - `--no-log` (or `MERCURY_NO_LOG=1`): disable appending to the JSONL request log for this invocation.
@@ -97,6 +97,7 @@ mercury init --mcp codex               # ~/.codex/config.toml
 mercury init --mcp cursor              # .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
 mercury init --mcp cursor --dry-run    # preview changes with redacted secrets
 mercury init --mcp codex --json        # structured JSON report (never echoes secret values)
+mercury init --mcp claude --config custom.toml  # load custom providers and forward MERCURY_CONFIG (works with --global)
 ```
 
 Re-running is idempotent; pass `--force` to update a differing existing `mercury` entry.
