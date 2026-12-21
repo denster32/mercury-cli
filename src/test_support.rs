@@ -186,13 +186,15 @@ pub(crate) fn stub_provider(url: &str) -> Provider {
     }
 }
 
+/// Build a `Client` wired to an existing `MockServer` URL.
+pub(crate) fn mock_client_for_url(url: &str) -> Client {
+    Client::new(vec![("stub".into(), stub_provider(url))], Ledger::new(None))
+}
+
 /// Start an OK `MockServer` and return a `Client` wired to it along with the recorded request bodies.
 pub(crate) fn mock_client(reply_text: &str) -> (Client, Arc<Mutex<Vec<Value>>>) {
     let server = MockServer::start_ok(reply_text);
-    let client = Client::new(
-        vec![("stub".into(), stub_provider(&server.url))],
-        Ledger::new(None),
-    );
+    let client = mock_client_for_url(&server.url);
     (client, server.recorded)
 }
 

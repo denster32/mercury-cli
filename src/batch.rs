@@ -150,6 +150,18 @@ fn validate_raw_job_keys(label: &str, value: &Value) -> Result<()> {
             return Err(UsageError::new(format!("{label}: unknown field `{key}`")).into());
         }
     }
+    if obj.contains_key("context") && obj.contains_key("context_files") {
+        return Err(UsageError::new(format!(
+            "{label}: pass either `context` or `context_files`, not both"
+        ))
+        .into());
+    }
+    if obj.contains_key("code") && obj.contains_key("code_only") {
+        return Err(UsageError::new(format!(
+            "{label}: pass either `code` or `code_only`, not both"
+        ))
+        .into());
+    }
     Ok(())
 }
 
