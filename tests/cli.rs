@@ -6528,15 +6528,18 @@ fn mcp_generate_streaming_does_not_block_concurrent_ping() {
         reply_frame["result"]["structuredContent"]["output"],
         "chunk1chunk2"
     );
-    assert_eq!(notes.len(), 2);
-    assert_eq!(notes[0]["method"], "notifications/progress");
-    assert_eq!(notes[0]["params"]["progressToken"], "stream-1");
-    assert_eq!(notes[0]["params"]["progress"], 1);
-    assert_eq!(notes[0]["params"]["message"], "chunk1");
-    assert_eq!(notes[1]["method"], "notifications/progress");
-    assert_eq!(notes[1]["params"]["progressToken"], "stream-1");
-    assert_eq!(notes[1]["params"]["progress"], 2);
-    assert_eq!(notes[1]["params"]["message"], "chunk2");
+    assert!(
+        !notes.is_empty(),
+        "expected at least one progress notification"
+    );
+    let mut streamed = String::new();
+    for (idx, note) in notes.iter().enumerate() {
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "stream-1");
+        assert_eq!(note["params"]["progress"], (idx + 1) as u64);
+        streamed.push_str(note["params"]["message"].as_str().unwrap());
+    }
+    assert_eq!(streamed, "chunk1chunk2");
 
     reader_handle.join().unwrap();
     assert!(child.wait().unwrap().success());
@@ -15520,4 +15523,155 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
         "expected concurrent MCP execution, got peak={observed_peak}"
     );
     assert_eq!(stub.count(), 32);
+}
+
+#[test]
+fn mcp_concurrent_streaming_generate_keeps_ping_latency_low_and_orders_progress_before_reply() {
+    use std::collections::HashMap;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let delta_count = 200usize;
+    let deltas: Vec<String> = (0..delta_count).map(|i| format!("w{i} ")).collect();
+    let expected_text: String = deltas.concat();
+    let sse_body = {
+        let refs: Vec<&str> = deltas.iter().map(String::as_str).collect();
+        sse(&refs, "stop")
+    };
+
+    let stub = Stub::start(move |_, _| (200, sse_body.clone()));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&cfg)
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["-j", "8", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let reader_handle = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let _ = frame_tx.send((Instant::now(), frame));
+        }
+    });
+
+    // Warm up the server with an initial ping so startup time is excluded.
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1000, "method": "ping"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let (_, warmup) = frame_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("warmup ping reply");
+    assert_eq!(warmup["id"], 1000);
+
+    let stream_count = 8u64;
+    for id in 1..=stream_count {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_generate",
+                    "arguments": { "prompt": format!("stream-{id}") },
+                    "_meta": { "progressToken": format!("tok-{id}") }
+                }
+            })
+        )
+        .unwrap();
+    }
+    let ping_sent = Instant::now();
+    for ping_id in 1001..=1004u64 {
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": ping_id, "method": "ping"})
+        )
+        .unwrap();
+    }
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let mut ping_latencies = Vec::new();
+    let mut progress_by_token: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut replies_seen: HashMap<u64, Value> = HashMap::new();
+
+    while let Ok((arrived_at, frame)) = frame_rx.recv_timeout(Duration::from_secs(10)) {
+        if frame.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+            let token = frame["params"]["progressToken"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let call_id: u64 = token.strip_prefix("tok-").unwrap().parse().unwrap();
+            assert!(
+                !replies_seen.contains_key(&call_id),
+                "progress notification for {token} arrived after final reply"
+            );
+            progress_by_token.entry(token).or_default().push(frame);
+        } else if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+            if id >= 1001 {
+                assert_eq!(frame["result"], json!({}));
+                ping_latencies.push(arrived_at.duration_since(ping_sent));
+            } else {
+                replies_seen.insert(id, frame);
+            }
+        }
+    }
+
+    reader_handle.join().unwrap();
+    assert!(child.wait().unwrap().success());
+
+    assert_eq!(ping_latencies.len(), 4);
+    for latency in &ping_latencies {
+        assert!(
+            *latency < Duration::from_secs(2),
+            "concurrent ping latency too high: {latency:?}"
+        );
+    }
+
+    assert_eq!(replies_seen.len(), stream_count as usize);
+    for id in 1..=stream_count {
+        let reply = &replies_seen[&id];
+        assert_eq!(reply["result"]["isError"], false, "reply {id}: {reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["output"],
+            expected_text
+        );
+
+        let token = format!("tok-{id}");
+        let notes = progress_by_token
+            .get(&token)
+            .expect("expected progress notifications for token");
+        assert!(
+            !notes.is_empty() && notes.len() < delta_count,
+            "expected coalesced progress frames for {token}, got {}",
+            notes.len()
+        );
+        let mut combined = String::new();
+        for (idx, note) in notes.iter().enumerate() {
+            assert_eq!(note["params"]["progress"], (idx + 1) as u64);
+            combined.push_str(note["params"]["message"].as_str().unwrap());
+        }
+        assert_eq!(combined, expected_text);
+    }
 }

@@ -7,6 +7,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
@@ -15,9 +16,10 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{
-    mpsc, Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
+    mpsc, Mutex, Notify, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+    Semaphore,
 };
 use tokio::task::JoinSet;
 
@@ -694,9 +696,199 @@ fn parse_args<T: ToolArgs>(tool: &str, args: &Value) -> Result<T> {
     serde_json::from_value(args.clone()).with_context(|| format!("invalid arguments for `{tool}`"))
 }
 
+const PROGRESS_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const PROGRESS_FLUSH_BYTES: usize = 4 * 1024;
+const STDOUT_CHANNEL_CAPACITY: usize = 256;
+
+#[derive(Clone)]
+struct StdoutWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl StdoutWriter {
+    fn spawn() -> (Self, tokio::task::JoinHandle<Result<()>>) {
+        Self::spawn_with(std::io::stdout())
+    }
+
+    fn spawn_with<W: Write + Send + 'static>(
+        writer: W,
+    ) -> (Self, tokio::task::JoinHandle<Result<()>>) {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(STDOUT_CHANNEL_CAPACITY);
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut out = std::io::BufWriter::new(writer);
+            while let Some(first) = rx.blocking_recv() {
+                out.write_all(&first)?;
+                while let Ok(next) = rx.try_recv() {
+                    out.write_all(&next)?;
+                }
+                out.flush()?;
+            }
+            Ok(())
+        });
+        (Self { tx }, handle)
+    }
+
+    async fn write_value(&self, value: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(value)?;
+        bytes.push(b'\n');
+        self.tx
+            .send(bytes)
+            .await
+            .map_err(|_| anyhow::anyhow!("stdout writer closed"))
+    }
+}
+
 struct ProgressEmitter {
     token: Value,
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
+    stdout: StdoutWriter,
+}
+
+struct ProgressBuffer {
+    schema_mode: bool,
+    text: String,
+    buffered_bytes: usize,
+    dirty: bool,
+    closed: bool,
+    broken: bool,
+}
+
+struct ProgressState {
+    buf: StdMutex<ProgressBuffer>,
+    notify: Notify,
+    flush_bytes: usize,
+}
+
+impl ProgressState {
+    fn new(schema_mode: bool, flush_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            buf: StdMutex::new(ProgressBuffer {
+                schema_mode,
+                text: String::new(),
+                buffered_bytes: 0,
+                dirty: false,
+                closed: false,
+                broken: false,
+            }),
+            notify: Notify::new(),
+            flush_bytes,
+        })
+    }
+
+    fn push(&self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let should_notify = {
+            let mut buf = self.buf.lock().expect("progress buffer poisoned");
+            if buf.broken || buf.closed {
+                return;
+            }
+            let was_dirty = buf.dirty;
+            buf.dirty = true;
+            if buf.schema_mode {
+                buf.buffered_bytes += delta.len();
+                !was_dirty
+            } else {
+                buf.text.push_str(delta);
+                !was_dirty || buf.text.len() >= self.flush_bytes
+            }
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut buf = self.buf.lock().expect("progress buffer poisoned");
+            buf.closed = true;
+        }
+        self.notify.notify_one();
+    }
+}
+
+async fn run_progress_forwarder(
+    state: Arc<ProgressState>,
+    emitter: ProgressEmitter,
+    flush_interval: Duration,
+) {
+    let mut progress = 0u64;
+    loop {
+        let ready_now = {
+            let notified = state.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (has_data, closed, ready_now) = {
+                let buf = state.buf.lock().expect("progress buffer poisoned");
+                let ready_now =
+                    buf.closed || (!buf.schema_mode && buf.text.len() >= state.flush_bytes);
+                (buf.dirty, buf.closed, ready_now)
+            };
+            if !has_data {
+                if closed {
+                    break;
+                }
+                notified.await;
+                continue;
+            }
+            ready_now
+        };
+
+        if !ready_now {
+            let deadline = tokio::time::Instant::now() + flush_interval;
+            loop {
+                let notified = state.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let should_flush = {
+                    let buf = state.buf.lock().expect("progress buffer poisoned");
+                    buf.closed || (!buf.schema_mode && buf.text.len() >= state.flush_bytes)
+                };
+                if should_flush {
+                    break;
+                }
+                match tokio::time::timeout_at(deadline, notified).await {
+                    Ok(()) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let message = {
+            let mut buf = state.buf.lock().expect("progress buffer poisoned");
+            if !buf.dirty {
+                if buf.closed {
+                    break;
+                }
+                continue;
+            }
+            buf.dirty = false;
+            if buf.schema_mode {
+                format!("receiving structured output ({} bytes)", buf.buffered_bytes)
+            } else {
+                std::mem::take(&mut buf.text)
+            }
+        };
+
+        progress += 1;
+        let note = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": emitter.token,
+                "progress": progress,
+                "message": message,
+            }
+        });
+        if emitter.stdout.write_value(&note).await.is_err() {
+            let mut buf = state.buf.lock().expect("progress buffer poisoned");
+            buf.broken = true;
+            buf.text.clear();
+            buf.text.shrink_to_fit();
+            buf.dirty = false;
+            break;
+        }
+    }
 }
 
 fn extract_progress_token(params: &Value) -> Option<Value> {
@@ -712,42 +904,18 @@ async fn generate_with_progress(
     req: &GenRequest,
     emitter: ProgressEmitter,
 ) -> Result<tasks::GenResult> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let forwarder = tokio::spawn(async move {
-        let mut progress = 0u64;
-        while let Some(delta) = rx.recv().await {
-            progress += 1;
-            let note = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": {
-                    "progressToken": emitter.token,
-                    "progress": progress,
-                    "message": delta,
-                }
-            });
-            if write_reply(&emitter.stdout, &note).await.is_err() {
-                break;
-            }
-        }
-    });
+    let state = ProgressState::new(req.schema.is_some(), PROGRESS_FLUSH_BYTES);
+    let forwarder = tokio::spawn(run_progress_forwarder(
+        Arc::clone(&state),
+        emitter,
+        PROGRESS_FLUSH_INTERVAL,
+    ));
 
     let res = {
-        let schema_mode = req.schema.is_some();
-        let mut buffered_bytes = 0usize;
-        let mut sink = |delta: &str| {
-            if schema_mode {
-                buffered_bytes += delta.len();
-                let _ = tx.send(format!(
-                    "receiving structured output ({buffered_bytes} bytes)"
-                ));
-            } else {
-                let _ = tx.send(delta.to_owned());
-            }
-        };
+        let mut sink = |delta: &str| state.push(delta);
         tasks::generate_stream(client, req, &mut sink).await
     };
-    drop(tx);
+    state.close();
     let _ = forwarder.await;
 
     let mut r = res?;
@@ -1045,7 +1213,7 @@ async fn handle_with_locks(
     base: &RunOptions,
     locks: &WorkspaceLocks,
     llm_permits: Option<&Arc<Semaphore>>,
-    stdout: Option<&Arc<Mutex<tokio::io::Stdout>>>,
+    stdout: Option<&StdoutWriter>,
     msg: &Value,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1084,7 +1252,7 @@ async fn handle_with_locks(
             let progress = stdout.and_then(|out| {
                 extract_progress_token(&msg["params"]).map(|token| ProgressEmitter {
                     token,
-                    stdout: Arc::clone(out),
+                    stdout: out.clone(),
                 })
             });
             let call_client = client.with_fresh_ledger();
@@ -1126,18 +1294,13 @@ async fn handle_with_locks(
     })
 }
 
-async fn write_reply(stdout: &Mutex<tokio::io::Stdout>, reply: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(reply)?;
-    bytes.push(b'\n');
-    let mut out = stdout.lock().await;
-    out.write_all(&bytes).await?;
-    out.flush().await?;
-    Ok(())
+async fn write_reply(stdout: &StdoutWriter, reply: &Value) -> Result<()> {
+    stdout.write_value(reply).await
 }
 
 pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let (stdout, writer_handle) = StdoutWriter::spawn();
     let client = Arc::new(client);
     let base = Arc::new(base);
     let locks = Arc::new(WorkspaceLocks::default());
@@ -1159,7 +1322,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                 let client = Arc::clone(&client);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
-                let stdout = Arc::clone(&stdout);
+                let stdout = stdout.clone();
                 let sem = Arc::clone(&sem);
                 let llm_sem = Arc::clone(&llm_sem);
                 tasks.spawn(async move {
@@ -1193,6 +1356,8 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     while let Some(res) = tasks.join_next().await {
         res??;
     }
+    drop(stdout);
+    writer_handle.await??;
     Ok(())
 }
 
@@ -2519,14 +2684,16 @@ mod tests {
             max_tokens: None,
             temperature: None,
         };
+        let (stdout, writer_handle) = StdoutWriter::spawn_with(std::io::sink());
         let emitter = ProgressEmitter {
             token: json!("tok-1"),
-            stdout: Arc::new(Mutex::new(tokio::io::stdout())),
+            stdout,
         };
         tasks::reset_schema_compile_count();
         let res = generate_with_progress(&client, &req, emitter)
             .await
             .unwrap();
+        writer_handle.await.unwrap().unwrap();
         assert_eq!(res.output, r#"{"ok":true}"#);
         assert_eq!(
             tasks::schema_compile_count(),
@@ -3053,5 +3220,225 @@ mod tests {
                 "reply: {reply}"
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter {
+        buf: Arc<StdMutex<Vec<u8>>>,
+        flushes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CaptureWriter {
+        fn frames(&self) -> Vec<Value> {
+            let data = self.buf.lock().unwrap();
+            String::from_utf8(data.clone())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        fn flush_count(&self) -> usize {
+            self.flushes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.buf.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_coalesces_rapid_text_deltas_and_preserves_exact_text() {
+        let capture = CaptureWriter::default();
+        let (stdout, writer_handle) = StdoutWriter::spawn_with(capture.clone());
+        let emitter = ProgressEmitter {
+            token: json!("text-1000"),
+            stdout,
+        };
+        let state = ProgressState::new(false, PROGRESS_FLUSH_BYTES);
+        let forwarder = tokio::spawn(run_progress_forwarder(
+            Arc::clone(&state),
+            emitter,
+            PROGRESS_FLUSH_INTERVAL,
+        ));
+
+        let mut expected = String::new();
+        for i in 0..1000 {
+            let chunk = format!("tok-{i} ");
+            expected.push_str(&chunk);
+            state.push(&chunk);
+        }
+        state.close();
+        forwarder.await.unwrap();
+        writer_handle.await.unwrap().unwrap();
+
+        let frames = capture.frames();
+        assert!(
+            !frames.is_empty() && frames.len() < 50,
+            "expected 1,000 rapid deltas to coalesce into far fewer frames, got {}",
+            frames.len()
+        );
+        let mut combined = String::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["jsonrpc"], "2.0");
+            assert_eq!(frame["method"], "notifications/progress");
+            assert_eq!(frame["params"]["progressToken"], "text-1000");
+            assert_eq!(frame["params"]["progress"], (idx + 1) as u64);
+            combined.push_str(frame["params"]["message"].as_str().unwrap());
+        }
+        assert_eq!(combined, expected);
+    }
+
+    #[tokio::test]
+    async fn progress_schema_mode_coalesces_into_byte_counts_only() {
+        let capture = CaptureWriter::default();
+        let (stdout, writer_handle) = StdoutWriter::spawn_with(capture.clone());
+        let emitter = ProgressEmitter {
+            token: json!("schema-1000"),
+            stdout,
+        };
+        let state = ProgressState::new(true, PROGRESS_FLUSH_BYTES);
+        let forwarder = tokio::spawn(run_progress_forwarder(
+            Arc::clone(&state),
+            emitter,
+            PROGRESS_FLUSH_INTERVAL,
+        ));
+
+        let mut total_bytes = 0usize;
+        for i in 0..1000 {
+            let chunk = format!(r#"{{"secret":{i}}},"#);
+            total_bytes += chunk.len();
+            state.push(&chunk);
+        }
+        state.close();
+        forwarder.await.unwrap();
+        writer_handle.await.unwrap().unwrap();
+
+        let frames = capture.frames();
+        assert!(
+            !frames.is_empty() && frames.len() <= 5,
+            "expected schema-mode rapid deltas to coalesce heavily, got {}",
+            frames.len()
+        );
+        for (idx, frame) in frames.iter().enumerate() {
+            assert_eq!(frame["method"], "notifications/progress");
+            assert_eq!(frame["params"]["progressToken"], "schema-1000");
+            assert_eq!(frame["params"]["progress"], (idx + 1) as u64);
+            let msg = frame["params"]["message"].as_str().unwrap();
+            assert!(msg.starts_with("receiving structured output ("));
+            assert!(msg.ends_with(" bytes)"));
+            assert!(!msg.contains("secret"));
+        }
+        let last_msg = frames.last().unwrap()["params"]["message"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            last_msg,
+            format!("receiving structured output ({total_bytes} bytes)")
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_emits_zero_frames_on_empty_stream() {
+        let capture = CaptureWriter::default();
+        let (stdout, writer_handle) = StdoutWriter::spawn_with(capture.clone());
+        let emitter = ProgressEmitter {
+            token: json!("empty"),
+            stdout,
+        };
+        let state = ProgressState::new(false, PROGRESS_FLUSH_BYTES);
+        let forwarder = tokio::spawn(run_progress_forwarder(
+            Arc::clone(&state),
+            emitter,
+            PROGRESS_FLUSH_INTERVAL,
+        ));
+
+        state.push("");
+        state.close();
+        forwarder.await.unwrap();
+        writer_handle.await.unwrap().unwrap();
+
+        assert!(capture.frames().is_empty());
+    }
+
+    #[tokio::test]
+    async fn progress_stops_buffering_on_broken_pipe() {
+        let (stdout, writer_handle) = StdoutWriter::spawn_with(BrokenPipeWriter);
+        let emitter = ProgressEmitter {
+            token: json!("broken"),
+            stdout,
+        };
+        let state = ProgressState::new(false, 16);
+        let forwarder = tokio::spawn(run_progress_forwarder(
+            Arc::clone(&state),
+            emitter,
+            PROGRESS_FLUSH_INTERVAL,
+        ));
+
+        // Trigger flushes until the forwarder observes the broken pipe and exits.
+        let payload = "x".repeat(32);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !forwarder.is_finished() && tokio::time::Instant::now() < deadline {
+            state.push(&payload);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        forwarder.await.unwrap();
+        assert!(writer_handle.await.unwrap().is_err());
+
+        // Subsequent pushes after broken pipe must not buffer or grow memory.
+        state.push("more text that must be ignored");
+        let buf = state.buf.lock().unwrap();
+        assert!(buf.broken);
+        assert!(buf.text.is_empty());
+        assert!(!buf.dirty);
+    }
+
+    #[tokio::test]
+    async fn stdout_writer_batches_queued_frames_into_fewer_flushes() {
+        let capture = CaptureWriter::default();
+        let (stdout, writer_handle) = StdoutWriter::spawn_with(capture.clone());
+        for i in 0..64 {
+            stdout
+                .write_value(&json!({"jsonrpc": "2.0", "id": i, "result": {}}))
+                .await
+                .unwrap();
+        }
+        drop(stdout);
+        writer_handle.await.unwrap().unwrap();
+
+        let frames = capture.frames();
+        assert_eq!(frames.len(), 64);
+        assert!(
+            capture.flush_count() < 64,
+            "expected batched flushes (< 64), got {}",
+            capture.flush_count()
+        );
     }
 }
