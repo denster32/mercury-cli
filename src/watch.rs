@@ -225,6 +225,7 @@ mod tests {
                 reverted,
                 diff: String::new(),
                 error: (!ok).then(|| "invalid marker".to_string()),
+                error_info: None,
                 meta: None,
                 dry_run: None,
                 new_content: new_content.map(str::to_string),
