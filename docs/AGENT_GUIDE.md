@@ -236,7 +236,7 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 
 ## Exit codes
 
-`0` ok · `1` error (or every batch job / probed benchmark provider failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed, a benchmark probe failed quality, or output was truncated (nothing truncated is ever written).
+`0` ok · `1` error (or every batch job / probed benchmark provider failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed, a benchmark probe failed quality, or output was truncated (nothing truncated is ever written) · `130` interrupted by `SIGINT` (active verify stopped and changes rolled back) · `143` terminated by `SIGTERM` (active verify stopped and changes rolled back).
 
 ## Always
 

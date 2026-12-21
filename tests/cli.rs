@@ -15521,3 +15521,220 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
     );
     assert_eq!(stub.count(), 32);
 }
+
+#[cfg(unix)]
+mod signal_shutdown_tests {
+    use super::*;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::Instant;
+
+    fn mercury_std(dir: &Path, config: &Path) -> StdCommand {
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_mercury"));
+        cmd.current_dir(dir)
+            .arg("--config")
+            .arg(config)
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_PROFILE")
+            .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_VERBOSE");
+        cmd
+    }
+
+    fn verify_sleep_cmd(dir: &Path) -> (PathBuf, String) {
+        let pid_file = dir.join("verify.pid");
+        let tmp_pid = dir.join("verify.pid.tmp");
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}' && mv '{}' '{}' && wait",
+            tmp_pid.display(),
+            tmp_pid.display(),
+            pid_file.display()
+        );
+        (pid_file, cmd)
+    }
+
+    fn wait_for_pid(pid_file: &Path) -> libc::pid_t {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "verify subprocess did not write PID file {}",
+                pid_file.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_process_gone(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: signal 0 only checks process existence.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "verify descendant PID {pid} was orphaned and is still running"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_no_mercury_tmp_files(dir: &Path) {
+        let leftover: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("mercury-tmp"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "leftover .mercury-tmp files remained: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn sigterm_during_edit_verify_terminates_verify_group_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (pid_file, verify_cmd) = verify_sleep_cmd(dir.path());
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args([
+                "edit",
+                "target.txt",
+                "-i",
+                "update",
+                "--verify",
+                &verify_cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let verify_pid = wait_for_pid(&pid_file);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "modified\n");
+
+        // SAFETY: sending SIGTERM to the spawned mercury child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(143));
+
+        assert_process_gone(verify_pid);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigint_during_batch_verify_terminates_verify_group_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (pid_file, verify_cmd) = verify_sleep_cmd(dir.path());
+        let batch_file = dir.path().join("jobs.jsonl");
+        std::fs::write(
+            &batch_file,
+            format!(
+                "{}\n",
+                json!({"id": "j1", "op": "edit", "file": "target.txt", "instruction": "update"})
+            ),
+        )
+        .unwrap();
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args([
+                "batch",
+                batch_file.to_str().unwrap(),
+                "--verify",
+                &verify_cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let verify_pid = wait_for_pid(&pid_file);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "modified\n");
+
+        // SAFETY: sending SIGINT to the spawned mercury child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130));
+
+        assert_process_gone(verify_pid);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigterm_during_mcp_verify_terminates_verify_group_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (pid_file, verify_cmd) = verify_sleep_cmd(dir.path());
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["-j", "1", "mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["target.txt"],
+                    "instruction": "update",
+                    "verify": verify_cmd
+                }
+            }
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+
+        let verify_pid = wait_for_pid(&pid_file);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "modified\n");
+
+        // Keep stdin open to verify mcp::serve breaks out of lines.next_line() on SIGTERM.
+        // SAFETY: sending SIGTERM to the spawned mercury mcp process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = child.wait().unwrap();
+        drop(stdin);
+        assert_eq!(status.code(), Some(143));
+
+        assert_process_gone(verify_pid);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+}

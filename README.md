@@ -114,6 +114,8 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | 2 | Usage error |
 | 3 | `--verify` failed; every change was rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |
+| 130 | Interrupted by `SIGINT` (active verify stopped and changes rolled back) |
+| 143 | Terminated by `SIGTERM` (active verify stopped and changes rolled back) |
 
 ## Use it from an agent
 
