@@ -42,7 +42,7 @@ mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, request logs, and shell completions
 mercury init                         # writes ./.mercury.toml (or --global, or --config PATH)
-mercury init --mcp codex --dry-run   # or claude / cursor (add --global for user-wide config)
+mercury init --mcp codex --dry-run   # or claude / cursor / vscode / windsurf / gemini / zed (add --global where supported)
 mercury providers                                 # or `mercury providers --verbose` (-v) to show extra & profile params
 mercury config                                                     # merged settings, [logging], instructions (-v for full text), sources, and redacted providers (default: show)
 mercury config show --json
@@ -89,12 +89,16 @@ Useful flags:
 
 Automated setup (resolves the absolute `mercury` binary path via `current_exe()`, forwards any set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, `MERCURY_LOCAL_URL`, or `MERCURY_LOCAL_MODEL` env vars, writes atomically, and preserves existing servers):
 
-In project-scoped files (`.mcp.json`, `.cursor/mcp.json`), API keys are written as references the host expands at launch (`${OPENROUTER_API_KEY}` for Claude Code, `${env:OPENROUTER_API_KEY}` for Cursor), never as literal values; `--global` and Codex configs store the values.
+In project-scoped files (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`, `.zed/settings.json`), API keys are never written as literal values (`${OPENROUTER_API_KEY}` for Claude Code and Gemini CLI, `${env:OPENROUTER_API_KEY}` for Cursor and VS Code, and omitted for Zed so it inherits them from the shell); `--global`, Codex, and Windsurf configs store the values.
 
 ```bash
 mercury init --mcp claude              # .mcp.json (or ~/.claude.json with --global)
 mercury init --mcp codex               # ~/.codex/config.toml
 mercury init --mcp cursor              # .cursor/mcp.json (or ~/.cursor/mcp.json with --global)
+mercury init --mcp vscode              # .vscode/mcp.json (project-scoped only)
+mercury init --mcp windsurf            # ~/.codeium/windsurf/mcp_config.json
+mercury init --mcp gemini              # .gemini/settings.json (or ~/.gemini/settings.json with --global)
+mercury init --mcp zed                 # .zed/settings.json (or ~/.config/zed/settings.json with --global)
 mercury init --mcp cursor --dry-run    # preview changes with redacted secrets
 mercury init --mcp codex --json        # structured JSON report (never echoes secret values)
 ```
