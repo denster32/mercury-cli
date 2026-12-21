@@ -3755,7 +3755,8 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
     assert!(text_of(1).contains("unknown field `line`"));
     assert!(text_of(7).contains("unknown field `write`"));
     assert!(text_of(8).contains("unknown field `extra`"));
-    assert!(text_of(9).contains("batch line 1"));
+    assert!(text_of(9).contains("jobs[0]"));
+    assert!(!text_of(9).contains("batch line"));
     assert!(text_of(9).contains("unknown field `lines`"));
     assert!(text_of(10).contains("JSON object"));
     assert!(text_of(11).contains("JSON object"));
@@ -3765,6 +3766,109 @@ fn mcp_rejects_unknown_mistyped_and_non_object_arguments_before_provider_call() 
         std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "orig\n"
     );
+}
+
+#[test]
+fn mcp_batch_supports_fail_fast_no_instructions_oneof_schema_and_jobs_index_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|body, _| {
+        if body.to_string().contains("FAIL_TRIGGER") {
+            (400, json!({"error": {"message": "bad request"}}))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "default = \"stub\"\ninstructions = \"GLOBAL_INSTR_TOKEN\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"m\"\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let input = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        // Batch with no_instructions: true -> omits GLOBAL_INSTR_TOKEN
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"no_instructions":true,"jobs":[{"id":"g1","op":"gen","prompt":"NO_INSTR_CHECK"}]}}}),
+        // Batch with fail_fast: true -> job 0 fails (HTTP 400), jobs 1 and 2 skipped with MCP wording
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"fail_fast":true,"jobs":[{"id":"f0","op":"gen","prompt":"FAIL_TRIGGER"},{"id":"f1","op":"gen","prompt":"SKIPPED_1"},{"id":"f2","op":"gen","prompt":"SKIPPED_2"}]}}}),
+        // Invalid field in jobs[1] -> JSON-RPC -32602 referencing jobs[1] without "batch line"
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"op":"gen","prompt":"ok"},{"op":"gen","prompt":"bad","lines":"1:2"}]}}}),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "1", "mcp"])
+        .write_stdin(format!("{input}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 4);
+    let reply_of = |id: i64| -> &Value {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply id {id} in {replies:?}"))
+    };
+
+    // 1. tools/list exposes fail_fast, no_instructions, and jobs.items.oneOf
+    let batch_tool = reply_of(1)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_batch")
+        .unwrap();
+    let props = &batch_tool["inputSchema"]["properties"];
+    assert_eq!(props["fail_fast"]["type"], "boolean");
+    assert_eq!(props["no_instructions"]["type"], "boolean");
+    assert_eq!(props["jobs"]["items"]["type"], "object");
+    assert_eq!(props["jobs"]["items"]["oneOf"].as_array().unwrap().len(), 3);
+
+    // 2. no_instructions: true omitted GLOBAL_INSTR_TOKEN
+    assert_eq!(reply_of(2)["result"]["isError"], false);
+    let recorded = stub.requests.lock().unwrap().clone();
+    let no_instr_req = recorded
+        .iter()
+        .find(|r| r.to_string().contains("NO_INSTR_CHECK"))
+        .expect("missing NO_INSTR_CHECK request");
+    assert!(
+        !no_instr_req.to_string().contains("GLOBAL_INSTR_TOKEN"),
+        "expected no_instructions=true to omit config instructions: {no_instr_req}"
+    );
+
+    // 3. fail_fast: true stopped after job 0 and marked remaining jobs with MCP skip wording
+    assert_eq!(
+        stub.count(),
+        2,
+        "fail_fast should not dispatch skipped jobs"
+    );
+    assert_eq!(reply_of(3)["result"]["isError"], true);
+    let results = reply_of(3)["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["ok"], false);
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[1]["error"], "skipped due to fail_fast");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["error"], "skipped due to fail_fast");
+
+    // 4. Invalid field in jobs[1] returns -32602 referencing jobs[1]
+    assert_eq!(reply_of(4)["error"]["code"], -32602);
+    let err_msg = reply_of(4)["error"]["message"].as_str().unwrap();
+    assert!(err_msg.contains("jobs[1]"), "got: {err_msg}");
+    assert!(!err_msg.contains("batch line"), "got: {err_msg}");
 }
 
 #[test]
@@ -8614,6 +8718,13 @@ fn docs_cli_subcommands_and_flags_match_help() {
             );
         }
     }
+
+    for (rel, body) in &docs {
+        assert!(
+            body.contains("`completions`, `gen --stream`, and `mcp`"),
+            "{rel} should list `completions`, `gen --stream`, and `mcp` as `--json` exclusions"
+        );
+    }
 }
 
 #[test]
@@ -11109,6 +11220,340 @@ fn batch_verify_failure_writes_reverted_jobs_to_failed_out() {
 }
 
 #[test]
+fn batch_failed_out_preflight_rejects_invalid_targets_before_calling_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_dir = dir.path().join("existing_dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    let regular_file = dir.path().join("blocker.txt");
+    std::fs::write(&regular_file, "file").unwrap();
+    let target_file = dir.path().join("a.txt");
+    std::fs::write(&target_file, "original\n").unwrap();
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"update"}
+"#,
+    )
+    .unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Existing directory target fails pre-flight in plain mode with exit code 2.
+    let dir_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(dir_out.stdout.is_empty());
+    let dir_stderr = String::from_utf8(dir_out.stderr).unwrap();
+    assert!(dir_stderr.contains("directory"), "stderr: {dir_stderr}");
+
+    // Existing directory target fails pre-flight in --json mode with valid JSON error.
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v.get("results").is_none(), "expected error envelope: {v}");
+    assert!(v["error"].as_str().unwrap().contains("directory"));
+
+    // Trailing slash fails pre-flight even when the directory does not exist yet.
+    let slash_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "missing_dir/",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let slash_stderr = String::from_utf8(slash_out.stderr).unwrap();
+    assert!(slash_stderr.contains("directory"), "stderr: {slash_stderr}");
+    assert!(!dir.path().join("missing_dir").exists());
+
+    // Empty path fails at argument parsing with exit code 2.
+    let empty_out = mercury(dir.path(), &cfg)
+        .args(["batch", input_path.to_str().unwrap(), "--failed-out", ""])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let empty_stderr = String::from_utf8(empty_out.stderr).unwrap();
+    assert!(
+        empty_stderr.contains("value is required") || empty_stderr.contains("empty"),
+        "stderr: {empty_stderr}"
+    );
+
+    // Missing file name (e.g. "..") fails pre-flight with exit code 2.
+    let no_name_out = mercury(dir.path(), &cfg)
+        .args(["batch", input_path.to_str().unwrap(), "--failed-out", ".."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let no_name_stderr = String::from_utf8(no_name_out.stderr).unwrap();
+    assert!(
+        no_name_stderr.contains("no file name"),
+        "stderr: {no_name_stderr}"
+    );
+
+    // Non-directory parent ancestor fails pre-flight with exit code 2.
+    let parent_out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "blocker.txt/nested/failed.jsonl",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parent_stderr = String::from_utf8(parent_out.stderr).unwrap();
+    assert!(
+        parent_stderr.contains("not a directory"),
+        "stderr: {parent_stderr}"
+    );
+
+    // Symlink pointing to a directory fails pre-flight via metadata lookup.
+    #[cfg(unix)]
+    {
+        let link_dir = dir.path().join("dir_link");
+        std::os::unix::fs::symlink(&existing_dir, &link_dir).unwrap();
+        let link_out = mercury(dir.path(), &cfg)
+            .args([
+                "batch",
+                input_path.to_str().unwrap(),
+                "--failed-out",
+                "dir_link",
+            ])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let link_stderr = String::from_utf8(link_out.stderr).unwrap();
+        assert!(link_stderr.contains("directory"), "stderr: {link_stderr}");
+    }
+
+    // --dry-run validates --failed-out with exit code 2 without touching disk.
+    let dry_out = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(dry_out.stdout.is_empty());
+    let dry_stderr = String::from_utf8(dry_out.stderr).unwrap();
+    assert!(dry_stderr.contains("directory"), "stderr: {dry_stderr}");
+
+    let dry_json = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--failed-out",
+            "existing_dir",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let dv: Value = serde_json::from_slice(&dry_json.stdout).unwrap();
+    assert_eq!(dv["ok"], false);
+    assert!(dv["error"].as_str().unwrap().contains("directory"));
+
+    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "original\n");
+    assert_eq!(
+        stub.count(),
+        0,
+        "pre-flight --failed-out validation must fail before any HTTP call"
+    );
+}
+
+#[test]
+fn batch_failed_out_write_error_preserves_jsonl_output_and_verify_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.txt");
+    std::fs::write(&a_path, "orig a\n").unwrap();
+
+    // Target does not exist at preflight time; stub creates a directory there during execution
+    // so ops::write_atomic fails after the batch job and --verify complete.
+    let failed_path = dir.path().join("late_collision.jsonl");
+    let failed_path_for_stub = failed_path.clone();
+    let stub = Stub::start(move |_, _| {
+        std::fs::create_dir_all(&failed_path_for_stub).unwrap();
+        (200, reply("updated a\n"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"update"}
+"#,
+    )
+    .unwrap();
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--verify",
+            "exit 0",
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    // Disk edit succeeded and complete JSONL result was printed to stdout.
+    assert_eq!(std::fs::read_to_string(&a_path).unwrap(), "updated a\n");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "stdout: {stdout}");
+    assert_eq!(lines[0]["id"], "e1");
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[0]["written"], true);
+
+    // Stderr contains both verify status and the --failed-out write error.
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("verify passed"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("writing --failed-out"),
+        "expected --failed-out error on stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn batch_failed_out_write_error_emits_single_json_object_with_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a_path = dir.path().join("a.txt");
+    std::fs::write(&a_path, "orig a\n").unwrap();
+
+    // 1. With --verify (passing): single JSON object includes ok: false, results, verify, and error.
+    let failed_path_verify = dir.path().join("late_json_verify.jsonl");
+    let fp1 = failed_path_verify.clone();
+    let stub = Stub::start(move |_, _| {
+        let _ = std::fs::create_dir_all(&fp1);
+        (200, reply("updated a\n"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &input_path,
+        r#"{"id":"e1","op":"edit","file":"a.txt","instruction":"update"}
+"#,
+    )
+    .unwrap();
+
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--verify",
+            "exit 0",
+            "--failed-out",
+            failed_path_verify.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout must be a single valid JSON object: {e}; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(v["ok"], false, "json: {v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["id"], "e1");
+    assert_eq!(v["results"][0]["ok"], true);
+    assert_eq!(v["verify"]["passed"], true);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("writing --failed-out"),
+        "json: {v}"
+    );
+
+    // 2. Without --verify: single JSON object omits verify and still includes ok: false, results, error.
+    let failed_path_plain = dir.path().join("late_json_plain.jsonl");
+    let fp2 = failed_path_plain.clone();
+    let stub2 = Stub::start(move |_, _| {
+        let _ = std::fs::create_dir_all(&fp2);
+        (200, reply("generated"))
+    });
+    let cfg2 = stub_config(dir.path(), &stub2.url);
+    let gen_input = dir.path().join("gen.jsonl");
+    std::fs::write(&gen_input, r#"{"id":"g1","op":"gen","prompt":"hi"}"#).unwrap();
+
+    let out2 = mercury(dir.path(), &cfg2)
+        .args([
+            "--json",
+            "batch",
+            gen_input.to_str().unwrap(),
+            "--failed-out",
+            failed_path_plain.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(v2["ok"], false, "json: {v2}");
+    assert_eq!(v2["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v2["results"][0]["id"], "g1");
+    assert_eq!(v2["results"][0]["ok"], true);
+    assert!(v2.get("verify").is_none(), "json: {v2}");
+    assert!(
+        v2["error"]
+            .as_str()
+            .unwrap()
+            .contains("writing --failed-out"),
+        "json: {v2}"
+    );
+}
+
+#[test]
 fn config_path_reports_missing_active_and_explicit_override() {
     let root = tempfile::tempdir().unwrap();
     let global_path = root.path().join("global.toml");
@@ -11385,6 +11830,291 @@ auth_token = "profilesecret"
         v["providers"]["zenmux"]["field_sources"]["base_url"],
         "preset"
     );
+}
+
+#[test]
+fn config_show_reports_default_logging_and_no_instructions() {
+    let root = tempfile::tempdir().unwrap();
+    let empty_xdg = root.path().join("xdg");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let run = |args: &[&str]| {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(&project_dir)
+            .env("XDG_CONFIG_HOME", &empty_xdg)
+            .env("XDG_STATE_HOME", &empty_xdg)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_LOG_FILE")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone()
+    };
+
+    let plain = String::from_utf8(run(&["config"]).stdout).unwrap();
+    let logging_pos = plain.find("\nlogging:\n").expect("missing logging section");
+    let instructions_pos = plain
+        .find("\ninstructions:  none\n")
+        .expect("missing instructions: none");
+    let providers_pos = plain
+        .find("\nproviders:\n")
+        .expect("missing providers section");
+    assert!(logging_pos < instructions_pos && instructions_pos < providers_pos);
+    assert!(plain.contains("  enabled:     true  [preset]"), "{plain}");
+    assert!(plain.contains("  content:     none  [preset]"), "{plain}");
+    assert!(plain.contains("  max_chars:   512  [preset]"), "{plain}");
+    assert!(plain.contains("[preset]"), "{plain}");
+
+    let raw_json = String::from_utf8(run(&["config", "show", "--json"]).stdout).unwrap();
+    let v: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["logging"]["enabled"], true);
+    assert_eq!(v["logging"]["content"], "none");
+    assert_eq!(v["logging"]["max_chars"], 512);
+    assert_eq!(v["logging"]["field_sources"]["enabled"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["path"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["content"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["max_chars"], "preset");
+    assert_eq!(v["instructions"]["configured"], false);
+    assert!(v["instructions"]["file"].is_null());
+    assert_eq!(v["instructions"]["char_count"], 0);
+    assert!(v["instructions"]["preview"].is_null());
+    assert!(v["instructions"]["text"].is_null());
+    assert!(v["instructions"]["source"].is_null());
+}
+
+#[test]
+fn config_show_reports_logging_instructions_layers_verbose_and_env_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let global_dir = root.path().join("global");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    let project_dir = {
+        let dir = root.path().join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
+
+    let global_path = global_dir.join("config.toml");
+    let project_path = project_dir.join(".mercury.toml");
+    let project_log = root.path().join("project-requests.jsonl");
+    let env_log = root.path().join("env-requests.jsonl");
+    let global_rules = global_dir.join("GLOBAL_RULES.md");
+    let project_rules = project_dir.join("CONVENTIONS.md");
+
+    std::fs::write(&global_rules, "Global rule should be replaced.").unwrap();
+    let long_instructions = format!(
+        "Always use anyhow::Context for IO errors.\n\nKeep helpers focused and pure. {} END_SENTINEL",
+        "detail ".repeat(25)
+    );
+    std::fs::write(&project_rules, &long_instructions).unwrap();
+
+    std::fs::write(
+        &global_path,
+        r#"
+instructions_file = "GLOBAL_RULES.md"
+instructions = "Global inline rule."
+
+[logging]
+content = "preview"
+max_chars = 1024
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        format!(
+            r#"
+instructions_file = "CONVENTIONS.md"
+
+[logging]
+path = "{}"
+max_chars = 256
+"#,
+            project_log.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let base_cmd = |args: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(&project_dir)
+            .env("MERCURY_CONFIG", &global_path)
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_LOG_FILE")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .args(args);
+        cmd
+    };
+
+    // Default plain text shows merged logging layers and truncated single-line instructions preview.
+    let plain = String::from_utf8(
+        base_cmd(&["config", "show"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(plain.contains("  enabled:     true  [preset]"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "  path:        {}  [project]",
+            project_log.display()
+        )),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("  content:     preview  [global]"),
+        "{plain}"
+    );
+    assert!(plain.contains("  max_chars:   256  [project]"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "\ninstructions:  [project]  ({} chars)\n",
+            long_instructions.trim().chars().count()
+        )),
+        "{plain}"
+    );
+    assert!(
+        plain.contains(&format!("  file:        {}", project_rules.display())),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("  preview:     Always use anyhow::Context for IO errors. Keep helpers focused and pure."),
+        "{plain}"
+    );
+    assert!(plain.contains('…'), "{plain}");
+    assert!(
+        !plain.contains("END_SENTINEL"),
+        "default config show should truncate long instructions:\n{plain}"
+    );
+    assert!(!plain.contains("Global rule"), "{plain}");
+    assert!(!plain.contains("Global inline"), "{plain}");
+
+    // `--verbose` prints the full merged instructions text.
+    let verbose_plain = String::from_utf8(
+        base_cmd(&["config", "show", "--verbose"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(verbose_plain.contains("  text:\n"), "{verbose_plain}");
+    assert!(
+        verbose_plain.contains("    Always use anyhow::Context for IO errors."),
+        "{verbose_plain}"
+    );
+    assert!(
+        verbose_plain.contains("END_SENTINEL"),
+        "verbose config show should print full instructions:\n{verbose_plain}"
+    );
+
+    // `--json` emits full structured logging and instructions objects.
+    let raw_json = String::from_utf8(
+        base_cmd(&["config", "show", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["logging"]["enabled"], true);
+    assert_eq!(v["logging"]["path"], project_log.display().to_string());
+    assert_eq!(v["logging"]["content"], "preview");
+    assert_eq!(v["logging"]["max_chars"], 256);
+    assert_eq!(v["logging"]["field_sources"]["enabled"], "preset");
+    assert_eq!(v["logging"]["field_sources"]["path"], "project");
+    assert_eq!(v["logging"]["field_sources"]["content"], "global");
+    assert_eq!(v["logging"]["field_sources"]["max_chars"], "project");
+    assert_eq!(v["instructions"]["configured"], true);
+    assert_eq!(
+        v["instructions"]["file"],
+        project_rules.display().to_string()
+    );
+    assert_eq!(
+        v["instructions"]["char_count"],
+        long_instructions.trim().chars().count()
+    );
+    assert_eq!(v["instructions"]["text"], long_instructions.trim());
+    assert!(v["instructions"]["preview"]
+        .as_str()
+        .unwrap()
+        .ends_with('…'));
+    assert_eq!(v["instructions"]["source"], "project");
+
+    // `MERCURY_NO_LOG=1` and `MERCURY_LOG_FILE` override with `env` attribution in text and JSON.
+    let env_plain = String::from_utf8(
+        base_cmd(&["config", "show"])
+            .env("MERCURY_NO_LOG", "1")
+            .env("MERCURY_LOG_FILE", &env_log)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        env_plain.contains("  enabled:     false  [env]"),
+        "{env_plain}"
+    );
+    assert!(
+        env_plain.contains(&format!("  path:        {}  [env]", env_log.display())),
+        "{env_plain}"
+    );
+    assert!(
+        env_plain.contains("  content:     preview  [global]"),
+        "{env_plain}"
+    );
+    assert!(
+        env_plain.contains("  max_chars:   256  [project]"),
+        "{env_plain}"
+    );
+
+    let env_json = String::from_utf8(
+        base_cmd(&["config", "show", "--json"])
+            .env("MERCURY_NO_LOG", "1")
+            .env("MERCURY_LOG_FILE", &env_log)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let ev: Value = serde_json::from_str(&env_json).unwrap();
+    assert_eq!(ev["logging"]["enabled"], false);
+    assert_eq!(ev["logging"]["path"], env_log.display().to_string());
+    assert_eq!(ev["logging"]["field_sources"]["enabled"], "env");
+    assert_eq!(ev["logging"]["field_sources"]["path"], "env");
+    assert_eq!(ev["logging"]["field_sources"]["content"], "global");
+    assert_eq!(ev["logging"]["field_sources"]["max_chars"], "project");
 }
 
 #[test]
@@ -11688,10 +12418,31 @@ fn help_groups_global_options_and_hides_rejected_flags() {
         "expected description for --force, got: {force_line}"
     );
 
-    for subcmd in ["providers", "doctor", "mcp", "completions", "bench"] {
+    let help_expectations: &[(&[&str], bool, bool)] = &[
+        (&["gen"], true, true),
+        (&["edit"], true, true),
+        (&["fill"], true, true),
+        (&["batch"], true, true),
+        (&["mcp"], true, false),
+        (&["init"], true, true),
+        (&["providers"], false, true),
+        (&["doctor"], false, true),
+        (&["bench"], false, true),
+        (&["config"], false, true),
+        (&["config", "show"], false, true),
+        (&["config", "path"], false, true),
+        (&["logs"], false, true),
+        (&["logs", "path"], false, true),
+        (&["logs", "clear"], false, true),
+        (&["completions"], false, false),
+    ];
+
+    for &(cmd_path, expect_dry_run, expect_json) in help_expectations {
+        let mut args = cmd_path.to_vec();
+        args.push("--help");
         let help = String::from_utf8(
             assert_cmd::cargo::cargo_bin_cmd!("mercury")
-                .args([subcmd, "--help"])
+                .args(&args)
                 .assert()
                 .success()
                 .get_output()
@@ -11700,40 +12451,37 @@ fn help_groups_global_options_and_hides_rejected_flags() {
         )
         .unwrap();
         let flags = parse_help_long_flags(&help);
-        assert!(
-            !flags.contains(&"--dry-run".to_string()),
-            "`mercury {subcmd} --help` should hide --dry-run, got flags: {flags:?}"
+        let label = cmd_path.join(" ");
+        assert_eq!(
+            flags.contains(&"--dry-run".to_string()),
+            expect_dry_run,
+            "`mercury {label} --help` --dry-run visibility mismatch, got flags: {flags:?}"
         );
-        if subcmd == "completions" {
-            assert!(
-                !flags.contains(&"--json".to_string()),
-                "`mercury completions --help` should hide --json, got flags: {flags:?}"
-            );
-        } else {
-            assert!(
-                flags.contains(&"--json".to_string()),
-                "`mercury {subcmd} --help` should show --json, got flags: {flags:?}"
-            );
-        }
+        assert_eq!(
+            flags.contains(&"--json".to_string()),
+            expect_json,
+            "`mercury {label} --help` --json visibility mismatch, got flags: {flags:?}"
+        );
     }
 
-    for subcmd in ["gen", "edit", "fill", "batch"] {
-        let help = String::from_utf8(
-            assert_cmd::cargo::cargo_bin_cmd!("mercury")
-                .args([subcmd, "--help"])
-                .assert()
-                .success()
-                .get_output()
-                .stdout
-                .clone(),
-        )
-        .unwrap();
-        let flags = parse_help_long_flags(&help);
-        assert!(
-            flags.contains(&"--dry-run".to_string()),
-            "`mercury {subcmd} --help` should show --dry-run, got flags: {flags:?}"
-        );
-    }
+    let gen_help = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(["gen", "--help"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let stream_idx = gen_help
+        .find("--stream")
+        .expect("gen --help missing --stream");
+    let stream_section = &gen_help[stream_idx..];
+    assert!(
+        stream_section.contains("--dry-run"),
+        "`mercury gen --help` --stream help text should list --dry-run, got:\n{stream_section}"
+    );
 
     // Explicit rejected invocations still exit with code 2.
     assert_cmd::cargo::cargo_bin_cmd!("mercury")
@@ -12354,6 +13102,240 @@ fn init_mcp_cursor_and_claude_support_project_and_global_configs() {
         claude_global_file["mcpServers"]["mercury"]["env"]["OPENROUTER_API_KEY"],
         secret
     );
+}
+
+#[test]
+fn init_mcp_codex_preserves_comments_blank_lines_and_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let codex_cfg = home.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    let initial = "\
+# Personal Codex config
+z_first = \"keep-order\"
+
+# Model section comment
+a_second = \"after-z\" # inline note
+
+# Neighbor server comment
+[mcp_servers.other]
+command = \"/usr/bin/other\"
+args = [\"serve\"]
+";
+    std::fs::write(&codex_cfg, initial).unwrap();
+
+    let make_cmd = |key: &str| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZENMUX_API_KEY", key)
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Initial insert
+    make_cmd("sk-first")
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    let after_insert = std::fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_insert.contains("# Personal Codex config"));
+    assert!(after_insert.contains("# Model section comment"));
+    assert!(after_insert.contains("# inline note"));
+    assert!(after_insert.contains("# Neighbor server comment"));
+    assert!(after_insert.contains("z_first = \"keep-order\"\n\n# Model section comment"));
+    assert!(after_insert.find("z_first").unwrap() < after_insert.find("a_second").unwrap());
+
+    // Idempotent rerun leaves file unchanged
+    make_cmd("sk-first")
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&codex_cfg).unwrap(), after_insert);
+
+    // --force update preserves comments, blank lines, and key order
+    make_cmd("sk-updated")
+        .args(["init", "--mcp", "codex", "--force"])
+        .assert()
+        .success();
+    let after_force = std::fs::read_to_string(&codex_cfg).unwrap();
+    assert!(after_force.contains("# Personal Codex config"));
+    assert!(after_force.contains("# Model section comment"));
+    assert!(after_force.contains("# inline note"));
+    assert!(after_force.contains("# Neighbor server comment"));
+    assert!(after_force.contains("z_first = \"keep-order\"\n\n# Model section comment"));
+    assert!(after_force.find("z_first").unwrap() < after_force.find("a_second").unwrap());
+    let parsed: toml::Table = toml::from_str(&after_force).unwrap();
+    assert_eq!(
+        parsed["mcp_servers"]["mercury"]["env"]["ZENMUX_API_KEY"].as_str(),
+        Some("sk-updated")
+    );
+}
+
+#[test]
+fn init_mcp_hardens_new_secret_files_and_redacts_neighbor_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZENMUX_API_KEY", "sk-mercury-secret")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Newly created secret-bearing global/Codex configs get mode 0o600 on Unix.
+    make_cmd()
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    make_cmd()
+        .args(["init", "--mcp", "claude", "--global"])
+        .assert()
+        .success();
+    make_cmd()
+        .args(["init", "--mcp", "cursor", "--global"])
+        .assert()
+        .success();
+
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let claude_global = home.join(".claude.json");
+    let cursor_global = home.join(".cursor").join("mcp.json");
+    assert!(codex_cfg.is_file());
+    assert!(claude_global.is_file());
+    assert!(cursor_global.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&codex_cfg, &claude_global, &cursor_global] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "expected 0o600 for {}, got {:o}",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    // Dry-run diffs never leak neighboring server secrets in TOML or JSON.
+    let neighbor_toml_secret = "neighbor-toml-secret-xyz";
+    std::fs::write(
+        &codex_cfg,
+        format!(
+            "[mcp_servers.neighbor]\ncommand = \"/usr/bin/neighbor\"\nargs = []\n\n[mcp_servers.neighbor.env]\nNEIGHBOR_KEY = \"{neighbor_toml_secret}\"\n"
+        ),
+    )
+    .unwrap();
+    let codex_dry = make_cmd()
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let codex_dry_stdout = String::from_utf8(codex_dry.stdout).unwrap();
+    assert!(
+        !codex_dry_stdout.contains(neighbor_toml_secret),
+        "TOML dry-run leaked neighbor secret: {codex_dry_stdout}"
+    );
+    assert!(
+        !codex_dry_stdout.contains("sk-mercury-secret"),
+        "TOML dry-run leaked mercury secret: {codex_dry_stdout}"
+    );
+
+    let neighbor_json_secret = "neighbor-json-secret-xyz";
+    std::fs::write(
+        &claude_global,
+        format!(
+            r#"{{"mcpServers":{{"neighbor":{{"command":"neighbor","args":[],"env":{{"NEIGHBOR_KEY":"{neighbor_json_secret}"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let claude_dry = make_cmd()
+        .args(["init", "--mcp", "claude", "--global", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let claude_dry_stdout = String::from_utf8(claude_dry.stdout).unwrap();
+    assert!(
+        !claude_dry_stdout.contains(neighbor_json_secret),
+        "JSON dry-run leaked neighbor secret: {claude_dry_stdout}"
+    );
+    assert!(
+        !claude_dry_stdout.contains("sk-mercury-secret"),
+        "JSON dry-run leaked mercury secret: {claude_dry_stdout}"
+    );
+}
+
+#[test]
+fn init_mcp_empty_env_prints_guidance_and_respects_quiet_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Normal mode prints warning and next-step guidance.
+    let normal_out = make_cmd()
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let normal_stdout = String::from_utf8(normal_out.stdout).unwrap();
+    assert!(normal_stdout.contains("no provider environment variables were forwarded"));
+    assert!(normal_stdout.contains("ZENMUX_API_KEY"));
+    assert!(normal_stdout.contains("mercury doctor"));
+
+    // --quiet suppresses next-step guidance.
+    let quiet_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--quiet"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let quiet_stdout = String::from_utf8(quiet_out.stdout).unwrap();
+    assert!(!quiet_stdout.contains("Next steps:"));
+    assert!(!quiet_stdout.contains("mercury doctor"));
+
+    // --json stays pure valid JSON with existing fields unchanged.
+    let json_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json_val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json_val["ok"], true);
+    assert_eq!(json_val["host"], "codex");
+    assert_eq!(json_val["env_keys"], json!([]));
+    assert_eq!(json_val["changed"], false);
+    assert_eq!(json_val["written"], false);
 }
 
 #[test]
@@ -13439,6 +14421,191 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
 }
 
 #[test]
+fn cli_completions_and_runtime_parity_with_help() {
+    let fish = String::from_utf8(
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(["completions", "fish"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+
+    // Helper: check whether fish completions advertise `--<long_flag>` for a given subcommand line filter.
+    let fish_has_flag = |subcmd_needle: &str, long_flag: &str| -> bool {
+        let flag_needle = format!(" -l {long_flag} ");
+        fish.lines()
+            .any(|line| line.contains(subcmd_needle) && line.contains(&flag_needle))
+    };
+
+    // Top-level subcommand completion parity.
+    let fish_expectations: &[(&str, bool, bool)] = &[
+        ("__fish_mercury_using_subcommand gen\"", true, true),
+        ("__fish_mercury_using_subcommand edit\"", true, true),
+        ("__fish_mercury_using_subcommand fill\"", true, true),
+        ("__fish_mercury_using_subcommand batch\"", true, true),
+        ("__fish_mercury_using_subcommand mcp\"", true, false),
+        ("__fish_mercury_using_subcommand init\"", true, true),
+        ("__fish_mercury_using_subcommand providers\"", false, true),
+        ("__fish_mercury_using_subcommand doctor\"", false, true),
+        ("__fish_mercury_using_subcommand bench\"", false, true),
+        ("__fish_mercury_using_subcommand config;", false, true),
+        (
+            "__fish_mercury_using_subcommand config; and __fish_seen_subcommand_from show\"",
+            false,
+            true,
+        ),
+        (
+            "__fish_mercury_using_subcommand config; and __fish_seen_subcommand_from path\"",
+            false,
+            true,
+        ),
+        ("__fish_mercury_using_subcommand logs;", false, true),
+        (
+            "__fish_mercury_using_subcommand logs; and __fish_seen_subcommand_from path\"",
+            false,
+            true,
+        ),
+        (
+            "__fish_mercury_using_subcommand logs; and __fish_seen_subcommand_from clear\"",
+            false,
+            true,
+        ),
+        (
+            "__fish_mercury_using_subcommand completions\"",
+            false,
+            false,
+        ),
+    ];
+
+    for &(needle, expect_dry_run, expect_json) in fish_expectations {
+        assert!(
+            fish.lines().any(|line| line.contains(needle)),
+            "expected fish completion lines matching `{needle}`"
+        );
+        assert_eq!(
+            fish_has_flag(needle, "dry-run"),
+            expect_dry_run,
+            "fish completion for `{needle}` --dry-run mismatch"
+        );
+        assert_eq!(
+            fish_has_flag(needle, "json"),
+            expect_json,
+            "fish completion for `{needle}` --json mismatch"
+        );
+    }
+
+    // Runtime rejection: `mercury mcp --json` (and `--json mcp` / `--dry-run --json`) exits 2 on stderr with empty stdout.
+    for args in [
+        &["mcp", "--json"][..],
+        &["--json", "mcp"][..],
+        &["mcp", "--dry-run", "--json"][..],
+        &["mcp", "--json", "--unknown-flag"][..],
+    ] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(
+            out.stdout.is_empty(),
+            "`mercury {}` must leave stdout empty, got: {:?}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !out.stderr.is_empty(),
+            "`mercury {}` should write usage error to stderr",
+            args.join(" ")
+        );
+    }
+
+    // Runtime rejection: `config` and `logs` (and nested actions) reject `--dry-run` with exit code 2.
+    for args in [
+        &["config", "--dry-run"][..],
+        &["--dry-run", "config"][..],
+        &["config", "path", "--dry-run"][..],
+        &["config", "show", "--dry-run"][..],
+        &["logs", "--dry-run"][..],
+        &["--dry-run", "logs"][..],
+        &["logs", "path", "--dry-run"][..],
+        &["logs", "clear", "--dry-run"][..],
+    ] {
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("--dry-run is only supported"),
+            "`mercury {}` unexpected stderr: {stderr}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn logs_path_and_clear_reject_filter_flags_without_modifying_log_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    let log_file = dir.path().join("requests.jsonl");
+    let original = "{\"ts_ms\":1700000000000,\"source\":\"cli\",\"op\":\"gen\",\"provider\":\"local\",\"model\":\"m\",\"prompt_tokens\":1,\"completion_tokens\":1,\"latency_ms\":10,\"ok\":true}\n";
+    std::fs::write(&log_file, original).unwrap();
+
+    for args in [
+        &["logs", "--since", "24h", "clear"][..],
+        &["logs", "-n", "5", "clear"][..],
+        &["logs", "--stats", "clear"][..],
+        &["logs", "--since", "24h", "path"][..],
+        &["logs", "-n", "5", "path"][..],
+        &["logs", "--stats", "path"][..],
+    ] {
+        let out = mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("cannot be combined with --limit, --since, or --stats"),
+            "`mercury {}` unexpected stderr: {stderr}",
+            args.join(" ")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).unwrap(),
+            original,
+            "`mercury {}` must not modify or delete the log file",
+            args.join(" ")
+        );
+    }
+
+    // With --json, exits 2 with JSON error envelope and still leaves the log file intact.
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--since", "24h", "clear", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("cannot be combined with --limit, --since, or --stats"));
+    assert_eq!(std::fs::read_to_string(&log_file).unwrap(), original);
+}
+
+#[test]
 fn providers_redacts_urls_extra_and_profiles_across_plain_verbose_and_json() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(
@@ -13666,6 +14833,966 @@ model = "down-model"
             "connect error stderr leaked {secret}: {down_stderr}"
         );
     }
+}
+
+#[test]
+fn doctor_and_gen_redact_base_url_credentials_in_json_and_logs() {
+    fn cred_url(stub_url: &str) -> String {
+        let addr = stub_url
+            .strip_prefix("http://")
+            .expect("stub url has http:// prefix");
+        format!(
+            "http://alice:supersecret99@{addr}?api_key=querysecret88&token=toksecret77&model=stub"
+        )
+    }
+
+    fn assert_no_leaks(text: &str) {
+        for secret in ["alice", "supersecret99", "querysecret88", "toksecret77"] {
+            assert!(
+                !text.contains(secret),
+                "unexpectedly leaked `{secret}` in:\n{text}"
+            );
+        }
+    }
+
+    // 1. doctor --json on healthy provider redacts base_url while preserving non-secret query params.
+    let dir = tempfile::tempdir().unwrap();
+    let ok_stub = Stub::start(|_, _| (200, reply("ok")));
+    let ok_cfg = stub_config(dir.path(), &cred_url(&ok_stub.url));
+    let out = mercury(dir.path(), &ok_cfg)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_no_leaks(&stdout);
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    let base_url = doc["providers"][0]["base_url"].as_str().unwrap();
+    assert!(base_url.starts_with("http://[REDACTED]@127.0.0.1:"));
+    assert!(base_url.contains("api_key=[REDACTED]"));
+    assert!(base_url.contains("token=[REDACTED]"));
+    assert!(base_url.contains("model=stub"));
+
+    // 2. doctor --json and gen --json on HTTP 404 redact base_url in JSON output and logs.jsonl.
+    let stub_404 = Stub::start(|_, _| (404, json!({"error": {"message": "model not found"}})));
+    let cfg_404 = stub_config(dir.path(), &cred_url(&stub_404.url));
+    let log_404 = dir.path().join("logs-404.jsonl");
+
+    let doc_404_out = mercury(dir.path(), &cfg_404)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_404_stdout = String::from_utf8(doc_404_out.stdout).unwrap();
+    assert_no_leaks(&doc_404_stdout);
+    let doc_404: Value = serde_json::from_str(&doc_404_stdout).unwrap();
+    assert_eq!(doc_404["providers"][0]["status"], "error");
+    assert!(doc_404["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_404_out = mercury(dir.path(), &cfg_404)
+        .env("MERCURY_LOG_FILE", &log_404)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_404_stdout = String::from_utf8(gen_404_out.stdout).unwrap();
+    assert_no_leaks(&gen_404_stdout);
+    let gen_404: Value = serde_json::from_str(&gen_404_stdout).unwrap();
+    let gen_404_err = gen_404["error"].as_str().unwrap();
+    assert!(gen_404_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_404_err.contains("api_key=[REDACTED]"));
+    assert!(gen_404_err.contains("token=[REDACTED]"));
+    assert!(gen_404_err.contains("model=stub"));
+
+    let log_404_raw = std::fs::read_to_string(&log_404).unwrap();
+    assert_no_leaks(&log_404_raw);
+    let log_404_entry: Value = serde_json::from_str(log_404_raw.lines().next().unwrap()).unwrap();
+    assert!(log_404_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    // 3. doctor --json and gen --json on malformed response (empty choices) redact base_url and logs.jsonl.
+    let stub_bad = Stub::start(|_, _| (200, json!({"choices": []})));
+    let cfg_bad = stub_config(dir.path(), &cred_url(&stub_bad.url));
+    let log_bad = dir.path().join("logs-malformed.jsonl");
+
+    let doc_bad_out = mercury(dir.path(), &cfg_bad)
+        .args(["doctor", "--provider", "stub", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let doc_bad_stdout = String::from_utf8(doc_bad_out.stdout).unwrap();
+    assert_no_leaks(&doc_bad_stdout);
+    let doc_bad: Value = serde_json::from_str(&doc_bad_stdout).unwrap();
+    assert!(doc_bad["providers"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+
+    let gen_bad_out = mercury(dir.path(), &cfg_bad)
+        .env("MERCURY_LOG_FILE", &log_bad)
+        .args(["--json", "gen", "hello"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let gen_bad_stdout = String::from_utf8(gen_bad_out.stdout).unwrap();
+    assert_no_leaks(&gen_bad_stdout);
+    let gen_bad: Value = serde_json::from_str(&gen_bad_stdout).unwrap();
+    let gen_bad_err = gen_bad["error"].as_str().unwrap();
+    assert!(gen_bad_err.contains("http://[REDACTED]@127.0.0.1:"));
+    assert!(gen_bad_err.contains("model=stub"));
+
+    let log_bad_raw = std::fs::read_to_string(&log_bad).unwrap();
+    assert_no_leaks(&log_bad_raw);
+    let log_bad_entry: Value = serde_json::from_str(log_bad_raw.lines().next().unwrap()).unwrap();
+    assert!(log_bad_entry["error"]
+        .as_str()
+        .unwrap()
+        .contains("http://[REDACTED]@127.0.0.1:"));
+}
+
+#[test]
+fn preflight_validators_reject_invalid_max_cost_extra_batch_marker_and_provider_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a.rs");
+    std::fs::write(&target, "fn main() {\n    // MERCURY:FILL\n}\n").unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Invalid --max-cost values exit 2 before provider calls (plain + --json, gen + bench).
+    for bad in ["inf", "-inf", "nan", "0", "-1"] {
+        for sub in [["gen", "hi"].as_slice(), ["bench"].as_slice()] {
+            let mut plain_args = vec!["--max-cost", bad];
+            plain_args.extend_from_slice(sub);
+            let plain = mercury(dir.path(), &cfg)
+                .args(&plain_args)
+                .assert()
+                .code(2)
+                .get_output()
+                .clone();
+            let stderr = String::from_utf8(plain.stderr).unwrap();
+            assert!(
+                stderr.contains("finite number greater than 0"),
+                "plain {plain_args:?}: {stderr}"
+            );
+
+            let mut json_args = vec!["--json", "--max-cost", bad];
+            json_args.extend_from_slice(sub);
+            let json_out = mercury(dir.path(), &cfg)
+                .args(&json_args)
+                .assert()
+                .code(2)
+                .get_output()
+                .clone();
+            assert!(json_out.stderr.is_empty(), "json {json_args:?}");
+            let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("finite number greater than 0"),
+                "json {json_args:?}: {v}"
+            );
+        }
+    }
+
+    // 2. Empty or whitespace-only batch fill marker fails during parsing with exit 2 and 0 peer calls.
+    for marker in ["", "   "] {
+        let batch_input = format!(
+            "{}\n{}\n",
+            json!({"id": "peer", "op": "gen", "prompt": "do not run"}),
+            json!({"id": "bad_fill", "op": "fill", "file": target, "marker": marker})
+        );
+        let plain = mercury(dir.path(), &cfg)
+            .args(["batch"])
+            .write_stdin(batch_input.clone())
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(plain.stderr).unwrap();
+        assert!(stderr.contains("batch line 2"), "got: {stderr}");
+        assert!(stderr.contains("marker"), "got: {stderr}");
+
+        let json_out = mercury(dir.path(), &cfg)
+            .args(["--json", "batch"])
+            .write_stdin(batch_input)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(json_out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        let err_msg = v["error"].as_str().unwrap();
+        assert!(err_msg.contains("batch line 2"), "got: {v}");
+        assert!(err_msg.contains("marker"), "got: {v}");
+    }
+
+    // 3. Empty --extra keys exit 2 with usage error naming --extra.
+    for bad in ["=1", " =1"] {
+        let plain = mercury(dir.path(), &cfg)
+            .args(["--extra", bad, "gen", "hi"])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(plain.stderr).unwrap();
+        assert!(stderr.contains("--extra"), "got: {stderr}");
+
+        let json_out = mercury(dir.path(), &cfg)
+            .args(["--json", "--extra", bad, "gen", "hi"])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        assert!(json_out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("--extra"), "got: {v}");
+    }
+
+    // Confirm zero HTTP requests were ever sent to the stub across all invalid CLI/batch inputs.
+    assert_eq!(stub.requests.lock().unwrap().len(), 0);
+
+    // 4. Provider config timeout_secs = 0 and negative/non-finite prices fail at Config::load (exit 1).
+    let bad_configs = [
+        (
+            "zero_timeout",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\ntimeout_secs = 0\n",
+            "timeout_secs",
+        ),
+        (
+            "neg_price_in",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_in_per_mtok = -0.5\n",
+            "price_in_per_mtok",
+        ),
+        (
+            "nan_price_in",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_in_per_mtok = nan\n",
+            "price_in_per_mtok",
+        ),
+        (
+            "inf_price_in",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_in_per_mtok = inf\n",
+            "price_in_per_mtok",
+        ),
+        (
+            "neg_price_out",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_out_per_mtok = -1.0\n",
+            "price_out_per_mtok",
+        ),
+        (
+            "nan_price_out",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_out_per_mtok = nan\n",
+            "price_out_per_mtok",
+        ),
+        (
+            "inf_price_out",
+            "[providers.custom]\nbase_url = \"https://example.com/v1\"\nmodel = \"m\"\nprice_out_per_mtok = inf\n",
+            "price_out_per_mtok",
+        ),
+    ];
+
+    for (name, body, field) in bad_configs {
+        let cfg_path = dir.path().join(format!("{name}.toml"));
+        std::fs::write(&cfg_path, body).unwrap();
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .args([
+                "--json",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "config",
+                "show",
+            ])
+            .assert()
+            .code(1)
+            .get_output()
+            .clone();
+        assert!(out.stderr.is_empty(), "{name}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], false, "{name}: {v}");
+        let msg = v["error"].as_str().unwrap();
+        assert!(msg.contains("custom"), "{name}: {msg}");
+        assert!(msg.contains(field), "{name}: {msg}");
+    }
+
+    // Valid boundary: 0.0 pricing and timeout_secs = 1 load cleanly.
+    let ok_cfg = dir.path().join("free_local.toml");
+    std::fs::write(
+        &ok_cfg,
+        "[providers.custom]\nbase_url = \"http://127.0.0.1:30000/v1\"\nmodel = \"m\"\ntimeout_secs = 1\nprice_in_per_mtok = 0.0\nprice_out_per_mtok = 0.0\n",
+    )
+    .unwrap();
+    let ok_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args([
+            "--json",
+            "--config",
+            ok_cfg.to_str().unwrap(),
+            "config",
+            "show",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(v["providers"]["custom"]["timeout_secs"], 1);
+    assert_eq!(v["providers"]["custom"]["price_in_per_mtok"], 0.0);
+    assert_eq!(v["providers"]["custom"]["price_out_per_mtok"], 0.0);
+}
+
+#[test]
+fn init_mcp_discovers_custom_provider_keys_and_runtime_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let project_cfg = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &project_cfg,
+        r#"default = "custom"
+
+[providers.custom]
+base_url = "https://custom.example.com/v1"
+model = "custom-model"
+api_key_env = "CUSTOM_PROVIDER_API_KEY"
+
+[providers.gateway]
+base_url = "https://gateway.example.com/v1"
+model = "gateway-model"
+api_key_env = "CORP_AUTH_TOKEN"
+"#,
+    )
+    .unwrap();
+
+    let custom_key = "sk-custom-provider-secret-value";
+    let corp_token = "tok-corp-auth-secret-value";
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZENMUX_API_KEY")
+            .env("OPENROUTER_API_KEY", "")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG")
+            .env("CUSTOM_PROVIDER_API_KEY", custom_key)
+            .env("CORP_AUTH_TOKEN", corp_token)
+            .env("MERCURY_PROVIDER", "custom")
+            .env("MERCURY_MODEL", "override-model")
+            .env("MERCURY_PROFILE", "fast");
+        cmd
+    };
+
+    // 1. --dry-run --json includes custom provider keys and MERCURY_* overrides,
+    //    omits empty variables, and never leaks secret values.
+    let dry_json_out = make_cmd()
+        .args(["init", "--mcp", "claude", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_json_text = String::from_utf8(dry_json_out.stdout).unwrap();
+    assert!(!dry_json_text.contains(custom_key));
+    assert!(!dry_json_text.contains(corp_token));
+    let dry_json: Value = serde_json::from_str(&dry_json_text).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(
+        dry_json["env_keys"],
+        json!([
+            "CORP_AUTH_TOKEN",
+            "CUSTOM_PROVIDER_API_KEY",
+            "MERCURY_MODEL",
+            "MERCURY_PROFILE",
+            "MERCURY_PROVIDER",
+        ])
+    );
+
+    // 2. Project-scoped Claude (.mcp.json) references non-_API_KEY secrets as ${NAME}
+    //    and keeps MERCURY_* overrides literal.
+    make_cmd()
+        .args(["init", "--mcp", "claude"])
+        .assert()
+        .success();
+    let claude_local = dir.path().join(".mcp.json");
+    let claude_raw = std::fs::read_to_string(&claude_local).unwrap();
+    assert!(!claude_raw.contains(custom_key));
+    assert!(!claude_raw.contains(corp_token));
+    let claude_json: Value = serde_json::from_str(&claude_raw).unwrap();
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"],
+        "${CUSTOM_PROVIDER_API_KEY}"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["CORP_AUTH_TOKEN"],
+        "${CORP_AUTH_TOKEN}"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["MERCURY_PROVIDER"],
+        "custom"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["MERCURY_MODEL"],
+        "override-model"
+    );
+    assert_eq!(
+        claude_json["mcpServers"]["mercury"]["env"]["MERCURY_PROFILE"],
+        "fast"
+    );
+
+    // 3. Project-scoped Cursor (.cursor/mcp.json) references non-_API_KEY secrets as ${env:NAME}.
+    make_cmd()
+        .args(["init", "--mcp", "cursor"])
+        .assert()
+        .success();
+    let cursor_local = dir.path().join(".cursor").join("mcp.json");
+    let cursor_raw = std::fs::read_to_string(&cursor_local).unwrap();
+    assert!(!cursor_raw.contains(custom_key));
+    assert!(!cursor_raw.contains(corp_token));
+    let cursor_json: Value = serde_json::from_str(&cursor_raw).unwrap();
+    assert_eq!(
+        cursor_json["mcpServers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"],
+        "${env:CUSTOM_PROVIDER_API_KEY}"
+    );
+    assert_eq!(
+        cursor_json["mcpServers"]["mercury"]["env"]["CORP_AUTH_TOKEN"],
+        "${env:CORP_AUTH_TOKEN}"
+    );
+    assert_eq!(
+        cursor_json["mcpServers"]["mercury"]["env"]["MERCURY_PROVIDER"],
+        "custom"
+    );
+
+    // 4. Codex (~/.codex/config.toml) redacts custom secrets in --dry-run diffs
+    //    and writes literal values on apply.
+    let codex_dry = make_cmd()
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let codex_dry_stdout = String::from_utf8(codex_dry.stdout).unwrap();
+    assert!(!codex_dry_stdout.contains(custom_key));
+    assert!(!codex_dry_stdout.contains(corp_token));
+    assert!(codex_dry_stdout.contains("CORP_AUTH_TOKEN"));
+    assert!(codex_dry_stdout.contains("<redacted>"));
+
+    make_cmd()
+        .args(["init", "--mcp", "codex"])
+        .assert()
+        .success();
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let codex_parsed: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&codex_cfg).unwrap()).unwrap();
+    assert_eq!(
+        codex_parsed["mcp_servers"]["mercury"]["env"]["CORP_AUTH_TOKEN"].as_str(),
+        Some(corp_token)
+    );
+    assert_eq!(
+        codex_parsed["mcp_servers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"].as_str(),
+        Some(custom_key)
+    );
+    assert_eq!(
+        codex_parsed["mcp_servers"]["mercury"]["env"]["MERCURY_PROVIDER"].as_str(),
+        Some("custom")
+    );
+
+    // 5. Claude --global (~/.claude.json) redacts custom secrets in --dry-run diffs
+    //    and writes literal values on apply.
+    let global_dry = make_cmd()
+        .args(["init", "--mcp", "claude", "--global", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let global_dry_stdout = String::from_utf8(global_dry.stdout).unwrap();
+    assert!(!global_dry_stdout.contains(custom_key));
+    assert!(!global_dry_stdout.contains(corp_token));
+    assert!(global_dry_stdout.contains("<redacted>"));
+
+    make_cmd()
+        .args(["init", "--mcp", "claude", "--global"])
+        .assert()
+        .success();
+    let claude_global: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["CORP_AUTH_TOKEN"],
+        corp_token
+    );
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["CUSTOM_PROVIDER_API_KEY"],
+        custom_key
+    );
+
+    // 6. MERCURY_CONFIG is forwarded along with providers loaded from that file.
+    let external_dir = tempfile::tempdir().unwrap();
+    let external_cfg = external_dir.path().join("custom.toml");
+    std::fs::write(
+        &external_cfg,
+        r#"[providers.ext]
+base_url = "https://ext.example.com/v1"
+model = "ext-model"
+api_key_env = "EXT_SERVICE_TOKEN"
+"#,
+    )
+    .unwrap();
+    let ext_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(external_dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_PROFILE")
+        .env("MERCURY_CONFIG", &external_cfg)
+        .env("EXT_SERVICE_TOKEN", "ext-secret-value")
+        .args(["init", "--mcp", "claude", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ext_json: Value = serde_json::from_slice(&ext_out.stdout).unwrap();
+    assert_eq!(
+        ext_json["env_keys"],
+        json!(["EXT_SERVICE_TOKEN", "MERCURY_CONFIG"])
+    );
+}
+
+#[test]
+fn init_mcp_fails_on_invalid_config_while_plain_init_still_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let cfg_path = dir.path().join(".mercury.toml");
+    std::fs::write(&cfg_path, "this is not valid = [ toml\n").unwrap();
+
+    let mcp_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("MERCURY_CONFIG")
+        .args(["init", "--mcp", "claude", "--dry-run"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(mcp_out.stderr).unwrap();
+    assert!(
+        stderr.contains(".mercury.toml"),
+        "expected parse error referencing config file, got: {stderr}"
+    );
+
+    // Plain `mercury init --force` without `--mcp` bypasses Config::load and succeeds.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("MERCURY_CONFIG")
+        .args(["init", "--force"])
+        .assert()
+        .success();
+    let starter = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(starter.contains("default = \"auto\""));
+}
+
+#[test]
+fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cap = 4usize;
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for f in 0..4usize {
+        let path = dir.path().join(format!("m{f}.rs"));
+        let mut src = String::from("fn run() {\n");
+        for m in 0..4usize {
+            src.push_str(&format!("    // MERCURY:FILL mcp_{f}_{m}\n"));
+        }
+        src.push_str("}\n");
+        std::fs::write(&path, src).unwrap();
+        files.push(path);
+    }
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let rate_limited = Arc::new(AtomicUsize::new(0));
+    let in_flight_bg = Arc::clone(&in_flight);
+    let peak_bg = Arc::clone(&peak);
+    let rate_limited_bg = Arc::clone(&rate_limited);
+
+    let stub = Stub::start_concurrent(move |_req, _n| {
+        let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_bg.fetch_max(cur, Ordering::SeqCst);
+        if cur > cap {
+            rate_limited_bg.fetch_add(1, Ordering::SeqCst);
+            in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+            return (
+                429,
+                json!({ "error": { "message": "concurrency limit exceeded" } }),
+            );
+        }
+        thread::sleep(Duration::from_millis(35));
+        in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+        (200, reply("```rust\nlet filled = 1;\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Dispatch 4 concurrent multi-file mercury_fill tool calls (each 2 files x 4 markers = 32 calls).
+    // Without a shared server-wide semaphore, nested MCP x file x marker pools would exceed `cap`.
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[0], files[1]]}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[2], files[3]]}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[0], files[2]]}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"files": [files[1], files[3]]}}}),
+    ];
+    let mut stdin = String::new();
+    for req in &requests {
+        stdin.push_str(&req.to_string());
+        stdin.push('\n');
+    }
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["-j", "4", "mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
+        .collect();
+    assert_eq!(responses.len(), 5, "expected 5 JSON-RPC responses");
+    for resp in responses.iter().filter(|r| r["id"] != 1) {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "mercury_fill tool call failed: {resp}"
+        );
+    }
+
+    assert_eq!(
+        rate_limited.load(Ordering::SeqCst),
+        0,
+        "concurrent MCP mercury_fill calls exceeded concurrency cap {cap}"
+    );
+    let observed_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= cap,
+        "peak in-flight {observed_peak} exceeded cap {cap}"
+    );
+    assert!(
+        observed_peak >= 2,
+        "expected concurrent MCP execution, got peak={observed_peak}"
+    );
+    assert_eq!(stub.count(), 32);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_mcp_tightens_existing_0644_user_wide_configs_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let codex_cfg = home.join(".codex").join("config.toml");
+    let claude_global = home.join(".claude.json");
+    let cursor_global = home.join(".cursor").join("mcp.json");
+
+    std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(cursor_global.parent().unwrap()).unwrap();
+    std::fs::write(
+        &codex_cfg,
+        "[mcp_servers.other]\ncommand = \"/usr/bin/other\"\nargs = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &claude_global,
+        "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"/usr/bin/other\", \"args\": [] }\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cursor_global,
+        "{\n  \"mcpServers\": {\n    \"other\": { \"command\": \"/usr/bin/other\", \"args\": [] }\n  }\n}\n",
+    )
+    .unwrap();
+
+    for path in [&codex_cfg, &claude_global, &cursor_global] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("ZENMUX_API_KEY", "sk-existing-secret")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_CONFIG");
+        cmd
+    };
+
+    // Dry-run must not modify existing 0o644 permissions.
+    for args in [
+        &["init", "--mcp", "codex", "--dry-run"][..],
+        &["init", "--mcp", "claude", "--global", "--dry-run"][..],
+        &["init", "--mcp", "cursor", "--global", "--dry-run"][..],
+    ] {
+        make_cmd().args(args).assert().success();
+    }
+    for path in [&codex_cfg, &claude_global, &cursor_global] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o644,
+            "dry-run must not alter permissions for {}",
+            path.display()
+        );
+    }
+
+    // Real updates tighten all three pre-existing 0o644 configs to 0o600.
+    for args in [
+        &["init", "--mcp", "codex"][..],
+        &["init", "--mcp", "claude", "--global"][..],
+        &["init", "--mcp", "cursor", "--global"][..],
+    ] {
+        make_cmd().args(args).assert().success();
+    }
+    for path in [&codex_cfg, &claude_global, &cursor_global] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "expected 0o600 after updating {}, got {mode:o}",
+            path.display()
+        );
+    }
+
+    // No-op rerun (changed: false) performs no write and must not alter permissions.
+    std::fs::set_permissions(&codex_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let noop_out = make_cmd()
+        .args(["init", "--mcp", "codex", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let noop_json: Value = serde_json::from_slice(&noop_out.stdout).unwrap();
+    assert_eq!(noop_json["changed"], false);
+    assert_eq!(noop_json["written"], false);
+    let noop_mode = std::fs::metadata(&codex_cfg).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        noop_mode, 0o644,
+        "changed=false rerun must not alter permissions"
+    );
+}
+
+#[test]
+fn init_mcp_with_explicit_config_forwards_resolved_mercury_config_and_custom_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let cfg_dir = dir.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let custom_cfg = cfg_dir.join("custom.toml");
+    std::fs::write(
+        &custom_cfg,
+        r#"[providers.custom]
+base_url = "https://custom.example.com/v1"
+model = "custom-model"
+api_key_env = "CUSTOM_MCP_TOKEN"
+"#,
+    )
+    .unwrap();
+
+    let ambient_cfg = dir.path().join("ambient.toml");
+    std::fs::write(
+        &ambient_cfg,
+        r#"[providers.ambient]
+base_url = "https://ambient.example.com/v1"
+model = "ambient-model"
+api_key_env = "AMBIENT_TOKEN"
+"#,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let expected_resolved = std::fs::canonicalize(&custom_cfg).unwrap();
+    #[cfg(not(unix))]
+    let expected_resolved = custom_cfg.clone();
+    let expected_resolved_str = expected_resolved.to_string_lossy().into_owned();
+
+    let make_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(dir.path())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_LOCAL_MODEL")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_PROFILE")
+            .env_remove("MERCURY_CONFIG")
+            .env("CUSTOM_MCP_TOKEN", "custom-secret-value");
+        cmd
+    };
+
+    // 1. Project-scoped claude with relative --config resolves against CWD, keeps
+    //    secret as host env reference, and writes literal MERCURY_CONFIG.
+    let proj_out = make_cmd()
+        .args([
+            "init",
+            "--mcp",
+            "claude",
+            "--config",
+            "./configs/custom.toml",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let proj_report: Value = serde_json::from_slice(&proj_out.stdout).unwrap();
+    assert_eq!(proj_report["ok"], true);
+    assert_eq!(proj_report["written"], true);
+    assert_eq!(
+        proj_report["env_keys"],
+        json!(["CUSTOM_MCP_TOKEN", "MERCURY_CONFIG"])
+    );
+    let proj_mcp: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        proj_mcp["mcpServers"]["mercury"]["env"]["CUSTOM_MCP_TOKEN"],
+        "${CUSTOM_MCP_TOKEN}"
+    );
+    assert_eq!(
+        proj_mcp["mcpServers"]["mercury"]["env"]["MERCURY_CONFIG"],
+        expected_resolved_str
+    );
+
+    // 2. --global claude with --config overrides ambient MERCURY_CONFIG and writes
+    //    literal API key + resolved MERCURY_CONFIG.
+    let global_out = make_cmd()
+        .env("MERCURY_CONFIG", &ambient_cfg)
+        .env("AMBIENT_TOKEN", "ambient-secret")
+        .args([
+            "init",
+            "--mcp",
+            "claude",
+            "--global",
+            "--config",
+            "configs/custom.toml",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let global_report: Value = serde_json::from_slice(&global_out.stdout).unwrap();
+    assert_eq!(global_report["ok"], true);
+    assert_eq!(global_report["written"], true);
+    assert_eq!(
+        global_report["env_keys"],
+        json!(["CUSTOM_MCP_TOKEN", "MERCURY_CONFIG"])
+    );
+    let claude_global: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["CUSTOM_MCP_TOKEN"],
+        "custom-secret-value"
+    );
+    assert_eq!(
+        claude_global["mcpServers"]["mercury"]["env"]["MERCURY_CONFIG"],
+        expected_resolved_str
+    );
+
+    // 3. --global cursor with absolute --config works without ambient env vars.
+    let cursor_out = make_cmd()
+        .args([
+            "init",
+            "--mcp",
+            "cursor",
+            "--global",
+            "--config",
+            custom_cfg.to_str().unwrap(),
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cursor_report: Value = serde_json::from_slice(&cursor_out.stdout).unwrap();
+    assert_eq!(cursor_report["ok"], true);
+    assert_eq!(cursor_report["written"], true);
+    let cursor_global: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".cursor").join("mcp.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cursor_global["mcpServers"]["mercury"]["env"]["CUSTOM_MCP_TOKEN"],
+        "custom-secret-value"
+    );
+    assert_eq!(
+        cursor_global["mcpServers"]["mercury"]["env"]["MERCURY_CONFIG"],
+        custom_cfg.to_string_lossy().as_ref()
+    );
+
+    // 4. Plain `init --config ... --global` without --mcp still fails with exit code 2.
+    let conflict = make_cmd()
+        .args(["init", "--config", "configs/custom.toml", "--global"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("init cannot combine --config with --global"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
 }
 
 #[test]

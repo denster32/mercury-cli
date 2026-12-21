@@ -28,6 +28,50 @@ require_command() {
   fi
 }
 
+require_downloader() {
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    echo "missing required downloader: curl or wget" >&2
+    exit 1
+  fi
+}
+
+require_checksum_tool() {
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    echo "missing required checksum tool: sha256sum or shasum" >&2
+    exit 1
+  fi
+}
+
+normalize_dir_path() {
+  local dir="$1"
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  printf '%s\n' "$dir"
+}
+
+path_contains_dir() {
+  local target
+  target="$(normalize_dir_path "$1")"
+  local remaining="${PATH:-}"
+  local entry normalized_entry
+  while [[ -n "$remaining" ]]; do
+    if [[ "$remaining" == *:* ]]; then
+      entry="${remaining%%:*}"
+      remaining="${remaining#*:}"
+    else
+      entry="$remaining"
+      remaining=""
+    fi
+    [[ -n "$entry" ]] || continue
+    normalized_entry="$(normalize_dir_path "$entry")"
+    if [[ "$normalized_entry" == "$target" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 normalize_tag() {
   local value="$1"
   if [[ "$value" == v* ]]; then
@@ -39,19 +83,79 @@ normalize_tag() {
 
 resolve_latest_release_tag() {
   local repo="$1"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "missing required command: python3 (needed to resolve the latest release; pass --version <tag> or install python3)" >&2
+    exit 1
+  fi
+
   python3 - "$repo" <<'PY'
 import json
+import os
 import sys
+import urllib.error
 import urllib.request
 
 repo = sys.argv[1]
-url = f"https://api.github.com/repos/{repo}/releases/latest"
-with urllib.request.urlopen(url) as response:
-    payload = json.load(response)
+api_base = os.environ.get("MERCURY_GITHUB_API_URL", "https://api.github.com").rstrip("/")
+url = f"{api_base}/repos/{repo}/releases/latest"
+
+headers = {
+    "User-Agent": "mercury-cli-installer",
+    "Accept": "application/vnd.github+json",
+}
+token = os.environ.get("GITHUB_TOKEN", "").strip()
+if token:
+    headers["Authorization"] = f"Bearer {token}"
+
+request = urllib.request.Request(url, headers=headers)
+try:
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.load(response)
+except urllib.error.HTTPError as exc:
+    if exc.code == 404:
+        print(
+            f"no stable release found for {repo} (GitHub API returned HTTP 404); "
+            "pass --version <tag> (for example --version v2.0.0-alpha.2)",
+            file=sys.stderr,
+        )
+    elif exc.code in (403, 429):
+        print(
+            f"GitHub API rate limit or access error (HTTP {exc.code}) while resolving "
+            f"latest release for {repo}; set GITHUB_TOKEN or pass --version <tag>",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"failed to resolve latest release for {repo}: GitHub API returned HTTP {exc.code} ({exc.reason})",
+            file=sys.stderr,
+        )
+    sys.exit(1)
+except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    reason = getattr(exc, "reason", exc)
+    print(
+        f"failed to resolve latest release for {repo}: {reason}; "
+        "check network connectivity or pass --version <tag>",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+except json.JSONDecodeError:
+    print(
+        f"failed to parse GitHub latest release response for {repo}: invalid JSON",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if not isinstance(payload, dict):
+    print(
+        f"failed to parse GitHub latest release response for {repo}: expected JSON object",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 tag_name = payload.get("tag_name")
-if not tag_name:
-    raise SystemExit("GitHub latest release response did not include tag_name")
+if not isinstance(tag_name, str) or not tag_name.strip():
+    print("GitHub latest release response did not include tag_name", file=sys.stderr)
+    sys.exit(1)
 
 print(tag_name)
 PY
@@ -146,8 +250,11 @@ verify_checksum() {
   expected="$(awk '{print $1}' "$checksum_path")"
   if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$archive_path" | awk '{print $1}')"
-  else
+  elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$archive_path" | awk '{print $1}')"
+  else
+    echo "missing required checksum tool: sha256sum or shasum" >&2
+    exit 1
   fi
   if [[ -z "$expected" || "$expected" != "$actual" ]]; then
     echo "checksum mismatch for $(basename "$archive_path"): expected '$expected', got '$actual'" >&2
@@ -201,7 +308,8 @@ main() {
 
   require_command tar
   require_command install
-  require_command python3
+  require_downloader
+  require_checksum_tool
 
   local tag
   if [[ -n "$requested_version" ]]; then
@@ -214,7 +322,9 @@ main() {
   local archive_target
   archive_target="$(detect_archive_target)"
   local archive_name="mercury-${version}-${archive_target}.tar.gz"
-  local asset_url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
+  local github_base_url="${MERCURY_GITHUB_BASE_URL:-https://github.com}"
+  github_base_url="${github_base_url%/}"
+  local asset_url="${github_base_url}/${repo}/releases/download/${tag}/${archive_name}"
 
   # Global (not local) so the EXIT trap can still see it after main returns.
   MERCURY_INSTALL_TMP="$(mktemp -d)"
@@ -234,12 +344,17 @@ Release tag: $tag
 Archive target: $archive_target
 
 Next steps:
-  mercury doctor          # check providers
-  claude mcp add mercury -- mercury mcp   # expose to Claude Code as tools
+  mercury doctor                           # check providers
+  mercury init --mcp <claude|codex|cursor> # register MCP server for your agent
+EOF
+
+  if ! path_contains_dir "$bin_dir"; then
+    cat <<EOF
 
 Add $bin_dir to PATH if needed:
   export PATH="$bin_dir:\$PATH"
 EOF
+  fi
 }
 
 main "$@"

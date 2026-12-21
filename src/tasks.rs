@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use similar::TextDiff;
+use tokio::sync::Semaphore;
 
 use crate::ops;
 use crate::provider::{ChatOptions, Client, Completion, Message, StreamSink, Usage};
@@ -300,6 +301,15 @@ pub fn validate_edit_selectors(
         if name.trim().is_empty() {
             return Err(UsageError::new("symbol name cannot be empty").into());
         }
+    }
+    Ok(())
+}
+
+/// Validate that a fill marker is not empty or whitespace-only, returning
+/// [`UsageError`] on deterministic input errors.
+pub fn validate_fill_marker(marker: &str) -> Result<()> {
+    if marker.trim().is_empty() {
+        return Err(UsageError::new("marker cannot be empty or whitespace-only").into());
     }
     Ok(())
 }
@@ -980,18 +990,21 @@ pub struct TruncatedError;
 
 #[cfg(test)]
 thread_local! {
-    static SCHEMA_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCHEMA_COMPILE_COUNT: std::cell::RefCell<Arc<std::sync::atomic::AtomicUsize>> =
+        std::cell::RefCell::new(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     static EXTRACT_JSON_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_schema_compile_count() {
-    SCHEMA_COMPILE_COUNT.with(|c| c.set(0));
+    SCHEMA_COMPILE_COUNT.with(|c| {
+        c.replace(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    });
 }
 
 #[cfg(test)]
 pub(crate) fn schema_compile_count() -> usize {
-    SCHEMA_COMPILE_COUNT.with(std::cell::Cell::get)
+    SCHEMA_COMPILE_COUNT.with(|c| c.borrow().load(std::sync::atomic::Ordering::SeqCst))
 }
 
 #[cfg(test)]
@@ -1008,7 +1021,9 @@ fn extract_json_parse_count() -> usize {
 /// network/file resolution disabled at the crate level).
 pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
     #[cfg(test)]
-    SCHEMA_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+    SCHEMA_COMPILE_COUNT.with(|c| {
+        c.borrow().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
 
     if !schema.is_object() {
         bail!("schema must be a JSON object");
@@ -1059,6 +1074,36 @@ impl SchemaInput {
             Self::Object(map) => CompiledSchema::from_value(Value::Object(map)),
             Self::String(s) => load_compiled_schema(&s),
         }
+    }
+
+    /// Resolve this input into a reusable [`CompiledSchema`] on Tokio's blocking pool.
+    pub async fn resolve_compiled_async(self) -> Result<CompiledSchema> {
+        #[cfg(test)]
+        let counter = SCHEMA_COMPILE_COUNT.with(|c| Arc::clone(&c.borrow()));
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                struct Restore(Option<Arc<std::sync::atomic::AtomicUsize>>);
+                impl Drop for Restore {
+                    fn drop(&mut self) {
+                        if let Some(prev) = self.0.take() {
+                            SCHEMA_COMPILE_COUNT.with(|c| {
+                                c.replace(prev);
+                            });
+                        }
+                    }
+                }
+                let prev = SCHEMA_COMPILE_COUNT.with(|c| c.replace(counter));
+                let _restore = Restore(Some(prev));
+                self.resolve_compiled()
+            }
+            #[cfg(not(test))]
+            {
+                self.resolve_compiled()
+            }
+        })
+        .await
+        .context("schema resolution task panicked")?
     }
 }
 
@@ -1674,9 +1719,7 @@ pub(crate) fn prepare_fill_with_shared<'a>(
     req: &FillRequest<'a>,
 ) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
-    if req.marker.trim().is_empty() {
-        bail!("{display}: marker cannot be empty or whitespace-only");
-    }
+    validate_fill_marker(req.marker).map_err(|e| UsageError::new(format!("{display}: {e}")))?;
     let lines: Vec<&str> = req.original.lines().collect();
     let hits: Vec<usize> = lines
         .iter()
@@ -1785,6 +1828,7 @@ pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome>
         &[],
         req,
         crate::ops::RunOptions::default().concurrency,
+        None,
     )
     .await
 }
@@ -1794,6 +1838,7 @@ pub(crate) async fn fill_with_shared(
     shared_context: &[(String, String)],
     req: &FillRequest<'_>,
     concurrency: usize,
+    permits: Option<Arc<Semaphore>>,
 ) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
     let prepared = prepare_fill_with_shared(shared_context, req)?;
@@ -1802,13 +1847,20 @@ pub(crate) async fn fill_with_shared(
         crate::ops::run_unordered_in_order(0..prepared.holes.len(), concurrency, |i| {
             let hole = &prepared.holes[i];
             let display = &display;
+            let permits = permits.clone();
             async move {
                 let loc = if multi {
                     format!("{display}:{}", hole.line)
                 } else {
                     display.clone()
                 };
-                let c = client.chat(&hole.messages, &hole.opts).await?;
+                let _permit = match permits {
+                    Some(sem) => Some(sem.acquire_owned().await.expect("semaphore open")),
+                    None => None,
+                };
+                let c = client.chat(&hole.messages, &hole.opts).await;
+                drop(_permit);
+                let c = c?;
                 if c.truncated() {
                     bail!(
                         "{loc}: fill output was cut off (finish_reason=length); raise --max-tokens"
@@ -3553,6 +3605,35 @@ export function target() {
             .expect("empty/whitespace marker should fail")
             .to_string();
             assert!(err.contains("empty"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_fill_marker_checks_empty_and_preserves_usage_error() {
+        assert!(validate_fill_marker(DEFAULT_FILL_MARKER).is_ok());
+        assert!(validate_fill_marker("TODO:FILL").is_ok());
+        for bad in ["", " ", "\t\n"] {
+            let err = validate_fill_marker(bad).unwrap_err();
+            assert!(err.chain().any(|c| c.is::<UsageError>()), "got: {err:#}");
+            assert!(err.to_string().contains("empty"), "got: {err}");
+
+            let prep_err = prepare_fill(&FillRequest {
+                path: Path::new("a.rs"),
+                original: "fn main() {}\n",
+                marker: bad,
+                hint: None,
+                context: &[],
+                instructions: None,
+                system: None,
+                temperature: None,
+                max_tokens: None,
+            })
+            .err()
+            .expect("empty/whitespace marker should fail");
+            assert!(
+                prep_err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain, got: {prep_err:#}"
+            );
         }
     }
 
