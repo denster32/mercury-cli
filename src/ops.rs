@@ -719,8 +719,9 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     write_atomic_inner(path, content, false).await
 }
 
-/// Like [`write_atomic`], but on Unix creates new files with mode `0o600`
-/// before writing any bytes so secret-bearing configs are never world-readable.
+/// Like [`write_atomic`], but on Unix enforces mode `0o600` (both when creating
+/// new files and when replacing existing files) before writing any bytes so
+/// secret-bearing configs are never world-readable.
 pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
     write_atomic_inner(path, content, true).await
 }
@@ -762,13 +763,15 @@ async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result
     .await;
     write_result.with_context(|| format!("writing temp file for {}", target.display()))?;
 
-    if let Ok(meta) = tokio::fs::metadata(&target).await {
-        if meta.is_file() {
-            tokio::fs::set_permissions(guard.path(), meta.permissions())
-                .await
-                .with_context(|| {
-                    format!("setting permissions on temp file for {}", target.display())
-                })?;
+    if !private {
+        if let Ok(meta) = tokio::fs::metadata(&target).await {
+            if meta.is_file() {
+                tokio::fs::set_permissions(guard.path(), meta.permissions())
+                    .await
+                    .with_context(|| {
+                        format!("setting permissions on temp file for {}", target.display())
+                    })?;
+            }
         }
     }
 
@@ -2084,6 +2087,32 @@ mod tests {
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_private_tightens_existing_0644_while_write_atomic_preserves_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("private.toml");
+        let pub_path = dir.path().join("public.toml");
+        std::fs::write(&priv_path, "old-secret").unwrap();
+        std::fs::write(&pub_path, "old-public").unwrap();
+        std::fs::set_permissions(&priv_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomic_private(&priv_path, "new-secret")
+            .await
+            .unwrap();
+        write_atomic(&pub_path, "new-public").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&priv_path).unwrap(), "new-secret");
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), "new-public");
+        let priv_mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+        let pub_mode = std::fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(priv_mode, 0o600, "expected 0o600, got {priv_mode:o}");
+        assert_eq!(pub_mode, 0o644, "expected 0o644, got {pub_mode:o}");
     }
 
     #[tokio::test]
