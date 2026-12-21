@@ -15843,7 +15843,9 @@ fn require_clean_git_blocks_dirty_targets_and_allows_clean_targets() {
         .assert()
         .success();
     assert_eq!(
-        std::fs::read_to_string(&tracked).unwrap(),
+        std::fs::read_to_string(&tracked)
+            .unwrap()
+            .replace("\r\n", "\n"),
         "fn tracked() -> i32 { 2 }\n"
     );
 }
