@@ -1182,6 +1182,197 @@ async fn verify_and_rollback(
     })
 }
 
+/// Resolve the canonical workspace root for a target path: the nearest ancestor
+/// containing `.git` (file or directory) or `.mercury.toml` (via
+/// `config::find_project_config`), falling back to the canonical current working
+/// directory.
+pub(crate) fn resolve_workspace_root(path: &Path) -> PathBuf {
+    let normalized = normalize_target_path(path);
+    let start_dir = if normalized.is_dir() {
+        normalized.as_path()
+    } else {
+        normalized.parent().unwrap_or(normalized.as_path())
+    };
+    let git_root = start_dir
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_path_buf);
+    let cfg_root = crate::config::find_project_config(start_dir)
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    match (git_root, cfg_root) {
+        (Some(g), Some(c)) => {
+            if c.components().count() >= g.components().count() {
+                c
+            } else {
+                g
+            }
+        }
+        (Some(root), None) | (None, Some(root)) => root,
+        (None, None) => std::env::current_dir()
+            .map(|cwd| normalize_target_path(&cwd))
+            .unwrap_or_else(|_| start_dir.to_path_buf()),
+    }
+}
+
+fn workspace_lock_dir() -> PathBuf {
+    for var in ["XDG_RUNTIME_DIR", "XDG_STATE_HOME"] {
+        if let Ok(dir) = std::env::var(var) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("mercury").join("locks");
+            }
+        }
+    }
+    if let Some(home) = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+    {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("state")
+                .join("mercury")
+                .join("locks");
+        }
+    }
+    #[cfg(unix)]
+    let fallback = format!("mercury-locks-{}", unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let fallback = "mercury-locks";
+    std::env::temp_dir().join(fallback)
+}
+
+pub(crate) fn workspace_lock_path(root: &Path) -> PathBuf {
+    let mut hash: u128 = 0x6c62272e07bb0142_62b821756295c58d;
+    for &b in root.as_os_str().as_encoded_bytes() {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(0x0000000001000000_000000000000013b);
+    }
+    workspace_lock_dir().join(format!("{hash:032x}.lock"))
+}
+
+/// Exclusive OS advisory lock guard(s) for one or more canonical workspace roots.
+/// Dropping this guard (or process termination / `SIGKILL`) closes the underlying
+/// file descriptor(s) and releases the lock immediately.
+pub(crate) struct WorkspaceLockGuard {
+    _files: Vec<std::fs::File>,
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive(file: &std::fs::File, path: &Path) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("locking {}", path.display()));
+    }
+}
+
+#[cfg(windows)]
+fn lock_file_exclusive(file: &std::fs::File, path: &Path) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut std::ffi::c_void,
+    }
+
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut std::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("locking {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_file_exclusive(_file: &std::fs::File, _path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Acquire exclusive cross-process advisory commit lock(s) for the canonical
+/// workspace root(s) containing `paths` (or the current working directory if
+/// `paths` is empty). Runs blocking filesystem and lock calls on Tokio's
+/// blocking thread pool and opens a fresh file descriptor per acquisition.
+pub(crate) async fn acquire_workspace_commit_lock(paths: &[PathBuf]) -> Result<WorkspaceLockGuard> {
+    let owned_paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut roots: Vec<PathBuf> = if owned_paths.is_empty() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            vec![resolve_workspace_root(&cwd)]
+        } else {
+            owned_paths
+                .iter()
+                .map(|p| resolve_workspace_root(p))
+                .collect()
+        };
+        roots.sort();
+        roots.dedup();
+
+        let lock_dir = workspace_lock_dir();
+        std::fs::create_dir_all(&lock_dir)
+            .with_context(|| format!("creating lock directory {}", lock_dir.display()))?;
+
+        let mut files = Vec::with_capacity(roots.len());
+        for root in roots {
+            let lock_path = workspace_lock_path(&root);
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .with_context(|| format!("opening lockfile {}", lock_path.display()))?;
+            lock_file_exclusive(&file, &lock_path)?;
+            files.push(file);
+        }
+        Ok(WorkspaceLockGuard { _files: files })
+    })
+    .await
+    .context("workspace commit lock task failed")?
+}
+
 /// Write staged file changes atomically, run post-write verification if enabled,
 /// roll back written files on verification failure, and update each `FileReport`.
 pub(crate) async fn commit_staged_writes(
@@ -1212,8 +1403,60 @@ where
         .filter(|(_, (_, report))| report.ok && report.changed)
         .map(|(i, _)| i)
         .collect();
+    if to_write.is_empty() {
+        return None;
+    }
+
+    let lock_paths: Vec<PathBuf> = to_write
+        .iter()
+        .map(|&i| entries[i].0.to_path_buf())
+        .collect();
+    let _commit_lock = match acquire_workspace_commit_lock(&lock_paths).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            let msg = format!("acquiring workspace commit lock: {e:#}");
+            for i in to_write {
+                let (_, report) = &mut entries[i];
+                report.ok = false;
+                report.written = false;
+                report.error = Some(msg.clone());
+            }
+            return None;
+        }
+    };
+
+    let mut fresh_to_write = Vec::with_capacity(to_write.len());
+    let mut any_stale = false;
+    for i in to_write {
+        let (path, report) = &mut entries[i];
+        let stale_err = if let Some(orig) = report.original() {
+            match tokio::fs::read_to_string(*path).await {
+                Ok(current) if current == orig => None,
+                Ok(_) => Some("file changed on disk during inference".to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Some("file was removed on disk during inference".to_string())
+                }
+                Err(e) => Some(format!("checking file before write: {e}")),
+            }
+        } else {
+            None
+        };
+        if let Some(err) = stale_err {
+            report.ok = false;
+            report.written = false;
+            report.error = Some(err);
+            any_stale = true;
+        } else {
+            fresh_to_write.push(i);
+        }
+    }
+
+    if (any_stale && opts.verify.is_some()) || fresh_to_write.is_empty() {
+        return None;
+    }
+
     let write_results = {
-        let items: Vec<(&Path, &str)> = to_write
+        let items: Vec<(&Path, &str)> = fresh_to_write
             .iter()
             .map(|&i| {
                 let (path, report) = &entries[i];
@@ -1222,7 +1465,7 @@ where
             .collect();
         write_atomic_many_with(&items, opts.concurrency, writer).await
     };
-    for (i, res) in to_write.into_iter().zip(write_results) {
+    for (i, res) in fresh_to_write.into_iter().zip(write_results) {
         let (_, report) = &mut entries[i];
         match res {
             Ok(()) => report.written = true,
@@ -2623,10 +2866,10 @@ mod tests {
         );
         assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // Two entries targeting the same changed path (with distinct originals to confirm
-        // the first wins during deduplication), plus an unchanged entry and a failed entry.
+        // Two entries targeting the same changed path (matching the disk original so
+        // staleness checks pass), plus an unchanged entry and a failed entry.
         let mut first = make_report(&changed_path, true, true, "orig-first", "new-1");
-        let mut dup = make_report(&changed_path, true, true, "orig-second", "new-2");
+        let mut dup = make_report(&changed_path, true, true, "orig-first", "new-2");
         let mut unchanged = make_report(&unchanged_path, true, false, "keep-me", "ignored");
         let mut failed_rep = make_report(&failed_path, false, true, "keep-failed", "ignored");
 
@@ -3038,8 +3281,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_jobs_handles_partial_write_failure_and_reverts_written_files() {
-        use std::sync::Arc;
-
         for verify in [None, Some("exit 1".to_string())] {
             let dir = tempfile::tempdir().unwrap();
             let mut jobs = Vec::new();
@@ -3060,13 +3301,7 @@ mod tests {
                 });
             }
             let bad_path = jobs[2].path.clone();
-            let hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |body: &str| {
-                if body.contains("original-2") && bad_path.is_file() {
-                    let _ = std::fs::remove_file(&bad_path);
-                    let _ = std::fs::create_dir(&bad_path);
-                }
-            });
-            let client = spawn_edit_stub("updated\n", Some(hook));
+            let client = spawn_edit_stub("updated\n", None);
             let opts = RunOptions {
                 write: true,
                 verify: verify.clone(),
@@ -3074,7 +3309,16 @@ mod tests {
                 concurrency: 4,
                 ..Default::default()
             };
-            let report = run_jobs(&client, &jobs, &opts).await;
+            let report = run_jobs_with_writer(&client, &jobs, &opts, move |path, content| {
+                let bad_path = bad_path.clone();
+                Box::pin(async move {
+                    if path == bad_path {
+                        anyhow::bail!("simulated write failure");
+                    }
+                    write_atomic(path, content).await
+                })
+            })
+            .await;
             assert!(!report.ok);
             assert_eq!(report.files.len(), 6);
             for (i, (job, f)) in jobs.iter().zip(report.files.iter()).enumerate() {
@@ -4318,5 +4562,135 @@ mod order_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_workspace_root_prefers_nearest_git_or_mercury_toml_and_locks_outside_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let nested = repo.join("packages").join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let file = nested.join("a.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let root_git = resolve_workspace_root(&file);
+        assert_eq!(root_git, normalize_target_path(&repo));
+
+        // A nearer `.mercury.toml` wins over an outer `.git`.
+        std::fs::write(nested.join(".mercury.toml"), "").unwrap();
+        let root_cfg = resolve_workspace_root(&file);
+        assert_eq!(root_cfg, normalize_target_path(&nested));
+
+        // Lockfile path is deterministic and lives outside the repository.
+        let lock1 = workspace_lock_path(&root_cfg);
+        let lock2 = workspace_lock_path(&root_cfg);
+        assert_eq!(lock1, lock2);
+        assert!(!lock1.starts_with(&root_git));
+        assert!(!lock1.starts_with(&root_cfg));
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_rejects_stale_and_removed_files_and_aborts_on_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".mercury.toml"), "").unwrap();
+        let fresh_path = dir.path().join("fresh.txt");
+        let stale_path = dir.path().join("stale.txt");
+        let gone_path = dir.path().join("gone.txt");
+        std::fs::write(&fresh_path, "fresh-orig\n").unwrap();
+        std::fs::write(&stale_path, "external-edit\n").unwrap();
+
+        let make_report = |path: &Path, orig: &str, new: &str| FileReport {
+            path: path.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            error: None,
+            meta: None,
+            dry_run: None,
+            new_content: Some(new.to_string()),
+            original: Some(orig.to_string()),
+        };
+
+        // With verify enabled, any stale target aborts before writing any file in the run.
+        let mut r_fresh = make_report(&fresh_path, "fresh-orig\n", "fresh-new\n");
+        let mut r_stale = make_report(&stale_path, "stale-orig\n", "stale-new\n");
+        let mut r_gone = make_report(&gone_path, "gone-orig\n", "gone-new\n");
+        let verify_opts = RunOptions {
+            write: true,
+            verify: Some("exit 0".into()),
+            verify_timeout: Duration::from_secs(10),
+            concurrency: 2,
+            ..Default::default()
+        };
+        let verify = {
+            let mut entries = vec![
+                (fresh_path.as_path(), &mut r_fresh),
+                (stale_path.as_path(), &mut r_stale),
+                (gone_path.as_path(), &mut r_gone),
+            ];
+            commit_staged_writes(&mut entries, &verify_opts).await
+        };
+        assert!(
+            verify.is_none(),
+            "verify must not run when targets are stale"
+        );
+        assert!(r_fresh.ok && !r_fresh.written);
+        assert!(!r_stale.ok && !r_stale.written);
+        assert!(
+            r_stale
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("file changed on disk during inference"),
+            "unexpected stale error: {:?}",
+            r_stale.error
+        );
+        assert!(!r_gone.ok && !r_gone.written);
+        assert!(
+            r_gone
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("removed on disk during inference"),
+            "unexpected gone error: {:?}",
+            r_gone.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fresh_path).unwrap(),
+            "fresh-orig\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stale_path).unwrap(),
+            "external-edit\n"
+        );
+        assert!(!gone_path.exists());
+
+        // Without verify, fresh files commit while stale files are rejected without overwriting.
+        let mut r_fresh2 = make_report(&fresh_path, "fresh-orig\n", "fresh-new\n");
+        let mut r_stale2 = make_report(&stale_path, "stale-orig\n", "stale-new\n");
+        let write_opts = RunOptions {
+            write: true,
+            concurrency: 2,
+            ..Default::default()
+        };
+        {
+            let mut entries = vec![
+                (fresh_path.as_path(), &mut r_fresh2),
+                (stale_path.as_path(), &mut r_stale2),
+            ];
+            assert!(commit_staged_writes(&mut entries, &write_opts)
+                .await
+                .is_none());
+        }
+        assert!(r_fresh2.ok && r_fresh2.written);
+        assert!(!r_stale2.ok && !r_stale2.written);
+        assert_eq!(std::fs::read_to_string(&fresh_path).unwrap(), "fresh-new\n");
+        assert_eq!(
+            std::fs::read_to_string(&stale_path).unwrap(),
+            "external-edit\n"
+        );
     }
 }

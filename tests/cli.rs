@@ -3262,20 +3262,42 @@ fn mcp_concurrent_same_file_edits_preserve_both_updates() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), calls.len());
+
+    // With commit-phase locking, inference runs in parallel: exactly one writer commits
+    // and any concurrent writer that read the stale pre-commit snapshot is rejected
+    // rather than silently overwriting the committed change.
+    let mut winners = 0usize;
+    let mut stale_rejections = 0usize;
     for r in &replies {
-        assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
-        assert_eq!(
-            r["result"]["structuredContent"]["files"][0]["written"],
-            true
-        );
+        let f = &r["result"]["structuredContent"]["files"][0];
+        if r["result"]["isError"] == false {
+            assert_eq!(f["written"], true, "winner must be written: {r}");
+            winners += 1;
+        } else {
+            assert_eq!(f["ok"], false, "rejected call must report ok=false: {r}");
+            assert_eq!(
+                f["written"], false,
+                "rejected call must not overwrite disk: {r}"
+            );
+            let err = f["error"].as_str().unwrap_or("");
+            assert!(
+                err.contains("file changed on disk during inference"),
+                "expected staleness error, got: {r}"
+            );
+            stale_rejections += 1;
+        }
     }
+    assert!(winners >= 1, "expected at least one winning commit");
+    assert_eq!(winners + stale_rejections, calls.len());
 
     let final_text = std::fs::read_to_string(dir.path().join("target.txt")).unwrap();
-    assert!(final_text.contains("base\n"), "final={final_text:?}");
-    assert!(final_text.contains("one\n"), "final={final_text:?}");
-    assert!(final_text.contains("two\n"), "final={final_text:?}");
-    #[cfg(unix)]
-    assert!(final_text.contains("three\n"), "final={final_text:?}");
+    assert!(final_text.starts_with("base\n"), "final={final_text:?}");
+    assert!(
+        final_text.contains("one\n")
+            || final_text.contains("two\n")
+            || final_text.contains("three\n"),
+        "expected winning update on disk, got: {final_text:?}"
+    );
 }
 
 #[test]
@@ -3330,10 +3352,9 @@ fn mcp_concurrent_verify_calls_serialize_and_rollback_cleanly() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(
-        max_active.load(Ordering::SeqCst),
-        1,
-        "concurrent verify calls must not overlap"
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "model inference should run in parallel before commit lock"
     );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
@@ -3383,8 +3404,13 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
     });
     let cfg = stub_config(dir.path(), &stub.url);
 
+    #[cfg(unix)]
+    let batch_verify = "before=$(cat edit.txt); sleep 0.08; after=$(cat edit.txt); [ \"$before\" = \"$after\" ] && exit 7";
+    #[cfg(not(unix))]
+    let batch_verify = "exit 7";
+
     let input = [
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"b1","op":"edit","file":"batch.txt","instruction":"x"}],"verify":"exit 7"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_batch","arguments":{"jobs":[{"id":"b1","op":"edit","file":"batch.txt","instruction":"x"}],"verify":batch_verify}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["edit.txt"],"instruction":"x","write":true}}}),
     ]
     .iter()
@@ -3405,10 +3431,9 @@ fn mcp_concurrent_batch_verify_serializes_with_edit_write() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(replies.len(), 2);
-    assert_eq!(
-        max_active.load(Ordering::SeqCst),
-        1,
-        "mercury_batch with verify must serialize against concurrent mercury_edit write"
+    assert!(
+        max_active.load(Ordering::SeqCst) >= 2,
+        "model inference should run in parallel before commit lock"
     );
 
     let by_id = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
@@ -15520,4 +15545,448 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
         "expected concurrent MCP execution, got peak={observed_peak}"
     );
     assert_eq!(stub.count(), 32);
+}
+
+#[test]
+fn cli_edit_write_detects_mid_inference_external_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let target = dir.path().join("a.txt");
+    std::fs::write(&target, "before\n").unwrap();
+
+    let target_bg = target.clone();
+    let stub = Stub::start(move |_, _| {
+        // Simulate an external writer mutating the file while model inference is in flight.
+        std::fs::write(&target_bg, "external-edit\n").unwrap();
+        (200, reply("```\nfrom-model\n```"))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "edit", "a.txt", "-i", "update", "--write"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+
+    let body: Value = serde_json::from_slice(&out.stdout).expect("valid JSON report");
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["files"][0]["ok"], false);
+    assert_eq!(body["files"][0]["written"], false);
+    let err = body["files"][0]["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("file changed on disk during inference"),
+        "expected staleness error, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "external-edit\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_process_verify_rollback_never_clobbers_concurrent_write() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let shared = dir.path().join("shared.txt");
+    std::fs::write(&shared, "initial\n").unwrap();
+
+    // Synchronize both processes during inference so both read "initial\n" before either commits.
+    let barrier = Arc::new(Barrier::new(2));
+    let barrier_bg = barrier.clone();
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        barrier_bg.wait();
+        if prompt.contains("verify-job") {
+            (200, reply("```\nfrom-verify\n```"))
+        } else {
+            // Let the verify process acquire the commit lock first.
+            thread::sleep(Duration::from_millis(80));
+            (200, reply("```\nfrom-writer\n```"))
+        }
+    });
+    let cfg = stub_config(cfg_dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury").to_path_buf();
+
+    let dir1 = dir.path().to_path_buf();
+    let cfg1 = cfg.clone();
+    let state1 = state_dir.path().to_path_buf();
+    let bin1 = bin.clone();
+    let p1 = thread::spawn(move || {
+        std::process::Command::new(bin1)
+            .current_dir(&dir1)
+            .args([
+                "--config",
+                cfg1.to_str().unwrap(),
+                "edit",
+                "shared.txt",
+                "-i",
+                "verify-job",
+                "--verify",
+                "sleep 0.25; exit 1",
+            ])
+            .env("XDG_STATE_HOME", &state1)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("MERCURY_NO_LOG", "1")
+            .output()
+            .unwrap()
+    });
+
+    let dir2 = dir.path().to_path_buf();
+    let cfg2 = cfg.clone();
+    let state2 = state_dir.path().to_path_buf();
+    let p2 = thread::spawn(move || {
+        std::process::Command::new(bin)
+            .current_dir(&dir2)
+            .args([
+                "--config",
+                cfg2.to_str().unwrap(),
+                "edit",
+                "shared.txt",
+                "-i",
+                "writer-job",
+                "--write",
+            ])
+            .env("XDG_STATE_HOME", &state2)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("MERCURY_NO_LOG", "1")
+            .output()
+            .unwrap()
+    });
+
+    let out1 = p1.join().unwrap();
+    let out2 = p2.join().unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(3),
+        "verify process should exit 3: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "writer process should exit 0 after verify rollback: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "from-writer\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_process_disjoint_write_and_verify_serialize_without_spurious_exit_3() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "a-orig\n").unwrap();
+    std::fs::write(&b, "b-orig\n").unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let barrier_bg = barrier.clone();
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        barrier_bg.wait();
+        if prompt.contains("edit-b") {
+            (200, reply("```\nb-new\n```"))
+        } else {
+            thread::sleep(Duration::from_millis(80));
+            (200, reply("```\na-new\n```"))
+        }
+    });
+    let cfg = stub_config(cfg_dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury").to_path_buf();
+
+    let dir1 = dir.path().to_path_buf();
+    let cfg1 = cfg.clone();
+    let state1 = state_dir.path().to_path_buf();
+    let bin1 = bin.clone();
+    let p1 = thread::spawn(move || {
+        std::process::Command::new(bin1)
+            .current_dir(&dir1)
+            .args([
+                "--config",
+                cfg1.to_str().unwrap(),
+                "edit",
+                "b.txt",
+                "-i",
+                "edit-b",
+                "--verify",
+                "before=$(cat a.txt); sleep 0.25; after=$(cat a.txt); [ \"$before\" = \"$after\" ]",
+            ])
+            .env("XDG_STATE_HOME", &state1)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("MERCURY_NO_LOG", "1")
+            .output()
+            .unwrap()
+    });
+
+    let dir2 = dir.path().to_path_buf();
+    let cfg2 = cfg.clone();
+    let state2 = state_dir.path().to_path_buf();
+    let p2 = thread::spawn(move || {
+        std::process::Command::new(bin)
+            .current_dir(&dir2)
+            .args([
+                "--config",
+                cfg2.to_str().unwrap(),
+                "edit",
+                "a.txt",
+                "-i",
+                "edit-a",
+                "--write",
+            ])
+            .env("XDG_STATE_HOME", &state2)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("MERCURY_NO_LOG", "1")
+            .output()
+            .unwrap()
+    });
+
+    let out1 = p1.join().unwrap();
+    let out2 = p2.join().unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "disjoint verify must not fail spuriously: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "disjoint writer should succeed: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a-new\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b-new\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn mixed_cli_and_mcp_serialize_commits_without_untracked_files() {
+    use std::process::Stdio;
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let cli_file = dir.path().join("cli.txt");
+    let mcp_file = dir.path().join("mcp.txt");
+    std::fs::write(&cli_file, "cli-orig\n").unwrap();
+    std::fs::write(&mcp_file, "mcp-orig\n").unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let barrier_bg = barrier.clone();
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        barrier_bg.wait();
+        if prompt.contains("mcp-job") {
+            (200, reply("```\nmcp-new\n```"))
+        } else {
+            thread::sleep(Duration::from_millis(80));
+            (200, reply("```\ncli-new\n```"))
+        }
+    });
+    let cfg = stub_config(cfg_dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury").to_path_buf();
+
+    let mcp_stdin = format!(
+        "{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["mcp.txt"],
+                    "instruction": "mcp-job",
+                    "write": true,
+                    "verify": "before=$(cat cli.txt); sleep 0.25; after=$(cat cli.txt); [ \"$before\" = \"$after\" ]"
+                }
+            }
+        })
+    );
+
+    let dir1 = dir.path().to_path_buf();
+    let cfg1 = cfg.clone();
+    let state1 = state_dir.path().to_path_buf();
+    let bin1 = bin.clone();
+    let mcp_thread = thread::spawn(move || {
+        let mut child = std::process::Command::new(bin1)
+            .current_dir(&dir1)
+            .args(["--config", cfg1.to_str().unwrap(), "mcp"])
+            .env("XDG_STATE_HOME", &state1)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("MERCURY_NO_LOG", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(mcp_stdin.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    });
+
+    let dir2 = dir.path().to_path_buf();
+    let cfg2 = cfg.clone();
+    let state2 = state_dir.path().to_path_buf();
+    let batch_stdin = json!({"id": "b1", "op": "edit", "file": "cli.txt", "instruction": "cli-job"})
+        .to_string() + "\n";
+    let cli_thread = thread::spawn(move || {
+        let mut child = std::process::Command::new(bin)
+            .current_dir(&dir2)
+            .args(["--config", cfg2.to_str().unwrap(), "batch", "--write"])
+            .env("XDG_STATE_HOME", &state2)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("MERCURY_NO_LOG", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(batch_stdin.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    });
+
+    let mcp_out = mcp_thread.join().unwrap();
+    let cli_out = cli_thread.join().unwrap();
+    assert!(
+        mcp_out.status.success(),
+        "mcp failed: stderr={}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8(mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let tool_reply = replies.iter().find(|r| r["id"] == 2).unwrap();
+    assert_eq!(
+        tool_reply["result"]["isError"], false,
+        "mcp edit verify should pass without racing CLI batch: {tool_reply}"
+    );
+    assert!(
+        cli_out.status.success(),
+        "cli batch failed: stderr={}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&cli_file).unwrap(), "cli-new\n");
+    assert_eq!(std::fs::read_to_string(&mcp_file).unwrap(), "mcp-new\n");
+
+    // Ensure no lockfiles or untracked artifacts were created inside the workspace.
+    let mut entries: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec![".git", "cli.txt", "mcp.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigkill_releases_workspace_commit_lock_immediately() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let marker = state_dir.path().join("verify-started");
+    std::fs::write(&a, "a-orig\n").unwrap();
+    std::fs::write(&b, "b-orig\n").unwrap();
+
+    let stub = Stub::start_concurrent(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("edit-a") {
+            (200, reply("```\na-new\n```"))
+        } else {
+            (200, reply("```\nb-new\n```"))
+        }
+    });
+    let cfg = stub_config(cfg_dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury").to_path_buf();
+
+    let verify_cmd = format!("touch '{}'; sleep 30", marker.display());
+    let mut child = std::process::Command::new(&bin)
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "edit",
+            "a.txt",
+            "-i",
+            "edit-a",
+            "--verify",
+            &verify_cmd,
+        ])
+        .env("XDG_STATE_HOME", state_dir.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("MERCURY_NO_LOG", "1")
+        .spawn()
+        .unwrap();
+
+    let wait_start = Instant::now();
+    while !marker.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for child process to enter verify and hold commit lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Kill the lock-holding process with SIGKILL and reap it.
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    // The next process must acquire the workspace commit lock immediately.
+    let started = Instant::now();
+    let out = std::process::Command::new(&bin)
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "edit",
+            "b.txt",
+            "-i",
+            "edit-b",
+            "--write",
+        ])
+        .env("XDG_STATE_HOME", state_dir.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("MERCURY_NO_LOG", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "waiting process should commit after SIGKILL: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "commit took too long after SIGKILL: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b-new\n");
 }

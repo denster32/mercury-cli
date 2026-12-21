@@ -6,9 +6,10 @@
 //! claude mcp add mercury -- mercury mcp
 //! ```
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -16,9 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{
-    mpsc, Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore,
-};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::batch;
@@ -48,29 +47,17 @@ enum McpError {
 #[cfg(test)]
 type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
 
-/// Coordinates concurrent mutating MCP tool calls within a single `mercury mcp`
-/// server process:
-/// - Calls with `verify` hold an exclusive workspace write lock across read,
-///   model call, write, verify, and rollback.
-/// - Mutating calls without `verify` hold a shared workspace read lock plus
-///   per-path mutexes acquired in sorted canonical path order.
-/// - Read-only calls (`mercury_generate`, dry-run edits/fills/batches) bypass
-///   these locks entirely.
+/// Coordinates path normalization and cross-process commit locking for mutating
+/// MCP tool calls:
+/// - Model inference runs lock-free in parallel across concurrent MCP and CLI calls.
+/// - Mutating commits (`ops::commit_staged_writes`) acquire the shared per-workspace
+///   OS advisory commit lock across staleness checks, atomic writes, verification,
+///   and rollback.
+/// - Read-only calls (`mercury_generate`, dry-run, diff-only) bypass locking entirely.
 #[derive(Default)]
 struct WorkspaceLocks {
-    workspace: Arc<RwLock<()>>,
-    paths: StdMutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
     #[cfg(test)]
     normalizer: Option<PathNormalizer>,
-}
-
-enum LockGuard {
-    Verify(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
-    Write {
-        // Drop per-path guards before releasing the shared workspace guard.
-        _paths: Vec<OwnedMutexGuard<()>>,
-        _workspace: OwnedRwLockReadGuard<()>,
-    },
 }
 
 impl WorkspaceLocks {
@@ -78,7 +65,6 @@ impl WorkspaceLocks {
     fn with_normalizer(normalizer: PathNormalizer) -> Self {
         Self {
             normalizer: Some(normalizer),
-            ..Self::default()
         }
     }
 
@@ -91,57 +77,9 @@ impl WorkspaceLocks {
         ops::normalize_target_paths(paths).await
     }
 
-    async fn acquire(
-        &self,
-        verify: bool,
-        paths: &[PathBuf],
-    ) -> (Option<LockGuard>, Option<Vec<PathBuf>>) {
-        if verify {
-            let guard = Arc::clone(&self.workspace).write_owned().await;
-            return (Some(LockGuard::Verify(guard)), None);
-        }
-        if paths.is_empty() {
-            return (None, None);
-        }
-
-        // Offload blocking canonicalization before acquiring the workspace read lock so
-        // Tokio workers and waiting verify locks are never stalled by filesystem syscalls.
-        let normalized = self.normalize_paths(paths.to_vec()).await;
-        let mut canonical = normalized.clone();
-        canonical.sort();
-        canonical.dedup();
-
-        let workspace = Arc::clone(&self.workspace).read_owned().await;
-
-        let path_mutexes: Vec<Arc<Mutex<()>>> = {
-            let mut map = self.paths.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, weak| weak.strong_count() > 0);
-            canonical
-                .into_iter()
-                .map(|path| {
-                    if let Some(existing) = map.get(&path).and_then(Weak::upgrade) {
-                        existing
-                    } else {
-                        let mutex = Arc::new(Mutex::new(()));
-                        map.insert(path, Arc::downgrade(&mutex));
-                        mutex
-                    }
-                })
-                .collect()
-        };
-
-        let mut guards = Vec::with_capacity(path_mutexes.len());
-        for mutex in path_mutexes {
-            guards.push(mutex.lock_owned().await);
-        }
-
-        (
-            Some(LockGuard::Write {
-                _paths: guards,
-                _workspace: workspace,
-            }),
-            Some(normalized),
-        )
+    #[cfg(test)]
+    async fn acquire_commit_lock(&self, paths: &[PathBuf]) -> Result<ops::WorkspaceLockGuard> {
+        ops::acquire_workspace_commit_lock(paths).await
     }
 }
 
@@ -785,10 +723,10 @@ async fn run_file_tool(
         .map_err(McpError::ToolExecution)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
-    let (_guard, normalized_paths) = if write && !dry_run {
-        locks.acquire(exec.verify.verify.is_some(), &files).await
+    let normalized_paths = if write && !dry_run {
+        Some(locks.normalize_paths(files.clone()).await)
     } else {
-        (None, None)
+        None
     };
     let jobs: Vec<FileJob> = files
         .into_iter()
@@ -987,7 +925,7 @@ async fn call_tool(
                     McpError::ToolExecution(e)
                 }
             })?;
-            let (_guard, normalized_paths) = if write && !dry_run {
+            let normalized_paths = if write && !dry_run {
                 let target_paths: Vec<PathBuf> = jobs
                     .iter()
                     .filter_map(|j| match j {
@@ -995,11 +933,9 @@ async fn call_tool(
                         batch::Job::Gen { .. } => None,
                     })
                     .collect();
-                locks
-                    .acquire(parsed.verify.verify.is_some(), &target_paths)
-                    .await
+                Some(locks.normalize_paths(target_paths).await)
             } else {
-                (None, None)
+                None
             };
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
@@ -1409,12 +1345,16 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 21, "result": {} })
         );
 
-        // The workspace read lock must not be held while normalization is still running.
-        let write_guard = locks
-            .workspace
-            .try_write()
-            .expect("workspace write lock must remain available during path normalization");
-        drop(write_guard);
+        // The commit lock must not be held while path normalization is still running.
+        std::fs::write(dir.path().join(".mercury.toml"), "").unwrap();
+        let commit_guard = tokio::time::timeout(
+            Duration::from_secs(2),
+            locks.acquire_commit_lock(std::slice::from_ref(&file)),
+        )
+        .await
+        .expect("workspace commit lock must remain available during path normalization")
+        .unwrap();
+        drop(commit_guard);
 
         // Resume normalization and verify duplicate-target alias detection still runs.
         release_tx.send(()).unwrap();
@@ -1477,91 +1417,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_locks_prunes_dropped_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.txt");
-        let b = dir.path().join("b.txt");
-        std::fs::write(&a, "a").unwrap();
-        std::fs::write(&b, "b").unwrap();
-
-        let locks = WorkspaceLocks::default();
-        {
-            let _g = locks.acquire(false, std::slice::from_ref(&a)).await;
-            assert_eq!(locks.paths.lock().unwrap().len(), 1);
-        }
-        // After dropping the first guard, acquiring a different path prunes the dead entry.
-        let _g2 = locks.acquire(false, std::slice::from_ref(&b)).await;
-        assert_eq!(locks.paths.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn workspace_locks_allows_disjoint_and_serializes_same_or_verify() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("sub");
+    async fn workspace_locks_serializes_same_workspace_and_allows_distinct_workspaces() {
+        let ws1 = tempfile::tempdir().unwrap();
+        let ws2 = tempfile::tempdir().unwrap();
+        std::fs::write(ws1.path().join(".mercury.toml"), "").unwrap();
+        std::fs::write(ws2.path().join(".mercury.toml"), "").unwrap();
+        let sub = ws1.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
-        let a = dir.path().join("a.txt");
+        let a = ws1.path().join("a.txt");
         let a_alias = sub.join("..").join("a.txt");
-        let b = dir.path().join("b.txt");
+        let b = ws1.path().join("b.txt");
+        let c = ws2.path().join("c.txt");
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&b, "b").unwrap();
+        std::fs::write(&c, "c").unwrap();
 
         let locks = Arc::new(WorkspaceLocks::default());
 
-        // Hold write lock on a.txt.
-        let guard_a = locks.acquire(false, std::slice::from_ref(&a)).await;
+        // Hold commit lock on ws1 via a.txt.
+        let guard_ws1 = locks
+            .acquire_commit_lock(std::slice::from_ref(&a))
+            .await
+            .unwrap();
 
-        // Disjoint write lock on b.txt succeeds immediately.
-        let guard_b = tokio::time::timeout(
+        // A distinct workspace succeeds immediately.
+        let guard_ws2 = tokio::time::timeout(
             Duration::from_millis(200),
-            locks.acquire(false, std::slice::from_ref(&b)),
+            locks.acquire_commit_lock(std::slice::from_ref(&c)),
         )
         .await
-        .expect("disjoint path should not block");
+        .expect("distinct workspace should not block")
+        .unwrap();
 
-        // Same canonical path via `sub/../a.txt` must block while guard_a is held.
+        // Same workspace via alias or sibling file blocks while guard_ws1 is held.
         assert!(tokio::time::timeout(
             Duration::from_millis(50),
-            locks.acquire(false, std::slice::from_ref(&a_alias)),
+            locks.acquire_commit_lock(std::slice::from_ref(&a_alias)),
+        )
+        .await
+        .is_err());
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            locks.acquire_commit_lock(std::slice::from_ref(&b)),
         )
         .await
         .is_err());
 
-        // Verify lock must block while write locks are held.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
-                .await
-                .is_err()
-        );
+        drop(guard_ws1);
+        drop(guard_ws2);
 
-        drop(guard_a);
-        drop(guard_b);
-
-        // Verify lock now succeeds and blocks both writes and other verifies.
-        let verify_guard =
-            tokio::time::timeout(Duration::from_millis(200), locks.acquire(true, &[]))
-                .await
-                .expect("verify lock should succeed after writes drop");
-
-        assert!(tokio::time::timeout(
-            Duration::from_millis(50),
-            locks.acquire(false, std::slice::from_ref(&a)),
+        // Once released, acquiring ws1 succeeds immediately.
+        let _guard_after = tokio::time::timeout(
+            Duration::from_millis(200),
+            locks.acquire_commit_lock(std::slice::from_ref(&b)),
         )
         .await
-        .is_err());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), locks.acquire(true, &[]))
-                .await
-                .is_err()
-        );
-
-        drop(verify_guard);
+        .expect("workspace lock should succeed after release")
+        .unwrap();
     }
 
     #[tokio::test]
-    async fn workspace_locks_sorted_multi_path_does_not_deadlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.txt");
-        let b = dir.path().join("b.txt");
+    async fn workspace_locks_sorted_multi_workspace_does_not_deadlock() {
+        let ws1 = tempfile::tempdir().unwrap();
+        let ws2 = tempfile::tempdir().unwrap();
+        std::fs::write(ws1.path().join(".mercury.toml"), "").unwrap();
+        std::fs::write(ws2.path().join(".mercury.toml"), "").unwrap();
+        let a = ws1.path().join("a.txt");
+        let b = ws2.path().join("b.txt");
         std::fs::write(&a, "a").unwrap();
         std::fs::write(&b, "b").unwrap();
 
@@ -1573,13 +1495,19 @@ mod tests {
 
         let t1 = tokio::spawn(async move {
             for _ in 0..20 {
-                let _g = l1.acquire(false, &[a1.clone(), b1.clone()]).await;
+                let _g = l1
+                    .acquire_commit_lock(&[a1.clone(), b1.clone()])
+                    .await
+                    .unwrap();
                 tokio::task::yield_now().await;
             }
         });
         let t2 = tokio::spawn(async move {
             for _ in 0..20 {
-                let _g = l2.acquire(false, &[b2.clone(), a2.clone()]).await;
+                let _g = l2
+                    .acquire_commit_lock(&[b2.clone(), a2.clone()])
+                    .await
+                    .unwrap();
                 tokio::task::yield_now().await;
             }
         });
@@ -1589,7 +1517,7 @@ mod tests {
             t2.await.unwrap();
         })
         .await
-        .expect("sorted path locking must not deadlock");
+        .expect("sorted workspace locking must not deadlock");
     }
 
     #[test]
@@ -1693,9 +1621,13 @@ mod tests {
         let base = default_options(1);
         let locks = WorkspaceLocks::default();
 
-        // Hold an exclusive lock on the target file to verify conflicting selectors
+        // Hold an exclusive workspace commit lock to verify conflicting selectors
         // fail fast without blocking on workspace lock acquisition.
-        let _guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+        std::fs::write(dir.path().join(".mercury.toml"), "").unwrap();
+        let _guard = locks
+            .acquire_commit_lock(std::slice::from_ref(&file))
+            .await
+            .unwrap();
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
@@ -2547,8 +2479,12 @@ mod tests {
         let base = default_options(1);
         let locks = WorkspaceLocks::default();
 
-        // Hold an exclusive workspace lock to confirm multi-file `lines` fails fast without blocking.
-        let _guard = locks.acquire(true, &[]).await;
+        // Hold an exclusive workspace commit lock to confirm multi-file `lines` fails fast without blocking.
+        std::fs::write(dir.path().join(".mercury.toml"), "").unwrap();
+        let _guard = locks
+            .acquire_commit_lock(std::slice::from_ref(&a))
+            .await
+            .unwrap();
 
         let reply = tokio::time::timeout(
             Duration::from_millis(200),
@@ -2599,8 +2535,12 @@ mod tests {
         let base = default_options(1);
         let locks = WorkspaceLocks::default();
 
-        // Hold an exclusive verify lock on the workspace; dry-run calls must never block on it.
-        let _guard = locks.acquire(true, &[]).await;
+        // Hold an exclusive workspace commit lock; dry-run calls must never block on it.
+        std::fs::write(dir.path().join(".mercury.toml"), "").unwrap();
+        let _guard = locks
+            .acquire_commit_lock(std::slice::from_ref(&edit_file))
+            .await
+            .unwrap();
 
         let calls = [
             json!({
