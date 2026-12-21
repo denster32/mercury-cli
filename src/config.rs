@@ -3055,7 +3055,8 @@ y = "default-y"
             shared.schema.as_deref(),
             Some(
                 project_dir
-                    .join("schemas/project.json")
+                    .join("schemas")
+                    .join("project.json")
                     .to_string_lossy()
                     .as_ref()
             )
