@@ -719,8 +719,9 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     write_atomic_inner(path, content, false).await
 }
 
-/// Like [`write_atomic`], but on Unix creates new files with mode `0o600`
-/// before writing any bytes so secret-bearing configs are never world-readable.
+/// Like [`write_atomic`], but on Unix enforces mode `0o600` (both when creating
+/// new files and when replacing existing files) before writing any bytes so
+/// secret-bearing configs are never world-readable.
 pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
     write_atomic_inner(path, content, true).await
 }
@@ -762,13 +763,15 @@ async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result
     .await;
     write_result.with_context(|| format!("writing temp file for {}", target.display()))?;
 
-    if let Ok(meta) = tokio::fs::metadata(&target).await {
-        if meta.is_file() {
-            tokio::fs::set_permissions(guard.path(), meta.permissions())
-                .await
-                .with_context(|| {
-                    format!("setting permissions on temp file for {}", target.display())
-                })?;
+    if !private {
+        if let Ok(meta) = tokio::fs::metadata(&target).await {
+            if meta.is_file() {
+                tokio::fs::set_permissions(guard.path(), meta.permissions())
+                    .await
+                    .with_context(|| {
+                        format!("setting permissions on temp file for {}", target.display())
+                    })?;
+            }
         }
     }
 
@@ -880,6 +883,41 @@ async fn terminate_process_group(child: &mut Child) {
 
 const VERIFY_TAIL_LINES: usize = 40;
 const MAX_VERIFY_LINE_BYTES: usize = 8 * 1024;
+const VERIFY_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+fn merge_tail_lines(
+    mut stdout_lines: VecDeque<String>,
+    stderr_lines: VecDeque<String>,
+    max_lines: usize,
+) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    while stdout_lines.len() > max_lines {
+        stdout_lines.pop_front();
+    }
+    for line in stderr_lines {
+        if stdout_lines.len() == max_lines {
+            stdout_lines.pop_front();
+        }
+        stdout_lines.push_back(line);
+    }
+    stdout_lines.make_contiguous().join("\n")
+}
+
+async fn drain_tail_task(
+    mut task: tokio::task::JoinHandle<VecDeque<String>>,
+    deadline: tokio::time::Instant,
+) -> VecDeque<String> {
+    match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(_)) => VecDeque::new(),
+        Err(_) => {
+            task.abort();
+            VecDeque::new()
+        }
+    }
+}
 
 fn push_tail_line(lines: &mut VecDeque<String>, raw: &[u8], max_lines: usize) {
     if max_lines == 0 {
@@ -1012,14 +1050,24 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     match tokio::time::timeout(timeout, child.wait()).await {
         Err(_) => {
             terminate_process_group(&mut child).await;
-            stdout_task.abort();
-            stderr_task.abort();
+            let drain_deadline = tokio::time::Instant::now() + VERIFY_DRAIN_GRACE;
+            let (stdout_lines, stderr_lines) = tokio::join!(
+                drain_tail_task(stdout_task, drain_deadline),
+                drain_tail_task(stderr_task, drain_deadline),
+            );
+            let tail = merge_tail_lines(stdout_lines, stderr_lines, VERIFY_TAIL_LINES);
+            let timeout_msg = format!("timed out after {}s", timeout.as_secs());
+            let output_tail = if tail.is_empty() {
+                timeout_msg
+            } else {
+                format!("{timeout_msg}\n{tail}")
+            };
             VerifyReport {
                 command: command.into(),
                 passed: false,
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
-                output_tail: format!("timed out after {}s", timeout.as_secs()),
+                output_tail,
                 revert_errors: Vec::new(),
             }
         }
@@ -1036,16 +1084,10 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
             }
         }
         Ok(Ok(status)) => {
-            let mut lines = stdout_task.await.unwrap_or_default();
+            let stdout_lines = stdout_task.await.unwrap_or_default();
             let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
-            for line in stderr_lines {
-                if lines.len() == VERIFY_TAIL_LINES {
-                    lines.pop_front();
-                }
-                lines.push_back(line);
-            }
-            let tail = lines.make_contiguous().join("\n");
+            let tail = merge_tail_lines(stdout_lines, stderr_lines, VERIFY_TAIL_LINES);
             VerifyReport {
                 command: command.into(),
                 passed: status.success(),
@@ -2086,6 +2128,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_private_tightens_existing_0644_while_write_atomic_preserves_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("private.toml");
+        let pub_path = dir.path().join("public.toml");
+        std::fs::write(&priv_path, "old-secret").unwrap();
+        std::fs::write(&pub_path, "old-public").unwrap();
+        std::fs::set_permissions(&priv_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomic_private(&priv_path, "new-secret")
+            .await
+            .unwrap();
+        write_atomic(&pub_path, "new-public").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&priv_path).unwrap(), "new-secret");
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), "new-public");
+        let priv_mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+        let pub_mode = std::fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(priv_mode, 0o600, "expected 0o600, got {priv_mode:o}");
+        assert_eq!(pub_mode, 0o644, "expected 0o644, got {pub_mode:o}");
+    }
+
     #[tokio::test]
     async fn atomic_write_creates_missing_parents_and_rejects_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -2314,6 +2382,86 @@ mod tests {
         assert_eq!(report.exit_code, Some(5));
         let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
         assert_eq!(lines, vec!["out-line", "err-line"]);
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_silent_keeps_only_timeout_message() {
+        let cmd = if cfg!(windows) {
+            "ping -n 10 127.0.0.1 >nul"
+        } else {
+            "sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(200)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        assert_eq!(report.output_tail, "timed out after 0s");
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_preserves_stdout_and_stderr() {
+        let cmd = if cfg!(windows) {
+            "(echo out-line)& (echo err-line 1>&2)& <nul set /p =partial-line& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "printf 'out-line\\n'; printf 'err-line\\n' >&2; printf 'partial-line'; sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(500)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines.first().copied(), Some("timed out after 0s"));
+        assert!(
+            lines.contains(&"out-line"),
+            "missing stdout line: {:?}",
+            lines
+        );
+        assert!(
+            lines.contains(&"partial-line"),
+            "missing partial stdout line: {:?}",
+            lines
+        );
+        assert!(
+            lines.contains(&"err-line"),
+            "missing stderr line: {:?}",
+            lines
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_truncates_captured_output_to_40_lines() {
+        let cmd = if cfg!(windows) {
+            "(for /L %i in (1,1,60) do @echo line-%i)& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "i=1; while [ $i -le 60 ]; do echo \"line-$i\"; i=$((i+1)); done; sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(500)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines.first().copied(), Some("timed out after 0s"));
+        let captured = &lines[1..];
+        assert_eq!(captured.len(), VERIFY_TAIL_LINES);
+        assert_eq!(captured.first().copied(), Some("line-21"));
+        assert_eq!(captured.last().copied(), Some("line-60"));
+    }
+
+    #[tokio::test]
+    async fn drain_tail_task_aborts_stalled_reader_at_deadline() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"stuck-line\n")
+            .await
+            .unwrap();
+        // Keep `writer` alive so `read_tail_lines` never observes EOF.
+        let task = tokio::spawn(async move {
+            read_tail_lines(reader, VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+                .await
+                .unwrap_or_default()
+        });
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let lines = drain_tail_task(task, deadline).await;
+        assert!(lines.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(writer);
     }
 
     #[cfg(unix)]
