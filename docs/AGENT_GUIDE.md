@@ -22,10 +22,10 @@ mercury edit path/big.rs --symbol parse_config -i "<precise instruction>"
 mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruction>"
 cat path/a.rs | mercury edit - --filename path/a.rs -i "<precise instruction>"   # stdin filter mode: writes edited code to stdout
 
-# 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails
-mercury edit path/*.rs -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
+# 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails (supports files, directories, and quoted globs)
+mercury edit "path/**/*.rs" -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
 
-# 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across one or more files
+# 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across files, directories, or globs (directories/globs skip unmarked files)
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
 cat path/a.py | mercury fill - --filename path/a.py                              # stdin filter mode: writes filled code to stdout
 
@@ -67,7 +67,7 @@ Useful flags:
 - `--no-progress`: disable live single-line ANSI progress updates on stderr during TTY `edit`, `fill`, and `batch` runs (automatically suppressed when stderr is not a TTY or when `--quiet`, `--json`, or `--verbose` is set).
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
-- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
+- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding target or `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
 - `--system TEXT` (on `edit`, `fill`, and `gen`): pass a per-call system rule (appended after the built-in edit/fill system prompt and any project instructions from `.mercury.toml`).
 - `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
@@ -162,14 +162,14 @@ Apply one instruction to one or more files in parallel.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `files` | `string[]` | yes | — | Paths to edit (relative to the server's working directory). |
+| `files` | `string[]` | yes | — | File paths, directories, or glob patterns to edit (relative to the server's working directory; `.gitignore`-aware, capped at 64 expanded files). |
 | `instruction` | `string` | yes | — | Precise description of the change. |
-| `lines` | `string` | no | — | 1-based inclusive `START:END` range for a single file; only that region is rewritten (conflicts with `regex`/`symbol`, rejected when `files` has more than one path). |
+| `lines` | `string` | no | — | 1-based inclusive `START:END` range for a single file; only that region is rewritten (conflicts with `regex`/`symbol`, rejected when `files` expands to more than one path). |
 | `regex` | `string` | no | — | Regular expression (`regex-lite`) selecting a unique region's enclosing lines (conflicts with `lines`/`symbol`). |
 | `symbol` | `string` | no | — | Symbol declaration name selecting a unique brace- or indent-delimited block (conflicts with `lines`/`regex`). |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
 | `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
-| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding target or `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per file for the edit (CLI: `--max-tokens`). |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
@@ -187,13 +187,13 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `file` | `string` | one of `file`/`files` | — | Single file path (relative to the server's working directory; mutually exclusive with `files`). |
-| `files` | `string[]` | one of `file`/`files` | — | File paths to fill in parallel (relative to the server's working directory; mutually exclusive with `file`). |
+| `file` | `string` | one of `file`/`files` | — | Single file path, directory, or glob pattern to fill (relative to the server's working directory; mutually exclusive with `files`; directories/globs skip unmarked files). |
+| `files` | `string[]` | one of `file`/`files` | — | File paths, directories, or glob patterns to fill in parallel (relative to the server's working directory; mutually exclusive with `file`; directories/globs skip unmarked files). |
 | `hint` | `string` | no | — | What belongs in each hole (otherwise uses text after the marker on its line). |
 | `marker` | `string` | no | `"MERCURY:FILL"` | Marker text to locate and replace. |
 | `context_files` | `string[]` | no | `[]` | Read-only reference files, directories, or glob patterns to include (CLI: `-c` / `--context`; alias: `context`). |
 | `context` | `string[]` | no | `[]` | Alias for `context_files` (cannot be combined with `context_files`). |
-| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding `context_files` directories or globs (CLI: `--include-ignored`). |
+| `include_ignored` | `boolean` | no | `false` | Include `.gitignore`-ignored and hidden files when expanding target or `context_files` directories or globs (CLI: `--include-ignored`). |
 | `max_tokens` | `integer` | no | — | Maximum completion tokens per hole for the fill. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |

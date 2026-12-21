@@ -152,9 +152,9 @@ enum Command {
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
+    /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
-        /// Target file paths (`-` reads a single file from stdin and writes the edited code to stdout).
+        /// Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -175,7 +175,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the edit system prompt.
@@ -193,9 +193,9 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel), or `-` to filter stdin to stdout.
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file paths (`-` reads a single file from stdin and writes the filled code to stdout).
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -209,7 +209,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -1283,7 +1283,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let task = FileTask::Edit {
                 instruction,
-                lines,
+                lines: lines.clone(),
                 regex,
                 symbol,
                 system,
@@ -1301,6 +1301,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
             }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tasks::validate_lines_target_count(lines.as_deref(), files.len())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
@@ -1324,7 +1333,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         } => {
             let stdin_target = has_stdin_target(&files);
             let task = FileTask::Fill {
-                marker: Some(marker),
+                marker: Some(marker.clone()),
                 hint,
                 system,
                 no_instructions,
@@ -1340,6 +1349,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
             }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    fill_marker: Some(marker.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
