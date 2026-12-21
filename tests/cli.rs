@@ -4739,9 +4739,10 @@ fn mcp_profiles_switch_without_leaking_and_reject_unknown() {
     assert_eq!(b2["steps"], 8);
     assert_eq!(b2["block_length"], 4);
 
-    let r7 = &by_id(7)["result"];
-    assert_eq!(r7["isError"], true);
-    let err7 = r7["content"][0]["text"].as_str().unwrap();
+    let r7 = by_id(7);
+    assert!(r7.get("result").is_none(), "got: {r7}");
+    assert_eq!(r7["error"]["code"], -32602, "got: {r7}");
+    let err7 = r7["error"]["message"].as_str().unwrap();
     assert!(err7.contains("unknown profile `turbo`"), "got: {err7}");
     assert!(err7.contains("dllm.fast"), "got: {err7}");
 }
@@ -8335,9 +8336,10 @@ fn mcp_supports_verify_timeout_flag_per_call_overrides_and_schema_file_paths() {
         r#"{"answer":"ok"}"#
     );
 
-    // 4: missing schema file path failed without hitting provider
-    assert_eq!(replies[3]["result"]["isError"], true);
-    assert!(replies[3]["result"]["content"][0]["text"]
+    // 4: missing schema file path failed with -32602 without hitting provider
+    assert!(replies[3].get("result").is_none(), "got: {}", replies[3]);
+    assert_eq!(replies[3]["error"]["code"], -32602, "got: {}", replies[3]);
+    assert!(replies[3]["error"]["message"]
         .as_str()
         .unwrap_or("")
         .contains("not found"));
@@ -9554,8 +9556,9 @@ fn mcp_generate_schema_buffers_progress_and_validates_against_schema() {
     );
 
     let r3 = frames.iter().find(|r| r["id"] == 3).unwrap();
-    assert_eq!(r3["result"]["isError"], true);
-    assert!(r3["result"]["content"][0]["text"]
+    assert!(r3.get("result").is_none(), "got: {r3}");
+    assert_eq!(r3["error"]["code"], -32602, "got: {r3}");
+    assert!(r3["error"]["message"]
         .as_str()
         .unwrap()
         .contains("invalid JSON schema"));

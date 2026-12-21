@@ -45,6 +45,14 @@ enum McpError {
     ToolExecution(anyhow::Error),
 }
 
+fn classify_mcp_error(e: anyhow::Error) -> McpError {
+    if e.chain().any(|c| c.is::<crate::UsageError>()) {
+        McpError::InvalidParams(e)
+    } else {
+        McpError::ToolExecution(e)
+    }
+}
+
 #[cfg(test)]
 type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
 
@@ -268,8 +276,6 @@ fn tool_list() -> Value {
             "prompt_tokens": {"type": "integer"},
             "max_completion_tokens": {"type": "integer"},
             "cost_usd": {"type": ["number", "null"]},
-            "lines": {"type": "string"},
-            "line": {"type": "integer"},
             "messages": {"type": "array", "items": message_schema}
         },
         "required": ["ok"]
@@ -412,12 +418,13 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "files": {"type": "array", "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
-                    "instruction": {"type": "string", "description": "Precise description of the change."},
+                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
+                    "instruction": {"type": "string", "minLength": 1, "description": "Precise description of the change."},
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
+                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
                     "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
@@ -447,11 +454,12 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "file": {"type": "string", "description": "Single file path to fill (relative to the server's working directory; mutually exclusive with `files`)."},
-                    "files": {"type": "array", "items": {"type": "string"}, "description": "File paths to fill in parallel (relative to the server's working directory; mutually exclusive with `file`)."},
+                    "file": {"type": "string", "minLength": 1, "description": "Single file path to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
+                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
+                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
                     "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
@@ -476,13 +484,15 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "prompt": {"type": "string"},
+                    "prompt": {"type": "string", "minLength": 1},
                     "system": {"type": "string"},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include."},
+                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
+                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
                     "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
-                    "code_only": {"type": "boolean", "default": false},
-                    "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only)."},
+                    "code_only": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code)."},
+                    "code": {"type": "boolean", "default": false, "description": "Alias for code_only: return only the code from the first fenced block (conflicts with schema)."},
+                    "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only / code)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
@@ -502,7 +512,7 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "jobs": {"type": "array", "items": batch_jobs_items_schema},
+                    "jobs": {"type": "array", "minItems": 1, "items": batch_jobs_items_schema},
                     "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
                     "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
                     "write": {"type": "boolean", "default": false},
@@ -613,6 +623,7 @@ struct BatchArgs {
 
 trait ToolArgs: DeserializeOwned {
     const OWN_KEYS: &'static [&'static str];
+    const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[];
     const HAS_VERIFY: bool;
 
     fn is_allowed_key(key: &str) -> bool {
@@ -637,6 +648,7 @@ impl ToolArgs for EditArgs {
         "skip_safety_guards",
         "dry_run",
     ];
+    const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
     const HAS_VERIFY: bool = true;
 }
 
@@ -653,6 +665,7 @@ impl ToolArgs for FillArgs {
         "system",
         "no_instructions",
     ];
+    const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
     const HAS_VERIFY: bool = true;
 }
 
@@ -669,6 +682,8 @@ impl ToolArgs for GenerateArgs {
         "schema",
         "dry_run",
     ];
+    const ALIAS_PAIRS: &'static [(&'static str, &'static str)] =
+        &[("context_files", "context"), ("code_only", "code")];
     const HAS_VERIFY: bool = false;
 }
 
@@ -688,6 +703,13 @@ fn parse_args<T: ToolArgs>(tool: &str, args: &Value) -> Result<T> {
         for key in obj.keys() {
             if !T::is_allowed_key(key) {
                 anyhow::bail!("invalid arguments for `{tool}`: unknown field `{key}`");
+            }
+        }
+        for &(primary, alias) in T::ALIAS_PAIRS {
+            if obj.contains_key(primary) && obj.contains_key(alias) {
+                anyhow::bail!(
+                    "invalid arguments for `{tool}`: pass either `{primary}` or `{alias}`, not both"
+                );
             }
         }
     }
@@ -782,9 +804,17 @@ async fn run_file_tool(
 ) -> std::result::Result<(Value, bool), McpError> {
     let client = client
         .with_optional_profile(exec.overrides.profile.as_deref())
-        .map_err(McpError::ToolExecution)?;
+        .map_err(classify_mcp_error)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
+    let context = ops::read_context_with_options(
+        exec.context_files,
+        ops::ContextOptions {
+            include_ignored: exec.include_ignored,
+        },
+    )
+    .await
+    .map_err(classify_mcp_error)?;
     let (_guard, normalized_paths) = if write && !dry_run {
         locks.acquire(exec.verify.verify.is_some(), &files).await
     } else {
@@ -799,14 +829,7 @@ async fn run_file_tool(
         .collect();
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
     opts.dry_run = dry_run;
-    opts.context = ops::read_context_with_options(
-        exec.context_files,
-        ops::ContextOptions {
-            include_ignored: exec.include_ignored,
-        },
-    )
-    .await
-    .map_err(McpError::ToolExecution)?;
+    opts.context = context;
     let report = ops::run_jobs_with_normalized(
         &client,
         &jobs,
@@ -922,10 +945,10 @@ async fn call_tool(
                 .schema
                 .map(SchemaInput::resolve_compiled)
                 .transpose()
-                .map_err(McpError::ToolExecution)?;
+                .map_err(McpError::InvalidParams)?;
             let client = client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(McpError::ToolExecution)?;
+                .map_err(classify_mcp_error)?;
             let dry_run = base.dry_run || parsed.dry_run;
             let opts = base.with_overrides(&parsed.overrides, None);
             let req = GenRequest {
@@ -941,7 +964,7 @@ async fn call_tool(
                     },
                 )
                 .await
-                .map_err(McpError::ToolExecution)?,
+                .map_err(classify_mcp_error)?,
                 code_only: parsed.code_only,
                 schema,
                 max_tokens: opts.max_tokens,
@@ -975,18 +998,19 @@ async fn call_tool(
         }
         "mercury_batch" => {
             let parsed: BatchArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            if parsed.jobs.is_empty() {
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`jobs` must list at least one job"
+                )));
+            }
             let client = client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(McpError::ToolExecution)?;
+                .map_err(classify_mcp_error)?;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
-            let jobs = batch::parse_values(parsed.jobs).await.map_err(|e| {
-                if e.chain().any(|c| c.is::<crate::UsageError>()) {
-                    McpError::InvalidParams(e)
-                } else {
-                    McpError::ToolExecution(e)
-                }
-            })?;
+            let jobs = batch::parse_values(parsed.jobs)
+                .await
+                .map_err(classify_mcp_error)?;
             let (_guard, normalized_paths) = if write && !dry_run {
                 let target_paths: Vec<PathBuf> = jobs
                     .iter()
@@ -1759,7 +1783,6 @@ mod tests {
         tools: &[Value],
         tool_name: &str,
         sample: &T,
-        aliases: &[&str],
     ) {
         use std::collections::BTreeSet;
 
@@ -1782,22 +1805,36 @@ mod tests {
 
         let schema_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
         let struct_keys: BTreeSet<&str> = serialized.keys().map(String::as_str).collect();
+        let mut accepted_keys: BTreeSet<&str> = T::OWN_KEYS
+            .iter()
+            .chain(ExecOverrides::KEYS.iter())
+            .copied()
+            .collect();
+        if T::HAS_VERIFY {
+            accepted_keys.extend(VerifyOptions::KEYS.iter().copied());
+        }
         assert_eq!(
-            struct_keys, schema_keys,
-            "tool `{tool_name}` struct fields and inputSchema properties drifted"
+            accepted_keys, schema_keys,
+            "tool `{tool_name}` accepted keys and inputSchema properties drifted"
         );
-
-        let alias_set: BTreeSet<&str> = aliases.iter().copied().collect();
         for &key in &struct_keys {
             assert!(
-                T::is_allowed_key(key),
-                "tool `{tool_name}` field `{key}` rejected by ToolArgs::is_allowed_key"
+                accepted_keys.contains(key) && T::is_allowed_key(key),
+                "tool `{tool_name}` field `{key}` missing from accepted keys"
             );
         }
-        for &key in T::OWN_KEYS {
+        for &(primary, alias) in T::ALIAS_PAIRS {
             assert!(
-                struct_keys.contains(key) || alias_set.contains(key),
-                "tool `{tool_name}` OWN_KEYS entry `{key}` is neither a struct field nor a declared alias"
+                struct_keys.contains(primary),
+                "tool `{tool_name}` alias primary `{primary}` not on struct"
+            );
+            assert!(
+                schema_keys.contains(alias),
+                "tool `{tool_name}` alias `{alias}` missing from inputSchema.properties"
+            );
+            assert_eq!(
+                props[primary]["type"], props[alias]["type"],
+                "tool `{tool_name}` alias `{alias}` type mismatch with `{primary}`"
             );
         }
 
@@ -1854,6 +1891,19 @@ mod tests {
             );
         }
 
+        // Simultaneous primary + alias keys are rejected.
+        for &(primary, alias) in T::ALIAS_PAIRS {
+            let mut colliding = serialized.clone();
+            colliding.insert(alias.into(), serialized[primary].clone());
+            let err = parse_args::<T>(tool_name, &Value::Object(colliding))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(primary) && err.contains(alias) && err.contains("not both"),
+                "tool `{tool_name}` unexpected alias collision error: {err}"
+            );
+        }
+
         // Unknown fields are rejected.
         let mut with_unknown = minimal;
         with_unknown.insert("__unknown_contract_key__".into(), json!(true));
@@ -1901,7 +1951,6 @@ mod tests {
                 skip_safety_guards: true,
                 dry_run: true,
             },
-            &["context"],
         );
 
         assert_tool_contract(
@@ -1920,7 +1969,6 @@ mod tests {
                 verify: verify.clone(),
                 dry_run: true,
             },
-            &["context"],
         );
 
         assert_tool_contract(
@@ -1937,7 +1985,6 @@ mod tests {
                 overrides: overrides.clone(),
                 dry_run: true,
             },
-            &["context", "code"],
         );
         // Also verify string schema path variant satisfies mercury_generate schema contract.
         assert_tool_contract(
@@ -1954,7 +2001,6 @@ mod tests {
                 overrides: overrides.clone(),
                 dry_run: true,
             },
-            &["context", "code"],
         );
 
         assert_tool_contract(
@@ -1969,7 +2015,6 @@ mod tests {
                 fail_fast: true,
                 dry_run: true,
             },
-            &[],
         );
 
         // Verify mercury_batch jobs.items oneOf variants stay in sync with batch.rs allowlists.
@@ -2032,16 +2077,56 @@ mod tests {
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let input_schema = &tool["inputSchema"];
-            assert!(
-                input_schema.get("oneOf").is_none(),
-                "tool `{name}` must not use top-level `oneOf` in inputSchema"
-            );
+            for forbidden in ["oneOf", "anyOf", "not"] {
+                assert!(
+                    input_schema.get(forbidden).is_none(),
+                    "tool `{name}` must not use top-level `{forbidden}` in inputSchema"
+                );
+            }
         }
 
-        let fill_tool = tools
-            .iter()
-            .find(|t| t["name"] == "mercury_fill")
-            .expect("mercury_fill tool missing");
+        let tool_by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} tool missing"))
+        };
+        let edit_tool = tool_by_name("mercury_edit");
+        assert_eq!(
+            edit_tool["inputSchema"]["properties"]["files"]["minItems"],
+            1
+        );
+        assert_eq!(
+            edit_tool["inputSchema"]["properties"]["instruction"]["minLength"],
+            1
+        );
+
+        let fill_tool = tool_by_name("mercury_fill");
+        assert_eq!(
+            fill_tool["inputSchema"]["properties"]["file"]["minLength"],
+            1
+        );
+        assert_eq!(
+            fill_tool["inputSchema"]["properties"]["files"]["minItems"],
+            1
+        );
+
+        let gen_tool = tool_by_name("mercury_generate");
+        assert_eq!(
+            gen_tool["inputSchema"]["properties"]["prompt"]["minLength"],
+            1
+        );
+        let gen_out_props = gen_tool["outputSchema"]["properties"].as_object().unwrap();
+        assert!(
+            !gen_out_props.contains_key("lines") && !gen_out_props.contains_key("line"),
+            "gen_schema must not advertise unused lines/line fields: {gen_out_props:?}"
+        );
+
+        let batch_tool = tool_by_name("mercury_batch");
+        assert_eq!(
+            batch_tool["inputSchema"]["properties"]["jobs"]["minItems"],
+            1
+        );
         let fill_dry_run_desc = fill_tool["inputSchema"]["properties"]["dry_run"]["description"]
             .as_str()
             .expect("mercury_fill dry_run description missing");
@@ -3052,6 +3137,173 @@ mod tests {
                     .contains("marker"),
                 "reply: {reply}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_classifies_usage_errors_as_invalid_params_before_locks_and_preserves_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn main() {\n    // MERCURY:FILL\n}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+        // Hold an exclusive workspace lock to verify -32602 parameter errors fail fast without blocking.
+        let _guard = locks.acquire(true, &[]).await;
+
+        let invalid_cases = [
+            // Unknown profile across all four tools
+            (
+                "mercury_edit",
+                json!({ "files": [file.to_string_lossy()], "instruction": "noop", "profile": "no_such_profile", "write": true }),
+                "unknown profile",
+            ),
+            (
+                "mercury_fill",
+                json!({ "file": file.to_string_lossy(), "profile": "no_such_profile", "write": true }),
+                "unknown profile",
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "profile": "no_such_profile" }),
+                "unknown profile",
+            ),
+            (
+                "mercury_batch",
+                json!({ "jobs": [{ "op": "gen", "prompt": "hi" }], "profile": "no_such_profile", "write": true }),
+                "unknown profile",
+            ),
+            // Invalid context glob across edit, fill, generate, and batch
+            (
+                "mercury_edit",
+                json!({ "files": [file.to_string_lossy()], "instruction": "noop", "context": ["[z-a]"], "write": true }),
+                "invalid",
+            ),
+            (
+                "mercury_fill",
+                json!({ "file": file.to_string_lossy(), "context_files": ["[z-a]"], "write": true }),
+                "invalid",
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "context": ["[z-a]"] }),
+                "invalid",
+            ),
+            (
+                "mercury_batch",
+                json!({ "jobs": [{ "op": "gen", "prompt": "hi", "context": ["[z-a]"] }], "write": true }),
+                "invalid",
+            ),
+            // Invalid inline JSON schema and missing schema file on mercury_generate
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "schema": { "type": 123 } }),
+                "schema",
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "schema": "/nonexistent/mercury_missing_schema.json" }),
+                "schema",
+            ),
+            // Empty jobs array on mercury_batch
+            (
+                "mercury_batch",
+                json!({ "jobs": [], "write": true }),
+                "at least one job",
+            ),
+            // Simultaneous alias collisions
+            (
+                "mercury_edit",
+                json!({ "files": [file.to_string_lossy()], "instruction": "noop", "context": ["a.rs"], "context_files": ["b.rs"] }),
+                "not both",
+            ),
+            (
+                "mercury_fill",
+                json!({ "file": file.to_string_lossy(), "context": ["a.rs"], "context_files": ["b.rs"] }),
+                "not both",
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "context": ["a.rs"], "context_files": ["b.rs"] }),
+                "not both",
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "code": true, "code_only": false }),
+                "not both",
+            ),
+            (
+                "mercury_batch",
+                json!({ "jobs": [{ "op": "gen", "prompt": "hi", "code": true, "code_only": false }] }),
+                "not both",
+            ),
+            (
+                "mercury_batch",
+                json!({ "jobs": [{ "op": "edit", "file": "a.rs", "instruction": "x", "context": ["a"], "context_files": ["b"] }] }),
+                "not both",
+            ),
+        ];
+
+        for (i, (name, arguments, expected)) in invalid_cases.into_iter().enumerate() {
+            let reply = tokio::time::timeout(
+                Duration::from_millis(200),
+                handle_with_locks(
+                    &client,
+                    &base,
+                    &locks,
+                    None,
+                    None,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": i + 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": arguments }
+                    }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("case {i} ({name}) blocked on workspace lock"))
+            .unwrap();
+            assert!(reply.get("result").is_none(), "case {i} ({name}): {reply}");
+            assert_eq!(reply["error"]["code"], -32602, "case {i} ({name}): {reply}");
+            let msg = reply["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.to_lowercase().contains(expected),
+                "case {i} ({name}): expected `{expected}` in `{msg}`"
+            );
+        }
+
+        // Missing context file is a runtime I/O error (result.isError: true, NOT -32602).
+        let missing_ctx = "/nonexistent/mercury_mcp_missing_ctx.txt";
+        for (name, arguments) in [
+            (
+                "mercury_edit",
+                json!({ "files": [file.to_string_lossy()], "instruction": "noop", "context": [missing_ctx] }),
+            ),
+            (
+                "mercury_fill",
+                json!({ "file": file.to_string_lossy(), "context_files": [missing_ctx] }),
+            ),
+            (
+                "mercury_generate",
+                json!({ "prompt": "hi", "context": [missing_ctx] }),
+            ),
+        ] {
+            let reply = handle(
+                &client,
+                &base,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(reply.get("error").is_none(), "{name}: {reply}");
+            assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
         }
     }
 }

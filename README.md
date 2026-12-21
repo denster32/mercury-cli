@@ -165,7 +165,7 @@ ZENMUX_API_KEY = "your-zenmux-key"
 }
 ```
 
-Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
+Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `context`/`code` aliases, `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`, and `-32602` pre-flight validation), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
 
 ## Configuration
 
