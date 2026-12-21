@@ -2340,6 +2340,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_verify_timeout_includes_captured_output_tail_after_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+
+        let (client, _) = crate::test_support::mock_client("```\nnew\n```");
+        let base = default_options(1);
+
+        let verify_cmd = if cfg!(windows) {
+            "(echo verify-stdout-diag)& (echo verify-stderr-diag 1>&2)& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "echo verify-stdout-diag; echo verify-stderr-diag >&2; sleep 10"
+        };
+
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_edit",
+                    "arguments": {
+                        "files": [file.to_string_lossy()],
+                        "instruction": "update",
+                        "verify": verify_cmd,
+                        "verify_timeout": 1
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], true);
+        let verify = &reply["result"]["structuredContent"]["verify"];
+        assert_eq!(verify["passed"], false);
+        let output_tail = verify["output_tail"].as_str().unwrap_or("");
+        assert!(
+            output_tail.starts_with("timed out after 1s\n"),
+            "expected timeout prefix with newline, got: {output_tail:?}"
+        );
+        assert!(
+            output_tail.contains("verify-stdout-diag"),
+            "expected stdout diagnostic in output_tail, got: {output_tail:?}"
+        );
+        assert!(
+            output_tail.contains("verify-stderr-diag"),
+            "expected stderr diagnostic in output_tail, got: {output_tail:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old\n");
+    }
+
+    #[tokio::test]
     async fn schemas_require_ok_and_generate_and_batch_emit_top_level_ok() {
         let tools = tool_list();
         for name in ["mercury_generate", "mercury_batch"] {
