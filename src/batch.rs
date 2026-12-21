@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 use crate::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, RunOptions, VerifyReport,
+    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
+    VerifyReport,
 };
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
@@ -147,6 +148,18 @@ fn validate_raw_job_keys(label: &str, value: &Value) -> Result<()> {
         if !allowed.contains(&key.as_str()) && !ExecOverrides::KEYS.contains(&key.as_str()) {
             return Err(UsageError::new(format!("{label}: unknown field `{key}`")).into());
         }
+    }
+    if obj.contains_key("context") && obj.contains_key("context_files") {
+        return Err(UsageError::new(format!(
+            "{label}: pass either `context` or `context_files`, not both"
+        ))
+        .into());
+    }
+    if obj.contains_key("code") && obj.contains_key("code_only") {
+        return Err(UsageError::new(format!(
+            "{label}: pass either `code` or `code_only`, not both"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -429,6 +442,42 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
         .await
 }
 
+/// Like [`run_with_report`], invoking `on_progress` as each job resolves
+/// (including jobs skipped due to `--fail-fast`).
+pub async fn run_with_report_with_progress<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    on_progress: P,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
+    run_with_report_and_normalized_with_progress(
+        client,
+        jobs,
+        opts,
+        None,
+        "skipped due to --fail-fast",
+        None,
+        Some(on_progress),
+    )
+    .await
+}
+
+fn job_progress_label(job: &Job) -> String {
+    match job {
+        Job::File { id, job, .. } => match id {
+            Value::String(s) if !s.is_empty() => s.clone(),
+            _ => job.path.display().to_string(),
+        },
+        Job::Gen { id, .. } => match id {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        },
+    }
+}
+
 enum JobOutcome {
     File {
         id: Value,
@@ -455,6 +504,30 @@ pub(crate) async fn run_with_report_and_normalized(
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
 ) -> BatchReport {
+    run_with_report_and_normalized_with_progress(
+        client,
+        jobs,
+        opts,
+        normalized_file_paths,
+        fail_fast_reason,
+        permits,
+        None::<fn(ProgressEvent)>,
+    )
+    .await
+}
+
+async fn run_with_report_and_normalized_with_progress<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    normalized_file_paths: Option<&[PathBuf]>,
+    fail_fast_reason: &str,
+    permits: Option<Arc<Semaphore>>,
+    mut on_progress: Option<P>,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
     let base_per_job = RunOptions {
         write: false,
         verify: None,
@@ -491,7 +564,11 @@ pub(crate) async fn run_with_report_and_normalized(
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let stop = AtomicBool::new(false);
     let fail_fast = opts.fail_fast;
-    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
+    let labels: Vec<String> = jobs.iter().map(job_progress_label).collect();
+    let total = labels.len();
+    let mut completed = 0usize;
+    let mut failed_count = 0usize;
+    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop_and_progress(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
@@ -501,9 +578,11 @@ pub(crate) async fn run_with_report_and_normalized(
             let sem = Arc::clone(&sem);
             async move {
                 let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
-                        json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
-                    ),
+                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(job_error_json(
+                        &id,
+                        dup.map(|e| e.to_string()).unwrap_or_default(),
+                        &crate::ErrorInfo::usage(),
+                    )),
                     Job::File {
                         id,
                         job,
@@ -520,9 +599,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                 if fail_fast {
                                     stop.store(true, Ordering::Release);
                                 }
-                                return JobOutcome::Json(
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
+                                return JobOutcome::Json(job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ));
                             }
                         };
                         if !context.is_empty() {
@@ -537,9 +618,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                     if fail_fast {
                                         stop.store(true, Ordering::Release);
                                     }
-                                    return JobOutcome::Json(
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                    );
+                                    return JobOutcome::Json(job_error_json(
+                                        &id,
+                                        format!("{e:#}"),
+                                        &crate::ErrorInfo::from_anyhow(&e),
+                                    ));
                                 }
                             }
                         }
@@ -578,9 +661,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                 if fail_fast {
                                     stop.store(true, Ordering::Release);
                                 }
-                                return JobOutcome::Json(
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
+                                return JobOutcome::Json(job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ));
                             }
                         };
                         if !no_instructions && req.instructions.is_none() {
@@ -606,9 +691,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                     "ok": true,
                                     "dry_run": preview,
                                 }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
+                                Err(e) => job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
                             }
                         } else {
                             let _permit = sem.acquire().await.expect("semaphore open");
@@ -619,9 +706,11 @@ pub(crate) async fn run_with_report_and_normalized(
                                     "id": id, "ok": !r.truncated, "output": r.output,
                                     "truncated": r.truncated, "meta": r.meta
                                 }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
+                                Err(e) => job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
                             }
                         };
                         JobOutcome::Json(v)
@@ -634,12 +723,26 @@ pub(crate) async fn run_with_report_and_normalized(
             }
         },
         |(job, _dup)| {
-            JobOutcome::Json(json!({
-                "id": job.id().clone(),
-                "ok": false,
-                "error": fail_fast_reason
-            }))
+            JobOutcome::Json(job_error_json(
+                job.id(),
+                fail_fast_reason,
+                &crate::ErrorInfo::cancelled(),
+            ))
         },
+        on_progress.as_mut().map(|cb| {
+            move |idx: usize, outcome: &JobOutcome| {
+                completed += 1;
+                if !outcome.is_ok() {
+                    failed_count += 1;
+                }
+                cb(ProgressEvent {
+                    completed,
+                    total,
+                    failed: failed_count,
+                    label: labels.get(idx).cloned().unwrap_or_default(),
+                });
+            }
+        }),
     )
     .await;
 
@@ -667,6 +770,12 @@ pub(crate) async fn run_with_report_and_normalized(
         .collect();
 
     BatchReport { results, verify }
+}
+
+fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {
+    let mut v = info.to_error_envelope(&msg.into());
+    v["id"] = id.clone();
+    v
 }
 
 /// Run all jobs; returns one JSON value per job in input order.
@@ -1968,5 +2077,75 @@ mod tests {
             "expected concurrent execution, got peak={observed_peak}"
         );
         assert_eq!(server.count(), 12);
+    }
+
+    #[tokio::test]
+    async fn run_with_report_with_progress_emits_once_per_job_including_fail_fast_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("ok.rs");
+        std::fs::write(&ok_file, "fn main() {}\n").unwrap();
+        let missing_file = dir.path().join("missing.rs");
+
+        let server = crate::test_support::MockServer::start_concurrent_with_handler(|_n, _body| {
+            (
+                200,
+                crate::test_support::ok_completion_body("fn main() { println!(\"ok\"); }\n"),
+            )
+        });
+
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let input = [
+            json!({ "id": "ok-edit", "op": "edit", "file": ok_file, "instruction": "update" }),
+            json!({ "id": "bad-edit", "op": "edit", "file": missing_file, "instruction": "update" }),
+            json!({ "id": "skipped-gen", "op": "gen", "prompt": "never runs" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let jobs = parse(&input).await.unwrap();
+        let opts = RunOptions {
+            concurrency: 1,
+            fail_fast: true,
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let report = run_with_report_with_progress(&client, jobs, &opts, |ev| {
+            events.push(ev);
+        })
+        .await;
+
+        assert_eq!(report.results.len(), 3);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events,
+            vec![
+                ProgressEvent {
+                    completed: 1,
+                    total: 3,
+                    failed: 0,
+                    label: "ok-edit".to_string(),
+                },
+                ProgressEvent {
+                    completed: 2,
+                    total: 3,
+                    failed: 1,
+                    label: "bad-edit".to_string(),
+                },
+                ProgressEvent {
+                    completed: 3,
+                    total: 3,
+                    failed: 2,
+                    label: "skipped-gen".to_string(),
+                },
+            ]
+        );
     }
 }
