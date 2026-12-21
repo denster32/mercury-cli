@@ -43,7 +43,7 @@ mercury bench --json
 mercury bench --provider local --profile fast --runs 3 --max-cost 0.05
 
 # 6. Setup, inspection, request logs, and shell completions
-mercury init                         # writes ./.mercury.toml (or --global, or --config PATH)
+mercury init                         # interactive wizard in a TTY, or static ./.mercury.toml non-interactively (--global, --config PATH, --non-interactive / --yes / -y)
 mercury init --mcp codex --dry-run   # or claude / cursor / vscode / windsurf / gemini / zed (add --global where supported)
 mercury providers                                 # or `mercury providers --verbose` (-v) to show extra & profile params
 mercury config                                                     # merged settings, [logging], instructions (-v for full text), sources, and redacted providers (default: show)

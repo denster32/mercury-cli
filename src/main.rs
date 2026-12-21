@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
+use mercury::init_wizard;
 use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
@@ -267,6 +268,9 @@ enum Command {
         /// Register `mercury mcp` in a host MCP config (claude, codex, cursor, vscode, windsurf, gemini, or zed).
         #[arg(long, value_enum, value_name = "HOST")]
         mcp: Option<McpHost>,
+        /// Skip interactive prompts and write the static starter config template.
+        #[arg(short = 'y', long, visible_alias = "yes")]
+        non_interactive: bool,
     },
     /// Inspect, filter, summarize, or clear the JSONL request log.
     Logs {
@@ -903,10 +907,12 @@ fn completions_command() -> clap::Command {
     cmd
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_init(
     global: bool,
     force: bool,
     mcp: Option<McpHost>,
+    non_interactive: bool,
     config_path: Option<PathBuf>,
     dry_run: bool,
     json: bool,
@@ -969,6 +975,23 @@ async fn run_init(
             path.display()
         );
     }
+    let interactive = !non_interactive
+        && !json
+        && !quiet
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if interactive {
+        let wizard = {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            init_wizard::run_wizard(&mut reader, &mut writer)?
+        };
+        ops::write_atomic(&path, &wizard.toml).await?;
+        print!("{}", init_wizard::format_next_steps(&path, &wizard));
+        return Ok(exit::OK);
+    }
     ops::write_atomic(&path, config::STARTER_CONFIG).await?;
     if json {
         println!(
@@ -992,11 +1015,17 @@ async fn run_init(
 
 async fn run(cli: Cli) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force, mcp } => {
+        Command::Init {
+            global,
+            force,
+            mcp,
+            non_interactive,
+        } => {
             return run_init(
                 global,
                 force,
                 mcp,
+                non_interactive,
                 cli.global.config,
                 cli.global.dry_run,
                 cli.global.json,
@@ -2946,6 +2975,7 @@ mod tests {
                 global: false,
                 force: false,
                 mcp: None,
+                non_interactive: false,
             },
             Command::Providers,
             Command::Config { action: None },
@@ -3055,6 +3085,7 @@ mod tests {
             global: false,
             force: false,
             mcp: Some(McpHost::Codex),
+            non_interactive: false,
         };
         assert_eq!(
             check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
@@ -3532,6 +3563,7 @@ mod tests {
             global: true,
             force: false,
             mcp: None,
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3559,6 +3591,7 @@ mod tests {
             global: false,
             force: false,
             mcp: None,
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3575,6 +3608,7 @@ mod tests {
             global: false,
             force: false,
             mcp: Some(McpHost::Claude),
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3589,6 +3623,7 @@ mod tests {
             global: true,
             force: false,
             mcp: Some(McpHost::Claude),
+            non_interactive: false,
         };
         assert_eq!(
             check_usage(
@@ -3860,6 +3895,24 @@ mod tests {
                 check_usage(&valid, false, false, false, &mut stdout, &mut stderr),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn init_parses_non_interactive_aliases() {
+        for args in [
+            ["mercury", "init", "--non-interactive"],
+            ["mercury", "init", "--yes"],
+            ["mercury", "init", "-y"],
+        ] {
+            let parsed = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Init {
+                    non_interactive: true,
+                    ..
+                }
+            ));
         }
     }
 }
