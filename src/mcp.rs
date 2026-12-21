@@ -433,14 +433,14 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Paths to edit (relative to the server's working directory)."},
+                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to edit (relative to the server's working directory)."},
                     "instruction": {"type": "string", "minLength": 1, "description": "Precise description of the change."},
                     "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
                     "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
                     "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
                     "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
@@ -469,13 +469,13 @@ fn tool_list() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "file": {"type": "string", "minLength": 1, "description": "Single file path to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
+                    "file": {"type": "string", "minLength": 1, "description": "Single file path, directory, or glob pattern to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
+                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
                     "hint": {"type": "string"},
                     "marker": {"type": "string", "default": "MERCURY:FILL"},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
                     "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
+                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "write": {"type": "boolean", "default": false},
@@ -1149,6 +1149,17 @@ async fn call_tool(
             .map_err(McpError::InvalidParams)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), parsed.files.len())
                 .map_err(McpError::InvalidParams)?;
+            let files = ops::expand_targets(
+                &parsed.files,
+                ops::TargetOptions {
+                    include_ignored: parsed.include_ignored,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(classify_mcp_error)?;
+            tasks::validate_lines_target_count(parsed.lines.as_deref(), files.len())
+                .map_err(McpError::InvalidParams)?;
             let exec = FileToolExec {
                 llm_permits,
                 context_files: &parsed.context_files,
@@ -1166,7 +1177,7 @@ async fn call_tool(
                 no_instructions: parsed.no_instructions,
                 skip_safety_guards: parsed.skip_safety_guards,
             };
-            run_file_tool(client, base, locks, parsed.files, exec, task, ctx).await
+            run_file_tool(client, base, locks, files, exec, task, ctx).await
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -1194,6 +1205,20 @@ async fn call_tool(
             if let Some(m) = parsed.marker.as_deref() {
                 tasks::validate_fill_marker(m).map_err(McpError::InvalidParams)?;
             }
+            let fill_marker = parsed
+                .marker
+                .clone()
+                .unwrap_or_else(|| tasks::DEFAULT_FILL_MARKER.to_string());
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored: parsed.include_ignored,
+                    fill_marker: Some(fill_marker),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(classify_mcp_error)?;
             let exec = FileToolExec {
                 llm_permits,
                 context_files: &parsed.context_files,
@@ -1502,6 +1527,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (stdout, writer_handle) = StdoutWriter::spawn();
     let client = Arc::new(client);
+    let mut shutdown = base.shutdown.clone();
     let base = Arc::new(base);
     let locks = Arc::new(WorkspaceLocks::default());
     let sem = Arc::new(Semaphore::new(base.concurrency.max(1)));
@@ -1512,6 +1538,8 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
 
     loop {
         let line = tokio::select! {
+            biased;
+            _ = ops::wait_for_shutdown(&mut shutdown) => break,
             line = lines.next_line() => match line? {
                 Some(line) => line,
                 None => break,
@@ -1574,14 +1602,19 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                 tasks.spawn(async move {
                     let _guard = guard;
                     let _permit = if is_tool_call {
+                        let mut rx = base.shutdown.clone();
                         tokio::select! {
                             biased;
+                            _ = ops::wait_for_shutdown(&mut rx) => return Ok(()),
                             _ = ops::wait_cancelled(cancel.as_ref()) => return Ok(()),
                             permit = sem.acquire_owned() => Some(permit.expect("semaphore open")),
                         }
                     } else {
                         None
                     };
+                    if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
+                        return Ok(());
+                    }
                     let ctx = CallContext {
                         stdout: Some(stdout.clone()),
                         progress_token,
@@ -1607,8 +1640,25 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
         }
     }
 
+    let mut first_err: Option<anyhow::Error> = None;
     while let Some(res) = tasks.join_next().await {
-        handle_join_result(res)?;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if ops::shutdown_signal(base.shutdown.as_ref()).is_none() && first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) if e.is_cancelled() => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.into());
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     drop(stdout);
     writer_handle.await??;
@@ -3257,6 +3307,64 @@ mod tests {
             text.contains(tasks::MULTI_FILE_LINES_ERR),
             "expected multi-file lines error, got: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_directory_acquires_workspace_locks_on_expanded_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = Arc::new(WorkspaceLocks::default());
+
+        // Hold a per-file lock on the expanded file `a.rs` (not the directory path).
+        let guard = locks.acquire(false, std::slice::from_ref(&a)).await;
+
+        let locks_clone = Arc::clone(&locks);
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        let mut handle = tokio::spawn(async move {
+            handle_with_locks(
+                &client,
+                &base,
+                &locks_clone,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_edit",
+                        "arguments": {
+                            "files": [dir_str],
+                            "instruction": "noop",
+                            "write": true
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+
+        // Must block while `a.rs` is locked, proving locks were acquired on expanded paths.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut handle)
+                .await
+                .is_err(),
+            "directory edit must block while expanded file lock is held"
+        );
+        drop(guard);
+
+        // Once the expanded file lock is released, the call proceeds (and fails on the stub
+        // endpoint). Windows can take ~2s to report a refused localhost connection.
+        let reply = tokio::time::timeout(Duration::from_secs(15), handle)
+            .await
+            .expect("call should proceed after lock release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["id"], 1);
     }
 
     #[tokio::test]

@@ -8681,6 +8681,7 @@ fn docs_cli_subcommands_and_flags_match_help() {
     let init_flags = parse_help_long_flags(&String::from_utf8(init_help_out.stdout).unwrap());
 
     let key_flags = [
+        "--filename",
         "--lines",
         "--regex",
         "--symbol",
@@ -15310,6 +15311,7 @@ fn cli_completions_and_runtime_parity_with_help() {
             false,
             true,
         ),
+        ("__fish_mercury_using_subcommand undo\"", true, true),
         (
             "__fish_mercury_using_subcommand completions\"",
             false,
@@ -15670,6 +15672,438 @@ model = "down-model"
             "connect error stderr leaked {secret}: {down_stderr}"
         );
     }
+}
+
+#[test]
+fn logs_tilde_path_in_config_and_env_expands_home_and_never_creates_literal_tilde() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    let work_a = dir.path().join("work_a");
+    let work_b = dir.path().join("work_b");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&work_a).unwrap();
+    std::fs::create_dir_all(&work_b).unwrap();
+    std::fs::write(fake_home.join("rules.md"), "Always be concise.").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+instructions_file = "~/rules.md"
+[logging]
+enabled = true
+path = "~/.local/state/mercury/logs.jsonl"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+    let expected_log = fake_home
+        .join(".local")
+        .join("state")
+        .join("mercury")
+        .join("logs.jsonl");
+
+    // Run from two different working directories; both should write to the same home log file.
+    for wd in [&work_a, &work_b] {
+        mercury(wd, &cfg)
+            .env_remove("MERCURY_LOG_FILE")
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .args(["gen", "hello"])
+            .assert()
+            .success();
+        assert!(
+            !wd.join("~").exists(),
+            "literal ./~/ directory was created in {}",
+            wd.display()
+        );
+    }
+    assert!(
+        expected_log.is_file(),
+        "expected {}",
+        expected_log.display()
+    );
+
+    // `mercury logs path` returns the expanded path.
+    let path_out = mercury(&work_a, &cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["logs", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(path_out.stdout).unwrap().trim(),
+        expected_log.display().to_string()
+    );
+
+    // `mercury logs --json` sees both entries from the shared home file.
+    let logs_out = mercury(&work_b, &cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["logs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let logs_json: Value = serde_json::from_slice(&logs_out.stdout).unwrap();
+    assert_eq!(logs_json["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(logs_json["total_entries"], 2);
+
+    // `mercury logs clear` removes the expanded file.
+    mercury(&work_a, &cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .args(["logs", "clear"])
+        .assert()
+        .success();
+    assert!(!expected_log.exists());
+
+    // `MERCURY_LOG_FILE="~/custom.jsonl"` also expands inside HOME.
+    let custom_log = fake_home.join("custom.jsonl");
+    mercury(&work_a, &cfg)
+        .env("HOME", &fake_home)
+        .env("USERPROFILE", &fake_home)
+        .env("MERCURY_LOG_FILE", "~/custom.jsonl")
+        .args(["gen", "via env"])
+        .assert()
+        .success();
+    assert!(custom_log.is_file());
+    assert!(!work_a.join("~").exists());
+}
+
+#[test]
+fn logs_relative_config_path_resolves_against_config_dir_from_subdirectory() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = {
+        let dir = dir.path().join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
+    let subdir = repo.join("src").join("nested");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    std::fs::write(
+        repo.join(".mercury.toml"),
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+enabled = true
+path = ".mercury/logs.jsonl"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let expected_log = repo.join(".mercury").join("logs.jsonl");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+    cmd.current_dir(&subdir)
+        .env_remove("MERCURY_LOG_FILE")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_NO_LOG")
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("empty-xdg"))
+        .args(["gen", "from subdir"])
+        .assert()
+        .success();
+
+    assert!(
+        expected_log.is_file(),
+        "expected {}",
+        expected_log.display()
+    );
+    assert!(!subdir.join(".mercury").exists());
+
+    let mut path_cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+    let path_out = path_cmd
+        .current_dir(&subdir)
+        .env_remove("MERCURY_LOG_FILE")
+        .env_remove("MERCURY_CONFIG")
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("empty-xdg"))
+        .args(["logs", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(path_out.stdout).unwrap().trim(),
+        expected_log.display().to_string()
+    );
+}
+
+#[test]
+fn logs_tilde_path_without_home_returns_clear_error_without_creating_tilde_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let tilde_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[logging]
+path = "~/.local/state/mercury/logs.jsonl"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &tilde_cfg)
+        .env_remove("MERCURY_LOG_FILE")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .args(["logs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("HOME"), "{stderr}");
+    assert!(stderr.contains("USERPROFILE"), "{stderr}");
+    assert!(!dir.path().join("~").exists());
+
+    // Also verify MERCURY_LOG_FILE="~/custom.jsonl" fails cleanly without HOME/USERPROFILE.
+    let plain_cfg = stub_config(dir.path(), &stub.url);
+    let env_out = mercury(dir.path(), &plain_cfg)
+        .env("MERCURY_LOG_FILE", "~/custom.jsonl")
+        .env_remove("HOME")
+        .env_remove("USERPROFILE")
+        .args(["logs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let env_stderr = String::from_utf8(env_out.stderr).unwrap();
+    assert!(env_stderr.contains("MERCURY_LOG_FILE"), "{env_stderr}");
+    assert!(env_stderr.contains("HOME"), "{env_stderr}");
+    assert!(!dir.path().join("~").exists());
+}
+
+#[test]
+fn logs_diagnostics_text_stderr_and_json_cover_all_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("diag.jsonl");
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Missing file
+    let missing_txt = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(missing_txt.stdout)
+        .unwrap()
+        .contains("does not exist"));
+    for args in [&["logs", "--json"][..], &["logs", "--stats", "--json"][..]] {
+        let out = mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["logging_enabled"], true);
+        assert_eq!(v["exists"], false);
+        assert_eq!(v["total_entries"], 0);
+        assert_eq!(v["skipped_lines"], 0);
+        assert_eq!(v["empty_reason"], "file_missing");
+    }
+
+    // 2. Disabled logging (--no-log)
+    let disabled_txt = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["--no-log", "logs", "--stats"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(disabled_txt.stdout)
+        .unwrap()
+        .contains("logging is disabled"));
+    let disabled_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["--no-log", "logs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let disabled_json: Value = serde_json::from_slice(&disabled_json_out.stdout).unwrap();
+    assert_eq!(disabled_json["logging_enabled"], false);
+    assert_eq!(disabled_json["exists"], false);
+    assert_eq!(disabled_json["empty_reason"], "logging_disabled");
+
+    // 3. Empty file
+    std::fs::write(&log_file, "").unwrap();
+    let empty_txt = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(empty_txt.stdout)
+        .unwrap()
+        .contains("is empty"));
+    let empty_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--stats", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let empty_json: Value = serde_json::from_slice(&empty_json_out.stdout).unwrap();
+    assert_eq!(empty_json["exists"], true);
+    assert_eq!(empty_json["total_entries"], 0);
+    assert_eq!(empty_json["skipped_lines"], 0);
+    assert_eq!(empty_json["empty_reason"], "empty_file");
+
+    // 4. All-corrupt file (must remain read-only)
+    let corrupt_raw = "not-json\n{\"broken\":true}\n";
+    std::fs::write(&log_file, corrupt_raw).unwrap();
+    let corrupt_txt = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(corrupt_txt.stdout)
+        .unwrap()
+        .contains("skipped 2 malformed JSONL line(s)"));
+    assert_eq!(std::fs::read_to_string(&log_file).unwrap(), corrupt_raw);
+    let corrupt_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let corrupt_json: Value = serde_json::from_slice(&corrupt_json_out.stdout).unwrap();
+    assert_eq!(corrupt_json["exists"], true);
+    assert_eq!(corrupt_json["total_entries"], 0);
+    assert_eq!(corrupt_json["skipped_lines"], 2);
+    assert_eq!(corrupt_json["empty_reason"], "all_corrupt");
+
+    // 5. Mixed valid + corrupt lines
+    let valid_line = json!({
+        "timestamp": "2026-12-18T12:00:00.000Z",
+        "source": "cli",
+        "provider": "stub",
+        "model": "stub-dllm",
+        "diffusion": true,
+        "latency_ms": 42,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "cost_usd": 0.001,
+        "status": "ok"
+    })
+    .to_string();
+    let mixed_raw = format!("{corrupt_raw}{valid_line}\n");
+    std::fs::write(&log_file, &mixed_raw).unwrap();
+
+    // Text mode prints stderr warning alongside valid output.
+    let mixed_txt = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(mixed_txt.stdout)
+        .unwrap()
+        .contains("stub/stub-dllm"));
+    assert!(String::from_utf8(mixed_txt.stderr)
+        .unwrap()
+        .contains("skipped 2 malformed JSONL line(s)"));
+
+    // --quiet suppresses stderr warning.
+    let mixed_quiet = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["--quiet", "logs"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(mixed_quiet.stderr.is_empty());
+
+    // --json and --stats --json suppress stderr warning, omit empty_reason, and report skipped_lines.
+    for args in [&["logs", "--json"][..], &["logs", "--stats", "--json"][..]] {
+        let out = mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        assert!(out.stderr.is_empty(), "unexpected stderr for {args:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["logging_enabled"], true);
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["total_entries"], 1);
+        assert_eq!(v["skipped_lines"], 2);
+        assert!(v.get("empty_reason").is_none(), "{v}");
+    }
+    assert_eq!(std::fs::read_to_string(&log_file).unwrap(), mixed_raw);
+
+    // 6. Filter miss shows matched/total counts and `empty_reason: "no_matches"`.
+    let miss_txt = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--provider", "other"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(miss_txt.stdout)
+        .unwrap()
+        .contains("0 of 1"));
+    let miss_json_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--provider", "other", "--stats", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let miss_json: Value = serde_json::from_slice(&miss_json_out.stdout).unwrap();
+    assert_eq!(miss_json["total_entries"], 1);
+    assert_eq!(miss_json["skipped_lines"], 2);
+    assert_eq!(miss_json["total"]["calls"], 0);
+    assert_eq!(miss_json["empty_reason"], "no_matches");
 }
 
 #[test]
@@ -16360,6 +16794,223 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
 }
 
 #[cfg(unix)]
+mod signal_shutdown_tests {
+    use super::*;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::Instant;
+
+    fn mercury_std(dir: &Path, config: &Path) -> StdCommand {
+        let mut cmd = StdCommand::new(env!("CARGO_BIN_EXE_mercury"));
+        cmd.current_dir(dir)
+            .arg("--config")
+            .arg(config)
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("MERCURY_PROFILE")
+            .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_VERBOSE");
+        cmd
+    }
+
+    fn verify_sleep_cmd(dir: &Path) -> (PathBuf, String) {
+        let pid_file = dir.join("verify.pid");
+        let tmp_pid = dir.join("verify.pid.tmp");
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}' && mv '{}' '{}' && wait",
+            tmp_pid.display(),
+            tmp_pid.display(),
+            pid_file.display()
+        );
+        (pid_file, cmd)
+    }
+
+    fn wait_for_pid(pid_file: &Path) -> libc::pid_t {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    return pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "verify subprocess did not write PID file {}",
+                pid_file.display()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_process_gone(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: signal 0 only checks process existence.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "verify descendant PID {pid} was orphaned and is still running"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_no_mercury_tmp_files(dir: &Path) {
+        let leftover: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("mercury-tmp"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "leftover .mercury-tmp files remained: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn sigterm_during_edit_verify_terminates_verify_group_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (pid_file, verify_cmd) = verify_sleep_cmd(dir.path());
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args([
+                "edit",
+                "target.txt",
+                "-i",
+                "update",
+                "--verify",
+                &verify_cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let verify_pid = wait_for_pid(&pid_file);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "modified\n");
+
+        // SAFETY: sending SIGTERM to the spawned mercury child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(143));
+
+        assert_process_gone(verify_pid);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigint_during_batch_verify_terminates_verify_group_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (pid_file, verify_cmd) = verify_sleep_cmd(dir.path());
+        let batch_file = dir.path().join("jobs.jsonl");
+        std::fs::write(
+            &batch_file,
+            format!(
+                "{}\n",
+                json!({"id": "j1", "op": "edit", "file": "target.txt", "instruction": "update"})
+            ),
+        )
+        .unwrap();
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args([
+                "batch",
+                batch_file.to_str().unwrap(),
+                "--verify",
+                &verify_cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let verify_pid = wait_for_pid(&pid_file);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "modified\n");
+
+        // SAFETY: sending SIGINT to the spawned mercury child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130));
+
+        assert_process_gone(verify_pid);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigterm_during_mcp_verify_terminates_verify_group_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (pid_file, verify_cmd) = verify_sleep_cmd(dir.path());
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["-j", "1", "mcp"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["target.txt"],
+                    "instruction": "update",
+                    "verify": verify_cmd
+                }
+            }
+        });
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+
+        let verify_pid = wait_for_pid(&pid_file);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "modified\n");
+
+        // Keep stdin open to verify mcp::serve breaks out of lines.next_line() on SIGTERM.
+        // SAFETY: sending SIGTERM to the spawned mercury mcp process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = child.wait().unwrap();
+        drop(stdin);
+        assert_eq!(status.code(), Some(143));
+
+        assert_process_gone(verify_pid);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn init_mcp_tightens_existing_0644_user_wide_configs_to_0600() {
     use std::os::unix::fs::PermissionsExt;
@@ -16630,6 +17281,284 @@ api_key_env = "AMBIENT_TOKEN"
         "unexpected stderr: {}",
         String::from_utf8_lossy(&conflict.stderr)
     );
+}
+
+#[test]
+fn cli_edit_expands_globs_directories_respects_gitignore_and_validates_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    std::fs::create_dir_all(root.join("src/target")).unwrap();
+    std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+    std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(root.join("src/nested/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join("src/ignored.rs"), "fn ignored() {}\n").unwrap();
+    std::fs::write(root.join("src/target/gen.rs"), "fn gen() {}\n").unwrap();
+    std::fs::write(root.join("src/blob.rs"), [0u8, 1, 2, 3]).unwrap();
+    std::fs::write(root.join("app/[id]/page.tsx"), "export const x = 1;\n").unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\n// updated\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Quoted recursive glob expands .gitignore-filtered text files and skips binaries/target.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "src/**/*.rs", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/nested/b.rs"]);
+
+    // 2. Directory expansion + --include-ignored includes gitignored file, still skips target/ and binary.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "src", "--include-ignored", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/a.rs", "src/ignored.rs", "src/nested/b.rs"]);
+
+    // 3. Literal file with brackets works as a literal path.
+    let out = mercury(root, &cfg)
+        .args(["--json", "edit", "app/[id]/page.tsx", "-i", "update"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["files"][0]["path"].as_str().unwrap().replace('\\', "/"),
+        "app/[id]/page.tsx"
+    );
+
+    // 4. --lines with a directory/glob expanding to >=2 files fails with exit code 2 before any LLM call.
+    let before = stub.count();
+    let out = mercury(root, &cfg)
+        .args([
+            "--json",
+            "edit",
+            "src/**/*.rs",
+            "--lines",
+            "1:1",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(stub.count(), before);
+
+    // 5. Invalid glob fails with exit code 2 before any LLM call.
+    mercury(root, &cfg)
+        .args(["edit", "[z-a].rs", "-i", "update"])
+        .assert()
+        .code(2);
+    assert_eq!(stub.count(), before);
+}
+
+#[test]
+fn cli_fill_expands_directories_globs_skips_unmarked_and_keeps_explicit_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src/sub")).unwrap();
+    std::fs::write(
+        root.join("src/marked.rs"),
+        "fn a() {\n    // MERCURY:FILL return 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/unmarked.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(
+        root.join("src/sub/custom.rs"),
+        "fn c() {\n    // CUSTOM:FILL return 2\n}\n",
+    )
+    .unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nlet x = 1;\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. Directory fill skips unmarked files and writes only the marked file.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src", "--write"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    let paths: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(paths, vec!["src/marked.rs"]);
+    assert!(std::fs::read_to_string(root.join("src/marked.rs"))
+        .unwrap()
+        .contains("let x = 1;"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/unmarked.rs")).unwrap(),
+        "fn b() {}\n"
+    );
+
+    // 2. Glob fill with custom --marker matches only the custom-marked file.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src/**/*.rs", "--marker", "CUSTOM:FILL"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["files"][0]["path"].as_str().unwrap().replace('\\', "/"),
+        "src/sub/custom.rs"
+    );
+
+    // 3. Directory with zero matching markers fails before any LLM call.
+    let before = stub.count();
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src", "--marker", "NONE:HERE"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("NONE:HERE"));
+    assert_eq!(stub.count(), before);
+
+    // 4. Explicit literal unmarked file still fails strictly.
+    let out = mercury(root, &cfg)
+        .args(["--json", "fill", "src/unmarked.rs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
+    assert_eq!(stub.count(), before);
+}
+
+#[test]
+fn mcp_edit_and_fill_expand_directories_globs_and_validate_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/a.rs"),
+        "fn a() {\n    // MERCURY:FILL body\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("pkg/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join("pkg/ignored.rs"), "fn ign() {}\n").unwrap();
+
+    let stub = Stub::start_concurrent(|_, _| (200, reply("```rust\nlet ok = true;\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg/**/*.rs"],"instruction":"update"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg"],"instruction":"update","include_ignored":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_edit","arguments":{"files":["pkg"],"instruction":"update","lines":"1:1"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"file":"pkg","write":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_fill","arguments":{"files":["pkg/b.rs"]}}}),
+    ];
+    let mut stdin = String::new();
+    for req in &requests {
+        stdin.push_str(&req.to_string());
+        stdin.push('\n');
+    }
+
+    let out = mercury(root, &cfg)
+        .arg("mcp")
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC response"))
+        .collect();
+    let by_id = |id: i64| -> &Value {
+        responses
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing response for id {id}: {responses:?}"))
+    };
+
+    // id 1: glob edit expands pkg/a.rs and pkg/b.rs (skips ignored.rs).
+    let r1 = by_id(1);
+    assert_eq!(r1["result"]["isError"], false, "r1={r1}");
+    let r1_paths: Vec<String> = r1["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(r1_paths, vec!["pkg/a.rs", "pkg/b.rs"]);
+
+    // id 2: directory edit with include_ignored includes pkg/ignored.rs.
+    let r2 = by_id(2);
+    assert_eq!(r2["result"]["isError"], false, "r2={r2}");
+    let r2_paths: Vec<String> = r2["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(r2_paths, vec!["pkg/a.rs", "pkg/b.rs", "pkg/ignored.rs"]);
+
+    // id 3: lines with multi-file directory returns JSON-RPC InvalidParams (-32602).
+    let r3 = by_id(3);
+    assert_eq!(r3["error"]["code"], -32602, "r3={r3}");
+
+    // id 4: mercury_fill with directory `file` skips unmarked pkg/b.rs and writes pkg/a.rs.
+    let r4 = by_id(4);
+    assert_eq!(r4["result"]["isError"], false, "r4={r4}");
+    let r4_files = r4["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap();
+    assert_eq!(r4_files.len(), 1);
+    assert_eq!(
+        r4_files[0]["path"].as_str().unwrap().replace('\\', "/"),
+        "pkg/a.rs"
+    );
+    assert_eq!(r4_files[0]["written"], true);
+
+    // id 5: explicit unmarked file in mercury_fill still reports missing marker error.
+    let r5 = by_id(5);
+    assert_eq!(r5["result"]["isError"], true, "r5={r5}");
+    assert!(r5["result"]["structuredContent"]["files"][0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
 }
 
 #[test]
@@ -17494,4 +18423,614 @@ fn batch_no_progress_with_json_and_fail_fast_preserves_contracts() {
     assert_eq!(results[2]["id"], "j3");
     assert_eq!(results[2]["ok"], false);
     assert_eq!(results[2]["error"], "skipped due to --fail-fast");
+}
+
+#[test]
+fn edit_and_fill_stdin_filter_mode_stdout_json_and_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let is_fill = req["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.first())
+            .and_then(|m| m["content"].as_str())
+            .is_some_and(|s| s.contains("infilling"));
+        if is_fill {
+            (200, reply("```rust\nprintln!(\"filled\");\n```"))
+        } else {
+            (200, reply("```rust\n// added comment\nfn a() {}\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. `mercury edit - --filename src/a.rs -i "..."` writes edited code to stdout and stats to stderr,
+    // without touching disk (src/a.rs does not exist).
+    let out = mercury(dir.path(), &cfg)
+        .args(["edit", "-", "--filename", "src/a.rs", "-i", "add comment"])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "// added comment\nfn a() {}\n"
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("mercury: 1 file(s)"), "stderr={stderr}");
+    assert!(!dir.path().join("src/a.rs").exists());
+
+    // 2. `mercury fill - --filename src/a.rs` writes filled code to stdout.
+    let fill_out = mercury(dir.path(), &cfg)
+        .args(["fill", "-", "--filename", "src/a.rs"])
+        .write_stdin("fn a() {\n    // MERCURY:FILL\n}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(fill_out.stdout).unwrap(),
+        "fn a() {\n    println!(\"filled\");\n}\n"
+    );
+    assert!(!dir.path().join("src/a.rs").exists());
+
+    // 3. `--json` preserves RunReport / FileReport schema with normalized diff headers.
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "-",
+            "--filename",
+            "./src/a.rs",
+            "-i",
+            "add comment",
+        ])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["files"][0]["path"], "./src/a.rs");
+    assert_eq!(v["files"][0]["changed"], true);
+    assert_eq!(v["files"][0]["written"], false);
+    let diff = v["files"][0]["diff"].as_str().unwrap();
+    assert!(
+        diff.starts_with("--- a/src/a.rs\n+++ b/src/a.rs\n"),
+        "expected normalized diff header, got:\n{diff}"
+    );
+
+    // 4. `--json` without `--filename` uses `"-"`.
+    let dash_json = mercury(dir.path(), &cfg)
+        .args(["--json", "edit", "-", "-i", "add comment"])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v_dash: Value = serde_json::from_slice(&dash_json.stdout).unwrap();
+    assert_eq!(v_dash["ok"], true);
+    assert_eq!(v_dash["files"][0]["path"], "-");
+    assert!(v_dash["files"][0]["diff"]
+        .as_str()
+        .unwrap()
+        .starts_with("--- a/-\n+++ b/-\n"));
+
+    // 5. `--dry-run` previews stdin request without calling the provider.
+    let calls_before = stub.count();
+    let dry_out = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "edit",
+            "-",
+            "--filename",
+            "src/a.rs",
+            "-i",
+            "add comment",
+        ])
+        .write_stdin("fn a() {}\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), calls_before);
+    assert!(String::from_utf8(dry_out.stdout)
+        .unwrap()
+        .contains("dry-run src/a.rs"));
+}
+
+#[test]
+fn edit_and_fill_reject_invalid_stdin_combinations_with_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("unused")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["edit", "-", "-i", "-"], "both the target file"),
+        (&["edit", "-", "--write", "-i", "x"], "--write or --verify"),
+        (
+            &["edit", "-", "--verify", "true", "-i", "x"],
+            "--write or --verify",
+        ),
+        (&["edit", "-", "a.rs", "-i", "x"], "other file paths"),
+        (
+            &["edit", "a.rs", "--filename", "b.rs", "-i", "x"],
+            "--filename can only be used",
+        ),
+        (&["fill", "-", "--write"], "--write or --verify"),
+        (&["fill", "-", "--verify", "true"], "--write or --verify"),
+        (&["fill", "-", "a.rs"], "other file paths"),
+        (
+            &["fill", "a.rs", "--filename", "b.rs"],
+            "--filename can only be used",
+        ),
+    ];
+
+    for (args, expected_substr) in cases {
+        let out = mercury(dir.path(), &cfg)
+            .args(*args)
+            .write_stdin("fn a() {}\n")
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(expected_substr),
+            "args={args:?}: expected `{expected_substr}` in stderr, got: {stderr}"
+        );
+    }
+    assert_eq!(stub.count(), 0, "usage errors must not call provider");
+}
+
+#[test]
+fn edit_diff_headers_pass_git_apply_check_for_relative_dot_and_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed");
+
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let file = src_dir.join("foo.rs");
+    std::fs::write(&file, "fn a() {}\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn a() {\n    let x = 1;\n}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let abs_path = file.display().to_string();
+    for target in ["src/foo.rs", "./src/foo.rs", abs_path.as_str()] {
+        let out = mercury(dir.path(), &cfg)
+            .args(["edit", target, "-i", "add x"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let diff = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            diff.starts_with("--- a/src/foo.rs\n+++ b/src/foo.rs\n"),
+            "target={target}: expected normalized header, got:\n{diff}"
+        );
+
+        let mut child = std::process::Command::new("git")
+            .args(["apply", "--check", "-"])
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git apply");
+        use std::io::Write as _;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(diff.as_bytes())
+            .unwrap();
+        let apply_out = child.wait_with_output().unwrap();
+        assert!(
+            apply_out.status.success(),
+            "git apply --check failed for target={target}: {}",
+            String::from_utf8_lossy(&apply_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn init_mcp_dry_run_emits_normalized_diff_headers_without_double_slashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("CODEX_HOME")
+        .args(["init", "--mcp", "codex", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("--- a/"),
+        "expected unified diff:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("a//") && !stdout.contains("b//"),
+        "expected no double slashes in codex dry-run diff:\n{stdout}"
+    );
+
+    let cursor_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["init", "--mcp", "cursor", "--global", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cursor_stdout = String::from_utf8(cursor_out.stdout).unwrap();
+    assert!(
+        cursor_stdout.contains("--- a/"),
+        "expected unified diff:\n{cursor_stdout}"
+    );
+    assert!(
+        !cursor_stdout.contains("a//") && !cursor_stdout.contains("b//"),
+        "expected no double slashes in cursor dry-run diff:\n{cursor_stdout}"
+    );
+}
+
+#[test]
+fn init_non_interactive_flags_write_starter_config() {
+    for flag in ["--non-interactive", "--yes", "-y"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+            .env_remove("MERCURY_CONFIG")
+            .args(["init", flag])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.starts_with("wrote .mercury.toml\n"),
+            "flag {flag} produced unexpected stdout: {stdout}"
+        );
+        let written = std::fs::read_to_string(dir.path().join(".mercury.toml")).unwrap();
+        assert_eq!(written, mercury::config::STARTER_CONFIG);
+    }
+}
+
+#[test]
+fn undo_restores_edit_fill_and_batch_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let stub = Stub::start(|req, _n| {
+        let content = req["messages"][1]["content"].as_str().unwrap_or("");
+        if content.contains("fn answer()") {
+            (200, reply("```rust\n    42\n```"))
+        } else if content.contains("fn alpha()") {
+            (200, reply("```rust\nfn alpha() -> i32 { 1 }\n```"))
+        } else if content.contains("fn beta()") {
+            (200, reply("```rust\nfn beta() -> i32 { 2 }\n```"))
+        } else {
+            (200, reply("```rust\nfn gamma() -> i32 { 3 }\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let a_orig = "fn alpha() -> i32 { 0 }\n";
+    let b_orig = "fn beta() -> i32 { 0 }\n";
+    std::fs::write(&a, a_orig).unwrap();
+    std::fs::write(&b, b_orig).unwrap();
+
+    // 1. Multi-file `edit --write` -> `mercury undo` restores both files.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "a.rs", "b.rs", "-i", "return non-zero", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn alpha() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn beta() -> i32 { 2 }\n"
+    );
+
+    let undo_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let undo_stdout = String::from_utf8(undo_out.stdout).unwrap();
+    assert!(undo_stdout.contains("restored 2 file(s) from edit snapshot"));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), a_orig);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), b_orig);
+
+    // 2. `fill --write` -> `mercury undo` restores exact pre-write bytes.
+    let fill_file = dir.path().join("fill.rs");
+    let fill_orig = "fn answer() -> i32 {\n    // MERCURY:FILL return 42\n}\n";
+    std::fs::write(&fill_file, fill_orig).unwrap();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["fill", "fill.rs", "--write"])
+        .assert()
+        .success();
+    assert!(std::fs::read_to_string(&fill_file).unwrap().contains("42"));
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&fill_file).unwrap(), fill_orig);
+
+    // 3. `batch --write` -> `mercury undo` restores exact pre-write bytes.
+    let c = dir.path().join("c.rs");
+    let c_orig = "fn gamma() -> i32 { 0 }\n";
+    std::fs::write(&c, c_orig).unwrap();
+    let batch_jsonl = json!({
+        "id": "b1",
+        "op": "edit",
+        "file": "c.rs",
+        "instruction": "return 3"
+    })
+    .to_string();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["batch", "--write"])
+        .write_stdin(format!("{batch_jsonl}\n"))
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&c).unwrap(),
+        "fn gamma() -> i32 { 3 }\n"
+    );
+
+    let batch_undo = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&batch_undo.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["dry_run"], false);
+    assert_eq!(v["command"], "batch");
+    assert_eq!(v["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), c_orig);
+}
+
+#[test]
+fn undo_skips_snapshot_when_verify_fails_or_no_undo_passed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn x() -> i32 { 9 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let f = dir.path().join("x.rs");
+    let orig = "fn x() -> i32 { 0 }\n";
+    std::fs::write(&f, orig).unwrap();
+
+    // Failing `--verify` rolls back changes and records no undo snapshot.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "x.rs", "-i", "return 9", "--verify", "exit 1"])
+        .assert()
+        .code(3);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+
+    let err_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(err_out.stderr)
+        .unwrap()
+        .contains("no undo snapshot found"));
+
+    // `--no-undo` writes the file without recording an undo snapshot.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "x.rs", "-i", "return 9", "--write", "--no-undo"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn x() -> i32 { 9 }\n"
+    );
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1);
+}
+
+#[test]
+fn undo_detects_drift_and_supports_force_dry_run_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn v() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let f = dir.path().join("v.rs");
+    let orig = "fn v() -> i32 { 1 }\n";
+    std::fs::write(&f, orig).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "v.rs", "-i", "return 2", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn v() -> i32 { 2 }\n"
+    );
+
+    // `--dry-run --json` previews without touching the file or consuming the snapshot.
+    let dry_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["command"], "edit");
+    assert_eq!(dry_json["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn v() -> i32 { 2 }\n"
+    );
+
+    // Manual edit triggers drift refusal without `--force`.
+    let manual = "fn v() -> i32 { 99 }\n";
+    std::fs::write(&f, manual).unwrap();
+    let drift_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let drift_stderr = String::from_utf8(drift_out.stderr).unwrap();
+    assert!(drift_stderr.contains("changed since mercury wrote them"));
+    assert!(drift_stderr.contains("--force"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), manual);
+
+    // `--force --json` overrides drift and restores original bytes.
+    let force_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--force", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let force_json: Value = serde_json::from_slice(&force_out.stdout).unwrap();
+    assert_eq!(force_json["ok"], true);
+    assert_eq!(force_json["dry_run"], false);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+}
+
+#[test]
+fn require_clean_git_blocks_dirty_targets_and_allows_clean_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run_git(&["init", "-q"]);
+    let tracked = dir.path().join("tracked.rs");
+    std::fs::write(&tracked, "fn tracked() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "tracked.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn tracked() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Dirty tracked file is refused before calling the model or writing disk.
+    let dirty_body = "fn tracked() -> i32 { 42 }\n";
+    std::fs::write(&tracked, dirty_body).unwrap();
+    let err_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "tracked.rs",
+            "-i",
+            "return 2",
+            "--write",
+            "--require-clean-git",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(stderr.contains("tracked.rs"), "stderr: {stderr}");
+    assert!(stderr.contains("--require-clean-git"), "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), dirty_body);
+    assert_eq!(
+        stub.count(),
+        0,
+        "dirty git guard must abort before model calls"
+    );
+
+    // Untracked file is also refused under `--require-clean-git`.
+    let untracked = dir.path().join("untracked.rs");
+    std::fs::write(&untracked, "fn u() {}\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "untracked.rs",
+            "-i",
+            "change",
+            "--write",
+            "--require-clean-git",
+        ])
+        .assert()
+        .code(1);
+    assert_eq!(std::fs::read_to_string(&untracked).unwrap(), "fn u() {}\n");
+    assert_eq!(stub.count(), 0);
+
+    // Config `require_clean_git = true` enforces the guard on `--write` but allows diff-only.
+    let cfg_strict = dir.path().join("strict.toml");
+    let cfg_body = format!(
+        "require_clean_git = true\n{}",
+        std::fs::read_to_string(&cfg).unwrap()
+    );
+    std::fs::write(&cfg_strict, cfg_body).unwrap();
+
+    // Diff-only (no `--write`) still succeeds on dirty file.
+    mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "tracked.rs", "-i", "return 2"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), dirty_body);
+
+    // Once clean, `--write --require-clean-git` succeeds.
+    run_git(&["checkout", "--", "tracked.rs"]);
+    mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "tracked.rs", "-i", "return 2", "--write"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&tracked)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "fn tracked() -> i32 { 2 }\n"
+    );
 }

@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
+use mercury::init_wizard;
 use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
@@ -22,6 +23,7 @@ use mercury::ops::{
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
+use mercury::undo;
 use mercury::{ErrorInfo, UsageError};
 
 /// Exit codes are part of the agent-facing contract.
@@ -31,6 +33,9 @@ mod exit {
     pub const USAGE: u8 = 2;
     pub const VERIFY_FAILED: u8 = 3;
     pub const PARTIAL: u8 = 4;
+    pub const SIGINT: u8 = 130;
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const SIGTERM: u8 = 143;
 }
 
 #[derive(Parser)]
@@ -38,7 +43,7 @@ mod exit {
     name = "mercury",
     version,
     about = "Fast, cheap code-generation worker for AI agents (diffusion LLMs first, any OpenAI-compatible API as fallback)",
-    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated\n\
+    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated · 130 SIGINT · 143 SIGTERM\n\
 Docs: https://github.com/denster32/mercury-cli#readme"
 )]
 struct Cli {
@@ -147,10 +152,14 @@ enum Command {
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
+    /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
+        /// Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
+        #[arg(long, value_name = "PATH")]
+        filename: Option<PathBuf>,
         /// The change to make (`-` reads it from stdin).
         #[arg(short, long)]
         instruction: String,
@@ -166,7 +175,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the edit system prompt.
@@ -184,10 +193,14 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
+        #[arg(long, value_name = "PATH")]
+        filename: Option<PathBuf>,
         /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
@@ -196,7 +209,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -259,6 +272,9 @@ enum Command {
         /// Register `mercury mcp` in a host MCP config (claude, codex, cursor, vscode, windsurf, gemini, or zed).
         #[arg(long, value_enum, value_name = "HOST")]
         mcp: Option<McpHost>,
+        /// Skip interactive prompts and write the static starter config template.
+        #[arg(short = 'y', long, visible_alias = "yes")]
+        non_interactive: bool,
     },
     /// Inspect, filter, summarize, or clear the JSONL request log.
     Logs {
@@ -273,6 +289,12 @@ enum Command {
         /// Show aggregated call counts, tokens, spend, and fallbacks grouped by provider.
         #[arg(long)]
         stats: bool,
+    },
+    /// Restore files modified by the most recent write run in this workspace.
+    Undo {
+        /// Overwrite files even if they changed on disk after mercury wrote them.
+        #[arg(long)]
+        force: bool,
     },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
@@ -313,6 +335,12 @@ struct ApplyArgs {
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write.
     #[arg(long)]
     verify: Option<String>,
+    /// Refuse to write if any target file has uncommitted or untracked git changes.
+    #[arg(long)]
+    require_clean_git: bool,
+    /// Skip saving a pre-write undo snapshot for this run.
+    #[arg(long)]
+    no_undo: bool,
     #[command(flatten)]
     timeout: VerifyTimeoutArgs,
 }
@@ -355,21 +383,28 @@ fn read_stdin() -> Result<String> {
 struct Ctx {
     cfg: Config,
     g: Global,
+    shutdown: ops::ShutdownRx,
 }
 
 impl Ctx {
-    fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
-        if self.g.no_log || config::no_log_env() || !self.cfg.logging.enabled {
-            return None;
+    fn logging_enabled(&self) -> bool {
+        !self.g.no_log && !config::no_log_env() && self.cfg.logging.enabled
+    }
+
+    fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
+        if !self.logging_enabled() {
+            return Ok(None);
         }
-        let path = self.cfg.resolve_log_path()?;
-        Some(Arc::new(RequestLogger::new(
+        let Some(path) = self.cfg.resolve_log_path()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(RequestLogger::new(
             path,
             source,
             self.cfg.logging.content,
             self.cfg.logging.max_chars,
             self.g.quiet,
-        )))
+        ))))
     }
 
     fn client(&self) -> Result<Client> {
@@ -383,7 +418,7 @@ impl Ctx {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
+        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source)?);
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -644,7 +679,14 @@ fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
     )
 }
 
-fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputMode {
+    Diff,
+    Write,
+    StdinFilter,
+}
+
+fn print_report(ctx: &Ctx, report: &RunReport, mode: OutputMode) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
         println!(
@@ -657,7 +699,11 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: error: {e}");
             } else if let Some(p) = &f.dry_run {
                 println!("{}", fmt_dry_run_summary(&f.path, p));
-            } else if !write {
+            } else if mode == OutputMode::StdinFilter {
+                if let Some(content) = &f.new_content {
+                    print!("{content}");
+                }
+            } else if mode == OutputMode::Diff {
                 if f.changed {
                     if color {
                         print!("{}", tasks::colorize_diff(&f.diff));
@@ -786,6 +832,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         json: true,
     },
     CommandCapabilities {
+        name: "undo",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
         name: "completions",
         dry_run: false,
         json: false,
@@ -810,6 +861,7 @@ impl Command {
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
+            Command::Undo { .. } => "undo",
             Command::Completions { .. } => "completions",
         }
     }
@@ -884,10 +936,12 @@ fn completions_command() -> clap::Command {
     cmd
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_init(
     global: bool,
     force: bool,
     mcp: Option<McpHost>,
+    non_interactive: bool,
     config_path: Option<PathBuf>,
     dry_run: bool,
     json: bool,
@@ -950,6 +1004,23 @@ async fn run_init(
             path.display()
         );
     }
+    let interactive = !non_interactive
+        && !json
+        && !quiet
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if interactive {
+        let wizard = {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            init_wizard::run_wizard(&mut reader, &mut writer)?
+        };
+        ops::write_atomic(&path, &wizard.toml).await?;
+        print!("{}", init_wizard::format_next_steps(&path, &wizard));
+        return Ok(exit::OK);
+    }
     ops::write_atomic(&path, config::STARTER_CONFIG).await?;
     if json {
         println!(
@@ -971,13 +1042,19 @@ async fn run_init(
     Ok(exit::OK)
 }
 
-async fn run(cli: Cli) -> Result<u8> {
+async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force, mcp } => {
+        Command::Init {
+            global,
+            force,
+            mcp,
+            non_interactive,
+        } => {
             return run_init(
                 global,
                 force,
                 mcp,
+                non_interactive,
                 cli.global.config,
                 cli.global.dry_run,
                 cli.global.json,
@@ -988,6 +1065,15 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Undo { force } => {
+            return run_undo(
+                force,
+                cli.global.dry_run,
+                cli.global.json,
+                cli.global.concurrency.unwrap_or(8).max(1),
+            )
+            .await;
+        }
         Command::Completions { shell } => {
             clap_complete::generate(
                 shell,
@@ -1001,7 +1087,11 @@ async fn run(cli: Cli) -> Result<u8> {
     }
 
     let cfg = Config::load(cli.global.config.as_deref())?;
-    let ctx = Ctx { cfg, g: cli.global };
+    let ctx = Ctx {
+        cfg,
+        g: cli.global,
+        shutdown,
+    };
 
     match cli.command {
         Command::Gen {
@@ -1163,6 +1253,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Edit {
             files,
+            filename,
             instruction,
             lines,
             regex,
@@ -1175,6 +1266,7 @@ async fn run(cli: Cli) -> Result<u8> {
             no_edit_guards,
             apply,
         } => {
+            let stdin_target = has_stdin_target(&files);
             let instruction = if instruction == "-" {
                 read_stdin()?
             } else {
@@ -1189,33 +1281,47 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            let task = FileTask::Edit {
+                instruction,
+                lines: lines.clone(),
+                regex,
+                symbol,
+                system,
+                no_instructions,
+                skip_safety_guards: no_edit_guards,
+            };
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            if stdin_target {
+                let original = read_stdin()?;
+                let job = FileJob {
+                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
+                    task,
+                };
+                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+            }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tasks::validate_lines_target_count(lines.as_deref(), files.len())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Edit {
-                        instruction: instruction.clone(),
-                        lines: lines.clone(),
-                        regex: regex.clone(),
-                        symbol: symbol.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                        skip_safety_guards: no_edit_guards,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, "edit", jobs, apply, ctx_files, max_tokens).await
         }
         Command::Fill {
             files,
+            filename,
             hint,
             marker,
             context,
@@ -1225,27 +1331,41 @@ async fn run(cli: Cli) -> Result<u8> {
             max_tokens,
             apply,
         } => {
+            let stdin_target = has_stdin_target(&files);
+            let task = FileTask::Fill {
+                marker: Some(marker.clone()),
+                hint,
+                system,
+                no_instructions,
+            };
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            if stdin_target {
+                let original = read_stdin()?;
+                let job = FileJob {
+                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
+                    task,
+                };
+                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+            }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    fill_marker: Some(marker.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Fill {
-                        marker: Some(marker.clone()),
-                        hint: hint.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, "fill", jobs, apply, ctx_files, max_tokens).await
         }
         Command::Batch {
             file,
@@ -1270,8 +1390,20 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 Vec::new()
             };
-            let client = ctx.client()?;
+            let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+            let record_undo = !apply.no_undo && ctx.cfg.undo;
             let verify = apply.into_verify_options();
+            if verify.effective_write() && !ctx.g.dry_run && require_clean_git {
+                let targets: Vec<PathBuf> = jobs
+                    .iter()
+                    .filter_map(|j| match j {
+                        batch::Job::File { job, .. } => Some(job.path.clone()),
+                        batch::Job::Gen { .. } => None,
+                    })
+                    .collect();
+                undo::check_clean_git(&targets).await?;
+            }
+            let client = ctx.client()?;
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
@@ -1281,6 +1413,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                undo_command: record_undo.then(|| "batch".to_string()),
+                shutdown: Some(ctx.shutdown.clone()),
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
@@ -1363,6 +1497,7 @@ async fn run(cli: Cli) -> Result<u8> {
             base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
+            base.shutdown = Some(ctx.shutdown.clone());
             mcp::serve(client, base).await?;
             Ok(exit::OK)
         }
@@ -1488,7 +1623,7 @@ async fn run(cli: Cli) -> Result<u8> {
             since,
             stats,
         } => run_logs(&ctx, action, limit, since.as_deref(), stats),
-        Command::Init { .. } | Command::Completions { .. } => {
+        Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
     }
@@ -1510,15 +1645,55 @@ fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
         .join(", ")
 }
 
+async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize) -> Result<u8> {
+    let undo_dir = config::default_undo_dir()
+        .context("cannot resolve undo state directory (set XDG_STATE_HOME or HOME)")?;
+    let cwd = std::env::current_dir().context("cannot determine current working directory")?;
+    let workspace_root = undo::resolve_workspace_root(&cwd);
+    let report =
+        undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.dry_run {
+        println!(
+            "dry-run: would restore {} file(s) from {} snapshot {}:",
+            report.restored.len(),
+            report.command,
+            report.snapshot_id
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    } else {
+        println!(
+            "restored {} file(s) from {} snapshot {}:",
+            report.restored.len(),
+            report.command,
+            report.snapshot_id
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    }
+    Ok(exit::OK)
+}
+
 async fn run_file_jobs(
     ctx: &Ctx,
+    command_kind: &str,
     jobs: Vec<FileJob>,
     apply: ApplyArgs,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+    let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
+    if write && !ctx.g.dry_run && require_clean_git {
+        let targets: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+        undo::check_clean_git(&targets).await?;
+    }
     let client = ctx.client()?;
     let opts = RunOptions {
         dry_run: ctx.g.dry_run,
@@ -1528,6 +1703,8 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        undo_command: record_undo.then(|| command_kind.to_string()),
+        shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
     }
     .with_overrides(&ExecOverrides::default(), Some(&verify));
@@ -1537,7 +1714,35 @@ async fn run_file_jobs(
     })
     .await;
     progress.finish();
-    Ok(print_report(ctx, &report, write))
+    let mode = if write {
+        OutputMode::Write
+    } else {
+        OutputMode::Diff
+    };
+    Ok(print_report(ctx, &report, mode))
+}
+
+async fn run_stdin_file_job(
+    ctx: &Ctx,
+    job: FileJob,
+    original: String,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    let client = ctx.client()?;
+    let opts = RunOptions {
+        dry_run: ctx.g.dry_run,
+        concurrency: ctx.concurrency(),
+        context,
+        instructions: ctx.cfg.instructions.clone(),
+        temperature: ctx.g.temperature,
+        max_tokens,
+        skip_safety_guards: false,
+        shutdown: Some(ctx.shutdown.clone()),
+        ..Default::default()
+    };
+    let report = ops::run_in_memory_job(&client, &job, original, &opts).await;
+    Ok(print_report(ctx, &report, OutputMode::StdinFilter))
 }
 
 #[derive(Serialize)]
@@ -1645,6 +1850,12 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 .unwrap_or_else(|| "none".to_string()),
             src("max_cost_usd")
         );
+        println!(
+            "require_clean_git: {}  [{}]",
+            report.require_clean_git,
+            src("require_clean_git")
+        );
+        println!("undo:          {}  [{}]", report.undo, src("undo"));
         let log_src = |k: &str| {
             report
                 .logging
@@ -1917,7 +2128,7 @@ fn run_logs(
 ) -> Result<u8> {
     let path = ctx
         .cfg
-        .resolve_log_path()
+        .resolve_log_path()?
         .context("cannot resolve request log path (set MERCURY_LOG_FILE or HOME)")?;
 
     match action {
@@ -1980,33 +2191,76 @@ fn run_logs(
     };
 
     if stats {
-        let report = logs::query_stats(&path, &filter)?;
-        if ctx.g.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "path": path.display().to_string(),
-                    "total": report.total,
-                    "providers": report.providers,
-                }))?
+        let res = logs::query_stats_with_diagnostics(&path, &filter)?;
+        let report = res.data;
+        let diag = logs::LogDiagnostics {
+            path: &path,
+            logging_enabled: ctx.logging_enabled(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            matched_entries: report.total.calls as usize,
+            skipped_lines: res.skipped_lines,
+        };
+        if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
+            eprintln!(
+                "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+                diag.skipped_lines,
+                path.display()
             );
+        }
+        if ctx.g.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path.display().to_string()));
+            obj.insert("logging_enabled".into(), json!(diag.logging_enabled));
+            obj.insert("exists".into(), json!(diag.exists));
+            obj.insert("total_entries".into(), json!(diag.total_entries));
+            obj.insert("skipped_lines".into(), json!(diag.skipped_lines));
+            if let Some(reason) = diag.empty_reason() {
+                obj.insert("empty_reason".into(), json!(reason));
+            }
+            obj.insert("total".into(), json!(report.total));
+            obj.insert("providers".into(), json!(report.providers));
+            println!("{}", serde_json::to_string_pretty(&obj)?);
         } else {
-            print!("{}", logs::format_stats(&report));
+            print!("{}", logs::format_stats_with_diagnostics(&report, &diag));
         }
     } else {
-        let filtered = logs::query_entries(&path, &filter)?;
-        if ctx.g.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "path": path.display().to_string(),
-                    "entries": filtered,
-                }))?
+        let res = logs::query_entries_with_diagnostics(&path, &filter)?;
+        let filtered = res.data;
+        let diag = logs::LogDiagnostics {
+            path: &path,
+            logging_enabled: ctx.logging_enabled(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            matched_entries: filtered.len(),
+            skipped_lines: res.skipped_lines,
+        };
+        if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
+            eprintln!(
+                "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+                diag.skipped_lines,
+                path.display()
             );
+        }
+        if ctx.g.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path.display().to_string()));
+            obj.insert("logging_enabled".into(), json!(diag.logging_enabled));
+            obj.insert("exists".into(), json!(diag.exists));
+            obj.insert("total_entries".into(), json!(diag.total_entries));
+            obj.insert("skipped_lines".into(), json!(diag.skipped_lines));
+            if let Some(reason) = diag.empty_reason() {
+                obj.insert("empty_reason".into(), json!(reason));
+            }
+            obj.insert("entries".into(), json!(filtered));
+            println!("{}", serde_json::to_string_pretty(&obj)?);
         } else {
-            print!("{}", logs::format_entries(&filtered));
+            print!(
+                "{}",
+                logs::format_entries_with_diagnostics(&filtered, &diag)
+            );
         }
     }
     Ok(exit::OK)
@@ -2121,13 +2375,17 @@ fn check_dry_run(
     }
     let msg =
         if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
-            "--dry-run is only supported for gen, edit, fill, batch, mcp, and init --mcp"
+            "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init --mcp"
         } else if matches!(command, Command::Gen { stream: true, .. }) {
             "--dry-run cannot be combined with --stream"
         } else {
             return None;
         };
     Some(emit_usage_error(msg, json, stdout, stderr))
+}
+
+fn has_stdin_target(files: &[PathBuf]) -> bool {
+    files.iter().any(|p| p.as_os_str() == "-")
 }
 
 fn check_usage(
@@ -2176,6 +2434,30 @@ fn check_usage(
         Command::Gen {
             prompt: Some(p), ..
         } if p != "-" && p.trim().is_empty() && stdin_is_terminal => "empty prompt",
+        Command::Edit { files, .. } if has_stdin_target(files) && files.len() > 1 => {
+            "edit cannot combine stdin (`-`) with other file paths"
+        }
+        Command::Edit {
+            files, instruction, ..
+        } if has_stdin_target(files) && instruction == "-" => {
+            "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin"
+        }
+        Command::Edit { files, apply, .. }
+            if has_stdin_target(files) && (apply.write || apply.verify.is_some()) =>
+        {
+            "edit with stdin (`-`) cannot be combined with --write or --verify"
+        }
+        Command::Edit { files, .. } if has_stdin_target(files) && stdin_is_terminal => {
+            "edit - needs target source on stdin"
+        }
+        Command::Edit {
+            files, filename, ..
+        } if !has_stdin_target(files) && filename.is_some() => {
+            "--filename can only be used when reading from stdin (`-`)"
+        }
+        Command::Edit {
+            filename: Some(p), ..
+        } if p.as_os_str().is_empty() => "--filename must not be empty",
         Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
             "edit -i - needs instruction text on stdin"
         }
@@ -2189,6 +2471,25 @@ fn check_usage(
         {
             tasks::MULTI_FILE_LINES_ERR
         }
+        Command::Fill { files, .. } if has_stdin_target(files) && files.len() > 1 => {
+            "fill cannot combine stdin (`-`) with other file paths"
+        }
+        Command::Fill { files, apply, .. }
+            if has_stdin_target(files) && (apply.write || apply.verify.is_some()) =>
+        {
+            "fill with stdin (`-`) cannot be combined with --write or --verify"
+        }
+        Command::Fill { files, .. } if has_stdin_target(files) && stdin_is_terminal => {
+            "fill - needs target source on stdin"
+        }
+        Command::Fill {
+            files, filename, ..
+        } if !has_stdin_target(files) && filename.is_some() => {
+            "--filename can only be used when reading from stdin (`-`)"
+        }
+        Command::Fill {
+            filename: Some(p), ..
+        } if p.as_os_str().is_empty() => "--filename must not be empty",
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -2230,6 +2531,62 @@ fn handle_run_error(
     } else {
         exit::ERROR
     }
+}
+
+#[cfg(unix)]
+async fn wait_unix_signal(
+    sigint: &mut Option<tokio::signal::unix::Signal>,
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+) -> Option<u8> {
+    tokio::select! {
+        res = async {
+            match sigint.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => res.map(|_| exit::SIGINT),
+        res = async {
+            match sigterm.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => res.map(|_| exit::SIGTERM),
+    }
+}
+
+fn spawn_shutdown_listener() -> ops::ShutdownRx {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigint = signal(SignalKind::interrupt()).ok();
+        let sigterm = signal(SignalKind::terminate()).ok();
+        if sigint.is_some() || sigterm.is_some() {
+            tokio::spawn(async move {
+                let mut sigint = sigint;
+                let mut sigterm = sigterm;
+                if let Some(first) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                    let _ = tx.send(Some(first));
+                    // A second signal during cleanup exits promptly to avoid deadlock.
+                    if let Some(second) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                        std::process::exit(i32::from(second));
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = tx.send(Some(exit::SIGINT));
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(i32::from(exit::SIGINT));
+                }
+            }
+        });
+    }
+    rx
 }
 
 #[tokio::main]
@@ -2281,16 +2638,21 @@ async fn main() -> ExitCode {
             &mut std::io::stderr(),
         ));
     }
+    let shutdown = spawn_shutdown_listener();
     let json = cli.global.json;
-    match run(cli).await {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => ExitCode::from(handle_run_error(
-            &e,
-            json,
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        )),
+    let code = match run(cli, shutdown.clone()).await {
+        Ok(code) => code,
+        Err(e) => handle_run_error(&e, json, &mut std::io::stdout(), &mut std::io::stderr()),
+    };
+    if let Some(sig) = *shutdown.borrow() {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // `tokio::io::stdin()` reads on a blocking thread that cannot be
+        // cancelled while stdin remains open; all cleanup and rollback have
+        // already completed above, so exit directly with the signal code.
+        std::process::exit(i32::from(sig));
     }
+    ExitCode::from(code)
 }
 
 #[cfg(test)]
@@ -2312,6 +2674,8 @@ mod tests {
         ApplyArgs {
             write: false,
             verify: None,
+            require_clean_git: false,
+            no_undo: false,
             timeout: VerifyTimeoutArgs {
                 verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
             },
@@ -2488,6 +2852,7 @@ mod tests {
     fn edit_stdin_tty_formats_json_and_plain() {
         let cmd = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
+            filename: None,
             instruction: "-".into(),
             lines: None,
             regex: None,
@@ -2536,6 +2901,7 @@ mod tests {
     fn edit_lines_multi_file_returns_usage_in_json_and_plain_modes() {
         let multi = Command::Edit {
             files: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+            filename: None,
             instruction: "rename".into(),
             lines: Some("1:5".into()),
             regex: None,
@@ -2572,6 +2938,7 @@ mod tests {
 
         let single = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
+            filename: None,
             instruction: "rename".into(),
             lines: Some("1:5".into()),
             regex: None,
@@ -2838,6 +3205,7 @@ mod tests {
                 global: false,
                 force: false,
                 mcp: None,
+                non_interactive: false,
             },
             Command::Providers,
             Command::Config { action: None },
@@ -2947,6 +3315,7 @@ mod tests {
             global: false,
             force: false,
             mcp: Some(McpHost::Codex),
+            non_interactive: false,
         };
         assert_eq!(
             check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
@@ -3331,6 +3700,7 @@ mod tests {
         for instruction in ["", "   \t\n  "] {
             let cmd = Command::Edit {
                 files: vec![PathBuf::from("a.rs")],
+                filename: None,
                 instruction: instruction.into(),
                 lines: None,
                 regex: None,
@@ -3423,6 +3793,7 @@ mod tests {
             global: true,
             force: false,
             mcp: None,
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3450,6 +3821,7 @@ mod tests {
             global: false,
             force: false,
             mcp: None,
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3466,6 +3838,7 @@ mod tests {
             global: false,
             force: false,
             mcp: Some(McpHost::Claude),
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3480,6 +3853,7 @@ mod tests {
             global: true,
             force: false,
             mcp: Some(McpHost::Claude),
+            non_interactive: false,
         };
         assert_eq!(
             check_usage(
@@ -3600,5 +3974,179 @@ mod tests {
             p.finish();
         }
         assert!(empty_buf.is_empty());
+    }
+
+    #[test]
+    fn edit_and_fill_stdin_usage_validation() {
+        let make_edit = |files: Vec<&str>,
+                         filename: Option<&str>,
+                         instruction: &str,
+                         write: bool,
+                         verify: Option<&str>| Command::Edit {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            filename: filename.map(PathBuf::from),
+            instruction: instruction.into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: ApplyArgs {
+                write,
+                verify: verify.map(str::to_string),
+                require_clean_git: false,
+                no_undo: false,
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
+        };
+        let make_fill = |files: Vec<&str>,
+                         filename: Option<&str>,
+                         write: bool,
+                         verify: Option<&str>| Command::Fill {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            filename: filename.map(PathBuf::from),
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            apply: ApplyArgs {
+                write,
+                verify: verify.map(str::to_string),
+                require_clean_git: false,
+                no_undo: false,
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
+        };
+
+        let invalid_cases: Vec<(Command, bool, &str)> = vec![
+            (
+                make_edit(vec!["-"], None, "add comment", false, None),
+                true,
+                "edit - needs target source on stdin",
+            ),
+            (
+                make_edit(vec!["-"], None, "-", false, None),
+                false,
+                "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin",
+            ),
+            (
+                make_edit(vec!["-", "a.rs"], None, "add comment", false, None),
+                false,
+                "edit cannot combine stdin (`-`) with other file paths",
+            ),
+            (
+                make_edit(vec!["-"], None, "add comment", true, None),
+                false,
+                "edit with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_edit(vec!["-"], None, "add comment", false, Some("true")),
+                false,
+                "edit with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_edit(vec!["a.rs"], Some("b.rs"), "add comment", false, None),
+                false,
+                "--filename can only be used when reading from stdin (`-`)",
+            ),
+            (
+                make_edit(vec!["-"], Some(""), "add comment", false, None),
+                false,
+                "--filename must not be empty",
+            ),
+            (
+                make_fill(vec!["-"], None, false, None),
+                true,
+                "fill - needs target source on stdin",
+            ),
+            (
+                make_fill(vec!["-", "a.rs"], None, false, None),
+                false,
+                "fill cannot combine stdin (`-`) with other file paths",
+            ),
+            (
+                make_fill(vec!["-"], None, true, None),
+                false,
+                "fill with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_fill(vec!["-"], None, false, Some("true")),
+                false,
+                "fill with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_fill(vec!["a.rs"], Some("b.rs"), false, None),
+                false,
+                "--filename can only be used when reading from stdin (`-`)",
+            ),
+        ];
+
+        for (cmd, is_tty, expected) in invalid_cases {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], expected);
+
+            stdout.clear();
+            assert_eq!(
+                check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("mercury: {expected}\n")
+            );
+        }
+
+        // Valid piped stdin invocations pass usage checks.
+        for valid in [
+            make_edit(vec!["-"], Some("src/lib.rs"), "add comment", false, None),
+            make_edit(vec!["-"], None, "add comment", false, None),
+            make_fill(vec!["-"], Some("src/lib.rs"), false, None),
+            make_fill(vec!["-"], None, false, None),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&valid, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn init_parses_non_interactive_aliases() {
+        for args in [
+            ["mercury", "init", "--non-interactive"],
+            ["mercury", "init", "--yes"],
+            ["mercury", "init", "-y"],
+        ] {
+            let parsed = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Init {
+                    non_interactive: true,
+                    ..
+                }
+            ));
+        }
     }
 }
