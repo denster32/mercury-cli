@@ -79,7 +79,7 @@ mercury batch jobs.jsonl --verify "cargo check"
 mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop dispatching on first error and save failed/skipped/reverted lines for replay
 
 # Inspect, benchmark, request logs, and shell completions.
-mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)
+mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-p/--provider filters to one; -v/--verbose shows extra & profile params; --json includes full metadata)
 mercury providers --verbose
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
@@ -92,7 +92,7 @@ mercury mcp
 mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
-Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags can be passed before or after a subcommand, and each subcommand's `--help` and shell completions advertise only the flags it honors (explicitly passing an unsupported flag exits with code `2`, while ambient environment variables such as `MERCURY_PROVIDER` or `MERCURY_VERBOSE` do not fail unrelated subcommands): `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (pretty-printed success and error envelopes on all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet` (suppresses non-error status lines, `verify passed`, `doctor` config headers/hints, and `init` next steps while keeping errors), `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency` (also bounds `doctor` and `bench` probes), `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`; applies to `edit`, `fill`, and `init --dry-run` diffs), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, and `init` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -110,9 +110,9 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Error (config, provider, I/O), or every batch job failed |
+| 1 | Error (config, provider, I/O), every batch job failed, or `--verify` rollback failed (dirty tree) |
 | 2 | Usage error |
-| 3 | `--verify` failed; every change was rolled back |
+| 3 | `--verify` failed; every change was cleanly rolled back |
 | 4 | Partial: some jobs failed, or output was truncated |
 
 ## Use it from an agent
@@ -169,7 +169,7 @@ Use an absolute `mercury` binary path in `command` if your MCP client runs with 
 
 ## Configuration
 
-`mercury init` writes `./.mercury.toml`; `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`); `mercury init --mcp <claude|codex|cursor>` registers `mercury mcp` in the host's MCP config. Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
+`mercury init` writes `./.mercury.toml` (add `--dry-run` to preview the target path and diff without writing, and `--json` for `ok`, `path`, `dry_run`, `changed`, `written`); `mercury init --global` writes `~/.config/mercury/config.toml`; `mercury init --config <PATH>` writes to an explicit path (cannot be combined with `--global`); `mercury init --mcp <claude|codex|cursor>` registers `mercury mcp` in the host's MCP config. Project config overrides global config, which overrides the built-in presets. `MERCURY_CONFIG` points at an explicit file.
 
 ```toml
 default = "auto"                          # or a provider name
