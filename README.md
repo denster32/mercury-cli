@@ -11,7 +11,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` tools.
-- **Safe by default.** Shows diffs unless you pass `--write`. `--verify CMD` rolls back *every* file if the check fails. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -55,6 +55,7 @@ mercury doctor
 # Edit: one instruction, any number of files, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
+mercury edit src/*.rs -i "switch to tracing" --confirm --verify "cargo check"  # review each diff and prompt [y/N/a/q] before writing (TTY only; conflicts with --write and --json)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
