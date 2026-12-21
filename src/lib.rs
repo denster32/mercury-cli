@@ -20,6 +20,7 @@ pub mod provider;
 pub mod tasks;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod undo;
 
 /// Typed error for CLI and input usage mistakes (malformed flags, invalid
 /// batch JSONL, empty prompts/instructions). `main()` downcasts this to emit

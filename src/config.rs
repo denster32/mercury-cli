@@ -349,6 +349,12 @@ pub struct ConfigFile {
     /// Path to a file containing persistent instructions (resolved relative to this config file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
+    /// Refuse to write if any target file has uncommitted or untracked git changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_clean_git: Option<bool>,
+    /// Save pre-write undo snapshots on `--write` runs (default: true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<bool>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -388,6 +394,8 @@ pub struct Config {
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -591,6 +599,12 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
         base.instructions = over.instructions;
         base.instructions_file = over.instructions_file;
     }
+    if over.require_clean_git.is_some() {
+        base.require_clean_git = over.require_clean_git;
+    }
+    if over.undo.is_some() {
+        base.undo = over.undo;
+    }
     for (name, override_cfg) in over.providers {
         match base.providers.entry(name) {
             Entry::Occupied(mut e) => e.get_mut().merge(override_cfg),
@@ -621,17 +635,12 @@ pub fn global_config_path() -> Option<PathBuf> {
     )
 }
 
-/// Default JSONL request log path following `MERCURY_LOG_FILE`, `XDG_STATE_HOME`,
-/// or `$HOME/.local/state/mercury/logs.jsonl` (`%USERPROFILE%` on Windows).
-pub fn default_log_path() -> Option<PathBuf> {
-    if let Ok(p) = env::var("MERCURY_LOG_FILE") {
-        if !p.trim().is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
+/// Default state directory following `XDG_STATE_HOME` or `$HOME/.local/state/mercury`
+/// (`%USERPROFILE%\.local\state\mercury` on Windows).
+pub fn default_state_dir() -> Option<PathBuf> {
     if let Ok(xdg) = env::var("XDG_STATE_HOME") {
         if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury").join("logs.jsonl"));
+            return Some(PathBuf::from(xdg).join("mercury"));
         }
     }
     let home = env::var("HOME")
@@ -641,9 +650,25 @@ pub fn default_log_path() -> Option<PathBuf> {
         PathBuf::from(home)
             .join(".local")
             .join("state")
-            .join("mercury")
-            .join("logs.jsonl"),
+            .join("mercury"),
     )
+}
+
+/// Default undo snapshot directory (`$XDG_STATE_HOME/mercury/undo` or
+/// `$HOME/.local/state/mercury/undo`).
+pub fn default_undo_dir() -> Option<PathBuf> {
+    default_state_dir().map(|dir| dir.join("undo"))
+}
+
+/// Default JSONL request log path following `MERCURY_LOG_FILE`, `XDG_STATE_HOME`,
+/// or `$HOME/.local/state/mercury/logs.jsonl` (`%USERPROFILE%` on Windows).
+pub fn default_log_path() -> Option<PathBuf> {
+    if let Ok(p) = env::var("MERCURY_LOG_FILE") {
+        if !p.trim().is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    default_state_dir().map(|dir| dir.join("logs.jsonl"))
 }
 
 pub fn find_project_config(start: &Path) -> Option<PathBuf> {
@@ -737,6 +762,12 @@ fn record_layer_sources(
         } else {
             setting_sources.remove("instructions_file");
         }
+    }
+    if file.require_clean_git.is_some() {
+        setting_sources.insert("require_clean_git".to_string(), source);
+    }
+    if file.undo.is_some() {
+        setting_sources.insert("undo".to_string(), source);
     }
     for (name, p) in &file.providers {
         setting_sources.insert(format!("providers.{name}"), source);
@@ -845,6 +876,8 @@ impl Config {
             "fallback",
             "concurrency",
             "max_cost_usd",
+            "require_clean_git",
+            "undo",
             "logging.enabled",
             "logging.path",
             "logging.content",
@@ -985,6 +1018,8 @@ impl Config {
             logging,
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
+            require_clean_git: merged.require_clean_git.unwrap_or(false),
+            undo: merged.undo.unwrap_or(true),
             providers,
             sources,
             local_configured,
@@ -1109,7 +1144,14 @@ impl Config {
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        let top_keys = ["default", "fallback", "concurrency", "max_cost_usd"];
+        let top_keys = [
+            "default",
+            "fallback",
+            "concurrency",
+            "max_cost_usd",
+            "require_clean_git",
+            "undo",
+        ];
         let setting_sources = top_keys
             .iter()
             .filter_map(|k| self.setting_sources.get(*k).map(|v| ((*k).to_string(), *v)))
@@ -1211,6 +1253,8 @@ impl Config {
             fallback: self.fallback.clone(),
             concurrency: self.concurrency,
             max_cost_usd: self.max_cost_usd,
+            require_clean_git: self.require_clean_git,
+            undo: self.undo,
             local_configured: self.is_local_configured(),
             logging,
             instructions,
@@ -1295,6 +1339,8 @@ pub struct ConfigReport {
     pub fallback: Vec<String>,
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub local_configured: bool,
     pub logging: LoggingReport,
     pub instructions: InstructionsReport,
