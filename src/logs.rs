@@ -86,6 +86,14 @@ pub struct LogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<String>,
@@ -688,27 +696,129 @@ pub fn now_epoch_ms() -> i64 {
         .as_millis() as i64
 }
 
-/// Read all valid JSONL entries from `path`. Missing file returns an empty vec;
-/// malformed lines are skipped so one corrupt line cannot break `mercury logs`.
-pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>> {
-    if !path.exists() {
-        return Ok(Vec::new());
+/// Result of reading a JSONL request log file without mutating it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogReadResult {
+    pub entries: Vec<LogEntry>,
+    pub exists: bool,
+    pub skipped_lines: usize,
+}
+
+/// Machine-readable reason why `mercury logs` returned no entries.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyLogReason {
+    LoggingDisabled,
+    FileMissing,
+    EmptyFile,
+    NoMatches,
+    AllCorrupt,
+}
+
+/// Diagnostic context for `mercury logs` and `mercury logs --stats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogDiagnostics<'a> {
+    pub path: &'a Path,
+    pub logging_enabled: bool,
+    pub exists: bool,
+    pub total_entries: usize,
+    pub matched_entries: usize,
+    pub skipped_lines: usize,
+}
+
+impl LogDiagnostics<'_> {
+    pub fn empty_reason(&self) -> Option<EmptyLogReason> {
+        if self.matched_entries > 0 {
+            return None;
+        }
+        if self.total_entries > 0 {
+            Some(EmptyLogReason::NoMatches)
+        } else if self.skipped_lines > 0 {
+            Some(EmptyLogReason::AllCorrupt)
+        } else if !self.logging_enabled {
+            Some(EmptyLogReason::LoggingDisabled)
+        } else if !self.exists {
+            Some(EmptyLogReason::FileMissing)
+        } else {
+            Some(EmptyLogReason::EmptyFile)
+        }
     }
-    let file =
-        fs::File::open(path).with_context(|| format!("reading log file {}", path.display()))?;
+
+    pub fn format_empty_message(&self) -> String {
+        let Some(reason) = self.empty_reason() else {
+            return String::new();
+        };
+        let path = self.path.display();
+        match reason {
+            EmptyLogReason::NoMatches => format!(
+                "no matching log entries (0 of {} matched active filters; widen or remove --provider/--model/--since)\n",
+                self.total_entries
+            ),
+            EmptyLogReason::AllCorrupt => format!(
+                "no valid log entries in {path} (skipped {} malformed JSONL line(s); inspect the file or run `mercury logs clear`)\n",
+                self.skipped_lines
+            ),
+            EmptyLogReason::LoggingDisabled => {
+                let state = if self.exists {
+                    format!("{path} is empty")
+                } else {
+                    format!("{path} does not exist")
+                };
+                format!(
+                    "no log entries: request logging is disabled and {state} (set [logging] enabled = true or unset MERCURY_NO_LOG/--no-log)\n"
+                )
+            }
+            EmptyLogReason::FileMissing => format!(
+                "no log entries: log file does not exist at {path} (run a mercury command to record requests, or check MERCURY_LOG_FILE / [logging].path)\n"
+            ),
+            EmptyLogReason::EmptyFile => format!(
+                "no log entries: log file {path} is empty (run a mercury command to record requests)\n"
+            ),
+        }
+    }
+}
+
+/// Read all valid JSONL entries from `path` along with file existence and skipped
+/// malformed-line diagnostics. Strictly read-only.
+pub fn read_entries_with_diagnostics(path: &Path) -> Result<LogReadResult> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogReadResult {
+                entries: Vec::new(),
+                exists: false,
+                skipped_lines: 0,
+            });
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading log file {}", path.display()));
+        }
+    };
     let reader = BufReader::new(file);
     let mut entries = Vec::new();
+    let mut skipped_lines = 0;
     for line in reader.lines() {
         let line = line.with_context(|| format!("reading line from {}", path.display()))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
-            entries.push(entry);
+        match serde_json::from_str::<LogEntry>(trimmed) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => skipped_lines += 1,
         }
     }
-    Ok(entries)
+    Ok(LogReadResult {
+        entries,
+        exists: true,
+        skipped_lines,
+    })
+}
+
+/// Read all valid JSONL entries from `path`. Missing file returns an empty vec;
+/// malformed lines are skipped so one corrupt line cannot break `mercury logs`.
+pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>> {
+    Ok(read_entries_with_diagnostics(path)?.entries)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1002,6 +1112,22 @@ struct LogLineHeader<'a> {
     model: Cow<'a, str>,
 }
 
+/// Result of querying a JSONL request log file along with scan diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogQueryResult<T> {
+    pub data: T,
+    pub exists: bool,
+    pub total_entries: usize,
+    pub skipped_lines: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ScanCounts {
+    valid_entries: usize,
+    skipped_lines: usize,
+}
+
+#[cfg(test)]
 fn read_reverse_matching_seekable<R, T>(
     reader: &mut R,
     file_len: u64,
@@ -1012,8 +1138,22 @@ where
     R: Read + Seek,
     T: serde::de::DeserializeOwned,
 {
+    Ok(read_reverse_matching_seekable_with_counts(reader, file_len, path, filter)?.0)
+}
+
+fn read_reverse_matching_seekable_with_counts<R, T>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    filter: &LogFilter<'_>,
+) -> Result<(Vec<T>, ScanCounts)>
+where
+    R: Read + Seek,
+    T: serde::de::DeserializeOwned,
+{
+    let mut scan = ScanCounts::default();
     if filter.limit == Some(0) || file_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), scan));
     }
     let stop_cutoff = filter
         .since_ms
@@ -1033,6 +1173,7 @@ where
         }
         if use_header_prefilter {
             let Ok(header) = serde_json::from_str::<LogLineHeader<'_>>(trimmed) else {
+                scan.skipped_lines += 1;
                 return Ok(true);
             };
             let parsed_ts = if filter.since_ms.is_some() {
@@ -1044,6 +1185,7 @@ where
                 if ts < stop_ms {
                     consecutive_old += 1;
                     if consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
+                        scan.valid_entries += 1;
                         return Ok(false);
                     }
                 } else {
@@ -1055,118 +1197,222 @@ where
                 header.model.as_ref(),
                 parsed_ts,
             ) {
+                scan.valid_entries += 1;
                 return Ok(true);
             }
         }
-        if let Ok(item) = serde_json::from_str::<T>(trimmed) {
-            collected.push(item);
-            if let Some(limit) = filter.limit {
-                if collected.len() >= limit {
-                    return Ok(false);
+        match serde_json::from_str::<T>(trimmed) {
+            Ok(item) => {
+                scan.valid_entries += 1;
+                collected.push(item);
+                if let Some(limit) = filter.limit {
+                    if collected.len() >= limit {
+                        return Ok(false);
+                    }
                 }
+            }
+            Err(_) => {
+                scan.skipped_lines += 1;
             }
         }
         Ok(true)
     })?;
     collected.reverse();
-    Ok(collected)
+    Ok((collected, scan))
 }
 
-fn query_reverse_records<T, F>(path: &Path, filter: &LogFilter<'_>, matches: F) -> Result<Vec<T>>
+fn query_reverse_records<T, F>(
+    path: &Path,
+    filter: &LogFilter<'_>,
+    matches: F,
+) -> Result<LogQueryResult<Vec<T>>>
 where
     T: serde::de::DeserializeOwned,
     F: Fn(&T) -> bool,
 {
-    if filter.limit == Some(0) {
-        return Ok(Vec::new());
-    }
     let Some(mut file) = open_log_file_optional(path)? else {
-        return Ok(Vec::new());
+        return Ok(LogQueryResult {
+            data: Vec::new(),
+            exists: false,
+            total_entries: 0,
+            skipped_lines: 0,
+        });
     };
+    if filter.limit == Some(0) {
+        return Ok(LogQueryResult {
+            data: Vec::new(),
+            exists: true,
+            total_entries: 0,
+            skipped_lines: 0,
+        });
+    }
     if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
-        return read_reverse_matching_seekable(&mut file, file_len, path, filter);
+        let (data, scan) =
+            read_reverse_matching_seekable_with_counts(&mut file, file_len, path, filter)?;
+        return Ok(LogQueryResult {
+            data,
+            exists: true,
+            total_entries: scan.valid_entries,
+            skipped_lines: scan.skipped_lines,
+        });
     }
     // Fallback for non-seekable paths (e.g. FIFOs/streams).
+    let mut scan = ScanCounts::default();
     if let Some(limit) = filter.limit {
         let mut ring: VecDeque<T> = VecDeque::with_capacity(limit.min(1024));
         for_each_line_forward(file, path, |trimmed| {
-            if let Ok(item) = serde_json::from_str::<T>(trimmed) {
-                if matches(&item) {
-                    if ring.len() == limit {
-                        ring.pop_front();
+            match serde_json::from_str::<T>(trimmed) {
+                Ok(item) => {
+                    scan.valid_entries += 1;
+                    if matches(&item) {
+                        if ring.len() == limit {
+                            ring.pop_front();
+                        }
+                        ring.push_back(item);
                     }
-                    ring.push_back(item);
+                }
+                Err(_) => {
+                    scan.skipped_lines += 1;
                 }
             }
         })?;
-        return Ok(ring.into_iter().collect());
+        return Ok(LogQueryResult {
+            data: ring.into_iter().collect(),
+            exists: true,
+            total_entries: scan.valid_entries,
+            skipped_lines: scan.skipped_lines,
+        });
     }
     let mut matched = Vec::new();
     for_each_line_forward(file, path, |trimmed| {
-        if let Ok(item) = serde_json::from_str::<T>(trimmed) {
-            if matches(&item) {
-                matched.push(item);
+        match serde_json::from_str::<T>(trimmed) {
+            Ok(item) => {
+                scan.valid_entries += 1;
+                if matches(&item) {
+                    matched.push(item);
+                }
+            }
+            Err(_) => {
+                scan.skipped_lines += 1;
             }
         }
     })?;
-    Ok(matched)
+    Ok(LogQueryResult {
+        data: matched,
+        exists: true,
+        total_entries: scan.valid_entries,
+        skipped_lines: scan.skipped_lines,
+    })
 }
 
-/// Query matching log entries directly from `path`.
+/// Query matching log entries directly from `path` along with file existence
+/// and skipped malformed-line diagnostics.
 /// When `filter.limit` or `filter.since_ms` is set on a seekable file, reads backward from
 /// EOF in 64 KiB chunks and stops early once `limit` entries are collected or timestamps cross
 /// the bounded out-of-order grace cutoff, returning matches in chronological order.
-pub fn query_entries(path: &Path, filter: &LogFilter<'_>) -> Result<Vec<LogEntry>> {
-    if filter.limit == Some(0) {
-        return Ok(Vec::new());
-    }
+pub fn query_entries_with_diagnostics(
+    path: &Path,
+    filter: &LogFilter<'_>,
+) -> Result<LogQueryResult<Vec<LogEntry>>> {
     if filter.limit.is_some() || filter.since_ms.is_some() {
         return query_reverse_records(path, filter, |e: &LogEntry| {
             filter.matches(&e.provider, &e.model, &e.timestamp)
         });
     }
     let Some(file) = open_log_file_optional(path)? else {
-        return Ok(Vec::new());
+        return Ok(LogQueryResult {
+            data: Vec::new(),
+            exists: false,
+            total_entries: 0,
+            skipped_lines: 0,
+        });
     };
     let mut entries = Vec::new();
+    let mut scan = ScanCounts::default();
     for_each_line_forward(file, path, |trimmed| {
-        if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
-            if filter.matches(&entry.provider, &entry.model, &entry.timestamp) {
-                entries.push(entry);
+        match serde_json::from_str::<LogEntry>(trimmed) {
+            Ok(entry) => {
+                scan.valid_entries += 1;
+                if filter.matches(&entry.provider, &entry.model, &entry.timestamp) {
+                    entries.push(entry);
+                }
+            }
+            Err(_) => {
+                scan.skipped_lines += 1;
             }
         }
     })?;
-    Ok(entries)
+    Ok(LogQueryResult {
+        data: entries,
+        exists: true,
+        total_entries: scan.valid_entries,
+        skipped_lines: scan.skipped_lines,
+    })
+}
+
+/// Query matching log entries directly from `path`.
+pub fn query_entries(path: &Path, filter: &LogFilter<'_>) -> Result<Vec<LogEntry>> {
+    Ok(query_entries_with_diagnostics(path, filter)?.data)
+}
+
+/// Stream and aggregate log statistics directly from `path` without materializing
+/// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`),
+/// along with file existence and skipped malformed-line diagnostics.
+pub fn query_stats_with_diagnostics(
+    path: &Path,
+    filter: &LogFilter<'_>,
+) -> Result<LogQueryResult<LogStatsReport>> {
+    if filter.limit.is_some() || filter.since_ms.is_some() {
+        let res: LogQueryResult<Vec<StatsRow>> =
+            query_reverse_records(path, filter, |r: &StatsRow| {
+                filter.matches(&r.provider, &r.model, &r.timestamp)
+            })?;
+        let mut collector = StatsCollector::default();
+        for row in &res.data {
+            collector.add_row(row);
+        }
+        return Ok(LogQueryResult {
+            data: collector.finish(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            skipped_lines: res.skipped_lines,
+        });
+    }
+    let Some(file) = open_log_file_optional(path)? else {
+        return Ok(LogQueryResult {
+            data: StatsCollector::default().finish(),
+            exists: false,
+            total_entries: 0,
+            skipped_lines: 0,
+        });
+    };
+    let mut collector = StatsCollector::default();
+    let mut scan = ScanCounts::default();
+    for_each_line_forward(file, path, |trimmed| {
+        match serde_json::from_str::<StatsRow>(trimmed) {
+            Ok(row) => {
+                scan.valid_entries += 1;
+                if filter.matches(&row.provider, &row.model, &row.timestamp) {
+                    collector.add_row(&row);
+                }
+            }
+            Err(_) => {
+                scan.skipped_lines += 1;
+            }
+        }
+    })?;
+    Ok(LogQueryResult {
+        data: collector.finish(),
+        exists: true,
+        total_entries: scan.valid_entries,
+        skipped_lines: scan.skipped_lines,
+    })
 }
 
 /// Stream and aggregate log statistics directly from `path` without materializing
 /// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`).
 pub fn query_stats(path: &Path, filter: &LogFilter<'_>) -> Result<LogStatsReport> {
-    if filter.limit == Some(0) {
-        return Ok(StatsCollector::default().finish());
-    }
-    if filter.limit.is_some() || filter.since_ms.is_some() {
-        let rows: Vec<StatsRow> = query_reverse_records(path, filter, |r: &StatsRow| {
-            filter.matches(&r.provider, &r.model, &r.timestamp)
-        })?;
-        let mut collector = StatsCollector::default();
-        for row in &rows {
-            collector.add_row(row);
-        }
-        return Ok(collector.finish());
-    }
-    let Some(file) = open_log_file_optional(path)? else {
-        return Ok(StatsCollector::default().finish());
-    };
-    let mut collector = StatsCollector::default();
-    for_each_line_forward(file, path, |trimmed| {
-        if let Ok(row) = serde_json::from_str::<StatsRow>(trimmed) {
-            if filter.matches(&row.provider, &row.model, &row.timestamp) {
-                collector.add_row(&row);
-            }
-        }
-    })?;
-    Ok(collector.finish())
+    Ok(query_stats_with_diagnostics(path, filter)?.data)
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -1211,6 +1457,14 @@ pub fn compute_stats(entries: &[LogEntry]) -> LogStatsReport {
     collector.finish()
 }
 
+/// Format log entries as a compact human-readable table, using `diag` for empty states.
+pub fn format_entries_with_diagnostics(entries: &[LogEntry], diag: &LogDiagnostics<'_>) -> String {
+    if entries.is_empty() {
+        return diag.format_empty_message();
+    }
+    format_entries(entries)
+}
+
 /// Format log entries as a compact human-readable table.
 pub fn format_entries(entries: &[LogEntry]) -> String {
     if entries.is_empty() {
@@ -1248,6 +1502,14 @@ pub fn format_entries(entries: &[LogEntry]) -> String {
         ));
     }
     out
+}
+
+/// Format aggregated log statistics as a human-readable summary table, using `diag` for empty states.
+pub fn format_stats_with_diagnostics(report: &LogStatsReport, diag: &LogDiagnostics<'_>) -> String {
+    if report.total.calls == 0 {
+        return diag.format_empty_message();
+    }
+    format_stats(report)
 }
 
 /// Format aggregated log statistics as a human-readable summary table.
@@ -1310,6 +1572,10 @@ mod tests {
             fell_back_from: Vec::new(),
             status: if ok { LogStatus::Ok } else { LogStatus::Error },
             error: if ok { None } else { Some("timeout".into()) },
+            error_code: if ok { None } else { Some("timeout".into()) },
+            retryable: if ok { None } else { Some(true) },
+            http_status: None,
+            retry_after_ms: None,
             prompt: None,
             response: None,
         }
@@ -2217,5 +2483,128 @@ mod tests {
         let stats_since = query_stats(&fifo, &since_filter).unwrap();
         writer3.join().unwrap();
         assert_eq!(stats_since, compute_stats(&expected));
+    }
+
+    #[test]
+    fn log_entry_deserializes_legacy_lines_and_roundtrips_error_metadata() {
+        let legacy = r#"{"timestamp":"2026-12-18T12:00:00.000Z","source":"cli","provider":"zenmux","model":"llada","diffusion":true,"latency_ms":50,"prompt_tokens":0,"completion_tokens":0,"status":"error","error":"HTTP 429"}"#;
+        let parsed: LogEntry = serde_json::from_str(legacy).expect("legacy log line parses");
+        assert_eq!(parsed.status, LogStatus::Error);
+        assert_eq!(parsed.error_code, None);
+        assert_eq!(parsed.retryable, None);
+        assert_eq!(parsed.http_status, None);
+        assert_eq!(parsed.retry_after_ms, None);
+
+        let mut structured = parsed.clone();
+        structured.error_code = Some("rate_limited".into());
+        structured.retryable = Some(true);
+        structured.http_status = Some(429);
+        structured.retry_after_ms = Some(1000);
+        let serialized = serde_json::to_string(&structured).unwrap();
+        let roundtrip: LogEntry = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, structured);
+    }
+
+    #[test]
+    fn read_entries_with_diagnostics_tracks_existence_and_skipped_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.jsonl");
+        let res = read_entries_with_diagnostics(&missing).unwrap();
+        assert!(!res.exists);
+        assert!(res.entries.is_empty());
+        assert_eq!(res.skipped_lines, 0);
+
+        let empty = dir.path().join("empty.jsonl");
+        fs::write(&empty, "\n   \n").unwrap();
+        let res = read_entries_with_diagnostics(&empty).unwrap();
+        assert!(res.exists);
+        assert!(res.entries.is_empty());
+        assert_eq!(res.skipped_lines, 0);
+
+        let mixed = dir.path().join("mixed.jsonl");
+        let valid_line =
+            serde_json::to_string(&sample_entry("stub", "m", "2026-12-18T12:00:00.000Z", true))
+                .unwrap();
+        let raw = format!("not-json\n\n{valid_line}\n{{\"bad\":true}}\n");
+        fs::write(&mixed, &raw).unwrap();
+        let res = read_entries_with_diagnostics(&mixed).unwrap();
+        assert!(res.exists);
+        assert_eq!(res.entries.len(), 1);
+        assert_eq!(res.skipped_lines, 2);
+        // Must remain strictly read-only.
+        assert_eq!(fs::read_to_string(&mixed).unwrap(), raw);
+    }
+
+    #[test]
+    fn log_diagnostics_distinguishes_all_empty_and_non_empty_states() {
+        let path = Path::new("/tmp/mercury-logs.jsonl");
+
+        let non_empty = LogDiagnostics {
+            path,
+            logging_enabled: true,
+            exists: true,
+            total_entries: 2,
+            matched_entries: 1,
+            skipped_lines: 0,
+        };
+        assert_eq!(non_empty.empty_reason(), None);
+
+        let filter_miss = LogDiagnostics {
+            path,
+            logging_enabled: true,
+            exists: true,
+            total_entries: 3,
+            matched_entries: 0,
+            skipped_lines: 0,
+        };
+        assert_eq!(filter_miss.empty_reason(), Some(EmptyLogReason::NoMatches));
+        assert!(filter_miss.format_empty_message().contains("0 of 3"));
+
+        let all_corrupt = LogDiagnostics {
+            path,
+            logging_enabled: true,
+            exists: true,
+            total_entries: 0,
+            matched_entries: 0,
+            skipped_lines: 2,
+        };
+        assert_eq!(all_corrupt.empty_reason(), Some(EmptyLogReason::AllCorrupt));
+        assert!(all_corrupt.format_empty_message().contains("2 malformed"));
+
+        let disabled = LogDiagnostics {
+            path,
+            logging_enabled: false,
+            exists: false,
+            total_entries: 0,
+            matched_entries: 0,
+            skipped_lines: 0,
+        };
+        assert_eq!(
+            disabled.empty_reason(),
+            Some(EmptyLogReason::LoggingDisabled)
+        );
+        assert!(disabled.format_empty_message().contains("disabled"));
+
+        let missing = LogDiagnostics {
+            path,
+            logging_enabled: true,
+            exists: false,
+            total_entries: 0,
+            matched_entries: 0,
+            skipped_lines: 0,
+        };
+        assert_eq!(missing.empty_reason(), Some(EmptyLogReason::FileMissing));
+        assert!(missing.format_empty_message().contains("does not exist"));
+
+        let empty_file = LogDiagnostics {
+            path,
+            logging_enabled: true,
+            exists: true,
+            total_entries: 0,
+            matched_entries: 0,
+            skipped_lines: 0,
+        };
+        assert_eq!(empty_file.empty_reason(), Some(EmptyLogReason::EmptyFile));
+        assert!(empty_file.format_empty_message().contains("is empty"));
     }
 }
