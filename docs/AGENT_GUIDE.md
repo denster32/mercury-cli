@@ -247,6 +247,16 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 
 `0` ok · `1` error (or every batch job / probed benchmark provider failed) · `2` usage · `3` `--verify` failed and everything was rolled back · `4` some jobs failed, a benchmark probe failed quality, or output was truncated (nothing truncated is ever written).
 
+## Structured error metadata
+
+Failed CLI `--json` envelopes, `FileReport` objects, `batch` job records, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` records include machine-readable error fields alongside `ok: false` and `error`:
+
+- `error_code`: stable `snake_case` code (`rate_limited`, `auth_failed`, `payment_required`, `not_found`, `timeout`, `server_error`, `invalid_request`, `connection_refused`, `dns_error`, `tls_error`, `connection_error`, `malformed_response`, `budget_exceeded`, `budget_unpriced`, `provider_not_configured`, `output_truncated`, `usage_error`, `io_error`, `cancelled`, `internal_error`).
+- `retryable`: boolean indicating whether retrying the request may succeed.
+- `retry_after_ms` (optional): parsed `Retry-After` delay in milliseconds on HTTP 429/5xx responses.
+- `http_status` (optional): upstream HTTP status code when applicable.
+- `provider` (optional): provider name associated with the failure (omitted on `LogEntry` where `provider` is already a top-level field).
+
 ## Always
 
 - Review the diff (or `--json` report) before you rely on it.
