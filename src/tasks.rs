@@ -852,16 +852,16 @@ fn check_balanced(state: &BlockScanState, name: &str, last_continued: bool) -> R
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meta {
     pub provider: String,
     pub model: String,
     pub diffusion: bool,
     pub latency_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_sec: Option<f64>,
     pub usage: Usage,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fell_back_from: Vec<String>,
 }
 

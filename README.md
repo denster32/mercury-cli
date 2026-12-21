@@ -77,6 +77,8 @@ mercury gen --stream "explain this stack trace" < trace.txt        # print token
 mercury batch jobs.jsonl --write
 mercury batch jobs.jsonl --verify "cargo check"
 mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop dispatching on first error and save failed/skipped/reverted lines for replay
+mercury batch jobs.jsonl --write --checkpoint run.ckpt.jsonl            # persist completed jobs incrementally and drain in-flight jobs cleanly on SIGINT
+mercury batch jobs.jsonl --write --checkpoint run.ckpt.jsonl --resume   # skip already-completed jobs and finish the rest (also works with --verify)
 
 # Inspect, benchmark, request logs, and shell completions.
 mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)

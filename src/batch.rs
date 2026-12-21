@@ -9,9 +9,11 @@
 //! Each output line is the result for one job, in input order.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -419,10 +421,174 @@ pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+/// One append-only JSONL record persisted to a `--checkpoint` file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointRecord {
+    pub index: usize,
+    pub id: Value,
+    pub raw_line: String,
+    pub result: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_content: Option<String>,
+}
+
+/// Mutex-guarded append-only JSONL writer for incremental batch checkpoints.
+pub struct CheckpointWriter {
+    path: PathBuf,
+    writer: Mutex<BufWriter<std::fs::File>>,
+    quiet: bool,
+    warned: AtomicBool,
+}
+
+impl CheckpointWriter {
+    pub fn open(path: &Path, append: bool, quiet: bool) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating directory {}", parent.display()))?;
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+        }
+        let file = opts
+            .open(path)
+            .with_context(|| format!("opening --checkpoint {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: Mutex::new(BufWriter::new(file)),
+            quiet,
+            warned: AtomicBool::new(false),
+        })
+    }
+
+    pub fn append(&self, record: &CheckpointRecord) {
+        let line = match serde_json::to_string(record) {
+            Ok(s) => s,
+            Err(e) => {
+                self.warn(&anyhow::Error::from(e));
+                return;
+            }
+        };
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let res = w
+            .write_all(line.as_bytes())
+            .and_then(|()| w.write_all(b"\n"))
+            .and_then(|()| w.flush());
+        if let Err(e) = res {
+            self.warn(&anyhow::Error::from(e));
+        }
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        w.flush()
+            .with_context(|| format!("flushing --checkpoint {}", self.path.display()))
+    }
+
+    fn warn(&self, err: &anyhow::Error) {
+        if !self.quiet && !self.warned.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "mercury: warning: failed to write checkpoint {}: {err:#}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Load and validate a JSONL checkpoint file against `jobs`.
+/// Returns only the latest `ok: true` record for each job index so failed or
+/// interrupted jobs are re-executed on `--resume`.
+pub fn load_checkpoint(path: &Path, jobs: &[Job]) -> Result<HashMap<usize, CheckpointRecord>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("reading --checkpoint {}", path.display()))?;
+    let mut latest: HashMap<usize, CheckpointRecord> = HashMap::new();
+    for (line_no, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let label = format!("checkpoint line {}", line_no + 1);
+        let record: CheckpointRecord =
+            serde_json::from_str(line).map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+        let Some(job) = jobs.get(record.index) else {
+            return Err(UsageError::new(format!(
+                "{label}: job index {} out of range for {} input job(s)",
+                record.index,
+                jobs.len()
+            ))
+            .into());
+        };
+        if record.raw_line != job.raw_line() {
+            return Err(UsageError::new(format!(
+                "{label}: input mismatch at job index {} (input file differs from checkpoint)",
+                record.index
+            ))
+            .into());
+        }
+        if record.id != *job.id() {
+            return Err(UsageError::new(format!(
+                "{label}: job id mismatch at index {}",
+                record.index
+            ))
+            .into());
+        }
+        if record.result["ok"].as_bool().unwrap_or(false) && matches!(job, Job::File { .. }) {
+            let report: FileReport =
+                serde_json::from_value(record.result.clone()).map_err(|e| {
+                    UsageError::new(format!(
+                        "{label}: invalid file job result in checkpoint: {e}"
+                    ))
+                })?;
+            if report.changed && record.new_content.is_none() {
+                return Err(UsageError::new(format!(
+                    "{label}: missing pending new_content for changed file job at index {}",
+                    record.index
+                ))
+                .into());
+            }
+        }
+        latest.insert(record.index, record);
+    }
+    latest.retain(|_, rec| rec.result["ok"].as_bool().unwrap_or(false));
+    Ok(latest)
+}
+
+/// Optional execution controls for checkpointing, resuming, and cooperative SIGINT drain.
+#[derive(Default)]
+pub struct BatchControl {
+    pub stop: Option<Arc<AtomicBool>>,
+    pub interrupted: Option<Arc<AtomicBool>>,
+    pub checkpoint: Option<Arc<CheckpointWriter>>,
+    pub replayed: HashMap<usize, CheckpointRecord>,
+}
+
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
-    run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast", None)
-        .await
+    run_with_report_and_control(client, jobs, opts, BatchControl::default()).await
+}
+
+/// Run all jobs with optional checkpointing, resume replay, and cooperative stop/SIGINT drain.
+pub async fn run_with_report_and_control(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    control: BatchControl,
+) -> BatchReport {
+    run_with_report_inner(
+        client,
+        jobs,
+        opts,
+        None,
+        "skipped due to --fail-fast",
+        None,
+        control,
+    )
+    .await
 }
 
 enum JobOutcome {
@@ -441,6 +607,34 @@ impl JobOutcome {
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
+
+    fn to_checkpoint_record(&self, index: usize, raw_line: String) -> CheckpointRecord {
+        match self {
+            JobOutcome::File { id, report, .. } => {
+                let mut result = serde_json::to_value(report.as_ref()).unwrap_or_default();
+                result["id"] = id.clone();
+                let new_content = if report.ok {
+                    report.new_content.clone()
+                } else {
+                    None
+                };
+                CheckpointRecord {
+                    index,
+                    id: id.clone(),
+                    raw_line,
+                    result,
+                    new_content,
+                }
+            }
+            JobOutcome::Json(v) => CheckpointRecord {
+                index,
+                id: v["id"].clone(),
+                raw_line,
+                result: v.clone(),
+                new_content: None,
+            },
+        }
+    }
 }
 
 pub(crate) async fn run_with_report_and_normalized(
@@ -450,6 +644,27 @@ pub(crate) async fn run_with_report_and_normalized(
     normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
+) -> BatchReport {
+    run_with_report_inner(
+        client,
+        jobs,
+        opts,
+        normalized_file_paths,
+        fail_fast_reason,
+        permits,
+        BatchControl::default(),
+    )
+    .await
+}
+
+async fn run_with_report_inner(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    normalized_file_paths: Option<&[PathBuf]>,
+    fail_fast_reason: &str,
+    permits: Option<Arc<Semaphore>>,
+    control: BatchControl,
 ) -> BatchReport {
     let base_per_job = RunOptions {
         write: false,
@@ -483,19 +698,67 @@ pub(crate) async fn run_with_report_and_normalized(
             Job::Gen { .. } => None,
         })
         .collect();
+    let n = jobs.len();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
-    let stop = AtomicBool::new(false);
+    let stop = control
+        .stop
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let interrupted = control
+        .interrupted
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let checkpoint = control.checkpoint;
+    let mut replayed = control.replayed;
     let fail_fast = opts.fail_fast;
-    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop(
-        jobs.into_iter().zip(dups),
+
+    let mut outcomes: Vec<Option<JobOutcome>> = (0..n).map(|_| None).collect();
+    let mut pending = Vec::with_capacity(n);
+    for (idx, (job, dup)) in jobs.into_iter().zip(dups).enumerate() {
+        if let Some(record) = replayed.remove(&idx) {
+            let outcome = match job {
+                Job::Gen { .. } => JobOutcome::Json(record.result),
+                Job::File { id, job, .. } => {
+                    let mut report: FileReport = serde_json::from_value(record.result)
+                        .expect("validated file checkpoint record");
+                    report.written = false;
+                    report.reverted = false;
+                    report.new_content = record.new_content;
+                    if opts.write && !opts.dry_run && report.ok && report.changed {
+                        match tokio::fs::read_to_string(&job.path).await {
+                            Ok(orig) => report.set_original(Some(orig)),
+                            Err(e) => {
+                                report.ok = false;
+                                report.error = Some(format!(
+                                    "reading {} for checkpoint apply: {e}",
+                                    job.path.display()
+                                ));
+                            }
+                        }
+                    }
+                    JobOutcome::File {
+                        id,
+                        path: job.path,
+                        report: Box::new(report),
+                    }
+                }
+            };
+            outcomes[idx] = Some(outcome);
+        } else {
+            pending.push((idx, job, dup));
+        }
+    }
+
+    let pending_outcomes: Vec<(usize, JobOutcome)> = ops::run_unordered_in_order_with_stop(
+        pending,
         concurrency,
         &stop,
-        |(job, dup)| {
+        |(idx, job, dup)| {
             let mut per_job = base_per_job.clone();
-            let stop = &stop;
+            let stop = Arc::clone(&stop);
             let sem = Arc::clone(&sem);
+            let checkpoint = checkpoint.clone();
             async move {
+                let raw_line = job.raw_line().to_string();
                 let outcome = match job {
                     Job::File { id, .. } if dup.is_some() => JobOutcome::Json(
                         json!({ "id": id, "ok": false, "error": dup.map(|e| e.to_string()) }),
@@ -509,137 +772,152 @@ pub(crate) async fn run_with_report_and_normalized(
                         temperature,
                         profile,
                         ..
-                    } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                if fail_fast {
-                                    stop.store(true, Ordering::Release);
-                                }
-                                return JobOutcome::Json(
+                    } => match client.with_optional_profile(profile.as_deref()) {
+                        Err(e) => JobOutcome::Json(
+                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        ),
+                        Ok(job_client) => {
+                            let ctx_res = if context.is_empty() {
+                                Ok(Vec::new())
+                            } else {
+                                ops::read_context_with_options(
+                                    &context,
+                                    ops::ContextOptions { include_ignored },
+                                )
+                                .await
+                            };
+                            match ctx_res {
+                                Err(e) => JobOutcome::Json(
                                     json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
-                            }
-                        };
-                        if !context.is_empty() {
-                            match ops::read_context_with_options(
-                                &context,
-                                ops::ContextOptions { include_ignored },
-                            )
-                            .await
-                            {
-                                Ok(ctx) => per_job.context.extend(ctx),
-                                Err(e) => {
-                                    if fail_fast {
-                                        stop.store(true, Ordering::Release);
+                                ),
+                                Ok(ctx) => {
+                                    per_job.context.extend(ctx);
+                                    let overrides = ExecOverrides {
+                                        max_tokens,
+                                        temperature,
+                                        profile: None,
+                                    };
+                                    per_job = per_job.with_overrides(&overrides, None);
+                                    let path = job.path.clone();
+                                    let mut report = ops::run_jobs_with_normalized(
+                                        &job_client,
+                                        &[job],
+                                        &per_job,
+                                        None,
+                                        Some(Arc::clone(&sem)),
+                                    )
+                                    .await;
+                                    let file = report.files.remove(0);
+                                    JobOutcome::File {
+                                        id,
+                                        path,
+                                        report: Box::new(file),
                                     }
-                                    return JobOutcome::Json(
-                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                    );
                                 }
                             }
                         }
-                        let overrides = ExecOverrides {
-                            max_tokens,
-                            temperature,
-                            profile: None,
-                        };
-                        per_job = per_job.with_overrides(&overrides, None);
-                        let path = job.path.clone();
-                        let mut report = ops::run_jobs_with_normalized(
-                            &job_client,
-                            &[job],
-                            &per_job,
-                            None,
-                            Some(Arc::clone(&sem)),
-                        )
-                        .await;
-                        let file = report.files.remove(0);
-                        JobOutcome::File {
-                            id,
-                            path,
-                            report: Box::new(file),
-                        }
-                    }
+                    },
                     Job::Gen {
                         id,
                         mut req,
                         no_instructions,
                         profile,
                         ..
-                    } => {
-                        let job_client = match client.with_optional_profile(profile.as_deref()) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                if fail_fast {
-                                    stop.store(true, Ordering::Release);
-                                }
-                                return JobOutcome::Json(
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
-                                );
+                    } => match client.with_optional_profile(profile.as_deref()) {
+                        Err(e) => JobOutcome::Json(
+                            json!({ "id": id, "ok": false, "error": format!("{e:#}") }),
+                        ),
+                        Ok(job_client) => {
+                            if !no_instructions && req.instructions.is_none() {
+                                req.instructions = opts.instructions.clone();
                             }
-                        };
-                        if !no_instructions && req.instructions.is_none() {
-                            req.instructions = opts.instructions.clone();
+                            if !opts.context.is_empty() {
+                                req.context.extend(opts.context.iter().cloned());
+                            }
+                            let merged = opts.with_overrides(
+                                &ExecOverrides {
+                                    max_tokens: req.max_tokens,
+                                    temperature: req.temperature,
+                                    profile: None,
+                                },
+                                None,
+                            );
+                            req.temperature = merged.temperature;
+                            req.max_tokens = merged.max_tokens;
+                            let v = if opts.dry_run {
+                                match DryRunPreview::for_gen(&job_client, &req) {
+                                    Ok(preview) => json!({
+                                        "id": id,
+                                        "ok": true,
+                                        "dry_run": preview,
+                                    }),
+                                    Err(e) => {
+                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") })
+                                    }
+                                }
+                            } else {
+                                let _permit = sem.acquire().await.expect("semaphore open");
+                                let res = tasks::generate(&job_client, &req).await;
+                                drop(_permit);
+                                match res {
+                                    Ok(r) => json!({
+                                        "id": id, "ok": !r.truncated, "output": r.output,
+                                        "truncated": r.truncated, "meta": r.meta
+                                    }),
+                                    Err(e) => {
+                                        json!({ "id": id, "ok": false, "error": format!("{e:#}") })
+                                    }
+                                }
+                            };
+                            JobOutcome::Json(v)
                         }
-                        if !opts.context.is_empty() {
-                            req.context.extend(opts.context.iter().cloned());
-                        }
-                        let merged = opts.with_overrides(
-                            &ExecOverrides {
-                                max_tokens: req.max_tokens,
-                                temperature: req.temperature,
-                                profile: None,
-                            },
-                            None,
-                        );
-                        req.temperature = merged.temperature;
-                        req.max_tokens = merged.max_tokens;
-                        let v = if opts.dry_run {
-                            match DryRunPreview::for_gen(&job_client, &req) {
-                                Ok(preview) => json!({
-                                    "id": id,
-                                    "ok": true,
-                                    "dry_run": preview,
-                                }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
-                            }
-                        } else {
-                            let _permit = sem.acquire().await.expect("semaphore open");
-                            let res = tasks::generate(&job_client, &req).await;
-                            drop(_permit);
-                            match res {
-                                Ok(r) => json!({
-                                    "id": id, "ok": !r.truncated, "output": r.output,
-                                    "truncated": r.truncated, "meta": r.meta
-                                }),
-                                Err(e) => {
-                                    json!({ "id": id, "ok": false, "error": format!("{e:#}") })
-                                }
-                            }
-                        };
-                        JobOutcome::Json(v)
-                    }
+                    },
                 };
+                if let Some(ckpt) = &checkpoint {
+                    let rec = outcome.to_checkpoint_record(idx, raw_line);
+                    ckpt.append(&rec);
+                }
                 if fail_fast && !outcome.is_ok() {
                     stop.store(true, Ordering::Release);
                 }
-                outcome
+                (idx, outcome)
             }
         },
-        |(job, _dup)| {
-            JobOutcome::Json(json!({
-                "id": job.id().clone(),
-                "ok": false,
-                "error": fail_fast_reason
-            }))
+        |(idx, job, _dup)| {
+            let reason = if interrupted.load(Ordering::Acquire) {
+                "interrupted by SIGINT"
+            } else {
+                fail_fast_reason
+            };
+            (
+                idx,
+                JobOutcome::Json(json!({
+                    "id": job.id().clone(),
+                    "ok": false,
+                    "error": reason
+                })),
+            )
         },
     )
     .await;
 
-    let verify = {
+    for (idx, outcome) in pending_outcomes {
+        outcomes[idx] = Some(outcome);
+    }
+    let mut outcomes: Vec<JobOutcome> = outcomes
+        .into_iter()
+        .map(|o| o.expect("every job index populated"))
+        .collect();
+
+    if let Some(ckpt) = &checkpoint {
+        if let Err(e) = ckpt.flush() {
+            ckpt.warn(&e);
+        }
+    }
+
+    let verify = if interrupted.load(Ordering::Acquire) {
+        None
+    } else {
         let mut entries: Vec<_> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
@@ -1964,5 +2242,66 @@ mod tests {
             "expected concurrent execution, got peak={observed_peak}"
         );
         assert_eq!(server.count(), 12);
+    }
+
+    #[tokio::test]
+    async fn load_checkpoint_validates_alignment_and_skips_failed_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt = dir.path().join("run.ckpt.jsonl");
+        let input = "{\"id\":\"a\",\"op\":\"gen\",\"prompt\":\"p1\"}\n\
+                     {\"id\":\"b\",\"op\":\"gen\",\"prompt\":\"p2\"}\n\
+                     {\"id\":\"c\",\"op\":\"gen\",\"prompt\":\"p3\"}\n";
+        let jobs = parse(input).await.unwrap();
+
+        let writer = CheckpointWriter::open(&ckpt, false, true).unwrap();
+        // Job 0 succeeded.
+        writer.append(&CheckpointRecord {
+            index: 0,
+            id: json!("a"),
+            raw_line: jobs[0].raw_line().to_string(),
+            result: json!({"id": "a", "ok": true, "output": "res-a"}),
+            new_content: None,
+        });
+        // Job 1 failed first, then succeeded in a later append.
+        writer.append(&CheckpointRecord {
+            index: 1,
+            id: json!("b"),
+            raw_line: jobs[1].raw_line().to_string(),
+            result: json!({"id": "b", "ok": false, "error": "boom"}),
+            new_content: None,
+        });
+        writer.append(&CheckpointRecord {
+            index: 1,
+            id: json!("b"),
+            raw_line: jobs[1].raw_line().to_string(),
+            result: json!({"id": "b", "ok": true, "output": "res-b"}),
+            new_content: None,
+        });
+        // Job 2 only failed -> should NOT be replayed.
+        writer.append(&CheckpointRecord {
+            index: 2,
+            id: json!("c"),
+            raw_line: jobs[2].raw_line().to_string(),
+            result: json!({"id": "c", "ok": false, "error": "interrupted by SIGINT"}),
+            new_content: None,
+        });
+        writer.flush().unwrap();
+
+        let replayed = load_checkpoint(&ckpt, &jobs).unwrap();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[&0].result["output"], "res-a");
+        assert_eq!(replayed[&1].result["output"], "res-b");
+        assert!(!replayed.contains_key(&2));
+
+        // Mismatched input triggers UsageError.
+        let modified = "{\"id\":\"a\",\"op\":\"gen\",\"prompt\":\"CHANGED\"}\n\
+                        {\"id\":\"b\",\"op\":\"gen\",\"prompt\":\"p2\"}\n\
+                        {\"id\":\"c\",\"op\":\"gen\",\"prompt\":\"p3\"}\n";
+        let modified_jobs = parse(modified).await.unwrap();
+        let err = load_checkpoint(&ckpt, &modified_jobs).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError on input mismatch, got: {err:#}"
+        );
     }
 }

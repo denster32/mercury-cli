@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -222,6 +223,12 @@ enum Command {
         /// Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish).
         #[arg(long)]
         fail_fast: bool,
+        /// Append completed job outcomes incrementally to this JSONL checkpoint file for SIGINT/crash recovery (incompatible with --dry-run).
+        #[arg(long, value_name = "PATH")]
+        checkpoint: Option<PathBuf>,
+        /// Resume from an existing --checkpoint file, skipping jobs that already completed with ok: true (requires --checkpoint; incompatible with --dry-run).
+        #[arg(long)]
+        resume: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -450,6 +457,33 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
 
 fn print_verify_status(verify: Option<&VerifyReport>) {
     write_verify_status(verify, &mut std::io::stderr());
+}
+
+fn spawn_batch_sigint_handler(
+    stop: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+            Ok(mut sig) => Some(tokio::spawn(async move {
+                if sig.recv().await.is_some() {
+                    interrupted.store(true, Ordering::Release);
+                    stop.store(true, Ordering::Release);
+                }
+            })),
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Some(tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                interrupted.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
+            }
+        }))
+    }
 }
 
 async fn write_failed_out(
@@ -1129,9 +1163,23 @@ async fn run(cli: Cli) -> Result<u8> {
             no_edit_guards,
             failed_out,
             fail_fast,
+            checkpoint,
+            resume,
             apply,
         } => {
+            if resume && checkpoint.is_none() {
+                return Err(UsageError::new("--resume requires --checkpoint <PATH>").into());
+            }
+            if ctx.g.dry_run && (checkpoint.is_some() || resume) {
+                return Err(UsageError::new(
+                    "--checkpoint and --resume cannot be combined with --dry-run",
+                )
+                .into());
+            }
             if let Some(path) = failed_out.as_deref() {
+                ops::validate_output_path(path)?;
+            }
+            if let Some(path) = checkpoint.as_deref() {
                 ops::validate_output_path(path)?;
             }
             let input = match file {
@@ -1141,12 +1189,24 @@ async fn run(cli: Cli) -> Result<u8> {
             };
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
+            let replayed = if resume {
+                let path = checkpoint
+                    .as_deref()
+                    .expect("--resume requires --checkpoint");
+                batch::load_checkpoint(path, &jobs)?
+            } else {
+                std::collections::HashMap::new()
+            };
             let raw_lines: Vec<String> = if failed_out.is_some() && !ctx.g.dry_run {
                 jobs.iter().map(|j| j.raw_line().to_string()).collect()
             } else {
                 Vec::new()
             };
             let client = ctx.client()?;
+            let checkpoint_writer = checkpoint
+                .as_deref()
+                .map(|p| batch::CheckpointWriter::open(p, resume, ctx.g.quiet).map(Arc::new))
+                .transpose()?;
             let verify = apply.into_verify_options();
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
@@ -1160,8 +1220,28 @@ async fn run(cli: Cli) -> Result<u8> {
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
+            let stop = Arc::new(AtomicBool::new(false));
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let sigint_handle = (!ctx.g.dry_run)
+                .then(|| spawn_batch_sigint_handler(Arc::clone(&stop), Arc::clone(&interrupted)))
+                .flatten();
             let started = std::time::Instant::now();
-            let report = batch::run_with_report(&client, jobs, &opts).await;
+            let report = batch::run_with_report_and_control(
+                &client,
+                jobs,
+                &opts,
+                batch::BatchControl {
+                    stop: Some(stop),
+                    interrupted: Some(Arc::clone(&interrupted)),
+                    checkpoint: checkpoint_writer,
+                    replayed,
+                },
+            )
+            .await;
+            if let Some(handle) = sigint_handle {
+                handle.abort();
+            }
+            let was_interrupted = interrupted.load(Ordering::Acquire);
             let failed = report
                 .results
                 .iter()
@@ -1177,6 +1257,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 .await;
                 // One object, like `edit --json`: verify and any --failed-out error land in the payload, not on stderr.
                 let (mut body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+                if was_interrupted {
+                    body["ok"] = json!(false);
+                }
                 if let Some(e) = &err {
                     body["ok"] = json!(false);
                     body["error"] = json!(format!("{e:#}"));
@@ -1224,7 +1307,12 @@ async fn run(cli: Cli) -> Result<u8> {
                 .iter()
                 .any(|r| r["ok"].as_bool().unwrap_or(false));
             let any_truncated = report.results.iter().any(is_batch_result_truncated);
-            let code = classify_exit(report.verify.as_ref(), failed == 0, any_ok, any_truncated);
+            let code = classify_exit(
+                report.verify.as_ref(),
+                failed == 0 && !was_interrupted,
+                any_ok,
+                any_truncated,
+            );
             Ok(code)
         }
         Command::Mcp { timeout } => {
@@ -2462,6 +2550,8 @@ mod tests {
                 no_edit_guards: false,
                 failed_out: None,
                 fail_fast: false,
+                checkpoint: None,
+                resume: false,
                 apply: dummy_apply(),
             };
             let mut stdout = Vec::new();
@@ -2502,6 +2592,8 @@ mod tests {
             no_edit_guards: false,
             failed_out: None,
             fail_fast: false,
+            checkpoint: None,
+            resume: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
