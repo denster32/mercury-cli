@@ -215,6 +215,24 @@ price_out_per_mtok = 2.0
     )
 }
 
+fn stub_config_with_history(dir: &Path, url: &str) -> PathBuf {
+    write_config(
+        dir,
+        &format!(
+            r#"history = true
+default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{url}"
+model = "stub-dllm"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#
+        ),
+    )
+}
+
 fn mercury(dir: &Path, config: &Path) -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
     cmd.current_dir(dir)
@@ -22321,17 +22339,68 @@ diffusion = true
 }
 
 #[test]
-fn gen_continue_replays_history_independent_of_logging_and_no_log() {
+fn gen_history_is_opt_in_and_no_log_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let stub = Stub::start(|_, n| match n {
+        1 => (200, reply("SELECT * FROM users;")),
+        _ => (200, reply("SELECT * FROM users LIMIT 20 OFFSET 0;")),
+    });
+
+    // Default config: history is off, so nothing is saved and no cid is reported.
+    let cfg = stub_config(dir.path(), &stub.url);
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "First prompt"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v.get("conversation_id").is_none(), "got: {v}");
+    assert!(!conv_file.exists(), "history must be off by default");
+
+    // --continue and --cid explain how to turn history on, with usage exit 2.
+    for args in [
+        vec!["gen", "--continue", "Follow-up"],
+        vec!["gen", "--cid", "abc123", "Follow-up"],
+    ] {
+        let out = mercury(dir.path(), &cfg)
+            .args(&args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains("history = true"), "got: {stderr}");
+    }
+    assert!(!conv_file.exists());
+
+    // History on, but --no-log or MERCURY_NO_LOG=1: still nothing saved.
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
+    mercury(dir.path(), &cfg)
+        .args(["--no-log", "gen", "Second prompt"])
+        .assert()
+        .success();
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_NO_LOG", "1")
+        .args(["gen", "Third prompt"])
+        .assert()
+        .success();
+    assert!(!conv_file.exists(), "--no-log must not save history");
+}
+
+#[test]
+fn gen_continue_replays_history_when_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, n| match n {
         1 => (200, reply("SELECT * FROM users;")),
         _ => (200, reply("SELECT * FROM users LIMIT 20 OFFSET 0;")),
     });
-    let cfg = stub_config(dir.path(), &stub.url);
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
 
-    // First turn with --no-log (and default [logging] content = "none")
     let first = mercury(dir.path(), &cfg)
-        .args(["--no-log", "--json", "gen", "First prompt"])
+        .args(["--json", "gen", "First prompt"])
         .assert()
         .success()
         .get_output()
@@ -22349,14 +22418,12 @@ fn gen_continue_replays_history_independent_of_logging_and_no_log() {
         first_stderr.contains(&format!("cid {cid}")),
         "expected cid in stderr stats, got: {first_stderr}"
     );
-    // Request log was skipped by --no-log, yet conversation store was written
-    assert!(!dir.path().join(".mercury-test-logs.jsonl").exists());
     assert!(dir
         .path()
         .join(".mercury-test-conversations.jsonl")
         .exists());
 
-    // Second turn with --continue and --no-log
+    // Reading history works under --no-log; only saving is skipped.
     let second = mercury(dir.path(), &cfg)
         .args(["--no-log", "gen", "--continue", "Follow-up"])
         .assert()
@@ -22365,11 +22432,6 @@ fn gen_continue_replays_history_independent_of_logging_and_no_log() {
         .clone();
     let second_stdout = String::from_utf8(second.stdout).unwrap();
     assert!(second_stdout.contains("LIMIT 20 OFFSET 0"));
-    let second_stderr = String::from_utf8(second.stderr).unwrap();
-    assert!(
-        second_stderr.contains(&format!("cid {cid}")),
-        "expected same cid in stderr stats, got: {second_stderr}"
-    );
 
     let reqs = stub.requests.lock().unwrap();
     assert_eq!(reqs.len(), 2);
@@ -22407,7 +22469,7 @@ fn gen_cid_and_conversation_alias_replay_specific_thread_in_non_stream_and_strea
             (200, reply(&format!("reply-{n}")))
         }
     });
-    let cfg = stub_config(dir.path(), &stub.url);
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
 
     // Create thread A
     let out_a = mercury(dir.path(), &cfg)
@@ -22484,7 +22546,7 @@ fn gen_cid_and_conversation_alias_replay_specific_thread_in_non_stream_and_strea
 fn gen_continue_dry_run_previews_history_without_modifying_store() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, _| (200, reply("Initial answer")));
-    let cfg = stub_config(dir.path(), &stub.url);
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
     let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
 
     mercury(dir.path(), &cfg)
@@ -22542,7 +22604,7 @@ fn gen_conversation_usage_errors_and_skip_saving_on_truncated_or_empty() {
             (200, reply("   "))
         }
     });
-    let cfg = stub_config(dir.path(), &stub.url);
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
     let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
 
     // --continue with no saved conversations -> exit code 2
@@ -22602,7 +22664,8 @@ fn gen_conversation_store_redacts_api_keys_and_enforces_private_permissions() {
     let cfg = write_config(
         dir.path(),
         &format!(
-            r#"default = "stub"
+            r#"history = true
+default = "stub"
 fallback = ["stub"]
 [providers.stub]
 base_url = "{}"

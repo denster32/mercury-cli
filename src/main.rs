@@ -161,10 +161,10 @@ enum Command {
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
-        /// Continue the most recent `mercury gen` conversation.
+        /// Continue the most recent `mercury gen` conversation (needs `history = true` in config).
         #[arg(long = "continue", conflicts_with = "cid")]
         continue_last: bool,
-        /// Resume a saved `mercury gen` conversation by ID.
+        /// Resume a saved `mercury gen` conversation by ID (needs `history = true` in config).
         #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
         cid: Option<String>,
     },
@@ -1478,7 +1478,21 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             if let Some(output_path) = &output {
                 ops::validate_output_path(output_path)?;
             }
-            let conversations_path = config::resolve_conversations_path()?;
+            // Conversation history is opt-in (`history = true` in config) and
+            // never written when request logging is turned off with --no-log.
+            let history_on = ctx.cfg.history;
+            let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
+            if (continue_last || cid.is_some()) && !history_on {
+                return Err(UsageError::new(
+                    "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
+                )
+                .into());
+            }
+            let conversations_path = if history_on {
+                config::resolve_conversations_path()?
+            } else {
+                None
+            };
             let resolved_conv = if continue_last || cid.is_some() {
                 let Some(conv_path) = conversations_path.as_deref() else {
                     return Err(UsageError::new(
@@ -1569,7 +1583,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 }
                 output_meta = Some((display, written));
             }
-            let saved_cid = if !r.truncated && !r.output.trim().is_empty() {
+            let saved_cid = if save_history && !r.truncated && !r.output.trim().is_empty() {
                 if let Some(conv_path) = conversations_path.as_deref() {
                     let secrets: Vec<String> = ctx
                         .cfg

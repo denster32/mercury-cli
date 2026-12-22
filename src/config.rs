@@ -514,6 +514,10 @@ pub struct ConfigFile {
     /// Save pre-write undo snapshots on `--write` runs (default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<bool>,
+    /// Keep `mercury gen` conversation history on disk for `--continue` /
+    /// `--cid` (default: false; nothing is saved unless this is turned on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<bool>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -556,6 +560,8 @@ pub struct Config {
     pub instructions_file: Option<String>,
     pub require_clean_git: bool,
     pub undo: bool,
+    /// Whether `mercury gen` keeps conversation history on disk (default: false).
+    pub history: bool,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -832,6 +838,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
     if over.undo.is_some() {
         base.undo = over.undo;
+    }
+    if over.history.is_some() {
+        base.history = over.history;
     }
     for (name, override_cfg) in over.providers {
         match base.providers.entry(name) {
@@ -1132,6 +1141,9 @@ fn record_layer_sources(
     if file.undo.is_some() {
         setting_sources.insert("undo".to_string(), source);
     }
+    if file.history.is_some() {
+        setting_sources.insert("history".to_string(), source);
+    }
     for (name, p) in &file.providers {
         setting_sources.insert(format!("providers.{name}"), source);
         let fields = [
@@ -1244,6 +1256,7 @@ impl Config {
             "max_cost_usd",
             "require_clean_git",
             "undo",
+            "history",
             "logging.enabled",
             "logging.path",
             "logging.content",
@@ -1405,6 +1418,7 @@ impl Config {
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             require_clean_git: merged.require_clean_git.unwrap_or(false),
             undo: merged.undo.unwrap_or(true),
+            history: merged.history.unwrap_or(false),
             providers,
             sources,
             local_configured,
@@ -1569,6 +1583,7 @@ impl Config {
             "max_cost_usd",
             "require_clean_git",
             "undo",
+            "history",
         ];
         let setting_sources = top_keys
             .iter()
@@ -1682,6 +1697,7 @@ impl Config {
             max_cost_usd: self.max_cost_usd,
             require_clean_git: self.require_clean_git,
             undo: self.undo,
+            history: self.history,
             local_configured: self.is_local_configured(),
             logging,
             instructions,
@@ -1775,6 +1791,7 @@ pub struct ConfigReport {
     pub max_cost_usd: Option<f64>,
     pub require_clean_git: bool,
     pub undo: bool,
+    pub history: bool,
     pub local_configured: bool,
     pub logging: LoggingReport,
     pub instructions: InstructionsReport,
