@@ -23,6 +23,7 @@ pub mod templates;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod undo;
+pub mod watch;
 
 /// Typed error for CLI and input usage mistakes (malformed flags, invalid
 /// batch JSONL, empty prompts/instructions). `main()` downcasts this to emit
@@ -58,6 +59,9 @@ pub struct ErrorInfo {
     pub provider: Option<String>,
 }
 
+/// Canonical error message emitted when generation output is cut off at `max_tokens`.
+pub const OUTPUT_TRUNCATED_MSG: &str = "model output was cut off (finish_reason=length)";
+
 impl ErrorInfo {
     pub fn new(error_code: impl Into<String>, retryable: bool) -> Self {
         Self {
@@ -77,6 +81,9 @@ impl ErrorInfo {
     }
     pub fn cancelled() -> Self {
         Self::new("cancelled", false)
+    }
+    pub fn output_truncated() -> Self {
+        Self::new("output_truncated", false)
     }
 
     pub fn from_provider(err: &provider::ProviderError) -> Self {
@@ -167,7 +174,13 @@ impl ErrorInfo {
                 || c.downcast_ref::<tasks::TaskError>()
                     .is_some_and(|t| t.truncated)
         }) {
-            return Self::new("output_truncated", false);
+            return Self::output_truncated();
+        }
+        if let Some(ue) = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<undo::UndoError>())
+        {
+            return Self::new(ue.error_code(), false);
         }
         if let Some(pe) = err
             .chain()
@@ -355,5 +368,38 @@ mod tests {
         assert!(env.get("retry_after_ms").is_none());
         assert!(env.get("http_status").is_none());
         assert!(env.get("provider").is_none());
+    }
+
+    #[test]
+    fn error_info_classifies_undo_safety_refusals_and_output_truncated_helper() {
+        let trunc = ErrorInfo::output_truncated();
+        assert_eq!(trunc.error_code, "output_truncated");
+        assert!(!trunc.retryable);
+        assert_eq!(trunc.retry_after_ms, None);
+        assert_eq!(trunc.http_status, None);
+        assert_eq!(trunc.provider, None);
+
+        let no_snap = ErrorInfo::from_anyhow(&anyhow::Error::new(undo::UndoError::NoSnapshot {
+            workspace: "/tmp/ws".into(),
+        }));
+        assert_eq!(no_snap.error_code, "no_undo_snapshot");
+        assert!(!no_snap.retryable);
+
+        let drift = ErrorInfo::from_anyhow(
+            &anyhow::Error::new(undo::UndoError::Drift {
+                count: 1,
+                details: "a.rs (modified)".into(),
+            })
+            .context("undo failed"),
+        );
+        assert_eq!(drift.error_code, "undo_drift");
+        assert!(!drift.retryable);
+
+        let dirty = ErrorInfo::from_anyhow(&anyhow::Error::new(undo::UndoError::DirtyGit {
+            count: 2,
+            details: "a.rs\n  b.rs".into(),
+        }));
+        assert_eq!(dirty.error_code, "dirty_git");
+        assert!(!dirty.retryable);
     }
 }

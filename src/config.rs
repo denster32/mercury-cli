@@ -476,7 +476,7 @@ fn normalize_env_value(val: Option<String>) -> Option<String> {
     val.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     normalize_env_value(env::var(name).ok())
 }
 
@@ -671,38 +671,45 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+pub(crate) fn home_dir_with<F>(get_var: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    normalize_env_value(get_var("HOME"))
+        .or_else(|| normalize_env_value(get_var("USERPROFILE")))
         .map(PathBuf::from)
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    home_dir_with(|name| env::var(name).ok())
+}
+
+pub(crate) fn xdg_config_dir_with<F>(get_var: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = normalize_env_value(get_var("XDG_CONFIG_HOME")) {
+        return Some(PathBuf::from(xdg));
+    }
+    home_dir_with(get_var).map(|home| home.join(".config"))
+}
+
+pub(crate) fn xdg_config_dir() -> Option<PathBuf> {
+    xdg_config_dir_with(|name| env::var(name).ok())
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
     if let Some(p) = mercury_config_env() {
         return Some(p);
     }
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury").join("config.toml"));
-        }
-    }
-    let home = home_dir()?;
-    Some(home.join(".config").join("mercury").join("config.toml"))
+    Some(xdg_config_dir()?.join("mercury").join("config.toml"))
 }
 
 /// Default state directory following `XDG_STATE_HOME` or `$HOME/.local/state/mercury`
 /// (`%USERPROFILE%\.local\state\mercury` on Windows).
 pub fn default_state_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury"));
-        }
+    if let Some(xdg) = non_empty_env("XDG_STATE_HOME") {
+        return Some(PathBuf::from(xdg).join("mercury"));
     }
     let home = home_dir()?;
     Some(home.join(".local").join("state").join("mercury"))
@@ -2551,6 +2558,80 @@ instructions = "  Keep functions small. "
             normalize_env_value(Some("  /tmp/mercury.toml  ".to_string())),
             Some("/tmp/mercury.toml".to_string())
         );
+    }
+
+    #[test]
+    fn home_dir_with_trims_and_falls_back_to_userprofile() {
+        let padded_home = |name: &str| match name {
+            "HOME" => Some("  /home/alice \t".to_string()),
+            "USERPROFILE" => Some("C:\\Users\\Alice".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            home_dir_with(padded_home),
+            Some(PathBuf::from("/home/alice"))
+        );
+
+        let blank_home_with_userprofile = |name: &str| match name {
+            "HOME" => Some("   \n\t ".to_string()),
+            "USERPROFILE" => Some("  C:\\Users\\Alice  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            home_dir_with(blank_home_with_userprofile),
+            Some(PathBuf::from("C:\\Users\\Alice"))
+        );
+
+        let all_blank = |name: &str| match name {
+            "HOME" => Some("   ".to_string()),
+            "USERPROFILE" => Some("".to_string()),
+            _ => None,
+        };
+        assert_eq!(home_dir_with(all_blank), None);
+        assert_eq!(home_dir_with(|_| None), None);
+    }
+
+    #[test]
+    fn xdg_config_dir_with_trims_and_falls_back() {
+        let padded_xdg = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("  /custom/xdg  ".to_string()),
+            "HOME" => Some("/home/alice".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_dir_with(padded_xdg),
+            Some(PathBuf::from("/custom/xdg"))
+        );
+
+        let blank_xdg_with_home = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("  \t\n ".to_string()),
+            "HOME" => Some("  /home/alice ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_dir_with(blank_xdg_with_home),
+            Some(PathBuf::from("/home/alice").join(".config"))
+        );
+
+        let blank_xdg_and_home_with_userprofile = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("   ".to_string()),
+            "HOME" => Some("".to_string()),
+            "USERPROFILE" => Some(" C:\\Users\\Alice ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_dir_with(blank_xdg_and_home_with_userprofile),
+            Some(PathBuf::from("C:\\Users\\Alice").join(".config"))
+        );
+
+        let all_blank = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("   ".to_string()),
+            "HOME" => Some("   ".to_string()),
+            "USERPROFILE" => Some("\t".to_string()),
+            _ => None,
+        };
+        assert_eq!(xdg_config_dir_with(all_blank), None);
+        assert_eq!(xdg_config_dir_with(|_| None), None);
     }
 
     #[test]

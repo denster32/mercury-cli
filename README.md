@@ -16,7 +16,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` tools.
-- **Safe by default.** Shows diffs unless you pass `--write`. `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -60,6 +60,7 @@ mercury doctor
 # Edit: one instruction, any number of files, directories, or globs, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
+mercury edit src/*.rs -i "switch to tracing" --confirm --verify "cargo check"  # review each diff and prompt [y/N/a/q] before writing (TTY only; conflicts with --write and --json)
 mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write   # native .gitignore-aware glob & directory expansion (add --include-ignored for ignored/hidden files)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
@@ -73,6 +74,7 @@ cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # st
 mercury fill src/parse.rs src/format.rs --write
 mercury fill src/ --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument or stdin).
@@ -130,7 +132,7 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | 130 | Interrupted by `SIGINT` (active verify stopped and changes rolled back) |
 | 143 | Terminated by `SIGTERM` (active verify stopped and changes rolled back) |
 
-Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
+Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `no_undo_snapshot`, `undo_drift`, `dirty_git`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
 
 ## Use it from an agent
 

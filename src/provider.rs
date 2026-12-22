@@ -604,6 +604,8 @@ struct CachedCapabilities {
 pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
+    candidate_keys: Arc<[Option<String>]>,
+    candidate_secrets: Arc<[String]>,
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
@@ -887,18 +889,47 @@ fn is_stream_options_http_400(redacted_raw: &str, summary: &str) -> bool {
 }
 
 impl Client {
+    fn resolve_candidate_keys(
+        candidates: &[(String, Provider)],
+    ) -> (Arc<[Option<String>]>, Arc<[String]>) {
+        let mut store: Option<std::collections::BTreeMap<String, String>> = None;
+        let mut keys = Vec::with_capacity(candidates.len());
+        let mut secrets = Vec::new();
+        for (_, provider) in candidates {
+            let resolved = provider.api_key_env.as_deref().and_then(|name| {
+                if let Some(val) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+                    return Some(val);
+                }
+                let map = store.get_or_insert_with(crate::keys::load_default_keys);
+                map.get(name)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+            if let Some(ref secret) = resolved {
+                if !secret.is_empty() && !secrets.contains(secret) {
+                    secrets.push(secret.clone());
+                }
+            }
+            keys.push(resolved);
+        }
+        (Arc::from(keys), Arc::from(secrets))
+    }
+
     pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building HTTP client");
+        let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
         let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let capabilities = Arc::new(Mutex::new(HashMap::new()));
         Self {
             http,
             candidates,
+            candidate_keys,
+            candidate_secrets,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
@@ -987,10 +1018,17 @@ impl Client {
     }
 
     /// Return a scoped clone of this client using `candidates`, sharing the
-    /// HTTP pool, spend ledger, logger, extra fields, and cooldowns.
+    /// HTTP pool, spend ledger, logger, extra fields, and capabilities.
     pub fn with_candidates(&self, candidates: Vec<(String, Provider)>) -> Self {
+        let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
+        let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
+        let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let mut next = self.clone();
         next.candidates = candidates;
+        next.candidate_keys = candidate_keys;
+        next.candidate_secrets = candidate_secrets;
+        next.cooldowns = cooldowns;
+        next.structured_cooldowns = structured_cooldowns;
         next
     }
 
@@ -1114,6 +1152,8 @@ impl Client {
         Self {
             http: self.http.clone(),
             candidates: self.candidates.clone(),
+            candidate_keys: self.candidate_keys.clone(),
+            candidate_secrets: self.candidate_secrets.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
@@ -1129,11 +1169,8 @@ impl Client {
         }
     }
 
-    fn candidate_secrets(&self) -> Vec<String> {
-        self.candidates
-            .iter()
-            .filter_map(|(_, p)| p.api_key())
-            .collect()
+    fn candidate_secrets(&self) -> &[String] {
+        &self.candidate_secrets
     }
 
     fn log_prompt_text(messages: &[Message]) -> String {
@@ -1214,8 +1251,8 @@ impl Client {
             crate::config::LogContentMode::None => (None, None),
             _ => {
                 let secrets = self.candidate_secrets();
-                let prompt = Self::capture_prompt(logger, messages, &secrets);
-                let response = logger.capture_text(&c.text, &secrets);
+                let prompt = Self::capture_prompt(logger, messages, secrets);
+                let response = logger.capture_text(&c.text, secrets);
                 (prompt, response)
             }
         };
@@ -1247,9 +1284,9 @@ impl Client {
             return;
         };
         let secrets = self.candidate_secrets();
-        let prompt = Self::capture_prompt(logger, messages, &secrets);
+        let prompt = Self::capture_prompt(logger, messages, secrets);
         let summary = truncate(
-            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
+            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), secrets),
             512,
         );
         let info = crate::ErrorInfo::from_provider(err);
@@ -1462,6 +1499,7 @@ impl Client {
                     continue;
                 }
             };
+            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
@@ -1487,6 +1525,7 @@ impl Client {
                     self.chat_one(
                         name,
                         provider,
+                        api_key,
                         messages,
                         opts,
                         reservation,
@@ -1495,7 +1534,7 @@ impl Client {
                     .await
                 }
                 None => {
-                    self.chat_one(name, provider, messages, opts, reservation, None)
+                    self.chat_one(name, provider, api_key, messages, opts, reservation, None)
                         .await
                 }
             };
@@ -1527,7 +1566,7 @@ impl Client {
                             .enumerate()
                             .find(|(offset, _)| !skip[idx + 1 + offset])
                             .map(|(_, (n, _))| n.as_str());
-                        let reason = redact_secret(e.to_string(), provider.api_key().as_deref());
+                        let reason = redact_secret(e.to_string(), api_key);
                         match next {
                             Some(next_name) => self.trace(format_args!(
                                 "provider `{name}` failed ({reason}); falling back to `{next_name}`"
@@ -1615,10 +1654,12 @@ impl Client {
         body
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn chat_one(
         &self,
         name: &str,
         provider: &Provider,
+        api_key: Option<&str>,
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
@@ -1686,8 +1727,7 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             let started = Instant::now();
-            let api_key = provider.api_key();
-            let safe_url = redact_trace_url(&url, api_key.as_deref());
+            let safe_url = redact_trace_url(&url, api_key);
             if self.verbose {
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
@@ -1696,7 +1736,7 @@ impl Client {
                 ));
             }
             let mut req = self.http.post(&url).timeout(timeout).json(&body);
-            if let Some(key) = api_key.as_deref() {
+            if let Some(key) = api_key {
                 req = req.bearer_auth(key);
             }
             let result = req.send().await;
@@ -1711,7 +1751,7 @@ impl Client {
                         kind: ConnectKind::from_reqwest(&e),
                     };
                     if self.verbose {
-                        let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                        let safe_err = redact_secret(err.to_string(), api_key);
                         self.trace(format_args!("request to `{name}` failed: {safe_err}"));
                     }
                     // A refused connection will not heal in a few hundred ms; fail over fast.
@@ -1758,8 +1798,8 @@ impl Client {
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
-                    let redacted_raw = redact_secret(text, api_key.as_deref());
-                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+                    let redacted_raw = redact_secret(text, api_key);
+                    let error_body = summarize_http_body(&redacted_raw, api_key);
                     if status == 400
                         && injected_stream_options
                         && is_stream_options_http_400(&redacted_raw, &error_body)
@@ -1803,7 +1843,7 @@ impl Client {
                         continue;
                     }
                     if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                        let detail = verbose_http_body(&redacted_raw, api_key);
                         if !detail.is_empty() {
                             self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
                         }
@@ -4069,5 +4109,260 @@ mod tests {
             Client::log_prompt_prefix(&no_user, 50),
             Client::log_prompt_text(&no_user)
         );
+    }
+
+    static KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for &(key, val) in vars {
+                prev.push((key, std::env::var_os(key)));
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in self.prev.drain(..).rev() {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn write_test_keys_file(path: &std::path::Path, entries: &[(&str, &str)]) {
+        let map: std::collections::BTreeMap<&str, &str> = entries.iter().copied().collect();
+        std::fs::write(path, serde_json::to_string(&map).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn client_snapshots_keys_file_for_auth_and_log_redaction_without_rereading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        let log_path = dir.path().join("logs.jsonl");
+        let secret = "sk-snap-secret-9999";
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_SNAP_KEY", secret)]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_auth = format!("authorization: bearer {secret}");
+        let server = tokio::spawn(async move {
+            let responses = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"choices\":[{{\"message\":{{\"content\":\"echo {secret}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":2}}}}"
+                ),
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nrejected key {secret}"
+                ),
+            ];
+            for resp in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    req.contains(&expected_auth),
+                    "expected snapshotted bearer token in request, got:\n{req}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger = Arc::new(crate::logs::RequestLogger::new(
+            log_path.clone(),
+            crate::logs::LogSource::Cli,
+            crate::config::LogContentMode::Full,
+            512,
+            true,
+        ));
+        let mut p = stub_provider(&format!("http://{addr}/v1"));
+        p.api_key_env = Some("MERCURY_TEST_SNAP_KEY".into());
+
+        let mut client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_SNAP_KEY", None),
+            ]);
+            let client =
+                Client::new(vec![("p".into(), p)], Ledger::new(None)).with_logger(Some(logger));
+            // Remove keys.json after Client::new; subsequent chat/logging must use the snapshot.
+            std::fs::remove_file(&keys_path).unwrap();
+            client
+        };
+        client.max_retries = 0;
+
+        let ok = client
+            .chat(
+                &[Message::user(format!("prompt with {secret}"))],
+                &ChatOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(ok.text.contains(secret));
+
+        let err = client
+            .chat(
+                &[Message::user(format!("error prompt {secret}"))],
+                &ChatOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains(secret));
+
+        server.await.unwrap();
+        // Drop client (the sole owner of the logger Arc) so RequestLogger flushes to disk.
+        drop(client);
+
+        let entries = crate::logs::read_entries(&log_path).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let ok_entry = &entries[0];
+        assert_eq!(ok_entry.status, crate::logs::LogStatus::Ok);
+        let ok_prompt = ok_entry.prompt.as_deref().unwrap();
+        let ok_response = ok_entry.response.as_deref().unwrap();
+        assert!(
+            !ok_prompt.contains(secret),
+            "prompt leaked secret: {ok_prompt}"
+        );
+        assert!(ok_prompt.contains("[REDACTED]"));
+        assert!(
+            !ok_response.contains(secret),
+            "response leaked secret: {ok_response}"
+        );
+        assert!(ok_response.contains("[REDACTED]"));
+
+        let err_entry = &entries[1];
+        assert_eq!(err_entry.status, crate::logs::LogStatus::Error);
+        let err_prompt = err_entry.prompt.as_deref().unwrap();
+        let err_summary = err_entry.error.as_deref().unwrap();
+        assert!(
+            !err_prompt.contains(secret),
+            "error prompt leaked secret: {err_prompt}"
+        );
+        assert!(err_prompt.contains("[REDACTED]"));
+        assert!(
+            !err_summary.contains(secret),
+            "error summary leaked secret: {err_summary}"
+        );
+    }
+
+    #[test]
+    fn client_snapshots_env_var_over_keys_file_and_deduplicates_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(
+            &keys_path,
+            &[
+                ("MERCURY_TEST_PREC_ENV", "sk-from-store-1111"),
+                ("MERCURY_TEST_PREC_STORE", "  sk-from-store-2222  "),
+                ("MERCURY_TEST_PREC_DUP", "sk-from-env-1111"),
+            ],
+        );
+
+        let mut p_env = provider();
+        p_env.api_key_env = Some("MERCURY_TEST_PREC_ENV".into());
+        let mut p_store = provider();
+        p_store.api_key_env = Some("MERCURY_TEST_PREC_STORE".into());
+        let mut p_dup = provider();
+        p_dup.api_key_env = Some("MERCURY_TEST_PREC_DUP".into());
+        let p_none = provider();
+
+        let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[
+            ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+            ("MERCURY_TEST_PREC_ENV", Some("sk-from-env-1111")),
+            ("MERCURY_TEST_PREC_STORE", Some("   ")),
+            ("MERCURY_TEST_PREC_DUP", None),
+        ]);
+
+        let client = Client::new(
+            vec![
+                ("p_env".into(), p_env),
+                ("p_store".into(), p_store),
+                ("p_dup".into(), p_dup),
+                ("p_none".into(), p_none),
+            ],
+            Ledger::new(None),
+        );
+
+        assert_eq!(
+            client.candidate_keys.as_ref(),
+            &[
+                Some("sk-from-env-1111".to_string()),
+                Some("sk-from-store-2222".to_string()),
+                Some("sk-from-env-1111".to_string()),
+                None,
+            ]
+        );
+        assert_eq!(
+            client.candidate_secrets(),
+            &[
+                "sk-from-env-1111".to_string(),
+                "sk-from-store-2222".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn client_clone_profile_and_fresh_ledger_preserve_snapshotted_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_CLONE_KEY", "sk-clone-3333")]);
+
+        let mut p = provider();
+        p.api_key_env = Some("MERCURY_TEST_CLONE_KEY".into());
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+
+        let client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_CLONE_KEY", None),
+            ]);
+            let client = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+            std::fs::remove_file(&keys_path).unwrap();
+            client
+        };
+
+        let derived = [
+            client.clone(),
+            client.with_profile("fast").unwrap(),
+            client.with_optional_profile(Some("fast")).unwrap(),
+            client.with_fresh_ledger(),
+        ];
+        for next in derived {
+            assert_eq!(
+                next.candidate_keys.as_ref(),
+                &[Some("sk-clone-3333".to_string())]
+            );
+            assert_eq!(next.candidate_secrets(), &["sk-clone-3333".to_string()]);
+            assert!(Arc::ptr_eq(&client.candidate_keys, &next.candidate_keys));
+            assert!(Arc::ptr_eq(
+                &client.candidate_secrets,
+                &next.candidate_secrets
+            ));
+        }
     }
 }
