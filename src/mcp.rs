@@ -268,6 +268,11 @@ fn tool_list() -> Value {
             "dry_run": {"type": "boolean"},
             "output": {"type": "string"},
             "truncated": {"type": "boolean"},
+            "error": {"type": "string"},
+            "error_code": {"type": "string"},
+            "retryable": {"type": "boolean"},
+            "retry_after_ms": {"type": "integer"},
+            "http_status": {"type": "integer"},
             "meta": meta_schema,
             "provider": {"type": "string"},
             "model": {"type": "string"},
@@ -1187,6 +1192,10 @@ async fn call_tool(
                 serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".into(), json!(ok));
+                if r.truncated {
+                    obj.insert("error".into(), json!(crate::OUTPUT_TRUNCATED_MSG));
+                    crate::ErrorInfo::output_truncated().insert_into(obj);
+                }
             }
             Ok((val, ok))
         }
