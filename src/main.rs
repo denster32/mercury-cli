@@ -1982,6 +1982,9 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                 "price_out_per_mtok": p.price_out_per_mtok,
                 "request_usage_cost": p.request_usage_cost,
                 "timeout_secs": p.timeout_secs,
+                "auth_header": p.auth_header,
+                "auth_prefix": p.auth_prefix,
+                "headers": config::redact_headers_map(&p.headers),
                 "extra": config::redact_toml_map(&p.extra),
                 "profile_params": profile_params,
             });
@@ -2076,6 +2079,24 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                 println!("{:<12} profiles: {}", "", profiles.join(", "));
             }
             if verbose {
+                if let Some(ref auth_header) = p.auth_header {
+                    match p.auth_prefix.as_deref() {
+                        Some(prefix) => {
+                            println!("{:<12} auth_header: {auth_header} (prefix: {prefix:?})", "")
+                        }
+                        None => println!("{:<12} auth_header: {auth_header}", ""),
+                    }
+                } else if let Some(ref prefix) = p.auth_prefix {
+                    println!("{:<12} auth_prefix: {prefix:?}", "");
+                }
+                if !p.headers.is_empty() {
+                    let redacted_headers = config::redact_headers_map(&p.headers);
+                    println!(
+                        "{:<12} headers: {}",
+                        "",
+                        format_string_map(&redacted_headers)
+                    );
+                }
                 if !p.extra.is_empty() {
                     let redacted_extra = config::redact_toml_map(&p.extra);
                     println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
@@ -2227,6 +2248,13 @@ fn format_provider_pricing(p: &config::Provider) -> String {
 }
 
 fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_string_map(map: &std::collections::BTreeMap<String, String>) -> String {
     map.iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
@@ -2670,6 +2698,12 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 }
                 None => details.push("auth: none".to_string()),
             }
+            if let Some(ref auth_header) = p.auth_header {
+                details.push(format!("auth_header: {auth_header}"));
+            }
+            if let Some(ref auth_prefix) = p.auth_prefix {
+                details.push(format!("auth_prefix: {auth_prefix:?}"));
+            }
             if let Some(t) = p.timeout_secs {
                 details.push(format!("timeout: {t}s"));
             }
@@ -2684,6 +2718,9 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 details.push("usage_cost: true".to_string());
             }
             println!("    {}", details.join("   "));
+            if !p.headers.is_empty() {
+                println!("    headers: {}", serde_json::to_string(&p.headers)?);
+            }
             if !p.extra.is_empty() {
                 println!("    extra: {}", serde_json::to_string(&p.extra)?);
             }

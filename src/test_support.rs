@@ -183,6 +183,9 @@ pub(crate) fn stub_provider(url: &str) -> Provider {
         profiles: BTreeMap::new(),
         timeout_secs: None,
         request_usage_cost: false,
+        headers: BTreeMap::new(),
+        auth_header: None,
+        auth_prefix: None,
     }
 }
 
