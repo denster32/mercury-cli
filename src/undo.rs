@@ -1,0 +1,411 @@
+//! Local pre-write undo snapshots and opt-in dirty-git guard.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::{logs, ops};
+
+/// Maximum number of undo snapshots retained per workspace directory.
+pub const MAX_SNAPSHOTS_PER_WORKSPACE: usize = 20;
+
+const SNAPSHOT_VERSION: u32 = 1;
+
+/// Typed safety refusal errors emitted by undo and dirty-git checks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UndoError {
+    #[error("no undo snapshot found for workspace {workspace}")]
+    NoSnapshot { workspace: String },
+    #[error("refusing to undo: {count} file(s) changed since mercury wrote them (re-run with --force to overwrite):\n  {details}")]
+    Drift { count: usize, details: String },
+    #[error("refusing to write: {count} target file(s) have uncommitted or untracked git changes (--require-clean-git):\n  {details}")]
+    DirtyGit { count: usize, details: String },
+}
+
+impl UndoError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::NoSnapshot { .. } => "no_undo_snapshot",
+            Self::Drift { .. } => "undo_drift",
+            Self::DirtyGit { .. } => "dirty_git",
+        }
+    }
+}
+
+/// One file recorded in a pre-write undo snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoFileEntry {
+    pub path: PathBuf,
+    pub original: String,
+    pub post_write_hash: String,
+}
+
+/// Persisted pre-write snapshot for a single `edit`, `fill`, or `batch` write run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoSnapshot {
+    pub version: u32,
+    pub id: String,
+    pub timestamp: String,
+    pub workspace: String,
+    pub command: String,
+    pub files: Vec<UndoFileEntry>,
+}
+
+/// Result returned by [`restore_latest`] for CLI and `--json` output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UndoReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub snapshot_id: String,
+    pub command: String,
+    pub timestamp: String,
+    pub restored: Vec<String>,
+}
+
+/// Deterministic 128-bit FNV-1a hash formatted as `fnv1a128:<32-hex>`.
+pub fn content_hash(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("fnv1a128:{hash:032x}")
+}
+
+fn workspace_hash(workspace_root: &Path) -> String {
+    let raw = content_hash(workspace_root.to_string_lossy().as_bytes());
+    raw.strip_prefix("fnv1a128:").unwrap_or(&raw).to_string()
+}
+
+/// Resolve the workspace root for `cwd`: the nearest enclosing git repository
+/// root (supporting both `.git` directories and worktree `.git` files), or the
+/// canonicalized `cwd` when outside a git repository.
+pub fn resolve_workspace_root(cwd: &Path) -> PathBuf {
+    let canonical = ops::normalize_target_path(cwd);
+    for ancestor in canonical.ancestors() {
+        if ancestor.join(".git").exists() {
+            return ancestor.to_path_buf();
+        }
+    }
+    canonical
+}
+
+fn workspace_undo_dir(state_undo_dir: &Path, workspace_root: &Path) -> PathBuf {
+    state_undo_dir.join(workspace_hash(workspace_root))
+}
+
+/// Persist a pre-write undo snapshot atomically under `state_undo_dir` and
+/// prune snapshots beyond [`MAX_SNAPSHOTS_PER_WORKSPACE`].
+pub async fn save_snapshot(
+    state_undo_dir: &Path,
+    workspace_root: &Path,
+    command: &str,
+    files: Vec<UndoFileEntry>,
+) -> Result<UndoSnapshot> {
+    if files.is_empty() {
+        bail!("cannot save an empty undo snapshot");
+    }
+    let dir = workspace_undo_dir(state_undo_dir, workspace_root);
+    let epoch_ms = logs::now_epoch_ms();
+    let timestamp = logs::format_utc_millis(epoch_ms);
+    let suffix: u32 = rand::random();
+    let id = format!("{:020}-{suffix:08x}", epoch_ms.max(0));
+    let snapshot = UndoSnapshot {
+        version: SNAPSHOT_VERSION,
+        id: id.clone(),
+        timestamp,
+        workspace: workspace_root.display().to_string(),
+        command: command.to_string(),
+        files,
+    };
+    let body = serde_json::to_string_pretty(&snapshot).context("serializing undo snapshot")?;
+    let path = dir.join(format!("{id}.json"));
+    ops::write_atomic_private(&path, &body)
+        .await
+        .with_context(|| format!("writing undo snapshot {}", path.display()))?;
+    let _ = prune_snapshots(&dir, MAX_SNAPSHOTS_PER_WORKSPACE).await;
+    Ok(snapshot)
+}
+
+async fn list_snapshot_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading undo directory {}", dir.display()))
+        }
+    };
+    let mut paths = Vec::new();
+    while let Some(entry) = rd
+        .next_entry()
+        .await
+        .with_context(|| format!("iterating undo directory {}", dir.display()))?
+    {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+async fn prune_snapshots(dir: &Path, keep: usize) -> Result<()> {
+    let files = list_snapshot_files(dir).await?;
+    if files.len() <= keep {
+        return Ok(());
+    }
+    let excess = files.len() - keep;
+    for path in files.into_iter().take(excess) {
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+    Ok(())
+}
+
+/// Restore the most recent unconsumed undo snapshot for `workspace_root`.
+///
+/// Unless `force` is true, verifies every target file on disk still matches its
+/// recorded `post_write_hash` before writing anything. When `dry_run` is true,
+/// validates and returns the report without modifying files or consuming the
+/// snapshot.
+pub async fn restore_latest(
+    state_undo_dir: &Path,
+    workspace_root: &Path,
+    force: bool,
+    dry_run: bool,
+    concurrency: usize,
+) -> Result<UndoReport> {
+    let dir = workspace_undo_dir(state_undo_dir, workspace_root);
+    let files = list_snapshot_files(&dir).await?;
+    let Some(snapshot_path) = files.last().cloned() else {
+        return Err(UndoError::NoSnapshot {
+            workspace: workspace_root.display().to_string(),
+        }
+        .into());
+    };
+
+    let raw = tokio::fs::read_to_string(&snapshot_path)
+        .await
+        .with_context(|| format!("reading undo snapshot {}", snapshot_path.display()))?;
+    let snapshot: UndoSnapshot = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing undo snapshot {}", snapshot_path.display()))?;
+
+    if !force {
+        let mut drifted = Vec::new();
+        for entry in &snapshot.files {
+            match tokio::fs::read(&entry.path).await {
+                Ok(bytes) => {
+                    if content_hash(&bytes) != entry.post_write_hash {
+                        drifted.push(format!("{} (modified)", entry.path.display()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    drifted.push(format!("{} (missing)", entry.path.display()));
+                }
+                Err(e) => {
+                    drifted.push(format!("{} ({e})", entry.path.display()));
+                }
+            }
+        }
+        if !drifted.is_empty() {
+            return Err(UndoError::Drift {
+                count: drifted.len(),
+                details: drifted.join("\n  "),
+            }
+            .into());
+        }
+    }
+
+    let restored: Vec<String> = snapshot
+        .files
+        .iter()
+        .map(|f| f.path.display().to_string())
+        .collect();
+
+    if !dry_run {
+        let items: Vec<(&Path, &str)> = snapshot
+            .files
+            .iter()
+            .map(|f| (f.path.as_path(), f.original.as_str()))
+            .collect();
+        let results = ops::write_atomic_many(&items, concurrency).await;
+        let mut errors = Vec::new();
+        for (entry, res) in snapshot.files.iter().zip(results) {
+            if let Err(e) = res {
+                errors.push(format!("{}: {e:#}", entry.path.display()));
+            }
+        }
+        if !errors.is_empty() {
+            bail!(
+                "undo failed for {} file(s) (snapshot preserved for retry):\n  {}",
+                errors.len(),
+                errors.join("\n  ")
+            );
+        }
+        tokio::fs::remove_file(&snapshot_path)
+            .await
+            .with_context(|| format!("consuming undo snapshot {}", snapshot_path.display()))?;
+    }
+
+    Ok(UndoReport {
+        ok: true,
+        dry_run,
+        snapshot_id: snapshot.id,
+        command: snapshot.command,
+        timestamp: snapshot.timestamp,
+        restored,
+    })
+}
+
+/// Verify via `git status --porcelain -- <targets>` that none of `targets` have
+/// uncommitted or untracked git changes.
+pub async fn check_clean_git(targets: &[PathBuf]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let output = Command::new("git")
+        .arg("status")
+        .arg("--porcelain")
+        .arg("--")
+        .args(targets)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("--require-clean-git failed to run `git status`")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            bail!(
+                "--require-clean-git failed: `git status` exited with {}",
+                output.status
+            );
+        }
+        bail!("--require-clean-git failed: {stderr}");
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let dirty: Vec<String> = stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let path = line.get(3..).unwrap_or(line).trim();
+            path.trim_matches('"').to_string()
+        })
+        .collect();
+
+    if !dirty.is_empty() {
+        return Err(UndoError::DirtyGit {
+            count: dirty.len(),
+            details: dirty.join("\n  "),
+        }
+        .into());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hash_is_deterministic_and_sensitive() {
+        let h1 = content_hash(b"hello world");
+        let h2 = content_hash(b"hello world");
+        let h3 = content_hash(b"hello world!");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert!(h1.starts_with("fnv1a128:"));
+        assert_eq!(h1.len(), "fnv1a128:".len() + 32);
+    }
+
+    #[test]
+    fn resolve_workspace_root_prefers_git_root_and_falls_back_to_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let outside = resolve_workspace_root(&nested);
+        assert_eq!(outside, ops::normalize_target_path(&nested));
+
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let inside = resolve_workspace_root(&nested);
+        assert_eq!(inside, ops::normalize_target_path(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn save_restore_drift_force_dry_run_and_pruning() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let file = ops::normalize_target_path(&work_dir.path().join("demo.rs"));
+        std::fs::write(&file, "fn after() {}\n").unwrap();
+
+        let snap = save_snapshot(
+            state_dir.path(),
+            work_dir.path(),
+            "edit",
+            vec![UndoFileEntry {
+                path: file.clone(),
+                original: "fn before() {}\n".to_string(),
+                post_write_hash: content_hash(b"fn after() {}\n"),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap.command, "edit");
+
+        // Dry-run does not modify disk or consume the snapshot.
+        let dry = restore_latest(state_dir.path(), work_dir.path(), false, true, 4)
+            .await
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.restored, vec![file.display().to_string()]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn after() {}\n");
+
+        // Manual modification triggers drift refusal without --force.
+        std::fs::write(&file, "fn manual() {}\n").unwrap();
+        let err = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("changed since mercury wrote them"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn manual() {}\n");
+
+        // --force overrides drift and consumes the snapshot.
+        let forced = restore_latest(state_dir.path(), work_dir.path(), true, false, 4)
+            .await
+            .unwrap();
+        assert!(!forced.dry_run);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn before() {}\n");
+
+        // Second undo fails because the snapshot was consumed.
+        let none = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap_err();
+        assert!(none.to_string().contains("no undo snapshot found"));
+
+        // Pruning keeps at most MAX_SNAPSHOTS_PER_WORKSPACE entries.
+        for i in 0..(MAX_SNAPSHOTS_PER_WORKSPACE + 5) {
+            save_snapshot(
+                state_dir.path(),
+                work_dir.path(),
+                "edit",
+                vec![UndoFileEntry {
+                    path: file.clone(),
+                    original: format!("v{i}\n"),
+                    post_write_hash: content_hash(b"fn before() {}\n"),
+                }],
+            )
+            .await
+            .unwrap();
+        }
+        let ws_dir = workspace_undo_dir(state_dir.path(), work_dir.path());
+        let remaining = list_snapshot_files(&ws_dir).await.unwrap();
+        assert_eq!(remaining.len(), MAX_SNAPSHOTS_PER_WORKSPACE);
+    }
+}

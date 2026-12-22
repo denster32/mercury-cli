@@ -1,5 +1,6 @@
 //! OpenAI-compatible chat client with timeouts, jittered retries, `Retry-After`
 //! support, provider fallback and a shared spend ledger.
+#![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,7 @@ pub enum ProviderError {
         model: String,
         api_key_env: Option<String>,
         structured_output_rejection: bool,
+        retry_after_ms: Option<u64>,
     },
     #[error("{provider}: {}", fmt_malformed(base_url, detail))]
     Malformed {
@@ -122,7 +124,9 @@ fn is_local_endpoint(provider: &str, url: &str) -> bool {
 }
 
 fn display_endpoint(url: &str) -> &str {
-    url.strip_suffix("/chat/completions").unwrap_or(url)
+    url.strip_suffix("/chat/completions")
+        .or_else(|| url.strip_suffix("/models"))
+        .unwrap_or(url)
 }
 
 fn fmt_connect(provider: &str, url: &str, kind: ConnectKind) -> String {
@@ -184,9 +188,12 @@ fn fmt_http(
         402 => format!(
             "account lacks credits or billing access (HTTP 402){suffix}. Top up your {provider} account or switch providers."
         ),
-        404 => format!(
-            "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
-        ),
+        404 => {
+            let base_url = crate::config::redact_url(base_url);
+            format!(
+                "model or endpoint not found (HTTP 404){suffix}. Check model `{model}` and base_url `{base_url}`."
+            )
+        }
         429 => format!(
             "rate-limited the request (HTTP 429){suffix}. Retry shortly, lower -j, or add a fallback provider."
         ),
@@ -206,6 +213,7 @@ fn fmt_http(
 }
 
 fn fmt_malformed(base_url: &str, detail: &str) -> String {
+    let base_url = crate::config::redact_url(base_url);
     let d = detail.trim().trim_end_matches('.');
     format!(
         "returned an unreadable response ({d}). Check base_url `{base_url}` or run `mercury doctor`."
@@ -504,13 +512,17 @@ impl Ledger {
         let Some(limit) = self.limit_usd else {
             return Ok(());
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(());
-        }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: None,
+            });
+        }
         let limit_micro = usd_to_micro(limit);
-        if limit.is_nan() || limit <= 0.0 || used >= limit_micro {
+        if used >= limit_micro {
             return Err(ProviderError::Budget {
                 spent: used as f64 / 1e6,
                 limit,
@@ -527,20 +539,18 @@ impl Ledger {
                 committed: false,
             });
         };
-        if limit.is_infinite() && limit.is_sign_positive() {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+        if !crate::config::is_valid_positive_usd(limit) {
+            return Err(ProviderError::Budget {
+                spent: used as f64 / 1e6,
+                limit,
+                estimated: Some(estimated_usd),
             });
         }
         let limit_micro = usd_to_micro(limit);
         let est_micro = estimated_to_micro(estimated_usd);
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if limit.is_nan()
-            || limit <= 0.0
-            || used >= limit_micro
+        if used >= limit_micro
             || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
         {
             return Err(ProviderError::Budget {
@@ -676,6 +686,8 @@ struct CachedCapabilities {
 pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
+    candidate_keys: Arc<[Option<String>]>,
+    candidate_secrets: Arc<[String]>,
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
@@ -685,6 +697,7 @@ pub struct Client {
     pub capability_ttl: Duration,
     circuits: Arc<CircuitTable>,
     logger: Option<Arc<crate::logs::RequestLogger>>,
+    cache: Option<Arc<crate::cache::ResponseCache>>,
     pub verbose: bool,
     structured_cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     capabilities: Arc<Mutex<HashMap<CapabilityKey, CachedCapabilities>>>,
@@ -756,6 +769,14 @@ struct ParsedResponse {
     model: Option<String>,
 }
 
+struct ErrorLogContext<'a> {
+    provider: &'a str,
+    model: &'a str,
+    diffusion: bool,
+    latency_ms: u64,
+    fell_back_from: Vec<String>,
+}
+
 fn toml_to_json(v: &toml::Value) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -821,7 +842,7 @@ fn extract_json_error(raw: &str) -> Option<String> {
 
 pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
     match secret {
-        Some(k) if k.len() >= 4 => text.replace(k, "[REDACTED]"),
+        Some(k) if k.len() >= 4 && text.contains(k) => text.replace(k, "[REDACTED]"),
         _ => text,
     }
 }
@@ -830,14 +851,21 @@ pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
 /// `--verbose` mode on stderr.
 const VERBOSE_BODY_MAX_BYTES: usize = 4096;
 
-/// Redact any echoed API key from a raw upstream HTTP error body and cap its
-/// byte length for `--verbose` stderr diagnostics.
+/// Redact URL userinfo, secret query parameters, and any configured API key
+/// before emitting a request URL in verbose traces or connection errors.
+fn redact_trace_url(url: &str, secret: Option<&str>) -> String {
+    redact_secret(crate::config::redact_url(url), secret)
+}
+
+/// Redact any echoed API key or secret token patterns from a raw upstream HTTP
+/// error body and cap its byte length for `--verbose` stderr diagnostics.
 fn verbose_http_body(raw: &str, secret: Option<&str>) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let redacted = redact_secret(trimmed.to_string(), secret);
+    let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+    let redacted = crate::logs::redact_text(trimmed, &secrets);
     truncate(&redacted, VERBOSE_BODY_MAX_BYTES)
 }
 
@@ -869,17 +897,20 @@ const STRUCTURED_OUTPUT_SIGNALS: &[&str] = &[
     "grammar",
 ];
 
-fn contains_structured_output_signal(text: &str) -> bool {
+const STREAM_OPTIONS_SIGNALS: &[&str] = &[
+    "stream_options",
+    "stream options",
+    "include_usage",
+    "include usage",
+];
+
+fn contains_any_signal(text: &str, signals: &[&str]) -> bool {
     let lower = text.to_ascii_lowercase();
-    STRUCTURED_OUTPUT_SIGNALS
-        .iter()
-        .any(|signal| lower.contains(signal))
+    signals.iter().any(|signal| lower.contains(signal))
 }
 
-/// Classify whether a redacted HTTP 400 error body indicates a `response_format`
-/// or structured-output incompatibility (as opposed to an unrelated client error).
-fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
-    if contains_structured_output_signal(summary) {
+fn http_400_matches_signals(redacted_raw: &str, summary: &str, signals: &[&str]) -> bool {
+    if contains_any_signal(summary, signals) {
         return true;
     }
     let trimmed = redacted_raw.trim();
@@ -918,27 +949,70 @@ fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
                 }
             }
         }
-        return fields.into_iter().any(contains_structured_output_signal);
+        return fields
+            .into_iter()
+            .any(|field| contains_any_signal(field, signals));
     }
     if !looks_like_html(trimmed) {
-        return contains_structured_output_signal(trimmed);
+        return contains_any_signal(trimmed, signals);
     }
     false
 }
 
+/// Classify whether a redacted HTTP 400 error body indicates a `response_format`
+/// or structured-output incompatibility (as opposed to an unrelated client error).
+fn is_structured_output_http_400(redacted_raw: &str, summary: &str) -> bool {
+    http_400_matches_signals(redacted_raw, summary, STRUCTURED_OUTPUT_SIGNALS)
+}
+
+/// Classify whether a redacted HTTP 400 error body indicates a `stream_options`
+/// or `include_usage` incompatibility (as opposed to an unrelated client error).
+fn is_stream_options_http_400(redacted_raw: &str, summary: &str) -> bool {
+    http_400_matches_signals(redacted_raw, summary, STREAM_OPTIONS_SIGNALS)
+}
+
 impl Client {
+    fn resolve_candidate_keys(
+        candidates: &[(String, Provider)],
+    ) -> (Arc<[Option<String>]>, Arc<[String]>) {
+        let mut store: Option<std::collections::BTreeMap<String, String>> = None;
+        let mut keys = Vec::with_capacity(candidates.len());
+        let mut secrets = Vec::new();
+        for (_, provider) in candidates {
+            let resolved = provider.api_key_env.as_deref().and_then(|name| {
+                if let Some(val) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+                    return Some(val);
+                }
+                let map = store.get_or_insert_with(crate::keys::load_default_keys);
+                map.get(name)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+            if let Some(ref secret) = resolved {
+                if !secret.is_empty() && !secrets.contains(secret) {
+                    secrets.push(secret.clone());
+                }
+            }
+            keys.push(resolved);
+        }
+        (Arc::from(keys), Arc::from(secrets))
+    }
+
     pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building HTTP client");
+        let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
         let circuits = Arc::new(CircuitTable::new(candidates.len()));
         let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let capabilities = Arc::new(Mutex::new(HashMap::new()));
         Self {
             http,
             candidates,
+            candidate_keys,
+            candidate_secrets,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
@@ -948,6 +1022,7 @@ impl Client {
             capability_ttl: DEFAULT_CAPABILITY_TTL,
             circuits,
             logger: None,
+            cache: None,
             verbose: false,
             structured_cooldowns,
             capabilities,
@@ -957,6 +1032,12 @@ impl Client {
     /// Attach an append-only JSONL request logger to this client.
     pub fn with_logger(mut self, logger: Option<Arc<crate::logs::RequestLogger>>) -> Self {
         self.logger = logger;
+        self
+    }
+
+    /// Attach an opt-in disk response cache to this client.
+    pub fn with_cache(mut self, cache: Option<Arc<crate::cache::ResponseCache>>) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -1134,6 +1215,8 @@ impl Client {
         Self {
             http: self.http.clone(),
             candidates: self.candidates.clone(),
+            candidate_keys: self.candidate_keys.clone(),
+            candidate_secrets: self.candidate_secrets.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
@@ -1143,17 +1226,15 @@ impl Client {
             capability_ttl: self.capability_ttl,
             circuits: self.circuits.clone(),
             logger: self.logger.clone(),
+            cache: self.cache.clone(),
             verbose: self.verbose,
             structured_cooldowns: self.structured_cooldowns.clone(),
             capabilities: self.capabilities.clone(),
         }
     }
 
-    fn candidate_secrets(&self) -> Vec<String> {
-        self.candidates
-            .iter()
-            .filter_map(|(_, p)| p.api_key())
-            .collect()
+    fn candidate_secrets(&self) -> &[String] {
+        &self.candidate_secrets
     }
 
     fn log_prompt_text(messages: &[Message]) -> String {
@@ -1173,13 +1254,72 @@ impl Client {
         }
     }
 
+    fn log_prompt_prefix(messages: &[Message], max_chars: usize) -> String {
+        if max_chars == 0 {
+            return String::new();
+        }
+        let has_user = messages.iter().any(|m| m.role == "user");
+        let mut out = String::new();
+        let mut remaining = max_chars;
+        let mut first = true;
+        for msg in messages.iter().filter(|m| !has_user || m.role == "user") {
+            if !first {
+                if remaining == 0 {
+                    break;
+                }
+                let sep_chars = remaining.min(2);
+                out.push_str(&"\n\n"[..sep_chars]);
+                remaining -= sep_chars;
+            }
+            first = false;
+            if remaining == 0 {
+                break;
+            }
+            if let Some((idx, _)) = msg.content.char_indices().nth(remaining) {
+                out.push_str(&msg.content[..idx]);
+                break;
+            }
+            out.push_str(&msg.content);
+            remaining -= msg.content.chars().count();
+        }
+        out
+    }
+
+    fn capture_prompt(
+        logger: &crate::logs::RequestLogger,
+        messages: &[Message],
+        secrets: &[String],
+    ) -> Option<String> {
+        match logger.content_mode() {
+            crate::config::LogContentMode::None => None,
+            crate::config::LogContentMode::Preview => {
+                let window = logger.preview_window_chars(secrets);
+                if window == 0 {
+                    logger.capture_text("", secrets)
+                } else {
+                    let prefix = Self::log_prompt_prefix(messages, window.saturating_add(1));
+                    logger.capture_text(&prefix, secrets)
+                }
+            }
+            crate::config::LogContentMode::Full => {
+                logger.capture_text(&Self::log_prompt_text(messages), secrets)
+            }
+        }
+    }
+
     fn log_completion(&self, messages: &[Message], c: &Completion) {
         let Some(logger) = &self.logger else {
             return;
         };
-        let secrets = self.candidate_secrets();
-        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
-        let response = logger.capture_text(&c.text, &secrets);
+        let (prompt, response) = match logger.content_mode() {
+            crate::config::LogContentMode::None => (None, None),
+            _ => {
+                let secrets = self.candidate_secrets();
+                let prompt = Self::capture_prompt(logger, messages, secrets);
+                let response = logger.capture_text(&c.text, secrets);
+                (prompt, response)
+            }
+        };
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
@@ -1194,45 +1334,44 @@ impl Client {
             fell_back_from: c.fell_back_from.clone(),
             status: crate::logs::LogStatus::Ok,
             error: None,
+            error_code: None,
+            retryable: None,
+            http_status: None,
+            retry_after_ms: None,
             prompt,
             response,
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn log_error(
-        &self,
-        messages: &[Message],
-        provider: &str,
-        model: &str,
-        diffusion: bool,
-        latency_ms: u64,
-        fell_back_from: Vec<String>,
-        err: &ProviderError,
-    ) {
+    fn log_error(&self, messages: &[Message], ctx: ErrorLogContext<'_>, err: &ProviderError) {
         let Some(logger) = &self.logger else {
             return;
         };
         let secrets = self.candidate_secrets();
-        let prompt = logger.capture_text(&Self::log_prompt_text(messages), &secrets);
+        let prompt = Self::capture_prompt(logger, messages, secrets);
         let summary = truncate(
-            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
+            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), secrets),
             512,
         );
+        let info = crate::ErrorInfo::from_provider(err);
         logger.record(&crate::logs::LogEntry {
             timestamp: crate::logs::now_utc_iso(),
             source: logger.source(),
-            provider: provider.to_string(),
-            model: model.to_string(),
-            diffusion,
-            latency_ms,
+            provider: ctx.provider.to_string(),
+            model: ctx.model.to_string(),
+            diffusion: ctx.diffusion,
+            latency_ms: ctx.latency_ms,
             prompt_tokens: 0,
             completion_tokens: 0,
             cost_usd: None,
             finish_reason: None,
-            fell_back_from,
+            fell_back_from: ctx.fell_back_from,
             status: crate::logs::LogStatus::Error,
             error: Some(summary),
+            error_code: Some(info.error_code),
+            retryable: Some(info.retryable),
+            http_status: info.http_status,
+            retry_after_ms: info.retry_after_ms,
             prompt,
             response: None,
         });
@@ -1611,6 +1750,51 @@ impl Client {
             };
             let is_probe = guard.is_probe();
             last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
+            let cache_key = self.cache.as_ref().map(|cache| {
+                cache.key_for(
+                    name,
+                    provider,
+                    messages,
+                    opts,
+                    self.profile.as_deref(),
+                    &self.extra,
+                )
+            });
+            if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                if let Some(entry) = cache.get(key).await {
+                    if let Some(outer) = sink.as_deref_mut() {
+                        if !entry.text.is_empty() {
+                            outer.push(&entry.text);
+                        }
+                    }
+                    self.trace(format_args!(
+                        "cache hit for provider `{name}` model={} key={}",
+                        entry.model,
+                        &key[..12.min(key.len())]
+                    ));
+                    guard.disarm();
+                    self.record_success(idx);
+                    if structured {
+                        self.clear_structured_cooldown(idx);
+                    }
+                    let completion = Completion {
+                        text: entry.text,
+                        finish_reason: entry.finish_reason,
+                        provider: name.clone(),
+                        model: entry.model,
+                        diffusion: provider.diffusion,
+                        usage: Usage {
+                            prompt_tokens: entry.prompt_tokens,
+                            completion_tokens: entry.completion_tokens,
+                            cost_usd: Some(0.0),
+                        },
+                        latency_ms: 0,
+                        fell_back_from: passed_over,
+                    };
+                    self.log_completion(messages, &completion);
+                    return Ok(completion);
+                }
+            }
             let preflight = if self.ledger.limit_usd.is_some() {
                 if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
                     self.ledger.reserve(estimated).map(Some)
@@ -1632,6 +1816,7 @@ impl Client {
                     continue;
                 }
             };
+            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
@@ -1659,6 +1844,7 @@ impl Client {
                         is_probe,
                         name,
                         provider,
+                        api_key,
                         messages,
                         opts,
                         reservation,
@@ -1672,6 +1858,7 @@ impl Client {
                         is_probe,
                         name,
                         provider,
+                        api_key,
                         messages,
                         opts,
                         reservation,
@@ -1686,6 +1873,15 @@ impl Client {
                     self.record_success(idx);
                     if structured {
                         self.clear_structured_cooldown(idx);
+                    }
+                    if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                        if !c.text.is_empty() && !c.truncated() {
+                            if let Err(err) = cache.put(key, &c).await {
+                                self.trace(format_args!(
+                                    "cache write failed for provider `{name}`: {err}"
+                                ));
+                            }
+                        }
                     }
                     c.fell_back_from = passed_over;
                     self.log_completion(messages, &c);
@@ -1706,7 +1902,7 @@ impl Client {
                     }
                     if self.verbose {
                         let next = self.next_fallback_candidate(idx, structured);
-                        let reason = redact_secret(e.to_string(), provider.api_key().as_deref());
+                        let reason = redact_secret(e.to_string(), api_key);
                         match next {
                             Some(next_name) => self.trace(format_args!(
                                 "provider `{name}` failed ({reason}); falling back to `{next_name}`"
@@ -1722,11 +1918,13 @@ impl Client {
                 Err(e) => {
                     self.log_error(
                         messages,
-                        name,
-                        &provider.model,
-                        provider.diffusion,
-                        started.elapsed().as_millis() as u64,
-                        passed_over,
+                        ErrorLogContext {
+                            provider: name,
+                            model: &provider.model,
+                            diffusion: provider.diffusion,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            fell_back_from: passed_over,
+                        },
                         &e,
                     );
                     return Err(e);
@@ -1749,11 +1947,13 @@ impl Client {
         }
         self.log_error(
             messages,
-            &prov,
-            &model,
-            diffusion,
-            started.elapsed().as_millis() as u64,
-            passed_over,
+            ErrorLogContext {
+                provider: &prov,
+                model: &model,
+                diffusion,
+                latency_ms: started.elapsed().as_millis() as u64,
+                fell_back_from: passed_over,
+            },
             &err,
         );
         Err(err)
@@ -1797,6 +1997,7 @@ impl Client {
         is_probe: bool,
         name: &str,
         provider: &Provider,
+        api_key: Option<&str>,
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
@@ -1864,9 +2065,8 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             let started = Instant::now();
-            let api_key = provider.api_key();
+            let safe_url = redact_trace_url(&url, api_key);
             if self.verbose {
-                let safe_url = redact_secret(url.clone(), api_key.as_deref());
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
                     provider.model,
@@ -1874,7 +2074,7 @@ impl Client {
                 ));
             }
             let mut req = self.http.post(&url).timeout(timeout).json(&body);
-            if let Some(key) = api_key.as_deref() {
+            if let Some(key) = api_key {
                 req = req.bearer_auth(key);
             }
             let result = req.send().await;
@@ -1883,13 +2083,13 @@ impl Client {
                     let fast_fail = e.is_connect();
                     let err = ProviderError::Connect {
                         provider: name.into(),
-                        url: url.clone(),
+                        url: safe_url,
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
                         kind: ConnectKind::from_reqwest(&e),
                     };
                     if self.verbose {
-                        let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                        let safe_err = redact_secret(err.to_string(), api_key);
                         self.trace(format_args!("request to `{name}` failed: {safe_err}"));
                     }
                     // A refused connection will not heal in a few hundred ms; fail over fast.
@@ -1909,22 +2109,21 @@ impl Client {
                             .and_then(|v| v.to_str().ok())
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
-                            return self
-                                .read_stream(
-                                    name,
-                                    provider,
-                                    messages,
-                                    resp,
-                                    started,
-                                    reservation,
-                                    sink,
-                                )
-                                .await;
+                            let parsed = self.read_stream(name, provider, resp, sink).await?;
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            return self.finish(
+                                name,
+                                provider,
+                                Some(messages),
+                                parsed,
+                                latency_ms,
+                                reservation,
+                            );
                         }
                         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
                             provider: name.into(),
                             base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.to_string()),
+                            detail: collapse_whitespace(&e.without_url().to_string()),
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1935,7 +2134,14 @@ impl Client {
                         }
                         return Ok(c);
                     }
-                    if status == 400 && injected_stream_options {
+                    let wait = retry_after(&resp);
+                    let text = resp.text().await.unwrap_or_default();
+                    let redacted_raw = redact_secret(text, api_key);
+                    let error_body = summarize_http_body(&redacted_raw, api_key);
+                    if status == 400
+                        && injected_stream_options
+                        && is_stream_options_http_400(&redacted_raw, &error_body)
+                    {
                         self.trace(format_args!(
                             "provider `{name}` returned HTTP 400; stripping `stream_options` and retrying"
                         ));
@@ -1946,10 +2152,6 @@ impl Client {
                         injected_stream_options = false;
                         continue;
                     }
-                    let wait = retry_after(&resp);
-                    let text = resp.text().await.unwrap_or_default();
-                    let redacted_raw = redact_secret(text, api_key.as_deref());
-                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
                     let structured_output_rejection =
                         status == 400 && is_structured_output_http_400(&redacted_raw, &error_body);
                     if structured_output_rejection && rf_stage != RfStage::None {
@@ -1979,7 +2181,7 @@ impl Client {
                         continue;
                     }
                     if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                        let detail = verbose_http_body(&redacted_raw, api_key);
                         if !detail.is_empty() {
                             self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
                         }
@@ -1992,6 +2194,7 @@ impl Client {
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
                         structured_output_rejection,
+                        retry_after_ms: wait.map(|d| d.as_millis() as u64),
                     };
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
@@ -2072,17 +2275,13 @@ impl Client {
     }
 
     /// Read a `text/event-stream` completion, forwarding deltas to `sink`.
-    #[allow(clippy::too_many_arguments)]
     async fn read_stream(
         &self,
         name: &str,
         provider: &Provider,
-        messages: &[Message],
         mut resp: reqwest::Response,
-        started: Instant,
-        reservation: Option<Reservation<'_>>,
         sink: &mut dyn StreamSink,
-    ) -> Result<Completion, ProviderError> {
+    ) -> Result<ParsedResponse, ProviderError> {
         let malformed = |detail: String| ProviderError::Malformed {
             provider: name.into(),
             base_url: provider.base_url.clone(),
@@ -2096,7 +2295,7 @@ impl Client {
             let chunk = resp.chunk().await.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
-                    collapse_whitespace(&e.to_string())
+                    collapse_whitespace(&e.without_url().to_string())
                 ))
             })?;
             let at_eof = chunk.is_none();
@@ -2168,15 +2367,7 @@ impl Client {
                 "stream ended prematurely without [DONE] or finish_reason".into(),
             ));
         }
-        let latency_ms = started.elapsed().as_millis() as u64;
-        self.finish(
-            name,
-            provider,
-            Some(messages),
-            parsed,
-            latency_ms,
-            reservation,
-        )
+        Ok(parsed)
     }
 
     fn finish(
@@ -2230,6 +2421,112 @@ impl Client {
             fell_back_from: Vec::new(),
         })
     }
+
+    /// Query `GET {base_url}/models` on a single OpenAI-compatible provider.
+    ///
+    /// Applies a bounded 20-second default timeout unless `provider.timeout_secs` is set,
+    /// attaches bearer authentication when configured, and redacts credentials from
+    /// error messages and `--verbose` trace logs.
+    pub async fn list_models(
+        &self,
+        name: &str,
+        provider: &Provider,
+    ) -> Result<ModelList, ProviderError> {
+        let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+        let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(20));
+        let started = Instant::now();
+        let api_key = provider.api_key();
+        let safe_url = redact_trace_url(&url, api_key.as_deref());
+        if self.verbose {
+            self.trace(format_args!("GET {safe_url} provider={name}"));
+        }
+        let mut req = self.http.get(&url).timeout(timeout);
+        if let Some(key) = api_key.as_deref() {
+            req = req.bearer_auth(key);
+        }
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = ProviderError::Connect {
+                    provider: name.into(),
+                    url: safe_url,
+                    model: provider.model.clone(),
+                    api_key_env: provider.api_key_env.clone(),
+                    kind: ConnectKind::from_reqwest(&e),
+                };
+                if self.verbose {
+                    let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                    self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status().as_u16();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
+        if !resp.status().is_success() {
+            let wait = retry_after(&resp);
+            let text = resp.text().await.unwrap_or_default();
+            let redacted_raw = redact_secret(text, api_key.as_deref());
+            let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+            if self.verbose {
+                let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                if !detail.is_empty() {
+                    self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+                }
+            }
+            return Err(ProviderError::Http {
+                provider: name.into(),
+                status,
+                body: error_body,
+                base_url: crate::config::redact_url(&provider.base_url),
+                model: provider.model.clone(),
+                api_key_env: provider.api_key_env.clone(),
+                structured_output_rejection: false,
+                retry_after_ms: wait.map(|d| d.as_millis() as u64),
+            });
+        }
+        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
+            provider: name.into(),
+            base_url: crate::config::redact_url(&provider.base_url),
+            detail: redact_secret(
+                collapse_whitespace(&e.without_url().to_string()),
+                api_key.as_deref(),
+            ),
+        })?;
+        let parsed: ModelsResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
+                provider: name.into(),
+                base_url: crate::config::redact_url(&provider.base_url),
+                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+            })?;
+        let mut models: Vec<String> = parsed
+            .data
+            .into_iter()
+            .map(|entry| entry.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
+        Ok(ModelList { models, latency_ms })
+    }
+}
+
+/// Result of querying a provider's OpenAI-compatible `GET /models` endpoint.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
 }
 
 #[cfg(test)]
@@ -2373,6 +2670,21 @@ mod tests {
         let r = l.reserve(0.005).unwrap();
         r.commit(0.005);
         assert!((l.spent() - 0.005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ledger_fails_closed_on_non_finite_and_non_positive_limits() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -1.0] {
+            let l = Ledger::new(Some(bad));
+            assert!(
+                matches!(l.check(), Err(ProviderError::Budget { .. })),
+                "expected check() Budget error for limit {bad:?}"
+            );
+            assert!(
+                matches!(l.reserve(0.0), Err(ProviderError::Budget { .. })),
+                "expected reserve() Budget error for limit {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -2589,6 +2901,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(!e.is_transport());
         assert!(!e.is_structured_output_rejection());
@@ -2600,6 +2913,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: true,
+            retry_after_ms: None,
         };
         assert!(!e.is_transport());
         assert!(e.is_structured_output_rejection());
@@ -2611,6 +2925,7 @@ mod tests {
             model: "m".into(),
             api_key_env: None,
             structured_output_rejection: false,
+            retry_after_ms: None,
         };
         assert!(e.is_transport());
         let e = ProviderError::UnpricedBudget {
@@ -3169,6 +3484,52 @@ mod tests {
     }
 
     #[test]
+    fn verbose_http_body_redacts_token_patterns_before_truncation() {
+        let bearer = "bearer_echoed_secret_987654321";
+        let sk_key = "sk-proj-echoedSecretKey1234567890";
+        let header_key = "header_api_key_secret_12345";
+        let raw = format!(
+            "Authorization: Bearer {bearer}; key={sk_key}; x-api-key: {header_key}; api_key={header_key}"
+        );
+        let out = verbose_http_body(&raw, None);
+        assert!(!out.contains(bearer), "Bearer token leaked: {out}");
+        assert!(!out.contains(sk_key), "sk- key leaked: {out}");
+        assert!(!out.contains(header_key), "x-api-key leaked: {out}");
+        assert!(out.contains("Bearer [REDACTED]"), "{out}");
+        assert!(out.contains("x-api-key: [REDACTED]"), "{out}");
+        assert!(out.contains("api_key=[REDACTED]"), "{out}");
+
+        // A token straddling the 4096-byte boundary must be redacted before truncation.
+        let boundary_token = "sk-boundarySecretToken1234567890";
+        let boundary_raw = format!("{}{boundary_token}", "a".repeat(VERBOSE_BODY_MAX_BYTES - 8));
+        let boundary_out = verbose_http_body(&boundary_raw, None);
+        assert!(
+            !boundary_out.contains("sk-boundary"),
+            "partial boundary token leaked: {boundary_out}"
+        );
+        assert!(boundary_out.ends_with('…'));
+        assert!(boundary_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn redact_trace_url_strips_userinfo_query_secrets_and_api_key() {
+        assert_eq!(
+            redact_trace_url(
+                "https://alice:topsecret@api.example.com:8443/v1/chat/completions?api_key=querysecret&model=foo#frag",
+                None,
+            ),
+            "https://[REDACTED]@api.example.com:8443/v1/chat/completions?api_key=[REDACTED]&model=foo#frag"
+        );
+        assert_eq!(
+            redact_trace_url(
+                "https://alice:topsecret@api.example.com/v1/my-configured-secret/chat/completions?token=qtok&model=foo",
+                Some("my-configured-secret"),
+            ),
+            "https://[REDACTED]@api.example.com/v1/[REDACTED]/chat/completions?token=[REDACTED]&model=foo"
+        );
+    }
+
+    #[test]
     fn with_fresh_ledger_preserves_verbose_flag() {
         let p = Provider {
             base_url: "http://127.0.0.1:1/v1".into(),
@@ -3249,6 +3610,63 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn http_400_classifier_matches_stream_options_rejections_and_ignores_unrelated_errors() {
+        let classify = |raw: &str, secret: Option<&str>| {
+            let redacted = redact_secret(raw.to_string(), secret);
+            let summary = summarize_http_body(&redacted, secret);
+            is_stream_options_http_400(&redacted, &summary)
+        };
+
+        // Positive cases: JSON error messages, param/code fields, FastAPI detail arrays, plain text.
+        for raw in [
+            r#"{"error":{"message":"unknown field: stream_options"}}"#,
+            r#"{"error":{"message":"STREAM_OPTIONS is not supported"}}"#,
+            r#"{"error":{"message":"stream options are not allowed"}}"#,
+            r#"{"error":{"message":"include_usage true unsupported"}}"#,
+            r#"{"error":{"message":"include usage is unavailable for this model"}}"#,
+            r#"{"error":{"message":"Invalid value","param":"stream_options"}}"#,
+            r#"{"error":{"message":"Unsupported parameter","code":"invalid_include_usage"}}"#,
+            r#"{"param":"stream_options","message":"bad request"}"#,
+            r#"{"detail":[{"loc":["body","stream_options"],"msg":"Extra inputs are not permitted"}]}"#,
+            r#"{"detail":[{"loc":["body","stream_options","include_usage"],"msg":"not supported"}]}"#,
+            "Bad Request: stream_options is not allowed",
+        ] {
+            assert!(classify(raw, None), "expected stream_options match: {raw}");
+        }
+
+        // Signal appearing past summarize_http_body's 160-char truncation still matches raw JSON.
+        let long_json = format!(
+            r#"{{"error":{{"message":"{} stream_options is unsupported"}}}}"#,
+            "x".repeat(200)
+        );
+        assert!(classify(&long_json, None));
+
+        // Negative cases: unrelated 400 errors, response_format errors, empty bodies, HTML pages.
+        for raw in [
+            r#"{"error":{"message":"invalid prompt"}}"#,
+            r#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#,
+            r#"{"error":{"message":"response_format unsupported"}}"#,
+            r#"{"error":{"message":"json_schema not supported","param":"response_format"}}"#,
+            r#"{"detail":[{"loc":["body","temperature"],"msg":"Input should be less than or equal to 2"}]}"#,
+            "context length exceeded",
+            "<!DOCTYPE html><html><head><title>400 Bad Request</title></head><body>stream_options</body></html>",
+            "",
+            "   ",
+        ] {
+            assert!(
+                !classify(raw, None),
+                "expected unrelated 400 not to match stream_options: {raw}"
+            );
+        }
+
+        // Secret containing a signal word is redacted before classification.
+        assert!(!classify(
+            r#"{"error":{"message":"Invalid key sk-stream_options-secret","param":"api_key"}}"#,
+            Some("sk-stream_options-secret")
+        ));
+    }
+
     #[tokio::test]
     async fn structured_output_400_failover_does_not_trigger_cooldown() {
         let primary = MockServer::start(|n| {
@@ -3308,6 +3726,7 @@ mod tests {
                 model: "inclusionai/llada2.1-flash".into(),
                 api_key_env: Some("ZENMUX_API_KEY".into()),
                 structured_output_rejection: false,
+                retry_after_ms: None,
             }
             .to_string()
         };
@@ -3456,6 +3875,7 @@ mod tests {
                         model: "m".into(),
                         api_key_env: Some("ZENMUX_API_KEY".into()),
                         structured_output_rejection: false,
+                        retry_after_ms: None,
                     },
                 ),
             ],
@@ -4142,6 +4562,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrelated_streaming_http_400_fails_fast_without_poisoning_stream_options_cache() {
+        let server = MockServer::start_with_handler(|n, _| {
+            if n == 1 {
+                (400, json!({"error": {"message": "invalid prompt"}}))
+            } else {
+                (200, ok_completion_body("healthy"))
+            }
+        });
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        let msgs = [Message::user("hi")];
+        let mut sink = |_: &str| {};
+
+        // Unrelated HTTP 400 fails fast in a single POST without stripping stream_options.
+        let err = client
+            .chat_stream(&msgs, &ChatOptions::default(), &mut sink)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 400, .. }));
+        assert_eq!(server.count(), 1);
+
+        // Subsequent healthy streaming request on a shared-cache client still sends stream_options.
+        let c = client
+            .with_fresh_ledger()
+            .chat_stream(&msgs, &ChatOptions::default(), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(c.text, "healthy");
+        assert_eq!(server.count(), 2);
+
+        let reqs = server.recorded.lock().unwrap();
+        assert_eq!(reqs[0]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[1]["stream_options"], json!({ "include_usage": true }));
+    }
+
+    #[tokio::test]
+    async fn streaming_structured_output_http_400_downgrades_response_format_without_stripping_stream_options(
+    ) {
+        let server = MockServer::start_with_handler(|_, raw| {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            let rf_type = req
+                .get("response_format")
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str);
+            if rf_type == Some("json_schema") {
+                (
+                    400,
+                    json!({"error": {"message": "json_schema not supported"}}),
+                )
+            } else {
+                (200, ok_completion_body(r#"{"ok":true}"#))
+            }
+        });
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&server.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        let msgs = [Message::user("hi")];
+        let opts = schema_chat_options();
+        let mut sink = |_: &str| {};
+
+        // First call downgrades json_schema -> json_object directly in 2 POSTs while preserving stream_options.
+        client.chat_stream(&msgs, &opts, &mut sink).await.unwrap();
+        assert_eq!(server.count(), 2);
+
+        // Follow-up call starts at json_object and still sends stream_options.
+        client
+            .with_fresh_ledger()
+            .chat_stream(&msgs, &opts, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(server.count(), 3);
+
+        let reqs = server.recorded.lock().unwrap();
+        assert_eq!(reqs[0]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[0]["response_format"]["type"], "json_schema");
+        assert_eq!(reqs[1]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[1]["response_format"]["type"], "json_object");
+        assert_eq!(reqs[2]["stream_options"], json!({ "include_usage": true }));
+        assert_eq!(reqs[2]["response_format"]["type"], "json_object");
+    }
+
+    #[tokio::test]
     async fn capability_cache_expires_after_ttl_and_reprobes() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let upgraded = Arc::new(AtomicBool::new(false));
@@ -4298,5 +4807,486 @@ mod tests {
         assert!(matches!(e2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
         assert!(p1.count() > p1_after_first);
         assert!(p2.count() > p2_after_first);
+    }
+
+    #[test]
+    fn provider_error_redacts_base_url_credentials_in_404_malformed_and_all_failed() {
+        let cred_url =
+            "https://alice:topsecret@api.example.com/v1?api_key=sk-query-1234&token=tok-5678&model=llada";
+
+        let http_404 = ProviderError::Http {
+            provider: "custom".into(),
+            status: 404,
+            body: "not found".into(),
+            base_url: cred_url.into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+            retry_after_ms: None,
+        };
+        let http_msg = http_404.to_string();
+        assert!(!http_msg.contains("alice"));
+        assert!(!http_msg.contains("topsecret"));
+        assert!(!http_msg.contains("sk-query-1234"));
+        assert!(!http_msg.contains("tok-5678"));
+        assert!(http_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let malformed = ProviderError::Malformed {
+            provider: "custom".into(),
+            base_url: cred_url.into(),
+            detail: "expected value at line 1 column 1".into(),
+        };
+        let malformed_msg = malformed.to_string();
+        assert!(!malformed_msg.contains("alice"));
+        assert!(!malformed_msg.contains("topsecret"));
+        assert!(!malformed_msg.contains("sk-query-1234"));
+        assert!(!malformed_msg.contains("tok-5678"));
+        assert!(malformed_msg.contains(
+            "base_url `https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada`"
+        ));
+
+        let all_failed = ProviderError::AllFailed {
+            attempts: vec![("p1".into(), http_404), ("p2".into(), malformed)],
+        };
+        let all_msg = all_failed.to_string();
+        assert!(!all_msg.contains("alice"));
+        assert!(!all_msg.contains("topsecret"));
+        assert!(!all_msg.contains("sk-query-1234"));
+        assert!(!all_msg.contains("tok-5678"));
+        assert!(all_msg.contains(
+            "https://[REDACTED]@api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&model=llada"
+        ));
+
+        // Uncredentialed URLs remain verbatim.
+        let clean = ProviderError::Http {
+            provider: "local".into(),
+            status: 404,
+            body: String::new(),
+            base_url: "http://127.0.0.1:30000/v1?model=llada".into(),
+            model: "llada".into(),
+            api_key_env: None,
+            structured_output_rejection: false,
+            retry_after_ms: None,
+        };
+        assert!(clean
+            .to_string()
+            .contains("base_url `http://127.0.0.1:30000/v1?model=llada`"));
+    }
+
+    #[test]
+    fn log_prompt_prefix_bounds_single_and_multi_message_prompts() {
+        // Single user message stops at the exact char bound (including multi-byte UTF-8).
+        let single = [
+            Message::system("system prompt ignored when user exists"),
+            Message::user("héllo 🚀 world"),
+        ];
+        assert_eq!(Client::log_prompt_prefix(&single, 0), "");
+        assert_eq!(Client::log_prompt_prefix(&single, 5), "héllo");
+        assert_eq!(Client::log_prompt_prefix(&single, 7), "héllo 🚀");
+        assert_eq!(
+            Client::log_prompt_prefix(&single, 100),
+            Client::log_prompt_text(&single)
+        );
+
+        // Multiple user messages match prefixes of `log_prompt_text` across "\n\n" boundaries.
+        let multi = [
+            Message::system("ignored"),
+            Message::user("abc"),
+            Message {
+                role: "assistant".into(),
+                content: "ignored".into(),
+            },
+            Message::user("defg"),
+            Message::user("hij"),
+        ];
+        let full = Client::log_prompt_text(&multi);
+        assert_eq!(full, "abc\n\ndefg\n\nhij");
+        for limit in 0..=full.chars().count() + 2 {
+            let expected: String = full.chars().take(limit).collect();
+            assert_eq!(
+                Client::log_prompt_prefix(&multi, limit),
+                expected,
+                "limit={limit}"
+            );
+        }
+
+        // Fallback when no user messages exist includes all messages in order.
+        let no_user = [
+            Message::system("sys1"),
+            Message {
+                role: "assistant".into(),
+                content: "asst2".into(),
+            },
+        ];
+        assert_eq!(Client::log_prompt_prefix(&no_user, 7), "sys1\n\na");
+        assert_eq!(
+            Client::log_prompt_prefix(&no_user, 50),
+            Client::log_prompt_text(&no_user)
+        );
+    }
+
+    static KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for &(key, val) in vars {
+                prev.push((key, std::env::var_os(key)));
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in self.prev.drain(..).rev() {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn write_test_keys_file(path: &std::path::Path, entries: &[(&str, &str)]) {
+        let map: std::collections::BTreeMap<&str, &str> = entries.iter().copied().collect();
+        std::fs::write(path, serde_json::to_string(&map).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn client_snapshots_keys_file_for_auth_and_log_redaction_without_rereading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        let log_path = dir.path().join("logs.jsonl");
+        let secret = "sk-snap-secret-9999";
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_SNAP_KEY", secret)]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_auth = format!("authorization: bearer {secret}");
+        let server = tokio::spawn(async move {
+            let responses = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"choices\":[{{\"message\":{{\"content\":\"echo {secret}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":2}}}}"
+                ),
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nrejected key {secret}"
+                ),
+            ];
+            for resp in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    req.contains(&expected_auth),
+                    "expected snapshotted bearer token in request, got:\n{req}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger = Arc::new(crate::logs::RequestLogger::new(
+            log_path.clone(),
+            crate::logs::LogSource::Cli,
+            crate::config::LogContentMode::Full,
+            512,
+            true,
+        ));
+        let mut p = stub_provider(&format!("http://{addr}/v1"));
+        p.api_key_env = Some("MERCURY_TEST_SNAP_KEY".into());
+
+        let mut client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_SNAP_KEY", None),
+            ]);
+            let client =
+                Client::new(vec![("p".into(), p)], Ledger::new(None)).with_logger(Some(logger));
+            // Remove keys.json after Client::new; subsequent chat/logging must use the snapshot.
+            std::fs::remove_file(&keys_path).unwrap();
+            client
+        };
+        client.max_retries = 0;
+
+        let ok = client
+            .chat(
+                &[Message::user(format!("prompt with {secret}"))],
+                &ChatOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(ok.text.contains(secret));
+
+        let err = client
+            .chat(
+                &[Message::user(format!("error prompt {secret}"))],
+                &ChatOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains(secret));
+
+        server.await.unwrap();
+        // Drop client (the sole owner of the logger Arc) so RequestLogger flushes to disk.
+        drop(client);
+
+        let entries = crate::logs::read_entries(&log_path).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let ok_entry = &entries[0];
+        assert_eq!(ok_entry.status, crate::logs::LogStatus::Ok);
+        let ok_prompt = ok_entry.prompt.as_deref().unwrap();
+        let ok_response = ok_entry.response.as_deref().unwrap();
+        assert!(
+            !ok_prompt.contains(secret),
+            "prompt leaked secret: {ok_prompt}"
+        );
+        assert!(ok_prompt.contains("[REDACTED]"));
+        assert!(
+            !ok_response.contains(secret),
+            "response leaked secret: {ok_response}"
+        );
+        assert!(ok_response.contains("[REDACTED]"));
+
+        let err_entry = &entries[1];
+        assert_eq!(err_entry.status, crate::logs::LogStatus::Error);
+        let err_prompt = err_entry.prompt.as_deref().unwrap();
+        let err_summary = err_entry.error.as_deref().unwrap();
+        assert!(
+            !err_prompt.contains(secret),
+            "error prompt leaked secret: {err_prompt}"
+        );
+        assert!(err_prompt.contains("[REDACTED]"));
+        assert!(
+            !err_summary.contains(secret),
+            "error summary leaked secret: {err_summary}"
+        );
+    }
+
+    #[test]
+    fn client_snapshots_env_var_over_keys_file_and_deduplicates_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(
+            &keys_path,
+            &[
+                ("MERCURY_TEST_PREC_ENV", "sk-from-store-1111"),
+                ("MERCURY_TEST_PREC_STORE", "  sk-from-store-2222  "),
+                ("MERCURY_TEST_PREC_DUP", "sk-from-env-1111"),
+            ],
+        );
+
+        let mut p_env = provider();
+        p_env.api_key_env = Some("MERCURY_TEST_PREC_ENV".into());
+        let mut p_store = provider();
+        p_store.api_key_env = Some("MERCURY_TEST_PREC_STORE".into());
+        let mut p_dup = provider();
+        p_dup.api_key_env = Some("MERCURY_TEST_PREC_DUP".into());
+        let p_none = provider();
+
+        let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[
+            ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+            ("MERCURY_TEST_PREC_ENV", Some("sk-from-env-1111")),
+            ("MERCURY_TEST_PREC_STORE", Some("   ")),
+            ("MERCURY_TEST_PREC_DUP", None),
+        ]);
+
+        let client = Client::new(
+            vec![
+                ("p_env".into(), p_env),
+                ("p_store".into(), p_store),
+                ("p_dup".into(), p_dup),
+                ("p_none".into(), p_none),
+            ],
+            Ledger::new(None),
+        );
+
+        assert_eq!(
+            client.candidate_keys.as_ref(),
+            &[
+                Some("sk-from-env-1111".to_string()),
+                Some("sk-from-store-2222".to_string()),
+                Some("sk-from-env-1111".to_string()),
+                None,
+            ]
+        );
+        assert_eq!(
+            client.candidate_secrets(),
+            &[
+                "sk-from-env-1111".to_string(),
+                "sk-from-store-2222".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn client_clone_profile_and_fresh_ledger_preserve_snapshotted_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_CLONE_KEY", "sk-clone-3333")]);
+
+        let mut p = provider();
+        p.api_key_env = Some("MERCURY_TEST_CLONE_KEY".into());
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+
+        let client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_CLONE_KEY", None),
+            ]);
+            let client = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+            std::fs::remove_file(&keys_path).unwrap();
+            client
+        };
+
+        let derived = [
+            client.clone(),
+            client.with_profile("fast").unwrap(),
+            client.with_optional_profile(Some("fast")).unwrap(),
+            client.with_fresh_ledger(),
+        ];
+        for next in derived {
+            assert_eq!(
+                next.candidate_keys.as_ref(),
+                &[Some("sk-clone-3333".to_string())]
+            );
+            assert_eq!(next.candidate_secrets(), &["sk-clone-3333".to_string()]);
+            assert!(Arc::ptr_eq(&client.candidate_keys, &next.candidate_keys));
+            assert!(Arc::ptr_eq(
+                &client.candidate_secrets,
+                &next.candidate_secrets
+            ));
+        }
+    }
+
+    type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    fn start_models_server(status: u16, body: &'static str) -> (String, RecordedModelRequests) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.strip_prefix("authorization:").or_else(|| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| &line["authorization:".len()..])
+                    }) {
+                        auth = Some(v.trim().to_string());
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push((request_line.trim().to_string(), auth));
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_sorts_dedups_and_sends_bearer_auth() {
+        let (url, seen) = start_models_server(
+            200,
+            r#"{"object":"list","data":[{"id":"z-model"},{"id":"a-model"},{"id":"a-model"},{"id":"   "}]}"#,
+        );
+        let env_var = "MERCURY_TEST_LIST_MODELS_KEY";
+        std::env::set_var(env_var, "sk-test-models-secret");
+        let mut provider = stub_provider(&format!("{url}/"));
+        provider.api_key_env = Some(env_var.into());
+
+        let client = Client::new(vec![("stub".into(), provider.clone())], Ledger::new(None));
+        let list = client.list_models("stub", &provider).await.unwrap();
+        std::env::remove_var(env_var);
+
+        assert_eq!(list.models, vec!["a-model", "z-model"]);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].0.starts_with("GET /v1/models "),
+            "unexpected request line: {}",
+            requests[0].0
+        );
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("Bearer sk-test-models-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_handles_http_404_500_malformed_and_redacts_secrets() {
+        let (url_404, _) = start_models_server(404, r#"{"error":{"message":"not found"}}"#);
+        let p404 = stub_provider(&url_404);
+        let client = Client::new(vec![("p404".into(), p404.clone())], Ledger::new(None));
+        let err = client.list_models("p404", &p404).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 404, .. }));
+
+        let (url_500, _) =
+            start_models_server(500, r#"{"error":{"message":"leaked sk-secret-5000 boom"}}"#);
+        let env_var = "MERCURY_TEST_LIST_MODELS_REDACT_KEY";
+        std::env::set_var(env_var, "sk-secret-5000");
+        let mut p500 = stub_provider(&url_500.replace("http://", "http://user:topsecret@"));
+        p500.api_key_env = Some(env_var.into());
+        let err500 = client.list_models("p500", &p500).await.unwrap_err();
+        std::env::remove_var(env_var);
+        let msg = err500.to_string();
+        assert!(matches!(err500, ProviderError::Http { status: 500, .. }));
+        assert!(!msg.contains("sk-secret-5000"), "secret leaked: {msg}");
+        assert!(!msg.contains("topsecret"), "url creds leaked: {msg}");
+
+        let (url_bad, _) = start_models_server(200, r#"{"unexpected": true}"#);
+        let pbad = stub_provider(&url_bad);
+        let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
+        assert!(matches!(err_bad, ProviderError::Malformed { .. }));
     }
 }

@@ -86,6 +86,71 @@ impl MockServer {
         }
     }
 
+    pub(crate) fn start_concurrent_with_handler(
+        handler: impl Fn(u64, &str) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicU64::new(0));
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits_bg = hits.clone();
+        let recorded_bg = recorded.clone();
+        let handler = Arc::new(handler);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let hits_bg = hits_bg.clone();
+                let recorded_bg = recorded_bg.clone();
+                let handler = handler.clone();
+                std::thread::spawn(move || {
+                    let Ok(clone) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(clone);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                    }
+                    let mut body_str = String::new();
+                    if len > 0 {
+                        let mut body = vec![0; len];
+                        if reader.read_exact(&mut body).is_ok() {
+                            if let Ok(req) = serde_json::from_slice::<Value>(&body) {
+                                recorded_bg.lock().unwrap().push(req);
+                            }
+                            body_str = String::from_utf8_lossy(&body).into_owned();
+                        }
+                    }
+                    let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (status, resp) = handler(n, &body_str);
+                    let reason = if status == 200 { "OK" } else { "X" };
+                    let text = resp.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+
+        Self {
+            url,
+            hits,
+            recorded,
+        }
+    }
+
     pub(crate) fn start_ok(reply_text: impl Into<String>) -> Self {
         let reply_text = reply_text.into();
         Self::start(move |_| (200, ok_completion_body(&reply_text)))
@@ -121,13 +186,15 @@ pub(crate) fn stub_provider(url: &str) -> Provider {
     }
 }
 
+/// Build a `Client` wired to an existing `MockServer` URL.
+pub(crate) fn mock_client_for_url(url: &str) -> Client {
+    Client::new(vec![("stub".into(), stub_provider(url))], Ledger::new(None))
+}
+
 /// Start an OK `MockServer` and return a `Client` wired to it along with the recorded request bodies.
 pub(crate) fn mock_client(reply_text: &str) -> (Client, Arc<Mutex<Vec<Value>>>) {
     let server = MockServer::start_ok(reply_text);
-    let client = Client::new(
-        vec![("stub".into(), stub_provider(&server.url))],
-        Ledger::new(None),
-    );
+    let client = mock_client_for_url(&server.url);
     (client, server.recorded)
 }
 

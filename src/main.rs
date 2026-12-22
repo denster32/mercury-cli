@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
-use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,17 +12,22 @@ use serde_json::{json, Value};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
+use mercury::cache::ResponseCache;
 use mercury::config::{self, Config};
+use mercury::init_wizard;
+use mercury::keys::{self, KeySource};
 use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
-    self, DryRunPreview, ExecOverrides, FileJob, FileTask, RunOptions, RunReport, VerifyOptions,
-    VerifyReport,
+    self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
+    RunReport, VerifyOptions, VerifyReport,
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
-use mercury::UsageError;
+use mercury::undo;
+use mercury::watch::{self, WatchState};
+use mercury::{ErrorInfo, UsageError};
 
 /// Exit codes are part of the agent-facing contract.
 mod exit {
@@ -31,6 +36,9 @@ mod exit {
     pub const USAGE: u8 = 2;
     pub const VERIFY_FAILED: u8 = 3;
     pub const PARTIAL: u8 = 4;
+    pub const SIGINT: u8 = 130;
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub const SIGTERM: u8 = 143;
 }
 
 #[derive(Parser)]
@@ -38,7 +46,7 @@ mod exit {
     name = "mercury",
     version,
     about = "Fast, cheap code-generation worker for AI agents (diffusion LLMs first, any OpenAI-compatible API as fallback)",
-    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated\n\
+    after_help = "Exit codes: 0 ok · 1 error · 2 usage · 3 verify failed (changes rolled back) · 4 some jobs failed or output truncated · 130 SIGINT · 143 SIGTERM\n\
 Docs: https://github.com/denster32/mercury-cli#readme"
 )]
 struct Cli {
@@ -85,7 +93,7 @@ struct Global {
     )]
     verbose: bool,
     /// Stop issuing requests once this invocation has spent this many USD.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, allow_hyphen_values = true, value_parser = parse_max_cost)]
     max_cost: Option<f64>,
     /// Max concurrent requests.
     #[arg(short = 'j', long, global = true)]
@@ -110,6 +118,15 @@ struct Global {
     /// Disable persisting request records to the JSONL log file for this invocation. Respects MERCURY_NO_LOG.
     #[arg(long, global = true)]
     no_log: bool,
+    /// Disable live progress updates on stderr.
+    #[arg(long, global = true)]
+    no_progress: bool,
+    /// Reuse cached completions on disk for identical requests. Respects MERCURY_CACHE.
+    #[arg(long, global = true, conflicts_with = "no_cache")]
+    cache: bool,
+    /// Bypass the disk response cache for this invocation (overrides MERCURY_CACHE and config).
+    #[arg(long, global = true, conflicts_with = "cache")]
+    no_cache: bool,
 }
 
 #[derive(Subcommand)]
@@ -137,17 +154,21 @@ enum Command {
         schema: Option<String>,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, or --output.
+        /// Print text as it arrives (SSE). Not combinable with --code, --schema, --json, --output, or --dry-run.
         #[arg(long, conflicts_with_all = ["code", "schema"])]
         stream: bool,
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
     },
-    /// Apply one instruction to one or more files (in parallel). Prints diffs unless --write.
+    /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
+        /// Target file, directory, or glob patterns to edit (`-` reads a single file from stdin and writes the edited code to stdout).
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
+        #[arg(long, value_name = "PATH")]
+        filename: Option<PathBuf>,
         /// The change to make (`-` reads it from stdin).
         #[arg(short, long)]
         instruction: String,
@@ -163,7 +184,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the edit system prompt.
@@ -181,10 +202,14 @@ enum Command {
         #[command(flatten)]
         apply: ApplyArgs,
     },
-    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files (in parallel).
+    /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        #[arg(required = true)]
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files/directories to watch when --watch is set, defaulting to `.`).
+        #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
+        /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
+        #[arg(long, value_name = "PATH")]
+        filename: Option<PathBuf>,
         /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
@@ -193,7 +218,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target, --context, or --watch directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -204,6 +229,12 @@ enum Command {
         no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Poll files/directories for saves containing the fill marker and run fills automatically.
+        #[arg(long)]
+        watch: bool,
+        /// Polling interval in milliseconds for --watch (default: 400, minimum: 100).
+        #[arg(long, default_value_t = watch::DEFAULT_INTERVAL_MS)]
+        interval_ms: u64,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -238,8 +269,18 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         runs: u32,
     },
-    /// List configured providers (with -v, also extra request fields and profile values).
-    Providers,
+    /// List configured providers (with -v, also extra request fields and profile values; with --models, also query live models).
+    Providers {
+        /// Query each ready provider's `/models` endpoint and include live model summaries.
+        #[arg(long)]
+        models: bool,
+    },
+    /// List live models advertised by configured providers (`GET {base_url}/models`).
+    Models {
+        /// Filter model IDs by case-insensitive substring (repeatable; all terms must match).
+        #[arg(long = "query", value_name = "TERM")]
+        query: Vec<String>,
+    },
     /// Inspect resolved config paths, merged settings, and effective sources offline.
     Config {
         #[command(subcommand)]
@@ -247,15 +288,18 @@ enum Command {
     },
     /// Write a starter config (./.mercury.toml, --config PATH, or the global config with --global), or register mercury in an MCP host config with --mcp.
     Init {
-        /// Write to the global config path (~/.config/mercury/config.toml, ~/.cursor/mcp.json, or ~/.claude.json).
+        /// Write to the global config path (~/.config/mercury/config.toml, ~/.claude.json, ~/.cursor/mcp.json, ~/.gemini/settings.json, or ~/.config/zed/settings.json; not supported with --mcp vscode).
         #[arg(long)]
         global: bool,
         /// Overwrite an existing config file or differing `mercury` MCP server entry.
         #[arg(long)]
         force: bool,
-        /// Register `mercury mcp` in a host MCP config (claude, codex, or cursor).
+        /// Register `mercury mcp` in a host MCP config (claude, codex, cursor, vscode, windsurf, gemini, or zed).
         #[arg(long, value_enum, value_name = "HOST")]
         mcp: Option<McpHost>,
+        /// Skip interactive prompts and write the static starter config template.
+        #[arg(short = 'y', long, visible_alias = "yes")]
+        non_interactive: bool,
     },
     /// Inspect, filter, summarize, or clear the JSONL request log.
     Logs {
@@ -271,6 +315,22 @@ enum Command {
         #[arg(long)]
         stats: bool,
     },
+    /// Manage stored provider API keys in a 0o600 user file.
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+    },
+    /// Inspect or clear the disk response cache.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+    /// Restore files modified by the most recent write run in this workspace.
+    Undo {
+        /// Overwrite files even if they changed on disk after mercury wrote them.
+        #[arg(long)]
+        force: bool,
+    },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
     Completions {
@@ -280,11 +340,39 @@ enum Command {
 }
 
 #[derive(Subcommand, Clone, Debug)]
+enum KeysAction {
+    /// Save an API key for a provider or environment variable name (prompts with hidden input, or reads piped stdin).
+    Set {
+        /// Provider name (e.g. zenmux, openrouter) or environment variable name (e.g. ZENMUX_API_KEY).
+        name: String,
+    },
+    /// List stored API keys with masked previews and active source status.
+    List,
+    /// Remove a stored API key by provider or environment variable name.
+    Remove {
+        /// Provider name (e.g. zenmux, openrouter) or environment variable name (e.g. ZENMUX_API_KEY).
+        name: String,
+    },
+    /// Print the resolved key store file path and whether it exists.
+    Path,
+}
+
+#[derive(Subcommand, Clone, Debug)]
 enum LogsAction {
     /// Print the resolved request log file path.
     Path,
     /// Remove the request log file.
     Clear,
+}
+
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheAction {
+    /// Show cache entry counts, disk usage, and TTL settings.
+    Stats,
+    /// Remove all cached response files.
+    Clear,
+    /// Print the resolved cache directory path.
+    Path,
 }
 
 #[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,9 +395,18 @@ struct ApplyArgs {
     /// Write changes to disk (default: print a unified diff).
     #[arg(short, long)]
     write: bool,
-    /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write.
+    /// Interactively confirm each changed file's diff before writing (requires a TTY; conflicts with --write and --json).
+    #[arg(long, conflicts_with = "write")]
+    confirm: bool,
+    /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write unless --confirm is set.
     #[arg(long)]
     verify: Option<String>,
+    /// Refuse to write if any target file has uncommitted or untracked git changes.
+    #[arg(long)]
+    require_clean_git: bool,
+    /// Skip saving a pre-write undo snapshot for this run.
+    #[arg(long)]
+    no_undo: bool,
     #[command(flatten)]
     timeout: VerifyTimeoutArgs,
 }
@@ -330,8 +427,15 @@ fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
         let Some((k, v)) = item.split_once('=') else {
             return Err(UsageError::new(format!("--extra expects KEY=VALUE, got `{item}`")).into());
         };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(UsageError::new(format!(
+                "--extra expects non-empty KEY in KEY=VALUE, got `{item}`"
+            ))
+            .into());
+        }
         let value = serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()));
-        map.insert(k.trim().to_string(), value);
+        map.insert(key.to_string(), value);
     }
     Ok(map)
 }
@@ -345,21 +449,53 @@ fn read_stdin() -> Result<String> {
 struct Ctx {
     cfg: Config,
     g: Global,
+    shutdown: ops::ShutdownRx,
 }
 
 impl Ctx {
-    fn logger(&self, source: LogSource) -> Option<Arc<RequestLogger>> {
-        if self.g.no_log || no_log_env() || !self.cfg.logging.enabled {
-            return None;
+    fn logging_enabled(&self) -> bool {
+        !self.g.no_log && !config::no_log_env() && self.cfg.logging.enabled
+    }
+
+    fn cache_enabled(&self) -> bool {
+        if self.g.no_cache {
+            false
+        } else if self.g.cache {
+            true
+        } else if let Some(env_val) = config::cache_env() {
+            env_val
+        } else {
+            self.cfg.cache.enabled
         }
-        let path = self.cfg.resolve_log_path()?;
-        Some(Arc::new(RequestLogger::new(
+    }
+
+    fn response_cache(&self) -> Result<Option<Arc<ResponseCache>>> {
+        if !self.cache_enabled() || self.g.dry_run {
+            return Ok(None);
+        }
+        let Some(dir) = self.cfg.resolve_cache_dir()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(ResponseCache::new(
+            dir,
+            self.cfg.cache.ttl_secs,
+        ))))
+    }
+
+    fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
+        if !self.logging_enabled() {
+            return Ok(None);
+        }
+        let Some(path) = self.cfg.resolve_log_path()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(RequestLogger::new(
             path,
             source,
             self.cfg.logging.content,
             self.cfg.logging.max_chars,
             self.g.quiet,
-        )))
+        ))))
     }
 
     fn client(&self) -> Result<Client> {
@@ -367,13 +503,15 @@ impl Ctx {
     }
 
     fn client_with_source(&self, source: LogSource) -> Result<Client> {
-        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         let extra = parse_extra(&self.g.extra)?;
+        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
         for (_, p) in candidates.iter_mut() {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source));
+        let mut client = Client::new(candidates, ledger)
+            .with_logger(self.logger(source)?)
+            .with_cache(self.response_cache()?);
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -403,6 +541,35 @@ struct GenJsonOutput<'a> {
     output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     written: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(flatten)]
+    error_info: Option<ErrorInfo>,
+}
+
+impl<'a> GenJsonOutput<'a> {
+    fn new(
+        result: &'a tasks::GenResult,
+        output_path: Option<String>,
+        written: Option<bool>,
+    ) -> Self {
+        let (error, error_info) = if result.truncated {
+            (
+                Some(mercury::OUTPUT_TRUNCATED_MSG.to_string()),
+                Some(ErrorInfo::output_truncated()),
+            )
+        } else {
+            (None, None)
+        };
+        Self {
+            ok: !result.truncated,
+            result,
+            output_path,
+            written,
+            error,
+            error_info,
+        }
+    }
 }
 
 fn fmt_cost(c: Option<f64>) -> String {
@@ -445,12 +612,28 @@ fn print_verify_status(verify: Option<&VerifyReport>) {
     write_verify_status(verify, &mut std::io::stderr());
 }
 
-fn is_length_truncation_error(err: Option<&str>) -> bool {
-    err.is_some_and(|e| e.contains("finish_reason=length"))
+async fn write_failed_out(
+    path: Option<&Path>,
+    dry_run: bool,
+    raw_lines: &[String],
+    results: &[Value],
+) -> Option<anyhow::Error> {
+    let path = path.filter(|_| !dry_run)?;
+    let content = batch::failed_jsonl(raw_lines, results);
+    ops::write_atomic(path, &content)
+        .await
+        .with_context(|| format!("writing --failed-out {}", path.display()))
+        .err()
+}
+
+fn is_length_truncation_error(error_code: Option<&str>, err: Option<&str>) -> bool {
+    error_code == Some("output_truncated")
+        || err.is_some_and(|e| e.contains("finish_reason=length"))
 }
 
 fn is_batch_result_truncated(r: &Value) -> bool {
-    r["truncated"].as_bool().unwrap_or(false) || is_length_truncation_error(r["error"].as_str())
+    r["truncated"].as_bool().unwrap_or(false)
+        || is_length_truncation_error(r["error_code"].as_str(), r["error"].as_str())
 }
 
 fn classify_exit(
@@ -474,20 +657,228 @@ fn no_color_env() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
 }
 
-fn no_log_env() -> bool {
-    std::env::var("MERCURY_NO_LOG").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 fn should_color(choice: ColorChoice, is_tty: bool, no_color: bool) -> bool {
     match choice {
         ColorChoice::Always => true,
         ColorChoice::Never => false,
         ColorChoice::Auto => is_tty && !no_color,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmAction {
+    Yes,
+    No,
+    All,
+    Quit,
+}
+
+fn parse_confirm_reply(line: &str) -> Option<ConfirmAction> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "" | "n" | "no" => Some(ConfirmAction::No),
+        "y" | "yes" => Some(ConfirmAction::Yes),
+        "a" | "all" => Some(ConfirmAction::All),
+        "q" | "quit" => Some(ConfirmAction::Quit),
+        _ => None,
+    }
+}
+
+struct ConfirmCandidate<'a> {
+    path: &'a str,
+    ok: bool,
+    changed: bool,
+    diff: &'a str,
+}
+
+fn confirm_candidates(
+    entries: &[ConfirmCandidate<'_>],
+    color: bool,
+    input: &mut impl BufRead,
+    err: &mut impl Write,
+) -> Vec<bool> {
+    let mut selected = vec![false; entries.len()];
+    let mut approve_all = false;
+    let mut line = String::new();
+    for (idx, item) in entries.iter().enumerate() {
+        if !item.ok || !item.changed {
+            continue;
+        }
+        if approve_all {
+            selected[idx] = true;
+            continue;
+        }
+        if color {
+            let _ = write!(err, "{}", tasks::colorize_diff(item.diff));
+        } else {
+            let _ = write!(err, "{}", item.diff);
+        }
+        if !item.diff.ends_with('\n') {
+            let _ = writeln!(err);
+        }
+        let (added, removed) = tasks::diff_stats(item.diff);
+        loop {
+            let _ = write!(
+                err,
+                "Apply changes to {} (+{added}/-{removed})? [y/N/a/q] ",
+                item.path
+            );
+            let _ = err.flush();
+            line.clear();
+            match input.read_line(&mut line) {
+                Ok(0) | Err(_) => return selected,
+                Ok(_) => match parse_confirm_reply(&line) {
+                    Some(ConfirmAction::Yes) => {
+                        selected[idx] = true;
+                        break;
+                    }
+                    Some(ConfirmAction::No) => break,
+                    Some(ConfirmAction::All) => {
+                        selected[idx] = true;
+                        approve_all = true;
+                        break;
+                    }
+                    Some(ConfirmAction::Quit) => return selected,
+                    None => {
+                        let _ = writeln!(err, "mercury: please answer y, n, a, or q");
+                    }
+                },
+            }
+        }
+    }
+    selected
+}
+
+fn confirm_file_changes(
+    entries: &[(&Path, &FileReport)],
+    color: bool,
+    input: &mut impl BufRead,
+    err: &mut impl Write,
+) -> Vec<bool> {
+    let candidates: Vec<ConfirmCandidate<'_>> = entries
+        .iter()
+        .map(|(_, report)| ConfirmCandidate {
+            path: &report.path,
+            ok: report.ok,
+            changed: report.changed,
+            diff: &report.diff,
+        })
+        .collect();
+    confirm_candidates(&candidates, color, input, err)
+}
+
+const MAX_PROGRESS_LABEL_CHARS: usize = 40;
+
+fn should_show_progress(
+    is_tty: bool,
+    quiet: bool,
+    json: bool,
+    verbose: bool,
+    no_progress: bool,
+) -> bool {
+    is_tty && !quiet && !json && !verbose && !no_progress
+}
+
+fn truncate_progress_label(label: &str, max_chars: usize) -> String {
+    let clean: String = label
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    let char_count = trimmed.chars().count();
+    if char_count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - 3;
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let tail: String = trimmed.chars().skip(char_count - keep).collect();
+        format!("...{tail}")
+    } else {
+        let head: String = trimmed.chars().take(keep).collect();
+        format!("{head}...")
+    }
+}
+
+fn format_progress_line(event: &ProgressEvent, elapsed: Duration) -> String {
+    let pct = event
+        .completed
+        .saturating_mul(100)
+        .checked_div(event.total)
+        .unwrap_or(0);
+    let label = truncate_progress_label(&event.label, MAX_PROGRESS_LABEL_CHARS);
+    if label.is_empty() {
+        format!(
+            "mercury: {}/{} ({pct}%) · {} failed · {:.1}s",
+            event.completed,
+            event.total,
+            event.failed,
+            elapsed.as_secs_f64()
+        )
+    } else {
+        format!(
+            "mercury: {}/{} ({pct}%) · {} failed · {:.1}s · {label}",
+            event.completed,
+            event.total,
+            event.failed,
+            elapsed.as_secs_f64()
+        )
+    }
+}
+
+struct TtyProgress<W: Write> {
+    enabled: bool,
+    started: std::time::Instant,
+    rendered: bool,
+    writer: W,
+}
+
+impl TtyProgress<std::io::Stderr> {
+    fn stderr(ctx: &Ctx) -> Self {
+        let enabled = should_show_progress(
+            std::io::stderr().is_terminal(),
+            ctx.g.quiet,
+            ctx.g.json,
+            ctx.g.verbose,
+            ctx.g.no_progress,
+        );
+        Self::with_writer(enabled, std::time::Instant::now(), std::io::stderr())
+    }
+}
+
+impl<W: Write> TtyProgress<W> {
+    fn with_writer(enabled: bool, started: std::time::Instant, writer: W) -> Self {
+        Self {
+            enabled,
+            started,
+            rendered: false,
+            writer,
+        }
+    }
+
+    fn update(&mut self, event: &ProgressEvent) {
+        if !self.enabled || event.total == 0 {
+            return;
+        }
+        let line = format_progress_line(event, self.started.elapsed());
+        let _ = write!(self.writer, "\r\x1b[2K{line}");
+        let _ = self.writer.flush();
+        self.rendered = true;
+    }
+
+    fn finish(&mut self) {
+        if self.rendered {
+            let _ = write!(self.writer, "\r\x1b[2K");
+            let _ = self.writer.flush();
+            self.rendered = false;
+        }
+    }
+}
+
+impl<W: Write> Drop for TtyProgress<W> {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -511,20 +902,43 @@ fn fmt_dry_run_summary(label: &str, p: &DryRunPreview) -> String {
     )
 }
 
-fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputMode {
+    Diff,
+    Write,
+    StdinFilter,
+}
+
+fn print_report(ctx: &Ctx, report: &RunReport, mode: OutputMode) -> u8 {
+    print_report_with_json_mode(ctx, report, mode, false)
+}
+
+fn print_report_with_json_mode(
+    ctx: &Ctx,
+    report: &RunReport,
+    mode: OutputMode,
+    compact_json: bool,
+) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(report).unwrap_or_default()
-        );
+        let encoded = if compact_json {
+            serde_json::to_string(report)
+        } else {
+            serde_json::to_string_pretty(report)
+        };
+        println!("{}", encoded.unwrap_or_default());
+        let _ = std::io::stdout().flush();
     } else {
         for f in &report.files {
             if let Some(e) = &f.error {
                 eprintln!("mercury: error: {e}");
             } else if let Some(p) = &f.dry_run {
                 println!("{}", fmt_dry_run_summary(&f.path, p));
-            } else if !write {
+            } else if mode == OutputMode::StdinFilter {
+                if let Some(content) = &f.new_content {
+                    print!("{content}");
+                }
+            } else if mode == OutputMode::Diff {
                 if f.changed {
                     if color {
                         print!("{}", tasks::colorize_diff(&f.diff));
@@ -541,6 +955,8 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
                 eprintln!("mercury: wrote {} +{added}/-{removed}", f.path);
             } else if !f.changed {
                 eprintln!("mercury: no change to {}", f.path);
+            } else {
+                eprintln!("mercury: skipped {}", f.path);
             }
         }
         print_verify_status(report.verify.as_ref());
@@ -580,15 +996,174 @@ fn print_report(ctx: &Ctx, report: &RunReport, write: bool) -> u8 {
         ));
     }
     let any_ok = report.files.iter().any(|f| f.ok);
-    let any_truncated = report
-        .files
-        .iter()
-        .any(|f| is_length_truncation_error(f.error.as_deref()));
+    let any_truncated = report.files.iter().any(|f| {
+        is_length_truncation_error(
+            f.error_info.as_ref().map(|e| e.error_code.as_str()),
+            f.error.as_deref(),
+        )
+    });
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandCapabilities {
+    name: &'static str,
+    dry_run: bool,
+    json: bool,
+}
+
+const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
+    CommandCapabilities {
+        name: "gen",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "edit",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "fill",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "batch",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "mcp",
+        dry_run: true,
+        json: false,
+    },
+    CommandCapabilities {
+        name: "doctor",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "bench",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "providers",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "models",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "config",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "init",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "logs",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "keys",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "cache",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "undo",
+        dry_run: true,
+        json: true,
+    },
+    CommandCapabilities {
+        name: "completions",
+        dry_run: false,
+        json: false,
+    },
+];
+
+fn command_capabilities(name: &str) -> Option<&'static CommandCapabilities> {
+    COMMAND_CAPABILITIES.iter().find(|cap| cap.name == name)
+}
+
+impl Command {
+    fn subcommand_name(&self) -> &'static str {
+        match self {
+            Command::Gen { .. } => "gen",
+            Command::Edit { .. } => "edit",
+            Command::Fill { .. } => "fill",
+            Command::Batch { .. } => "batch",
+            Command::Mcp { .. } => "mcp",
+            Command::Doctor => "doctor",
+            Command::Bench { .. } => "bench",
+            Command::Providers { .. } => "providers",
+            Command::Models { .. } => "models",
+            Command::Config { .. } => "config",
+            Command::Init { .. } => "init",
+            Command::Logs { .. } => "logs",
+            Command::Keys { .. } => "keys",
+            Command::Cache { .. } => "cache",
+            Command::Undo { .. } => "undo",
+            Command::Completions { .. } => "completions",
+        }
+    }
+
+    fn capabilities(&self) -> &'static CommandCapabilities {
+        command_capabilities(self.subcommand_name())
+            .expect("every Command variant must have an entry in COMMAND_CAPABILITIES")
+    }
+
+    fn confirm_requested(&self) -> bool {
+        match self {
+            Command::Edit { apply, .. }
+            | Command::Fill { apply, .. }
+            | Command::Batch { apply, .. } => apply.confirm,
+            _ => false,
+        }
+    }
+}
+
+fn add_arg_recursive(mut cmd: clap::Command, arg: &clap::Arg) -> clap::Command {
+    cmd = cmd.arg(arg.clone());
+    let sub_names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for sub_name in sub_names {
+        cmd = cmd.mut_subcommand(&sub_name, |sub| add_arg_recursive(sub, arg));
+    }
+    cmd
+}
+
+/// Give `models` the `-q` short flag for `--query` while keeping `--quiet` available
+/// on `models` (and `-q`/`--quiet` available before the subcommand and on all other commands).
+fn configure_models_short_query(cmd: clap::Command) -> clap::Command {
+    let quiet_long_only = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "quiet")
+        .expect("global --quiet arg must exist")
+        .clone()
+        .short(None);
+    cmd.mut_subcommand("models", |sub| {
+        sub.arg(quiet_long_only).mut_arg("query", |a| a.short('q'))
+    })
+}
+
 fn cli_command() -> clap::Command {
-    let mut cmd = Cli::command();
+    let mut cmd = configure_models_short_query(Cli::command());
     let hidden_dry_run = cmd
         .get_arguments()
         .find(|a| a.get_id() == "dry_run")
@@ -601,23 +1176,62 @@ fn cli_command() -> clap::Command {
         .expect("global --json arg must exist")
         .clone()
         .hide(true);
-    for name in ["providers", "doctor", "mcp", "completions", "bench"] {
-        cmd = cmd.mut_subcommand(name, |sub| sub.arg(hidden_dry_run.clone()));
+    for cap in COMMAND_CAPABILITIES {
+        if !cap.dry_run {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_dry_run));
+        }
+        if !cap.json {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_json));
+        }
     }
-    cmd.mut_subcommand("completions", |sub| sub.arg(hidden_json.clone()))
+    cmd
 }
 
+/// Build a command tree for `clap_complete` where `--dry-run` and `--json` are only attached to
+/// subcommands whose `COMMAND_CAPABILITIES` entry allows them (`clap_complete` ignores `hide(true)`).
+fn completions_command() -> clap::Command {
+    let mut cmd = configure_models_short_query(
+        Cli::command()
+            .mut_arg("dry_run", |a| a.global(false))
+            .mut_arg("json", |a| a.global(false)),
+    );
+    let sub_dry_run = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "dry_run")
+        .expect("global --dry-run arg must exist")
+        .clone();
+    let sub_json = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "json")
+        .expect("global --json arg must exist")
+        .clone();
+    for cap in COMMAND_CAPABILITIES {
+        if cap.dry_run {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_dry_run));
+        }
+        if cap.json {
+            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_json));
+        }
+    }
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_init(
     global: bool,
     force: bool,
     mcp: Option<McpHost>,
+    non_interactive: bool,
     config_path: Option<PathBuf>,
     dry_run: bool,
     json: bool,
     quiet: bool,
 ) -> Result<u8> {
     if let Some(host) = mcp {
-        let (report, preview_diff) = mcp_setup::run_mcp_setup(host, global, force, dry_run).await?;
+        let cfg = Config::load(config_path.as_deref())?;
+        let (report, preview_diff) =
+            mcp_setup::run_mcp_setup(host, global, force, dry_run, &cfg, config_path.as_deref())
+                .await?;
         if json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else if dry_run {
@@ -647,6 +1261,13 @@ async fn run_init(
         } else {
             println!("{} already up to date (mcp: {})", report.path, report.host);
         }
+        if !json && !quiet && report.env_keys.is_empty() {
+            println!(
+                "\nNote: no provider environment variables were forwarded.\nNext steps:\n  1. Export a provider key or local server URL:\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
+                report.host,
+                if global { " --global" } else { "" },
+            );
+        }
         return Ok(exit::OK);
     }
 
@@ -663,6 +1284,23 @@ async fn run_init(
             path.display()
         );
     }
+    let interactive = !non_interactive
+        && !json
+        && !quiet
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if interactive {
+        let wizard = {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            init_wizard::run_wizard(&mut reader, &mut writer)?
+        };
+        ops::write_atomic(&path, &wizard.toml).await?;
+        print!("{}", init_wizard::format_next_steps(&path, &wizard));
+        return Ok(exit::OK);
+    }
     ops::write_atomic(&path, config::STARTER_CONFIG).await?;
     if json {
         println!(
@@ -676,7 +1314,7 @@ async fn run_init(
         println!("wrote {}", path.display());
         if !quiet {
             println!(
-                "\nNext steps:\n  1. Set a provider key or local server URL (or uncomment a provider in {}):\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
+                "\nNext steps:\n  1. Save a provider key once (or export env vars / uncomment a provider in {}):\n     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n     mercury keys set openrouter    # fast autoregressive fallback\n     export ZENMUX_API_KEY=...      # or set via environment variable\n     export OPENROUTER_API_KEY=...  # or set via environment variable\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
                 path.display()
             );
         }
@@ -684,13 +1322,19 @@ async fn run_init(
     Ok(exit::OK)
 }
 
-async fn run(cli: Cli) -> Result<u8> {
+async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
     match cli.command {
-        Command::Init { global, force, mcp } => {
+        Command::Init {
+            global,
+            force,
+            mcp,
+            non_interactive,
+        } => {
             return run_init(
                 global,
                 force,
                 mcp,
+                non_interactive,
                 cli.global.config,
                 cli.global.dry_run,
                 cli.global.json,
@@ -701,15 +1345,36 @@ async fn run(cli: Cli) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Keys {
+            action: KeysAction::Path,
+        } => return run_keys_path(cli.global.json),
+        Command::Undo { force } => {
+            return run_undo(
+                force,
+                cli.global.dry_run,
+                cli.global.json,
+                cli.global.concurrency.unwrap_or(8).max(1),
+            )
+            .await;
+        }
         Command::Completions { shell } => {
-            clap_complete::generate(shell, &mut cli_command(), "mercury", &mut std::io::stdout());
+            clap_complete::generate(
+                shell,
+                &mut completions_command(),
+                "mercury",
+                &mut std::io::stdout(),
+            );
             return Ok(exit::OK);
         }
         _ => {}
     }
 
     let cfg = Config::load(cli.global.config.as_deref())?;
-    let ctx = Ctx { cfg, g: cli.global };
+    let ctx = Ctx {
+        cfg,
+        g: cli.global,
+        shutdown,
+    };
 
     match cli.command {
         Command::Gen {
@@ -784,20 +1449,9 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
             };
             if ctx.g.dry_run {
-                let (messages, chat_opts) = tasks::prepare_gen(&req);
-                let estimate = client.dry_run_charge(&messages, &chat_opts)?;
-                let preview = DryRunPreview {
-                    estimate,
-                    lines: None,
-                    line: None,
-                    messages,
-                };
+                let preview = DryRunPreview::for_gen(&client, &req)?;
                 if ctx.g.json {
-                    let mut val = serde_json::to_value(&preview)?;
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("ok".into(), json!(true));
-                        obj.insert("dry_run".into(), json!(true));
-                    }
+                    let val = preview.to_json_envelope()?;
                     println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
                     println!("{}", fmt_dry_run_summary("gen", &preview));
@@ -841,12 +1495,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&GenJsonOutput {
-                        ok: !r.truncated,
-                        result: &r,
-                        output_path,
-                        written,
-                    })?
+                    serde_json::to_string_pretty(&GenJsonOutput::new(&r, output_path, written))?
                 );
             } else if let Some((path, written)) = &output_meta {
                 if *written {
@@ -882,6 +1531,7 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Edit {
             files,
+            filename,
             instruction,
             lines,
             regex,
@@ -894,6 +1544,7 @@ async fn run(cli: Cli) -> Result<u8> {
             no_edit_guards,
             apply,
         } => {
+            let stdin_target = has_stdin_target(&files);
             let instruction = if instruction == "-" {
                 read_stdin()?
             } else {
@@ -908,33 +1559,47 @@ async fn run(cli: Cli) -> Result<u8> {
                 ));
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
+            let task = FileTask::Edit {
+                instruction,
+                lines: lines.clone(),
+                regex,
+                symbol,
+                system,
+                no_instructions,
+                skip_safety_guards: no_edit_guards,
+            };
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            if stdin_target {
+                let original = read_stdin()?;
+                let job = FileJob {
+                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
+                    task,
+                };
+                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+            }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tasks::validate_lines_target_count(lines.as_deref(), files.len())?;
             let jobs: Vec<FileJob> = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Edit {
-                        instruction: instruction.clone(),
-                        lines: lines.clone(),
-                        regex: regex.clone(),
-                        symbol: symbol.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                        skip_safety_guards: no_edit_guards,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, "edit", jobs, apply, ctx_files, max_tokens).await
         }
         Command::Fill {
             files,
+            filename,
             hint,
             marker,
             context,
@@ -942,29 +1607,62 @@ async fn run(cli: Cli) -> Result<u8> {
             system,
             no_instructions,
             max_tokens,
+            watch,
+            interval_ms,
             apply,
         } => {
+            let stdin_target = has_stdin_target(&files);
+            let task = FileTask::Fill {
+                marker: Some(marker.clone()),
+                hint,
+                system,
+                no_instructions,
+            };
+            let ctx_files =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            if watch {
+                let roots = if files.is_empty() {
+                    vec![PathBuf::from(".")]
+                } else {
+                    files
+                };
+                return run_fill_watch(
+                    &ctx,
+                    WatchState::new(roots, include_ignored, marker)?,
+                    Duration::from_millis(interval_ms),
+                    task,
+                    apply,
+                    ctx_files,
+                    max_tokens,
+                )
+                .await;
+            }
+            if stdin_target {
+                let original = read_stdin()?;
+                let job = FileJob {
+                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
+                    task,
+                };
+                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+            }
+            let files = ops::expand_targets(
+                &files,
+                ops::TargetOptions {
+                    include_ignored,
+                    fill_marker: Some(marker.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
             let jobs = files
                 .into_iter()
                 .map(|path| FileJob {
                     path,
-                    task: FileTask::Fill {
-                        marker: Some(marker.clone()),
-                        hint: hint.clone(),
-                        system: system.clone(),
-                        no_instructions,
-                    },
+                    task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(
-                &ctx,
-                jobs,
-                apply,
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?,
-                max_tokens,
-            )
-            .await
+            run_file_jobs(&ctx, "fill", jobs, apply, ctx_files, max_tokens).await
         }
         Command::Batch {
             file,
@@ -974,6 +1672,9 @@ async fn run(cli: Cli) -> Result<u8> {
             fail_fast,
             apply,
         } => {
+            if let Some(path) = failed_out.as_deref() {
+                ops::validate_output_path(path)?;
+            }
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
@@ -986,8 +1687,21 @@ async fn run(cli: Cli) -> Result<u8> {
             } else {
                 Vec::new()
             };
-            let client = ctx.client()?;
+            let confirm = apply.confirm;
+            let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+            let record_undo = !apply.no_undo && ctx.cfg.undo;
             let verify = apply.into_verify_options();
+            if (verify.effective_write() || confirm) && !ctx.g.dry_run && require_clean_git {
+                let targets: Vec<PathBuf> = jobs
+                    .iter()
+                    .filter_map(|j| match j {
+                        batch::Job::File { job, .. } => Some(job.path.clone()),
+                        batch::Job::Gen { .. } => None,
+                    })
+                    .collect();
+                undo::check_clean_git(&targets).await?;
+            }
+            let client = ctx.client()?;
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
@@ -997,39 +1711,76 @@ async fn run(cli: Cli) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                undo_command: record_undo.then(|| "batch".to_string()),
+                shutdown: Some(ctx.shutdown.clone()),
                 ..Default::default()
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
-            let report = batch::run_with_report(&client, jobs, &opts).await;
-            if let Some(path) = failed_out.as_deref().filter(|_| !ctx.g.dry_run) {
-                let content = batch::failed_jsonl(&raw_lines, &report.results);
-                ops::write_atomic(path, &content)
-                    .await
-                    .with_context(|| format!("writing --failed-out {}", path.display()))?;
-            }
+            let report = if confirm {
+                let color =
+                    should_color(ctx.g.color, std::io::stderr().is_terminal(), no_color_env());
+                let progress = std::cell::RefCell::new(TtyProgress::stderr(&ctx));
+                let report = batch::run_with_confirm_with_progress(
+                    &client,
+                    jobs,
+                    &opts,
+                    |entries| {
+                        progress.borrow_mut().finish();
+                        let stdin = std::io::stdin();
+                        let stderr = std::io::stderr();
+                        confirm_file_changes(entries, color, &mut stdin.lock(), &mut stderr.lock())
+                    },
+                    Some(|event: ProgressEvent| {
+                        progress.borrow_mut().update(&event);
+                    }),
+                )
+                .await;
+                progress.borrow_mut().finish();
+                report
+            } else {
+                let mut progress = TtyProgress::stderr(&ctx);
+                let report = batch::run_with_report_with_progress(&client, jobs, &opts, |event| {
+                    progress.update(&event);
+                })
+                .await;
+                progress.finish();
+                report
+            };
             let failed = report
                 .results
                 .iter()
                 .filter(|r| !r["ok"].as_bool().unwrap_or(false))
                 .count();
-            if ctx.g.json {
-                // One object, like `edit --json`: verify lands in the payload, not on stderr.
-                let verify_ok = report.verify.as_ref().is_none_or(|v| v.passed);
-                let mut body = json!({ "ok": failed == 0 && verify_ok, "results": report.results });
-                if ctx.g.dry_run {
-                    body["dry_run"] = json!(true);
-                }
-                if let Some(v) = &report.verify {
-                    body["verify"] = serde_json::to_value(v)?;
+            let failed_out_err = if ctx.g.json {
+                let err = write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await;
+                // One object, like `edit --json`: verify and any --failed-out error land in the payload, not on stderr.
+                let (mut body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+                if let Some(e) = &err {
+                    body["ok"] = json!(false);
+                    body["error"] = json!(format!("{e:#}"));
                 }
                 println!("{}", serde_json::to_string_pretty(&body)?);
+                err
             } else {
                 for r in &report.results {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref());
-            }
+                write_failed_out(
+                    failed_out.as_deref(),
+                    ctx.g.dry_run,
+                    &raw_lines,
+                    &report.results,
+                )
+                .await
+            };
             if ctx.g.dry_run {
                 let est_cost = report
                     .results
@@ -1047,6 +1798,12 @@ async fn run(cli: Cli) -> Result<u8> {
                     client.ledger.spent()
                 ));
             }
+            if let Some(err) = failed_out_err {
+                if !ctx.g.json {
+                    eprintln!("mercury: error: {err:#}");
+                }
+                return Ok(exit::ERROR);
+            }
             let any_ok = report
                 .results
                 .iter()
@@ -1062,112 +1819,12 @@ async fn run(cli: Cli) -> Result<u8> {
             base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
+            base.shutdown = Some(ctx.shutdown.clone());
             mcp::serve(client, base).await?;
             Ok(exit::OK)
         }
-        Command::Providers => {
-            let verbose = ctx.g.verbose;
-            let rows: Vec<Value> = ctx
-                .cfg
-                .providers
-                .iter()
-                .map(|(name, p)| {
-                    json!({
-                        "name": name,
-                        "base_url": p.base_url,
-                        "model": p.model,
-                        "diffusion": p.diffusion,
-                        "api_key_env": p.api_key_env,
-                        "profiles": p.profiles.keys().collect::<Vec<_>>(),
-                        "ready": ctx.cfg.is_provider_ready(name),
-                        "price_in_per_mtok": p.price_in_per_mtok,
-                        "price_out_per_mtok": p.price_out_per_mtok,
-                        "request_usage_cost": p.request_usage_cost,
-                        "timeout_secs": p.timeout_secs,
-                        "extra": p.extra,
-                        "profile_params": p.profiles,
-                    })
-                })
-                .collect();
-            if ctx.g.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "default": ctx.cfg.default,
-                        "fallback": ctx.cfg.fallback,
-                        "providers": rows
-                    }))?
-                );
-            } else {
-                println!(
-                    "default: {}   fallback: {}",
-                    ctx.cfg.default,
-                    ctx.cfg.fallback.join(" → ")
-                );
-                let entries: Vec<(&String, &config::Provider, String)> = ctx
-                    .cfg
-                    .providers
-                    .iter()
-                    .map(|(name, p)| {
-                        let status = if ctx.cfg.is_provider_ready(name) {
-                            "ready".to_string()
-                        } else if name == "local" && !ctx.cfg.is_local_configured() {
-                            "not configured".to_string()
-                        } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty())
-                        {
-                            format!("no ${var}")
-                        } else {
-                            "no key".to_string()
-                        };
-                        (name, p, status)
-                    })
-                    .collect();
-                let status_width = entries
-                    .iter()
-                    .map(|(_, _, status)| status.len())
-                    .max()
-                    .unwrap_or(14)
-                    .max(14);
-                for (name, p, status) in entries {
-                    let mut meta = vec![format_provider_pricing(p)];
-                    if p.request_usage_cost {
-                        meta.push("usage-cost".to_string());
-                    }
-                    if let Some(secs) = p.timeout_secs {
-                        meta.push(format!("timeout {secs}s"));
-                    }
-                    println!(
-                        "{:<12} {:<status_width$} {:<10} {}  ({})  {}",
-                        name,
-                        status,
-                        if p.diffusion { "diffusion" } else { "autoreg" },
-                        p.model,
-                        p.base_url,
-                        meta.join("  "),
-                    );
-                    if !p.profiles.is_empty() {
-                        let profiles: Vec<&str> = p.profiles.keys().map(String::as_str).collect();
-                        println!("{:<12} profiles: {}", "", profiles.join(", "));
-                    }
-                    if verbose {
-                        if !p.extra.is_empty() {
-                            println!("{:<12} extra: {}", "", format_toml_map(&p.extra));
-                        }
-                        for (prof_name, fields) in &p.profiles {
-                            if !fields.is_empty() {
-                                println!(
-                                    "{:<12} profile {prof_name}: {}",
-                                    "",
-                                    format_toml_map(fields)
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(exit::OK)
-        }
+        Command::Providers { models } => run_providers(&ctx, models).await,
+        Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
             ConfigCommand::Path => unreachable!("handled before config load"),
@@ -1180,10 +1837,374 @@ async fn run(cli: Cli) -> Result<u8> {
             since,
             stats,
         } => run_logs(&ctx, action, limit, since.as_deref(), stats),
-        Command::Init { .. } | Command::Completions { .. } => {
+        Command::Keys { action } => run_keys(&ctx, action).await,
+        Command::Cache { action } => run_cache(&ctx, action),
+        Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
     }
+}
+
+enum ProviderModelsStatus {
+    Ok {
+        models: Vec<String>,
+        latency_ms: u64,
+    },
+    Unready {
+        status: &'static str,
+        detail: String,
+    },
+    Error {
+        detail: String,
+    },
+}
+
+fn matches_model_queries(model_id: &str, queries: &[String]) -> bool {
+    if queries.is_empty() {
+        return true;
+    }
+    let lower = model_id.to_lowercase();
+    queries.iter().all(|q| lower.contains(&q.to_lowercase()))
+}
+
+async fn probe_provider_models(
+    ctx: &Ctx,
+    targets: Vec<(String, config::Provider)>,
+    explicit_target: bool,
+) -> Vec<(String, config::Provider, ProviderModelsStatus)> {
+    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    client.verbose = ctx.g.verbose;
+    let probes = targets.into_iter().map(|(name, provider)| {
+        let client = &client;
+        async move {
+            let status = if let Some((code, detail)) = ctx
+                .cfg
+                .provider_readiness_for(&name, explicit_target)
+                .unready_status(&provider)
+            {
+                ProviderModelsStatus::Unready {
+                    status: code,
+                    detail,
+                }
+            } else {
+                match client.list_models(&name, &provider).await {
+                    Ok(list) => ProviderModelsStatus::Ok {
+                        models: list.models,
+                        latency_ms: list.latency_ms,
+                    },
+                    Err(e) => ProviderModelsStatus::Error {
+                        detail: e.to_string(),
+                    },
+                }
+            };
+            (name, provider, status)
+        }
+    });
+    futures::future::join_all(probes).await
+}
+
+fn format_live_models_summary(models: &[String], configured_model: &str) -> String {
+    if models.is_empty() {
+        return "(none)".to_string();
+    }
+    const MAX_PREVIEW: usize = 5;
+    let preview: Vec<String> = models
+        .iter()
+        .take(MAX_PREVIEW)
+        .map(|id| {
+            if id == configured_model {
+                format!("{id}*")
+            } else {
+                id.clone()
+            }
+        })
+        .collect();
+    if models.len() > MAX_PREVIEW {
+        format!(
+            "{} (+{} more; {} total)",
+            preview.join(", "),
+            models.len() - MAX_PREVIEW,
+            models.len()
+        )
+    } else {
+        preview.join(", ")
+    }
+}
+
+async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
+    let verbose = ctx.g.verbose;
+    let live_results: std::collections::BTreeMap<String, ProviderModelsStatus> = if with_models {
+        let targets: Vec<(String, config::Provider)> = ctx
+            .cfg
+            .providers
+            .iter()
+            .map(|(name, p)| (name.clone(), p.clone()))
+            .collect();
+        probe_provider_models(ctx, targets, false)
+            .await
+            .into_iter()
+            .map(|(name, _, status)| (name, status))
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let rows: Vec<Value> = ctx
+        .cfg
+        .providers
+        .iter()
+        .map(|(name, p)| {
+            let profile_params: std::collections::BTreeMap<_, _> = p
+                .profiles
+                .iter()
+                .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                .collect();
+            let mut row = json!({
+                "name": name,
+                "base_url": config::redact_url(&p.base_url),
+                "model": p.model,
+                "diffusion": p.diffusion,
+                "api_key_env": p.api_key_env,
+                "api_key_source": p.api_key_source(),
+                "profiles": p.profiles.keys().collect::<Vec<_>>(),
+                "ready": ctx.cfg.is_provider_ready(name),
+                "price_in_per_mtok": p.price_in_per_mtok,
+                "price_out_per_mtok": p.price_out_per_mtok,
+                "request_usage_cost": p.request_usage_cost,
+                "timeout_secs": p.timeout_secs,
+                "extra": config::redact_toml_map(&p.extra),
+                "profile_params": profile_params,
+            });
+            if let Some(live) = live_results.get(name) {
+                match live {
+                    ProviderModelsStatus::Ok { models, latency_ms } => {
+                        let available = models.iter().any(|id| id == &p.model);
+                        row["models_status"] = json!("ok");
+                        row["models_latency_ms"] = json!(latency_ms);
+                        row["configured_model_available"] = json!(available);
+                        row["live_models"] = json!(models);
+                    }
+                    ProviderModelsStatus::Unready { status, detail } => {
+                        row["models_status"] = json!(status);
+                        row["configured_model_available"] = json!(false);
+                        row["live_models"] = json!([]);
+                        row["models_detail"] = json!(detail);
+                    }
+                    ProviderModelsStatus::Error { detail } => {
+                        row["models_status"] = json!("error");
+                        row["configured_model_available"] = json!(false);
+                        row["live_models"] = json!([]);
+                        row["models_error"] = json!(detail);
+                        row["models_detail"] = json!(detail);
+                    }
+                }
+            }
+            row
+        })
+        .collect();
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "default": ctx.cfg.default,
+                "fallback": ctx.cfg.fallback,
+                "providers": rows
+            }))?
+        );
+    } else {
+        println!(
+            "default: {}   fallback: {}",
+            ctx.cfg.default,
+            ctx.cfg.fallback.join(" → ")
+        );
+        let entries: Vec<(&String, &config::Provider, String)> = ctx
+            .cfg
+            .providers
+            .iter()
+            .map(|(name, p)| {
+                let status = if ctx.cfg.is_provider_ready(name) {
+                    match p.api_key_source() {
+                        Some(KeySource::Store) => "ready (keys)".to_string(),
+                        _ => "ready".to_string(),
+                    }
+                } else if name == "local" && !ctx.cfg.is_local_configured() {
+                    "not configured".to_string()
+                } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty()) {
+                    format!("no ${var}")
+                } else {
+                    "no key".to_string()
+                };
+                (name, p, status)
+            })
+            .collect();
+        let status_width = entries
+            .iter()
+            .map(|(_, _, status)| status.len())
+            .max()
+            .unwrap_or(14)
+            .max(14);
+        for (name, p, status) in entries {
+            let mut meta = vec![format_provider_pricing(p)];
+            if p.request_usage_cost {
+                meta.push("usage-cost".to_string());
+            }
+            if let Some(secs) = p.timeout_secs {
+                meta.push(format!("timeout {secs}s"));
+            }
+            println!(
+                "{:<12} {:<status_width$} {:<10} {}  ({})  {}",
+                name,
+                status,
+                if p.diffusion { "diffusion" } else { "autoreg" },
+                p.model,
+                config::redact_url(&p.base_url),
+                meta.join("  "),
+            );
+            if !p.profiles.is_empty() {
+                let profiles: Vec<&str> = p.profiles.keys().map(String::as_str).collect();
+                println!("{:<12} profiles: {}", "", profiles.join(", "));
+            }
+            if verbose {
+                if !p.extra.is_empty() {
+                    let redacted_extra = config::redact_toml_map(&p.extra);
+                    println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
+                }
+                for (prof_name, fields) in &p.profiles {
+                    if !fields.is_empty() {
+                        let redacted_fields = config::redact_toml_map(fields);
+                        println!(
+                            "{:<12} profile {prof_name}: {}",
+                            "",
+                            format_toml_map(&redacted_fields)
+                        );
+                    }
+                }
+            }
+            if let Some(live) = live_results.get(name) {
+                match live {
+                    ProviderModelsStatus::Ok { models, .. } => {
+                        println!(
+                            "{:<12} models: {}",
+                            "",
+                            format_live_models_summary(models, &p.model)
+                        );
+                    }
+                    ProviderModelsStatus::Error { detail } => {
+                        println!("{:<12} models: error ({detail})", "");
+                    }
+                    ProviderModelsStatus::Unready { .. } => {}
+                }
+            }
+        }
+    }
+    Ok(exit::OK)
+}
+
+async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
+    let mut targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
+    for (_, p) in &mut targets {
+        p.apply_model_override(ctx.g.model.as_deref());
+    }
+
+    let results = probe_provider_models(ctx, targets, explicit_target).await;
+    let mut rows = Vec::with_capacity(results.len());
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+
+    for (name, provider, status) in results {
+        let redacted_url = config::redact_url(&provider.base_url);
+        let mut row = json!({
+            "name": name,
+            "base_url": redacted_url,
+            "configured_model": provider.model,
+        });
+        match status {
+            ProviderModelsStatus::Ok { models, latency_ms } => {
+                ok_count += 1;
+                let configured_available = models.iter().any(|id| id == &provider.model);
+                let filtered: Vec<String> = models
+                    .into_iter()
+                    .filter(|id| matches_model_queries(id, queries))
+                    .collect();
+                row["status"] = json!("ok");
+                row["latency_ms"] = json!(latency_ms);
+                row["configured_model_available"] = json!(configured_available);
+                row["models"] = json!(filtered);
+
+                if !ctx.g.json {
+                    let cfg_note = if configured_available {
+                        String::new()
+                    } else {
+                        format!("  [configured `{}` not listed]", provider.model)
+                    };
+                    println!(
+                        "{name} ({redacted_url})  {} model(s)  {latency_ms}ms{cfg_note}",
+                        filtered.len()
+                    );
+                    if filtered.is_empty() {
+                        if queries.is_empty() {
+                            println!("  (no models returned)");
+                        } else {
+                            println!("  (no models matched query)");
+                        }
+                    } else {
+                        for id in &filtered {
+                            if id == &provider.model {
+                                println!("  {id}  (configured)");
+                            } else {
+                                println!("  {id}");
+                            }
+                        }
+                    }
+                }
+            }
+            ProviderModelsStatus::Unready { status, detail } => {
+                row["status"] = json!(status);
+                row["configured_model_available"] = json!(false);
+                row["models"] = json!([]);
+                row["detail"] = json!(detail);
+                if !ctx.g.json {
+                    println!("{name} ({status}): {detail}");
+                }
+            }
+            ProviderModelsStatus::Error { detail } => {
+                error_count += 1;
+                row["status"] = json!("error");
+                row["configured_model_available"] = json!(false);
+                row["models"] = json!([]);
+                row["error"] = json!(detail);
+                row["detail"] = json!(detail);
+                if !ctx.g.json {
+                    println!("{name} (error): {detail}");
+                }
+            }
+        }
+        rows.push(row);
+    }
+
+    let overall_ok = ok_count > 0 && error_count == 0;
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": overall_ok,
+                "queries": queries,
+                "providers": rows,
+            }))?
+        );
+    } else if ok_count == 0 && error_count == 0 {
+        print_no_provider_hints();
+    }
+
+    Ok(if overall_ok {
+        exit::OK
+    } else if ok_count > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
 }
 
 fn format_provider_pricing(p: &config::Provider) -> String {
@@ -1195,22 +2216,238 @@ fn format_provider_pricing(p: &config::Provider) -> String {
     }
 }
 
-fn format_toml_map(map: &std::collections::BTreeMap<String, toml::Value>) -> String {
+fn format_toml_map(map: &std::collections::BTreeMap<String, Value>) -> String {
     map.iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
+async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize) -> Result<u8> {
+    let undo_dir = config::default_undo_dir()
+        .context("cannot resolve undo state directory (set XDG_STATE_HOME or HOME)")?;
+    let cwd = std::env::current_dir().context("cannot determine current working directory")?;
+    let workspace_root = undo::resolve_workspace_root(&cwd);
+    let report =
+        undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.dry_run {
+        println!(
+            "dry-run: would restore {} file(s) from {} snapshot {}:",
+            report.restored.len(),
+            report.command,
+            report.snapshot_id
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    } else {
+        println!(
+            "restored {} file(s) from {} snapshot {}:",
+            report.restored.len(),
+            report.command,
+            report.snapshot_id
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn file_run_options(
+    ctx: &Ctx,
+    command_kind: &str,
+    record_undo: bool,
+    verify: &VerifyOptions,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> RunOptions {
+    RunOptions {
+        dry_run: ctx.g.dry_run,
+        concurrency: ctx.concurrency(),
+        context,
+        instructions: ctx.cfg.instructions.clone(),
+        temperature: ctx.g.temperature,
+        max_tokens,
+        skip_safety_guards: false,
+        undo_command: record_undo.then(|| command_kind.to_string()),
+        shutdown: Some(ctx.shutdown.clone()),
+        ..Default::default()
+    }
+    .with_overrides(&ExecOverrides::default(), Some(verify))
+}
+
 async fn run_file_jobs(
     ctx: &Ctx,
+    command_kind: &str,
     jobs: Vec<FileJob>,
     apply: ApplyArgs,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    let confirm = apply.confirm;
+    let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+    let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
+    if (write || confirm) && !ctx.g.dry_run && require_clean_git {
+        let targets: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
+        undo::check_clean_git(&targets).await?;
+    }
+    let client = ctx.client()?;
+    let base_opts = RunOptions {
+        dry_run: ctx.g.dry_run,
+        concurrency: ctx.concurrency(),
+        context,
+        instructions: ctx.cfg.instructions.clone(),
+        temperature: ctx.g.temperature,
+        max_tokens,
+        skip_safety_guards: false,
+        undo_command: record_undo.then(|| command_kind.to_string()),
+        shutdown: Some(ctx.shutdown.clone()),
+        ..Default::default()
+    };
+    let mut progress = TtyProgress::stderr(ctx);
+    let report = if confirm {
+        let gen_opts = RunOptions {
+            write: false,
+            check_duplicates: true,
+            verify: None,
+            ..base_opts.clone()
+        };
+        let mut report = ops::run_jobs_with_progress(&client, &jobs, &gen_opts, |event| {
+            progress.update(&event);
+        })
+        .await;
+        progress.finish();
+        if !report.dry_run && ctx.shutdown.borrow().is_none() {
+            let color = should_color(ctx.g.color, std::io::stderr().is_terminal(), no_color_env());
+            let selected = {
+                let readonly: Vec<(&Path, &FileReport)> = jobs
+                    .iter()
+                    .map(|j| j.path.as_path())
+                    .zip(report.files.iter())
+                    .collect();
+                let stdin = std::io::stdin();
+                let stderr = std::io::stderr();
+                confirm_file_changes(&readonly, color, &mut stdin.lock(), &mut stderr.lock())
+            };
+            let commit_opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
+            let mut entries: Vec<(&Path, &mut FileReport)> = jobs
+                .iter()
+                .map(|j| j.path.as_path())
+                .zip(report.files.iter_mut())
+                .collect();
+            report.verify =
+                ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            report.ok = report.files.iter().all(|f| f.ok)
+                && report.verify.as_ref().is_none_or(|v| v.passed);
+        }
+        report
+    } else {
+        let opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
+        let report = ops::run_jobs_with_progress(&client, &jobs, &opts, |event| {
+            progress.update(&event);
+        })
+        .await;
+        progress.finish();
+        report
+    };
+    let mode = if write || confirm {
+        OutputMode::Write
+    } else {
+        OutputMode::Diff
+    };
+    Ok(print_report(ctx, &report, mode))
+}
+
+fn is_budget_error(err: Option<&str>) -> bool {
+    err.is_some_and(|e| e.contains("spend limit exceeded") || e.contains("spend limit reached"))
+}
+
+async fn run_fill_watch(
+    ctx: &Ctx,
+    mut state: WatchState,
+    interval: Duration,
+    task: FileTask,
+    apply: ApplyArgs,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    let record_undo = !apply.no_undo && ctx.cfg.undo;
+    let verify = apply.into_verify_options();
+    let write = verify.effective_write();
+    let mode = if write {
+        OutputMode::Write
+    } else {
+        OutputMode::Diff
+    };
+    let client = ctx.client()?;
+    let opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let mut stop_rx = ctx.shutdown.clone();
+    ctx.stats(&format!(
+        "watching {} file(s) every {}ms (Ctrl+C to stop)",
+        state.tracked_count(),
+        interval.as_millis()
+    ));
+    let (mut cycles, mut budget_stopped) = (0usize, false);
+    while stop_rx.borrow().is_none() {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop_rx.changed() => continue,
+        }
+        let triggered = state.poll();
+        if triggered.is_empty() {
+            continue;
+        }
+        if client.ledger.check().is_err() {
+            budget_stopped = true;
+            break;
+        }
+        let jobs: Vec<FileJob> = triggered
+            .iter()
+            .map(|t| FileJob {
+                path: t.path.clone(),
+                task: task.clone(),
+            })
+            .collect();
+        let report = ops::run_jobs(&client, &jobs, &opts).await;
+        state.record_report(&triggered, &report);
+        cycles += 1;
+        print_report_with_json_mode(ctx, &report, mode, true);
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        if client.ledger.check().is_err()
+            || report
+                .files
+                .iter()
+                .any(|f| is_budget_error(f.error.as_deref()))
+        {
+            budget_stopped = true;
+            break;
+        }
+    }
+    let reason = if budget_stopped {
+        "spend limit reached"
+    } else {
+        "stopped"
+    };
+    ctx.stats(&format!(
+        "watch {reason}: {cycles} cycle(s) · spent ${:.4}",
+        client.ledger.spent()
+    ));
+    Ok(exit::OK)
+}
+
+async fn run_stdin_file_job(
+    ctx: &Ctx,
+    job: FileJob,
+    original: String,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
     let client = ctx.client()?;
     let opts = RunOptions {
         dry_run: ctx.g.dry_run,
@@ -1220,11 +2457,11 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
-    }
-    .with_overrides(&ExecOverrides::default(), Some(&verify));
-    let report = ops::run_jobs(&client, &jobs, &opts).await;
-    Ok(print_report(ctx, &report, write))
+    };
+    let report = ops::run_in_memory_job(&client, &job, original, &opts).await;
+    Ok(print_report(ctx, &report, OutputMode::StdinFilter))
 }
 
 #[derive(Serialize)]
@@ -1332,6 +2569,67 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 .unwrap_or_else(|| "none".to_string()),
             src("max_cost_usd")
         );
+        println!(
+            "require_clean_git: {}  [{}]",
+            report.require_clean_git,
+            src("require_clean_git")
+        );
+        println!("undo:          {}  [{}]", report.undo, src("undo"));
+        let log_src = |k: &str| {
+            report
+                .logging
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\nlogging:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.logging.enabled,
+            log_src("enabled")
+        );
+        println!(
+            "  path:        {}  [{}]",
+            report.logging.path.as_deref().unwrap_or("(unavailable)"),
+            log_src("path")
+        );
+        println!(
+            "  content:     {}  [{}]",
+            report.logging.content,
+            log_src("content")
+        );
+        println!(
+            "  max_chars:   {}  [{}]",
+            report.logging.max_chars,
+            log_src("max_chars")
+        );
+        if report.instructions.configured {
+            let source_tag = report
+                .instructions
+                .source
+                .map(|s| format!("  [{s}]"))
+                .unwrap_or_default();
+            println!(
+                "\ninstructions:{}  ({} chars)",
+                source_tag, report.instructions.char_count
+            );
+            if let Some(file) = &report.instructions.file {
+                println!("  file:        {file}");
+            }
+            if ctx.g.verbose {
+                if let Some(text) = &report.instructions.text {
+                    println!("  text:");
+                    for line in text.lines() {
+                        println!("    {line}");
+                    }
+                }
+            } else if let Some(preview) = &report.instructions.preview {
+                println!("  preview:     {preview}");
+            }
+        } else {
+            println!("\ninstructions:  none");
+        }
         println!("\nproviders:");
         for p in report.providers.values() {
             let status = if p.ready {
@@ -1352,10 +2650,14 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             );
             let mut details = Vec::new();
             match &p.api_key_env {
-                Some(env_name) => details.push(format!(
-                    "auth: ${env_name} ({})",
-                    if p.api_key_set { "set" } else { "unset" }
-                )),
+                Some(env_name) => {
+                    let state = match p.api_key_source {
+                        Some(KeySource::Env) => "set",
+                        Some(KeySource::Store) => "set via keys.json",
+                        None => "unset",
+                    };
+                    details.push(format!("auth: ${env_name} ({state})"));
+                }
                 None => details.push("auth: none".to_string()),
             }
             if let Some(t) = p.timeout_secs {
@@ -1416,6 +2718,11 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
         ),
     );
+    if !ctx.g.json {
+        if let Some(keys_path) = keys::default_keys_path().filter(|p| p.is_file()) {
+            println!("keys file:    {}", keys_path.display());
+        }
+    }
     let auto = ctx.cfg.candidates(Some("auto")).ok();
     // Probe every target concurrently: wall time is the slowest probe, not the sum.
     let probes = targets.into_iter().map(|(name, mut provider)| {
@@ -1426,9 +2733,12 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             let mut row = json!({
                 "name": name,
                 "model": provider.model,
-                "base_url": provider.base_url,
+                "base_url": config::redact_url(&provider.base_url),
                 "diffusion": provider.diffusion
             });
+            if let Some(src) = provider.api_key_source() {
+                row["api_key_source"] = json!(src);
+            }
             let mut ok = false;
             if let Some((status, detail)) = ctx
                 .cfg
@@ -1502,7 +2812,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
 }
 
 fn print_no_provider_hints() {
-    println!("\nNo provider answered. Quickest fixes:\n  export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n  export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
+    println!("\nNo provider answered. Quickest fixes:\n  mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n  mercury keys set openrouter    # fast autoregressive fallback\n  export ZENMUX_API_KEY=...      # or set via environment variable\n  export OPENROUTER_API_KEY=...  # or set via environment variable\n  export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server");
 }
 
 async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
@@ -1549,7 +2859,7 @@ fn run_logs(
 ) -> Result<u8> {
     let path = ctx
         .cfg
-        .resolve_log_path()
+        .resolve_log_path()?
         .context("cannot resolve request log path (set MERCURY_LOG_FILE or HOME)")?;
 
     match action {
@@ -1599,50 +2909,336 @@ fn run_logs(
         Some(raw) => Some(logs::parse_since(raw, logs::now_epoch_ms())?),
         None => None,
     };
-    let entries = logs::read_entries(&path)?;
     let effective_limit = if stats {
         limit
     } else {
         Some(limit.unwrap_or(logs::DEFAULT_LIMIT))
     };
-    let filtered = logs::filter_entries(
-        entries,
-        &LogFilter {
-            provider: ctx.g.provider.as_deref(),
-            model: ctx.g.model.as_deref(),
-            since_ms,
-            limit: effective_limit,
-        },
-    );
+    let filter = LogFilter {
+        provider: ctx.g.provider.as_deref(),
+        model: ctx.g.model.as_deref(),
+        since_ms,
+        limit: effective_limit,
+    };
 
     if stats {
-        let report = logs::compute_stats(&filtered);
-        if ctx.g.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "path": path.display().to_string(),
-                    "total": report.total,
-                    "providers": report.providers,
-                }))?
+        let res = logs::query_stats_with_diagnostics(&path, &filter)?;
+        let report = res.data;
+        let diag = logs::LogDiagnostics {
+            path: &path,
+            logging_enabled: ctx.logging_enabled(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            matched_entries: report.total.calls as usize,
+            skipped_lines: res.skipped_lines,
+        };
+        if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
+            eprintln!(
+                "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+                diag.skipped_lines,
+                path.display()
             );
-        } else {
-            print!("{}", logs::format_stats(&report));
         }
-    } else if ctx.g.json {
+        if ctx.g.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path.display().to_string()));
+            obj.insert("logging_enabled".into(), json!(diag.logging_enabled));
+            obj.insert("exists".into(), json!(diag.exists));
+            obj.insert("total_entries".into(), json!(diag.total_entries));
+            obj.insert("skipped_lines".into(), json!(diag.skipped_lines));
+            if let Some(reason) = diag.empty_reason() {
+                obj.insert("empty_reason".into(), json!(reason));
+            }
+            obj.insert("total".into(), json!(report.total));
+            obj.insert("providers".into(), json!(report.providers));
+            println!("{}", serde_json::to_string_pretty(&obj)?);
+        } else {
+            print!("{}", logs::format_stats_with_diagnostics(&report, &diag));
+        }
+    } else {
+        let res = logs::query_entries_with_diagnostics(&path, &filter)?;
+        let filtered = res.data;
+        let diag = logs::LogDiagnostics {
+            path: &path,
+            logging_enabled: ctx.logging_enabled(),
+            exists: res.exists,
+            total_entries: res.total_entries,
+            matched_entries: filtered.len(),
+            skipped_lines: res.skipped_lines,
+        };
+        if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
+            eprintln!(
+                "mercury: warning: skipped {} malformed JSONL line(s) in {}",
+                diag.skipped_lines,
+                path.display()
+            );
+        }
+        if ctx.g.json {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("path".into(), json!(path.display().to_string()));
+            obj.insert("logging_enabled".into(), json!(diag.logging_enabled));
+            obj.insert("exists".into(), json!(diag.exists));
+            obj.insert("total_entries".into(), json!(diag.total_entries));
+            obj.insert("skipped_lines".into(), json!(diag.skipped_lines));
+            if let Some(reason) = diag.empty_reason() {
+                obj.insert("empty_reason".into(), json!(reason));
+            }
+            obj.insert("entries".into(), json!(filtered));
+            println!("{}", serde_json::to_string_pretty(&obj)?);
+        } else {
+            print!(
+                "{}",
+                logs::format_entries_with_diagnostics(&filtered, &diag)
+            );
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn run_cache(ctx: &Ctx, action: CacheAction) -> Result<u8> {
+    let dir = ctx.cfg.resolve_cache_dir()?.context(
+        "cannot resolve cache directory (set MERCURY_CACHE_DIR, XDG_CACHE_HOME, or HOME)",
+    )?;
+    let cache = ResponseCache::new(dir.clone(), ctx.cfg.cache.ttl_secs);
+    let enabled = ctx.cache_enabled();
+    match action {
+        CacheAction::Path => {
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": dir.display().to_string(),
+                        "exists": dir.is_dir(),
+                        "enabled": enabled,
+                        "ttl_secs": cache.ttl_secs(),
+                    }))?
+                );
+            } else {
+                println!("{}", dir.display());
+            }
+        }
+        CacheAction::Stats => {
+            let stats = cache.stats(enabled)?;
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": stats.path,
+                        "exists": stats.exists,
+                        "enabled": stats.enabled,
+                        "ttl_secs": stats.ttl_secs,
+                        "entries": stats.entries,
+                        "valid_entries": stats.valid_entries,
+                        "expired_entries": stats.expired_entries,
+                        "invalid_entries": stats.invalid_entries,
+                        "bytes": stats.bytes,
+                    }))?
+                );
+            } else {
+                let ttl_label = if stats.ttl_secs == 0 {
+                    "disabled".to_string()
+                } else if stats.ttl_secs % 86_400 == 0 {
+                    format!("{}s ({}d)", stats.ttl_secs, stats.ttl_secs / 86_400)
+                } else {
+                    format!("{}s", stats.ttl_secs)
+                };
+                println!("path:    {}", stats.path);
+                println!("enabled: {}", stats.enabled);
+                println!("ttl:     {ttl_label}");
+                println!(
+                    "entries: {} ({} valid, {} expired, {} invalid)",
+                    stats.entries,
+                    stats.valid_entries,
+                    stats.expired_entries,
+                    stats.invalid_entries
+                );
+                println!("size:    {} B", stats.bytes);
+            }
+        }
+        CacheAction::Clear => {
+            let report = cache.clear()?;
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": report.path,
+                        "cleared": report.cleared,
+                        "removed_entries": report.removed_entries,
+                        "freed_bytes": report.freed_bytes,
+                    }))?
+                );
+            } else if report.cleared {
+                println!(
+                    "cleared {} cached response(s) ({} B) from {}",
+                    report.removed_entries, report.freed_bytes, report.path
+                );
+            } else {
+                println!("cache is already empty ({})", report.path);
+            }
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn run_keys_path(json_out: bool) -> Result<u8> {
+    let path = keys::default_keys_path()
+        .context("cannot resolve key store path (set MERCURY_KEYS_FILE or HOME)")?;
+    let exists = path.is_file();
+    if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
                 "path": path.display().to_string(),
-                "entries": filtered,
+                "exists": exists,
             }))?
         );
     } else {
-        print!("{}", logs::format_entries(&filtered));
+        println!(
+            "{}  ({})",
+            path.display(),
+            if exists { "exists" } else { "missing" }
+        );
     }
     Ok(exit::OK)
+}
+
+async fn run_keys(ctx: &Ctx, action: KeysAction) -> Result<u8> {
+    let path = keys::default_keys_path()
+        .context("cannot resolve key store path (set MERCURY_KEYS_FILE or HOME)")?;
+    match action {
+        KeysAction::Path => unreachable!("handled before config load"),
+        KeysAction::Set { name } => {
+            let resolved = keys::resolve_key_name(&ctx.cfg, &name)?;
+            let secret = keys::read_secret_from_stdin(&resolved.key)?;
+            let masked = keys::mask_secret(&secret);
+            let mut stored = keys::load_keys(&path)?;
+            stored.insert(resolved.key.clone(), secret);
+            keys::save_keys(&path, &stored).await?;
+            if ctx.g.json {
+                let mut payload = json!({
+                    "ok": true,
+                    "key": resolved.key,
+                    "path": path.display().to_string(),
+                    "masked": masked,
+                });
+                if let Some(ref provider) = resolved.provider {
+                    payload["provider"] = json!(provider);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if let Some(ref provider) = resolved.provider {
+                println!(
+                    "saved {} (provider: {provider}) in {}",
+                    resolved.key,
+                    path.display()
+                );
+            } else {
+                println!("saved {} in {}", resolved.key, path.display());
+            }
+            Ok(exit::OK)
+        }
+        KeysAction::List => {
+            let exists = path.is_file();
+            let stored = keys::load_keys(&path)?;
+            let mut rows = Vec::with_capacity(stored.len());
+            for (key_name, secret) in &stored {
+                let masked = keys::mask_secret(secret);
+                let env_set = std::env::var(key_name)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                let active_source = if env_set {
+                    KeySource::Env
+                } else {
+                    KeySource::Store
+                };
+                let providers: Vec<String> = ctx
+                    .cfg
+                    .providers
+                    .iter()
+                    .filter(|(_, p)| p.api_key_env.as_deref() == Some(key_name.as_str()))
+                    .map(|(pname, _)| pname.clone())
+                    .collect();
+                rows.push(json!({
+                    "key": key_name,
+                    "masked": masked,
+                    "providers": providers,
+                    "active_source": active_source,
+                    "overridden_by_env": env_set,
+                }));
+            }
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "exists": exists,
+                        "keys": rows,
+                    }))?
+                );
+            } else if rows.is_empty() {
+                println!("no stored keys ({})", path.display());
+            } else {
+                let name_width = rows
+                    .iter()
+                    .filter_map(|r| r["key"].as_str().map(str::len))
+                    .max()
+                    .unwrap_or(18)
+                    .max(18);
+                for row in &rows {
+                    let key_name = row["key"].as_str().unwrap_or("");
+                    let masked = row["masked"].as_str().unwrap_or("****");
+                    let overridden = row["overridden_by_env"].as_bool().unwrap_or(false);
+                    let status = if overridden {
+                        format!("overridden by ${key_name}")
+                    } else {
+                        "active (store)".to_string()
+                    };
+                    let providers: Vec<&str> = row["providers"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let prov_str = if providers.is_empty() {
+                        String::new()
+                    } else {
+                        format!("   providers: {}", providers.join(", "))
+                    };
+                    println!("{key_name:<name_width$}  {masked:<12}  {status}{prov_str}");
+                }
+            }
+            Ok(exit::OK)
+        }
+        KeysAction::Remove { name } => {
+            let resolved = keys::resolve_key_name(&ctx.cfg, &name)?;
+            let mut stored = keys::load_keys(&path)?;
+            let removed = stored.remove(&resolved.key).is_some();
+            if removed {
+                keys::save_keys(&path, &stored).await?;
+            }
+            if ctx.g.json {
+                let mut payload = json!({
+                    "ok": true,
+                    "key": resolved.key,
+                    "path": path.display().to_string(),
+                    "removed": removed,
+                });
+                if let Some(ref provider) = resolved.provider {
+                    payload["provider"] = json!(provider);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if removed {
+                println!("removed {} from {}", resolved.key, path.display());
+            } else {
+                println!("no stored key {} in {}", resolved.key, path.display());
+            }
+            Ok(exit::OK)
+        }
+    }
 }
 
 fn println_if(cond: bool, s: &str) {
@@ -1668,17 +3264,74 @@ where
     false
 }
 
-fn non_empty_marker(s: &str) -> Result<String, &'static str> {
-    if s.trim().is_empty() {
-        Err("marker cannot be empty or whitespace-only")
-    } else {
-        Ok(s.to_string())
+fn is_mcp_invocation<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "mcp" {
+            return true;
+        }
+        if matches!(
+            arg.to_str(),
+            Some(
+                "-p" | "--provider"
+                    | "-m"
+                    | "--model"
+                    | "--config"
+                    | "--max-cost"
+                    | "-j"
+                    | "--concurrency"
+                    | "-t"
+                    | "--temperature"
+                    | "--extra"
+                    | "--profile"
+                    | "--color"
+            )
+        ) {
+            let _ = iter.next();
+            continue;
+        }
+        if !arg.to_string_lossy().starts_with('-') {
+            return false;
+        }
     }
+    false
+}
+
+fn should_emit_json_parse_error<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let collected: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    has_json_flag(&collected) && !is_mcp_invocation(&collected)
+}
+
+fn parse_max_cost(s: &str) -> Result<f64, String> {
+    let value: f64 = s
+        .parse()
+        .map_err(|_| format!("invalid value `{s}`: must be a finite number greater than 0"))?;
+    config::validate_positive_usd(value, "--max-cost").map_err(|e| e.to_string())
+}
+
+fn non_empty_marker(s: &str) -> Result<String, String> {
+    tasks::validate_fill_marker(s).map_err(|e| e.to_string())?;
+    Ok(s.to_string())
 }
 
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
-        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+        let _ = writeln!(stdout, "{}", ErrorInfo::usage().to_error_envelope(msg));
     } else {
         let _ = writeln!(stderr, "mercury: {msg}");
     }
@@ -1695,20 +3348,19 @@ fn check_dry_run(
     if !dry_run {
         return None;
     }
-    let msg = match command {
-        Command::Init { mcp: None, .. }
-        | Command::Providers
-        | Command::Config { .. }
-        | Command::Doctor
-        | Command::Completions { .. }
-        | Command::Bench { .. }
-        | Command::Logs { .. } => {
-            "--dry-run is only supported for gen, edit, fill, batch, mcp, and init --mcp"
-        }
-        Command::Gen { stream: true, .. } => "--dry-run cannot be combined with --stream",
-        _ => return None,
-    };
+    let msg =
+        if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
+            "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init --mcp"
+        } else if matches!(command, Command::Gen { stream: true, .. }) {
+            "--dry-run cannot be combined with --stream"
+        } else {
+            return None;
+        };
     Some(emit_usage_error(msg, json, stdout, stderr))
+}
+
+fn has_stdin_target(files: &[PathBuf]) -> bool {
+    files.iter().any(|p| p.as_os_str() == "-")
 }
 
 fn check_usage(
@@ -1719,18 +3371,55 @@ fn check_usage(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
-    let msg = match command {
-        Command::Init { global: true, .. } if has_config => {
-            "init cannot combine --config with --global"
+    if json && !command.capabilities().json {
+        let (msg, emit_json) = match command {
+            Command::Mcp { .. } => (
+                "mcp serves JSON-RPC 2.0 on stdout; it cannot be combined with --json",
+                false,
+            ),
+            Command::Completions { .. } => (
+                "completions prints a shell script; it cannot be combined with --json",
+                true,
+            ),
+            _ => ("--json is not supported for this command", true),
+        };
+        return Some(emit_usage_error(msg, emit_json, stdout, stderr));
+    }
+    if command.confirm_requested() {
+        let msg = if json {
+            Some("--confirm cannot be combined with --json")
+        } else if matches!(command, Command::Edit { files, .. } | Command::Fill { files, .. } if has_stdin_target(files))
+        {
+            Some("--confirm cannot be combined with reading target source from stdin (-)")
+        } else if matches!(command, Command::Edit { instruction, .. } if instruction == "-") {
+            Some("--confirm cannot be combined with reading instruction from stdin (-i -)")
+        } else if matches!(command, Command::Batch { file, .. } if file.as_ref().is_none_or(|p| p.as_os_str() == "-"))
+        {
+            Some("--confirm cannot be combined with reading batch jobs from stdin")
+        } else if !stdin_is_terminal {
+            Some("--confirm requires an interactive terminal on stdin")
+        } else {
+            None
+        };
+        if let Some(msg) = msg {
+            return Some(emit_usage_error(msg, json, stdout, stderr));
         }
-        Command::Init { mcp: Some(_), .. } if has_config => {
-            "init cannot combine --config with --mcp"
+    }
+    let msg = match command {
+        Command::Init {
+            global: true,
+            mcp: None,
+            ..
+        } if has_config => "init cannot combine --config with --global",
+        Command::Init {
+            global: true,
+            mcp: Some(McpHost::Vscode),
+            ..
+        } => {
+            "init --mcp vscode does not support --global (VS Code user MCP paths vary by OS; use project-scoped .vscode/mcp.json)"
         }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
-        }
-        Command::Completions { .. } if json => {
-            "completions prints a shell script; it cannot be combined with --json"
         }
         Command::Gen { prompt, .. }
             if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
@@ -1740,6 +3429,30 @@ fn check_usage(
         Command::Gen {
             prompt: Some(p), ..
         } if p != "-" && p.trim().is_empty() && stdin_is_terminal => "empty prompt",
+        Command::Edit { files, .. } if has_stdin_target(files) && files.len() > 1 => {
+            "edit cannot combine stdin (`-`) with other file paths"
+        }
+        Command::Edit {
+            files, instruction, ..
+        } if has_stdin_target(files) && instruction == "-" => {
+            "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin"
+        }
+        Command::Edit { files, apply, .. }
+            if has_stdin_target(files) && (apply.write || apply.verify.is_some()) =>
+        {
+            "edit with stdin (`-`) cannot be combined with --write or --verify"
+        }
+        Command::Edit { files, .. } if has_stdin_target(files) && stdin_is_terminal => {
+            "edit - needs target source on stdin"
+        }
+        Command::Edit {
+            files, filename, ..
+        } if !has_stdin_target(files) && filename.is_some() => {
+            "--filename can only be used when reading from stdin (`-`)"
+        }
+        Command::Edit {
+            filename: Some(p), ..
+        } if p.as_os_str().is_empty() => "--filename must not be empty",
         Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
             "edit -i - needs instruction text on stdin"
         }
@@ -1753,12 +3466,51 @@ fn check_usage(
         {
             tasks::MULTI_FILE_LINES_ERR
         }
+        Command::Fill { interval_ms, .. } if *interval_ms < watch::MIN_INTERVAL_MS => {
+            "--interval-ms must be at least 100"
+        }
+        Command::Fill {
+            files, watch: true, ..
+        } if has_stdin_target(files) => "fill --watch cannot be combined with stdin (`-`)",
+        Command::Fill { files, .. } if has_stdin_target(files) && files.len() > 1 => {
+            "fill cannot combine stdin (`-`) with other file paths"
+        }
+        Command::Fill { files, apply, .. }
+            if has_stdin_target(files) && (apply.write || apply.verify.is_some()) =>
+        {
+            "fill with stdin (`-`) cannot be combined with --write or --verify"
+        }
+        Command::Fill { files, .. } if has_stdin_target(files) && stdin_is_terminal => {
+            "fill - needs target source on stdin"
+        }
+        Command::Fill {
+            files, filename, ..
+        } if !has_stdin_target(files) && filename.is_some() => {
+            "--filename can only be used when reading from stdin (`-`)"
+        }
+        Command::Fill {
+            filename: Some(p), ..
+        } if p.as_os_str().is_empty() => "--filename must not be empty",
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
             "batch needs a JSONL file or jobs on stdin"
         }
         Command::Bench { runs: 0 } => "--runs must be at least 1",
+        Command::Logs {
+            action: Some(action),
+            limit,
+            since,
+            stats,
+        } if limit.is_some() || since.is_some() || *stats => match action {
+            LogsAction::Path => "logs path cannot be combined with --limit, --since, or --stats",
+            LogsAction::Clear => "logs clear cannot be combined with --limit, --since, or --stats",
+        },
+        Command::Keys {
+            action: KeysAction::Set { .. },
+        } if json && stdin_is_terminal => {
+            "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin"
+        }
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -1774,16 +3526,73 @@ fn handle_run_error(
     if e.chain().any(|cause| cause.is::<UsageError>()) {
         return emit_usage_error(&msg, json, stdout, stderr);
     }
+    let info = ErrorInfo::from_anyhow(e);
     if json {
-        let _ = writeln!(stdout, "{}", json!({ "ok": false, "error": msg }));
+        let _ = writeln!(stdout, "{}", info.to_error_envelope(&msg));
     } else {
         let _ = writeln!(stderr, "mercury: error: {msg}");
     }
-    if e.chain().any(|cause| cause.is::<tasks::TruncatedError>()) {
+    if info.error_code == "output_truncated" {
         exit::PARTIAL
     } else {
         exit::ERROR
     }
+}
+
+#[cfg(unix)]
+async fn wait_unix_signal(
+    sigint: &mut Option<tokio::signal::unix::Signal>,
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+) -> Option<u8> {
+    tokio::select! {
+        res = async {
+            match sigint.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => res.map(|_| exit::SIGINT),
+        res = async {
+            match sigterm.as_mut() {
+                Some(s) => s.recv().await,
+                None => std::future::pending().await,
+            }
+        } => res.map(|_| exit::SIGTERM),
+    }
+}
+
+fn spawn_shutdown_listener() -> ops::ShutdownRx {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigint = signal(SignalKind::interrupt()).ok();
+        let sigterm = signal(SignalKind::terminate()).ok();
+        if sigint.is_some() || sigterm.is_some() {
+            tokio::spawn(async move {
+                let mut sigint = sigint;
+                let mut sigterm = sigterm;
+                if let Some(first) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                    let _ = tx.send(Some(first));
+                    // A second signal during cleanup exits promptly to avoid deadlock.
+                    if let Some(second) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                        std::process::exit(i32::from(second));
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                let _ = tx.send(Some(exit::SIGINT));
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    std::process::exit(i32::from(exit::SIGINT));
+                }
+            }
+        });
+    }
+    rx
 }
 
 #[tokio::main]
@@ -1797,7 +3606,7 @@ async fn main() -> ExitCode {
             if !err.use_stderr() {
                 err.exit();
             }
-            if has_json_flag(std::env::args_os()) {
+            if should_emit_json_parse_error(std::env::args_os()) {
                 return ExitCode::from(emit_usage_error(
                     err.to_string().trim(),
                     true,
@@ -1827,16 +3636,33 @@ async fn main() -> ExitCode {
     ) {
         return ExitCode::from(code);
     }
-    let json = cli.global.json;
-    match run(cli).await {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => ExitCode::from(handle_run_error(
-            &e,
-            json,
+    if let Err(e) = parse_extra(&cli.global.extra) {
+        return ExitCode::from(emit_usage_error(
+            &format!("{e:#}"),
+            cli.global.json,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
-        )),
+        ));
     }
+    let is_fill_watch = matches!(cli.command, Command::Fill { watch: true, .. });
+    let shutdown = spawn_shutdown_listener();
+    let json = cli.global.json;
+    let code = match run(cli, shutdown.clone()).await {
+        Ok(code) => code,
+        Err(e) => handle_run_error(&e, json, &mut std::io::stdout(), &mut std::io::stderr()),
+    };
+    if let Some(sig) = *shutdown.borrow() {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        if is_fill_watch {
+            return ExitCode::from(code);
+        }
+        // `tokio::io::stdin()` reads on a blocking thread that cannot be
+        // cancelled while stdin remains open; all cleanup and rollback have
+        // already completed above, so exit directly with the signal code.
+        std::process::exit(i32::from(sig));
+    }
+    ExitCode::from(code)
 }
 
 #[cfg(test)]
@@ -1857,7 +3683,10 @@ mod tests {
     fn dummy_apply() -> ApplyArgs {
         ApplyArgs {
             write: false,
+            confirm: false,
             verify: None,
+            require_clean_git: false,
+            no_undo: false,
             timeout: VerifyTimeoutArgs {
                 verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
             },
@@ -1971,7 +3800,7 @@ mod tests {
         );
         assert_eq!(
             check_usage(
-                &Command::Providers,
+                &Command::Providers { models: false },
                 true,
                 true,
                 false,
@@ -2034,6 +3863,7 @@ mod tests {
     fn edit_stdin_tty_formats_json_and_plain() {
         let cmd = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
+            filename: None,
             instruction: "-".into(),
             lines: None,
             regex: None,
@@ -2079,9 +3909,72 @@ mod tests {
     }
 
     #[test]
+    fn keys_set_tty_json_returns_usage_and_allows_interactive_or_piped() {
+        let cmd = Command::Keys {
+            action: KeysAction::Set {
+                name: "zenmux".into(),
+            },
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error_code"], "usage_error");
+        assert_eq!(
+            v["error"],
+            "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin"
+        );
+
+        // Piped stdin with --json is allowed
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        // Interactive terminal prompt without --json is allowed
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        // Other KeysAction variants remain allowed on a TTY with --json
+        for action in [
+            KeysAction::List,
+            KeysAction::Remove {
+                name: "zenmux".into(),
+            },
+            KeysAction::Path,
+        ] {
+            let other = Command::Keys { action };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&other, true, true, false, &mut stdout, &mut stderr),
+                None
+            );
+            assert!(stdout.is_empty());
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[test]
     fn edit_lines_multi_file_returns_usage_in_json_and_plain_modes() {
         let multi = Command::Edit {
             files: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+            filename: None,
             instruction: "rename".into(),
             lines: Some("1:5".into()),
             regex: None,
@@ -2118,6 +4011,7 @@ mod tests {
 
         let single = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
+            filename: None,
             instruction: "rename".into(),
             lines: Some("1:5".into()),
             regex: None,
@@ -2276,18 +4170,25 @@ mod tests {
 
     #[test]
     fn truncation_helpers_detect_gen_flag_and_finish_reason_length() {
-        assert!(is_length_truncation_error(Some(
-            "model output truncated (finish_reason=length)"
-        )));
-        assert!(!is_length_truncation_error(Some("network error")));
-        assert!(!is_length_truncation_error(None));
+        assert!(is_length_truncation_error(Some("output_truncated"), None));
+        assert!(is_length_truncation_error(
+            None,
+            Some("model output truncated (finish_reason=length)")
+        ));
+        assert!(!is_length_truncation_error(
+            Some("server_error"),
+            Some("network error")
+        ));
+        assert!(!is_length_truncation_error(None, None));
 
         let gen_truncated = json!({ "id": "g1", "ok": false, "truncated": true });
+        let edit_truncated_code = json!({ "id": "e0", "ok": false, "error_code": "output_truncated", "error": "cut off" });
         let edit_truncated =
             json!({ "id": "e1", "ok": false, "error": "truncated: finish_reason=length" });
         let normal_err = json!({ "id": "e2", "ok": false, "error": "boom" });
 
         assert!(is_batch_result_truncated(&gen_truncated));
+        assert!(is_batch_result_truncated(&edit_truncated_code));
         assert!(is_batch_result_truncated(&edit_truncated));
         assert!(!is_batch_result_truncated(&normal_err));
 
@@ -2377,13 +4278,31 @@ mod tests {
                 global: false,
                 force: false,
                 mcp: None,
+                non_interactive: false,
             },
-            Command::Providers,
+            Command::Providers { models: false },
+            Command::Models { query: Vec::new() },
+            Command::Config { action: None },
+            Command::Config {
+                action: Some(ConfigCommand::Path),
+            },
             Command::Doctor,
             Command::Completions {
                 shell: clap_complete::Shell::Bash,
             },
             Command::Bench { runs: 1 },
+            Command::Logs {
+                action: None,
+                limit: None,
+                since: None,
+                stats: false,
+            },
+            Command::Logs {
+                action: Some(LogsAction::Clear),
+                limit: None,
+                since: None,
+                stats: false,
+            },
         ];
         for cmd in &disallowed {
             let mut stdout = Vec::new();
@@ -2470,11 +4389,188 @@ mod tests {
             global: false,
             force: false,
             mcp: Some(McpHost::Codex),
+            non_interactive: false,
         };
         assert_eq!(
             check_dry_run(&init_mcp, true, true, &mut stdout, &mut stderr),
             None
         );
+    }
+
+    #[test]
+    fn command_capabilities_table_covers_all_subcommands_and_cli_command_is_valid() {
+        let cmd = cli_command();
+        cmd.clone().debug_assert();
+        let comp_cmd = completions_command();
+        comp_cmd.clone().debug_assert();
+
+        let mut clap_names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
+        let mut table_names: Vec<&str> = COMMAND_CAPABILITIES.iter().map(|c| c.name).collect();
+        clap_names.sort_unstable();
+        table_names.sort_unstable();
+        assert_eq!(
+            clap_names, table_names,
+            "COMMAND_CAPABILITIES must match every top-level clap subcommand 1-to-1"
+        );
+
+        fn assert_flag_visibility_recursive(
+            sub: &clap::Command,
+            cap: &CommandCapabilities,
+            path: &str,
+        ) {
+            let dry_run_hidden = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "dry_run")
+                .is_some_and(|a| a.is_hide_set());
+            assert_eq!(
+                dry_run_hidden, !cap.dry_run,
+                "{path}: --dry-run hidden={dry_run_hidden}, expected {}",
+                !cap.dry_run
+            );
+            let json_hidden = sub
+                .get_arguments()
+                .find(|a| a.get_id() == "json")
+                .is_some_and(|a| a.is_hide_set());
+            assert_eq!(
+                json_hidden, !cap.json,
+                "{path}: --json hidden={json_hidden}, expected {}",
+                !cap.json
+            );
+            for nested in sub.get_subcommands() {
+                let nested_path = format!("{path} {}", nested.get_name());
+                assert_flag_visibility_recursive(nested, cap, &nested_path);
+            }
+        }
+
+        for cap in COMMAND_CAPABILITIES {
+            let sub = cmd
+                .find_subcommand(cap.name)
+                .unwrap_or_else(|| panic!("missing subcommand {}", cap.name));
+            assert_flag_visibility_recursive(sub, cap, cap.name);
+        }
+    }
+
+    #[test]
+    fn mcp_rejects_json_on_stderr_without_touching_stdout() {
+        let cmd = Command::Mcp {
+            timeout: VerifyTimeoutArgs {
+                verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+            },
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(
+            stdout.is_empty(),
+            "mcp --json must never write to stdout, got: {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        let err = std::str::from_utf8(&stderr).unwrap();
+        assert!(
+            err.contains("JSON-RPC") && err.contains("--json"),
+            "unexpected stderr: {err}"
+        );
+
+        stdout.clear();
+        stderr.clear();
+        assert_eq!(
+            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn should_emit_json_parse_error_suppresses_mcp_stdout() {
+        assert!(!should_emit_json_parse_error([
+            "mercury", "mcp", "--json", "--bogus"
+        ]));
+        assert!(!should_emit_json_parse_error([
+            "mercury", "--json", "mcp", "--bogus"
+        ]));
+        assert!(should_emit_json_parse_error([
+            "mercury",
+            "--provider",
+            "mcp",
+            "--json",
+            "gen",
+            "--bogus"
+        ]));
+        assert!(should_emit_json_parse_error([
+            "mercury",
+            "--json",
+            "completions",
+            "bogus"
+        ]));
+    }
+
+    #[test]
+    fn logs_path_and_clear_reject_filter_flags() {
+        for action in [LogsAction::Path, LogsAction::Clear] {
+            let ok_cmd = Command::Logs {
+                action: Some(action.clone()),
+                limit: None,
+                since: None,
+                stats: false,
+            };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+
+            let bad_cases = [
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: Some(5),
+                    since: None,
+                    stats: false,
+                },
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: None,
+                    since: Some("24h".into()),
+                    stats: false,
+                },
+                Command::Logs {
+                    action: Some(action.clone()),
+                    limit: None,
+                    since: None,
+                    stats: true,
+                },
+            ];
+            for bad in &bad_cases {
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(bad, false, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stdout.is_empty());
+                assert!(std::str::from_utf8(&stderr)
+                    .unwrap()
+                    .contains("cannot be combined with --limit, --since, or --stats"));
+
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(bad, false, true, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(stderr.is_empty());
+                let v: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(v["ok"], false);
+                assert!(v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot be combined with --limit, --since, or --stats"));
+            }
+        }
     }
 
     #[test]
@@ -2582,6 +4678,46 @@ mod tests {
     }
 
     #[test]
+    fn parse_extra_returns_usage_error_when_key_is_empty() {
+        for bad in ["=1", " =1", "\t =true"] {
+            let err = parse_extra(&[bad.to_string()]).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError in chain for {bad:?}, got: {err:#}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("--extra"), "got: {msg}");
+            assert!(msg.contains("KEY"), "got: {msg}");
+        }
+    }
+
+    #[test]
+    fn cli_validates_max_cost_flag() {
+        for bad in ["0", "-1", "nan", "inf", "-inf"] {
+            let err_gen = Cli::try_parse_from(["mercury", "--max-cost", bad, "gen", "hi"])
+                .err()
+                .unwrap_or_else(|| panic!("expected --max-cost {bad} to fail on gen"))
+                .to_string();
+            assert!(
+                err_gen.contains("finite number greater than 0"),
+                "for {bad}, got: {err_gen}"
+            );
+
+            let err_bench = Cli::try_parse_from(["mercury", "bench", "--max-cost", bad])
+                .err()
+                .unwrap_or_else(|| panic!("expected --max-cost {bad} to fail on bench"))
+                .to_string();
+            assert!(
+                err_bench.contains("finite number greater than 0"),
+                "for {bad}, got: {err_bench}"
+            );
+        }
+
+        let ok = Cli::try_parse_from(["mercury", "--max-cost", "0.25", "gen", "hi"]).unwrap();
+        assert_eq!(ok.global.max_cost, Some(0.25));
+    }
+
+    #[test]
     fn handle_run_error_routes_usage_error_to_code_2_and_runtime_to_code_1() {
         let direct: anyhow::Error = UsageError::new("bad flag").into();
         let wrapped = Err::<(), anyhow::Error>(UsageError::new("bad line").into())
@@ -2638,6 +4774,7 @@ mod tests {
         for instruction in ["", "   \t\n  "] {
             let cmd = Command::Edit {
                 files: vec![PathBuf::from("a.rs")],
+                filename: None,
                 instruction: instruction.into(),
                 lines: None,
                 regex: None,
@@ -2692,12 +4829,11 @@ mod tests {
             truncated: false,
             meta: meta.clone(),
         };
-        let v = serde_json::to_value(GenJsonOutput {
-            ok: !complete.truncated,
-            result: &complete,
-            output_path: Some("out.txt".into()),
-            written: Some(true),
-        })
+        let v = serde_json::to_value(GenJsonOutput::new(
+            &complete,
+            Some("out.txt".into()),
+            Some(true),
+        ))
         .unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["output"], "hello");
@@ -2705,21 +4841,21 @@ mod tests {
         assert_eq!(v["output_path"], "out.txt");
         assert_eq!(v["written"], true);
         assert_eq!(v["meta"]["provider"], "stub");
+        assert!(v.get("error").is_none());
+        assert!(v.get("error_code").is_none());
+        assert!(v.get("retryable").is_none());
 
         let truncated = tasks::GenResult {
             output: "cut".into(),
             truncated: true,
             meta,
         };
-        let v = serde_json::to_value(GenJsonOutput {
-            ok: !truncated.truncated,
-            result: &truncated,
-            output_path: None,
-            written: None,
-        })
-        .unwrap();
+        let v = serde_json::to_value(GenJsonOutput::new(&truncated, None, None)).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["truncated"], true);
+        assert_eq!(v["error"], mercury::OUTPUT_TRUNCATED_MSG);
+        assert_eq!(v["error_code"], "output_truncated");
+        assert_eq!(v["retryable"], false);
         assert!(v.get("output_path").is_none());
         assert!(v.get("written").is_none());
     }
@@ -2730,6 +4866,7 @@ mod tests {
             global: true,
             force: false,
             mcp: None,
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -2757,6 +4894,7 @@ mod tests {
             global: false,
             force: false,
             mcp: None,
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -2773,16 +4911,644 @@ mod tests {
             global: false,
             force: false,
             mcp: Some(McpHost::Claude),
+            non_interactive: false,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
             check_usage(&mcp_init, false, false, true, &mut stdout, &mut stderr),
-            Some(exit::USAGE)
+            None
         );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        let mcp_global_init = Command::Init {
+            global: true,
+            force: false,
+            mcp: Some(McpHost::Claude),
+            non_interactive: false,
+        };
         assert_eq!(
-            String::from_utf8(stderr).unwrap(),
-            "mercury: init cannot combine --config with --mcp\n"
+            check_usage(
+                &mcp_global_init,
+                false,
+                false,
+                true,
+                &mut stdout,
+                &mut stderr
+            ),
+            None
         );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn parse_confirm_reply_handles_all_actions_and_defaults() {
+        assert_eq!(parse_confirm_reply(""), Some(ConfirmAction::No));
+        assert_eq!(parse_confirm_reply("   \n"), Some(ConfirmAction::No));
+        assert_eq!(parse_confirm_reply("n\n"), Some(ConfirmAction::No));
+        assert_eq!(parse_confirm_reply("NO\r\n"), Some(ConfirmAction::No));
+        assert_eq!(parse_confirm_reply("y\n"), Some(ConfirmAction::Yes));
+        assert_eq!(parse_confirm_reply("YES"), Some(ConfirmAction::Yes));
+        assert_eq!(parse_confirm_reply("a"), Some(ConfirmAction::All));
+        assert_eq!(parse_confirm_reply("All\n"), Some(ConfirmAction::All));
+        assert_eq!(parse_confirm_reply("q"), Some(ConfirmAction::Quit));
+        assert_eq!(parse_confirm_reply("QUIT\n"), Some(ConfirmAction::Quit));
+        assert_eq!(parse_confirm_reply("maybe"), None);
+    }
+
+    #[test]
+    fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
+        let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let entries = [
+            ConfirmCandidate {
+                path: "a.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "unchanged.rs",
+                ok: true,
+                changed: false,
+                diff: "",
+            },
+            ConfirmCandidate {
+                path: "failed.rs",
+                ok: false,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "b.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "c.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "d.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+        ];
+
+        // Invalid input retries, Enter skips b.rs, `a` approves c.rs and d.rs without prompting d.rs.
+        let mut input = std::io::Cursor::new("x\ny\n\na\n");
+        let mut err = Vec::new();
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        assert_eq!(selected, vec![true, false, false, false, true, true]);
+        let prompt_out = String::from_utf8(err).unwrap();
+        assert!(prompt_out.contains("Apply changes to a.rs (+1/-1)? [y/N/a/q] "));
+        assert!(prompt_out.contains("please answer y, n, a, or q"));
+        assert!(prompt_out.contains("Apply changes to b.rs (+1/-1)? [y/N/a/q] "));
+        assert!(prompt_out.contains("Apply changes to c.rs (+1/-1)? [y/N/a/q] "));
+        assert!(!prompt_out.contains("Apply changes to d.rs"));
+        assert!(!prompt_out.contains("unchanged.rs"));
+        assert!(!prompt_out.contains("failed.rs"));
+
+        // `q` stops prompting remaining files.
+        let mut input = std::io::Cursor::new("y\nq\n");
+        let mut err = Vec::new();
+        let selected = confirm_candidates(&entries, true, &mut input, &mut err);
+        assert_eq!(selected, vec![true, false, false, false, false, false]);
+        let colored_out = String::from_utf8(err).unwrap();
+        assert!(colored_out.contains("\x1b["));
+        assert!(!colored_out.contains("Apply changes to c.rs"));
+
+        // EOF immediately leaves remaining files unselected.
+        let mut input = std::io::Cursor::new("");
+        let mut err = Vec::new();
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        assert_eq!(selected, vec![false; 6]);
+    }
+
+    #[test]
+    fn check_usage_validates_confirm_preconditions() {
+        let mut confirm_apply = dummy_apply();
+        confirm_apply.confirm = true;
+
+        let edit_cmd = Command::Edit {
+            files: vec![PathBuf::from("a.rs")],
+            filename: None,
+            instruction: "update".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: confirm_apply.clone(),
+        };
+        let fill_cmd = Command::Fill {
+            files: vec![PathBuf::from("a.rs")],
+            filename: None,
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            watch: false,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
+            apply: confirm_apply.clone(),
+        };
+        let batch_file_cmd = Command::Batch {
+            file: Some(PathBuf::from("jobs.jsonl")),
+            no_instructions: false,
+            no_edit_guards: false,
+            failed_out: None,
+            fail_fast: false,
+            apply: confirm_apply.clone(),
+        };
+
+        // 1. --confirm + --json fails with exit 2 (even on TTY).
+        for cmd in [&edit_cmd, &fill_cmd, &batch_file_cmd] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(cmd, true, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["error"], "--confirm cannot be combined with --json");
+        }
+
+        // 2. Non-TTY stdin fails with exit 2.
+        for cmd in [&edit_cmd, &fill_cmd, &batch_file_cmd] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(String::from_utf8(stderr)
+                .unwrap()
+                .contains("interactive terminal"));
+        }
+
+        // 3. TTY stdin without --json is allowed.
+        for cmd in [&edit_cmd, &fill_cmd, &batch_file_cmd] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(cmd, true, false, false, &mut stdout, &mut stderr),
+                None
+            );
+        }
+
+        // 4. edit -i - --confirm fails on both TTY and non-TTY.
+        let edit_stdin_instr = Command::Edit {
+            files: vec![PathBuf::from("a.rs")],
+            filename: None,
+            instruction: "-".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: confirm_apply.clone(),
+        };
+        for tty in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(
+                    &edit_stdin_instr,
+                    tty,
+                    false,
+                    false,
+                    &mut stdout,
+                    &mut stderr
+                ),
+                Some(exit::USAGE)
+            );
+            assert!(String::from_utf8(stderr).unwrap().contains("-i -"));
+        }
+
+        // 4b. edit - --confirm and fill - --confirm fail on both TTY and non-TTY.
+        let edit_stdin_target = Command::Edit {
+            files: vec![PathBuf::from("-")],
+            filename: None,
+            instruction: "update".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: confirm_apply.clone(),
+        };
+        let fill_stdin_target = Command::Fill {
+            files: vec![PathBuf::from("-")],
+            filename: None,
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            watch: false,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
+            apply: confirm_apply.clone(),
+        };
+        for cmd in [&edit_stdin_target, &fill_stdin_target] {
+            for tty in [false, true] {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                assert_eq!(
+                    check_usage(cmd, tty, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(String::from_utf8(stderr).unwrap().contains("stdin (-)"));
+            }
+        }
+
+        // 5. batch reading from stdin (None or "-") with --confirm fails.
+        for file in [None, Some(PathBuf::from("-"))] {
+            let batch_stdin = Command::Batch {
+                file,
+                no_instructions: false,
+                no_edit_guards: false,
+                failed_out: None,
+                fail_fast: false,
+                apply: confirm_apply.clone(),
+            };
+            for tty in [false, true] {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                assert_eq!(
+                    check_usage(&batch_stdin, tty, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(String::from_utf8(stderr).unwrap().contains("stdin"));
+            }
+        }
+
+        // 6. clap rejects --confirm combined with --write.
+        for args in [
+            vec!["mercury", "edit", "a.rs", "-i", "x", "--confirm", "--write"],
+            vec!["mercury", "fill", "a.rs", "--confirm", "--write"],
+            vec!["mercury", "batch", "jobs.jsonl", "--confirm", "--write"],
+        ] {
+            assert!(
+                cli_command().try_get_matches_from(args).is_err(),
+                "expected --confirm --write conflict"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_suppression_requires_tty_and_no_conflicting_flags() {
+        assert!(should_show_progress(true, false, false, false, false));
+        assert!(!should_show_progress(false, false, false, false, false));
+        assert!(!should_show_progress(true, true, false, false, false));
+        assert!(!should_show_progress(true, false, true, false, false));
+        assert!(!should_show_progress(true, false, false, true, false));
+        assert!(!should_show_progress(true, false, false, false, true));
+    }
+
+    #[test]
+    fn progress_label_truncates_long_paths_ids_and_newlines_safely() {
+        assert_eq!(truncate_progress_label("src/main.rs", 40), "src/main.rs");
+        assert_eq!(
+            truncate_progress_label("line1\nline2\rline3", 40),
+            "line1 line2 line3"
+        );
+        let long_path = "a/very/deeply/nested/directory/structure/with/file.rs";
+        let truncated_path = truncate_progress_label(long_path, 20);
+        assert_eq!(truncated_path.chars().count(), 20);
+        assert!(truncated_path.starts_with("..."));
+        assert!(truncated_path.ends_with("with/file.rs"));
+
+        let long_id = "job-identifier-with-unicode-🦀-suffix-that-is-very-long";
+        let truncated_id = truncate_progress_label(long_id, 20);
+        assert_eq!(truncated_id.chars().count(), 20);
+        assert!(truncated_id.ends_with("..."));
+    }
+
+    #[test]
+    fn progress_line_formats_counts_percent_failures_elapsed_and_label() {
+        let ev = ProgressEvent {
+            completed: 3,
+            total: 10,
+            failed: 1,
+            label: "src/ops.rs".to_string(),
+        };
+        let line = format_progress_line(&ev, Duration::from_millis(1250));
+        assert_eq!(line, "mercury: 3/10 (30%) · 1 failed · 1.2s · src/ops.rs");
+    }
+
+    #[test]
+    fn tty_progress_renders_and_clears_on_finish_without_duplicate_drop_clear() {
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut p = TtyProgress::with_writer(true, std::time::Instant::now(), &mut buf);
+            p.update(&ProgressEvent {
+                completed: 1,
+                total: 2,
+                failed: 0,
+                label: "a.rs".to_string(),
+            });
+            p.finish();
+        }
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.starts_with("\r\x1b[2Kmercury: 1/2 (50%) · 0 failed · "));
+        assert!(out.contains(" · a.rs"));
+        assert!(out.ends_with("\r\x1b[2K"));
+        assert_eq!(out.matches("\r\x1b[2K").count(), 2);
+    }
+
+    #[test]
+    fn tty_progress_clears_on_drop_and_skips_when_disabled_or_empty() {
+        let mut dropped_buf: Vec<u8> = Vec::new();
+        {
+            let mut p = TtyProgress::with_writer(true, std::time::Instant::now(), &mut dropped_buf);
+            p.update(&ProgressEvent {
+                completed: 1,
+                total: 1,
+                failed: 1,
+                label: "err.rs".to_string(),
+            });
+            // Drop without explicit finish() must still clear the stderr line.
+        }
+        let dropped_out = String::from_utf8(dropped_buf).unwrap();
+        assert!(dropped_out.ends_with("\r\x1b[2K"));
+        assert_eq!(dropped_out.matches("\r\x1b[2K").count(), 2);
+
+        let mut disabled_buf: Vec<u8> = Vec::new();
+        {
+            let mut p =
+                TtyProgress::with_writer(false, std::time::Instant::now(), &mut disabled_buf);
+            p.update(&ProgressEvent {
+                completed: 1,
+                total: 2,
+                failed: 0,
+                label: "a.rs".to_string(),
+            });
+            p.finish();
+        }
+        assert!(disabled_buf.is_empty());
+
+        let mut empty_buf: Vec<u8> = Vec::new();
+        {
+            let mut p = TtyProgress::with_writer(true, std::time::Instant::now(), &mut empty_buf);
+            p.update(&ProgressEvent {
+                completed: 0,
+                total: 0,
+                failed: 0,
+                label: String::new(),
+            });
+            p.finish();
+        }
+        assert!(empty_buf.is_empty());
+    }
+
+    #[test]
+    fn edit_and_fill_stdin_usage_validation() {
+        let make_edit = |files: Vec<&str>,
+                         filename: Option<&str>,
+                         instruction: &str,
+                         write: bool,
+                         verify: Option<&str>| Command::Edit {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            filename: filename.map(PathBuf::from),
+            instruction: instruction.into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: ApplyArgs {
+                write,
+                confirm: false,
+                verify: verify.map(str::to_string),
+                require_clean_git: false,
+                no_undo: false,
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
+        };
+        let make_fill = |files: Vec<&str>,
+                         filename: Option<&str>,
+                         write: bool,
+                         verify: Option<&str>| Command::Fill {
+            files: files.into_iter().map(PathBuf::from).collect(),
+            filename: filename.map(PathBuf::from),
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            watch: false,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
+            apply: ApplyArgs {
+                write,
+                confirm: false,
+                verify: verify.map(str::to_string),
+                require_clean_git: false,
+                no_undo: false,
+                timeout: VerifyTimeoutArgs {
+                    verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
+                },
+            },
+        };
+
+        let invalid_cases: Vec<(Command, bool, &str)> = vec![
+            (
+                make_edit(vec!["-"], None, "add comment", false, None),
+                true,
+                "edit - needs target source on stdin",
+            ),
+            (
+                make_edit(vec!["-"], None, "-", false, None),
+                false,
+                "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin",
+            ),
+            (
+                make_edit(vec!["-", "a.rs"], None, "add comment", false, None),
+                false,
+                "edit cannot combine stdin (`-`) with other file paths",
+            ),
+            (
+                make_edit(vec!["-"], None, "add comment", true, None),
+                false,
+                "edit with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_edit(vec!["-"], None, "add comment", false, Some("true")),
+                false,
+                "edit with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_edit(vec!["a.rs"], Some("b.rs"), "add comment", false, None),
+                false,
+                "--filename can only be used when reading from stdin (`-`)",
+            ),
+            (
+                make_edit(vec!["-"], Some(""), "add comment", false, None),
+                false,
+                "--filename must not be empty",
+            ),
+            (
+                make_fill(vec!["-"], None, false, None),
+                true,
+                "fill - needs target source on stdin",
+            ),
+            (
+                make_fill(vec!["-", "a.rs"], None, false, None),
+                false,
+                "fill cannot combine stdin (`-`) with other file paths",
+            ),
+            (
+                make_fill(vec!["-"], None, true, None),
+                false,
+                "fill with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_fill(vec!["-"], None, false, Some("true")),
+                false,
+                "fill with stdin (`-`) cannot be combined with --write or --verify",
+            ),
+            (
+                make_fill(vec!["a.rs"], Some("b.rs"), false, None),
+                false,
+                "--filename can only be used when reading from stdin (`-`)",
+            ),
+        ];
+
+        for (cmd, is_tty, expected) in invalid_cases {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stderr.is_empty());
+            let v: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], expected);
+
+            stdout.clear();
+            assert_eq!(
+                check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            assert!(stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(stderr).unwrap(),
+                format!("mercury: {expected}\n")
+            );
+        }
+
+        // Valid piped stdin invocations pass usage checks.
+        for valid in [
+            make_edit(vec!["-"], Some("src/lib.rs"), "add comment", false, None),
+            make_edit(vec!["-"], None, "add comment", false, None),
+            make_fill(vec!["-"], Some("src/lib.rs"), false, None),
+            make_fill(vec!["-"], None, false, None),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&valid, false, false, false, &mut stdout, &mut stderr),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn init_parses_non_interactive_aliases() {
+        for args in [
+            ["mercury", "init", "--non-interactive"],
+            ["mercury", "init", "--yes"],
+            ["mercury", "init", "-y"],
+        ] {
+            let parsed = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Command::Init {
+                    non_interactive: true,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn models_and_providers_cli_flags_parse_cleanly() {
+        let m = cli_command()
+            .try_get_matches_from(["mercury", "models", "-q", "llama", "--query", "8b"])
+            .unwrap();
+        let parsed = Cli::from_arg_matches(&m).unwrap();
+        assert!(!parsed.global.quiet);
+        assert!(matches!(
+            parsed.command,
+            Command::Models { ref query } if query == &vec!["llama".to_string(), "8b".to_string()]
+        ));
+
+        let m_quiet_before = cli_command()
+            .try_get_matches_from(["mercury", "-q", "models", "-q", "foo"])
+            .unwrap();
+        let parsed_qb = Cli::from_arg_matches(&m_quiet_before).unwrap();
+        assert!(parsed_qb.global.quiet);
+        assert!(matches!(
+            parsed_qb.command,
+            Command::Models { ref query } if query == &vec!["foo".to_string()]
+        ));
+
+        let m_quiet_after = cli_command()
+            .try_get_matches_from(["mercury", "models", "--quiet"])
+            .unwrap();
+        let parsed_qa = Cli::from_arg_matches(&m_quiet_after).unwrap();
+        assert!(parsed_qa.global.quiet);
+
+        let m_prov = cli_command()
+            .try_get_matches_from(["mercury", "providers", "--models"])
+            .unwrap();
+        let parsed_prov = Cli::from_arg_matches(&m_prov).unwrap();
+        assert!(matches!(
+            parsed_prov.command,
+            Command::Providers { models: true }
+        ));
+    }
+
+    #[test]
+    fn matches_model_queries_is_case_insensitive_and_requires_all_terms() {
+        assert!(matches_model_queries("meta-llama/Llama-3.1-8B", &[]));
+        assert!(matches_model_queries(
+            "meta-llama/Llama-3.1-8B",
+            &["LLAMA".into(), "8b".into()]
+        ));
+        assert!(!matches_model_queries(
+            "meta-llama/Llama-3.1-8B",
+            &["llama".into(), "70b".into()]
+        ));
     }
 }

@@ -13,11 +13,13 @@ use anyhow::{bail, Context, Result};
 use futures::future::{BoxFuture, Either};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::{watch, Semaphore};
 
 use crate::provider::{Client, Message, RequestEstimate, Usage};
-use crate::tasks::{self, EditRequest, FillRequest, Meta};
+use crate::tasks::{self, EditRequest, FillRequest, GenRequest, Meta};
 use crate::UsageError;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -230,9 +232,45 @@ impl VerifyOptions {
     }
 }
 
+/// Shared shutdown channel carrying the POSIX signal exit code (`130` for
+/// `SIGINT`, `143` for `SIGTERM`) once a termination signal is received.
+pub type ShutdownRx = watch::Receiver<Option<u8>>;
+
+pub(crate) fn signal_label(code: u8) -> &'static str {
+    match code {
+        130 => "SIGINT",
+        143 => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+pub(crate) fn shutdown_signal(rx: Option<&ShutdownRx>) -> Option<u8> {
+    rx.and_then(|r| *r.borrow())
+}
+
+pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
+    match rx.as_mut() {
+        Some(rx) => {
+            if let Some(code) = *rx.borrow() {
+                return code;
+            }
+            loop {
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(code) = *rx.borrow_and_update() {
+                    return code;
+                }
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
+    pub check_duplicates: bool,
     pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
@@ -243,6 +281,8 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
+    pub undo_command: Option<String>,
+    pub shutdown: Option<ShutdownRx>,
 }
 
 impl RunOptions {
@@ -281,6 +321,28 @@ pub struct DryRunPreview {
     pub messages: Vec<Message>,
 }
 
+impl DryRunPreview {
+    pub fn for_gen(client: &Client, req: &GenRequest) -> Result<Self> {
+        let (messages, chat_opts) = tasks::prepare_gen(req);
+        let estimate = client.dry_run_charge(&messages, &chat_opts)?;
+        Ok(Self {
+            estimate,
+            lines: None,
+            line: None,
+            messages,
+        })
+    }
+
+    pub fn to_json_envelope(&self) -> Result<Value> {
+        let mut val = serde_json::to_value(self)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+            obj.insert("dry_run".into(), json!(true));
+        }
+        Ok(val)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileReport {
     pub path: String,
@@ -293,6 +355,8 @@ pub struct FileReport {
     pub diff: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(flatten)]
+    pub error_info: Option<crate::ErrorInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -300,7 +364,7 @@ pub struct FileReport {
     #[serde(skip)]
     pub new_content: Option<String>,
     #[serde(skip)]
-    original: Option<String>,
+    pub(crate) original: Option<String>,
 }
 
 impl FileReport {
@@ -345,7 +409,16 @@ impl RunReport {
     }
 }
 
-fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
+fn failed(path: &Path, err: impl std::fmt::Display, info: Option<crate::ErrorInfo>) -> FileReport {
+    failed_with_meta(path, err, info, None)
+}
+
+fn failed_with_meta(
+    path: &Path,
+    err: impl std::fmt::Display,
+    info: Option<crate::ErrorInfo>,
+    meta: Option<Meta>,
+) -> FileReport {
     FileReport {
         path: path.display().to_string(),
         ok: false,
@@ -354,19 +427,24 @@ fn failed(path: &Path, err: impl std::fmt::Display) -> FileReport {
         reverted: false,
         diff: String::new(),
         error: Some(err.to_string()),
-        meta: None,
+        error_info: info,
+        meta,
         dry_run: None,
         new_content: None,
         original: None,
     }
 }
 
-fn dry_run_one(
-    client: &Client,
-    job: &FileJob,
-    original: &str,
-    opts: &RunOptions,
-) -> Result<DryRunPreview> {
+enum FileRequest<'a> {
+    Edit(EditRequest<'a>),
+    Fill(FillRequest<'a>),
+}
+
+fn build_file_request<'a>(
+    job: &'a FileJob,
+    original: &'a str,
+    opts: &'a RunOptions,
+) -> Result<FileRequest<'a>> {
     match &job.task {
         FileTask::Edit {
             instruction,
@@ -387,7 +465,7 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_edit(&EditRequest {
+            Ok(FileRequest::Edit(EditRequest {
                 path: &job.path,
                 original,
                 instruction,
@@ -398,14 +476,7 @@ fn dry_run_one(
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-            })?;
-            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
-            Ok(DryRunPreview {
-                estimate,
-                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
-                line: None,
-                messages: prepared.messages,
-            })
+            }))
         }
         FileTask::Fill {
             marker,
@@ -416,7 +487,7 @@ fn dry_run_one(
             let instructions = (!*no_instructions)
                 .then_some(opts.instructions.as_deref())
                 .flatten();
-            let prepared = tasks::prepare_fill(&FillRequest {
+            Ok(FileRequest::Fill(FillRequest {
                 path: &job.path,
                 original,
                 marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
@@ -426,7 +497,25 @@ fn dry_run_one(
                 system: system.as_deref(),
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
-            })?;
+            }))
+        }
+    }
+}
+
+fn dry_run_one(client: &Client, request: &FileRequest<'_>) -> Result<DryRunPreview> {
+    match request {
+        FileRequest::Edit(req) => {
+            let prepared = tasks::prepare_edit(req)?;
+            let estimate = client.dry_run_charge(&prepared.messages, &prepared.opts)?;
+            Ok(DryRunPreview {
+                estimate,
+                lines: prepared.range.map(|r| format!("{}:{}", r.start, r.end)),
+                line: None,
+                messages: prepared.messages,
+            })
+        }
+        FileRequest::Fill(req) => {
+            let prepared = tasks::prepare_fill(req)?;
             let mut total_estimate: Option<RequestEstimate> = None;
             let mut messages = Vec::new();
             let hole_lines: Vec<usize> = prepared.holes.iter().map(|h| h.line).collect();
@@ -472,93 +561,78 @@ fn dry_run_one(
     }
 }
 
-async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileReport {
+async fn run_one(
+    client: &Client,
+    job: &FileJob,
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
     let original = match tokio::fs::read_to_string(&job.path).await {
         Ok(s) => s,
-        Err(e) => return failed(&job.path, format!("{}: {e}", job.path.display())),
+        Err(e) => {
+            return failed(
+                &job.path,
+                format!("{}: {e}", job.path.display()),
+                Some(crate::ErrorInfo::io()),
+            )
+        }
+    };
+    run_one_with_content(client, job, original, opts, permits).await
+}
+
+async fn run_one_with_content(
+    client: &Client,
+    job: &FileJob,
+    original: String,
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+) -> FileReport {
+    let request = match build_file_request(job, &original, opts) {
+        Ok(req) => req,
+        Err(e) => {
+            return failed(
+                &job.path,
+                format!("{e:#}"),
+                Some(crate::ErrorInfo::from_anyhow(&e)),
+            )
+        }
     };
     if opts.dry_run {
-        return match dry_run_one(client, job, &original, opts) {
+        return match dry_run_one(client, &request) {
             Ok(preview) => FileReport {
                 ok: true,
                 error: None,
+                error_info: None,
                 dry_run: Some(preview),
-                ..failed(&job.path, "")
+                ..failed(&job.path, "", None)
             },
-            Err(e) => failed(&job.path, format!("{e:#}")),
+            Err(e) => failed(
+                &job.path,
+                format!("{e:#}"),
+                Some(crate::ErrorInfo::from_anyhow(&e)),
+            ),
         };
     }
-    let result = match &job.task {
-        FileTask::Edit {
-            instruction,
-            lines,
-            regex,
-            symbol,
-            system,
-            no_instructions,
-            skip_safety_guards,
-        } => {
-            let range = match tasks::resolve_edit_range_for_path(
-                Some(&job.path),
-                &original,
-                lines.as_deref(),
-                regex.as_deref(),
-                symbol.as_deref(),
-            ) {
-                Ok(r) => r,
-                Err(e) => return failed(&job.path, format!("{e:#}")),
-            };
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::edit(
-                client,
-                &EditRequest {
-                    path: &job.path,
-                    original: &original,
-                    instruction,
-                    range,
-                    context: &opts.context,
-                    instructions,
-                    system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
-                    skip_safety_guards: *skip_safety_guards || opts.skip_safety_guards,
-                },
-            )
-            .await
-            .map(|o| (o.new_content, o.meta))
+    let result = match request {
+        FileRequest::Edit(req) => {
+            let _permit = permits.acquire().await.expect("semaphore open");
+            tasks::edit(client, &req)
+                .await
+                .map(|o| (o.new_content, o.meta))
         }
-        FileTask::Fill {
-            marker,
-            hint,
-            system,
-            no_instructions,
-        } => {
-            let instructions = (!*no_instructions)
-                .then_some(opts.instructions.as_deref())
-                .flatten();
-            tasks::fill_with_concurrency(
-                client,
-                &FillRequest {
-                    path: &job.path,
-                    original: &original,
-                    marker: marker.as_deref().unwrap_or(tasks::DEFAULT_FILL_MARKER),
-                    hint: hint.as_deref(),
-                    context: &opts.context,
-                    instructions,
-                    system: system.as_deref(),
-                    temperature: opts.temperature,
-                    max_tokens: opts.max_tokens,
-                },
-                opts.concurrency,
-            )
-            .await
-            .map(|o| (o.new_content, o.meta))
+        FileRequest::Fill(req) => {
+            tasks::fill_with_concurrency(client, &req, opts.concurrency, Some(Arc::clone(permits)))
+                .await
+                .map(|o| (o.new_content, o.meta))
         }
     };
     match result {
-        Err(e) => failed(&job.path, format!("{e:#}")),
+        Err(e) => failed_with_meta(
+            &job.path,
+            format!("{e:#}"),
+            Some(crate::ErrorInfo::from_anyhow(&e)),
+            tasks::error_meta(&e).cloned(),
+        ),
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
@@ -574,6 +648,7 @@ async fn run_one(client: &Client, job: &FileJob, opts: &RunOptions) -> FileRepor
                 written: false,
                 reverted: false,
                 error: None,
+                error_info: None,
                 meta: Some(meta),
                 dry_run: None,
                 new_content: Some(new_content),
@@ -609,17 +684,24 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn create_unique_temp(dir: &Path, name: &str) -> Result<(PathBuf, tokio::fs::File)> {
+async fn create_unique_temp(
+    dir: &Path,
+    name: &str,
+    private: bool,
+) -> Result<(PathBuf, tokio::fs::File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let suffix: u64 = rand::random();
         let tmp = dir.join(format!(".{name}.mercury-tmp.{pid}.{suffix:016x}"));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .await
-        {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match opts.open(&tmp).await {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -717,6 +799,17 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
 /// write to a unique exclusive temp file in the resolved target directory,
 /// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, false).await
+}
+
+/// Like [`write_atomic`], but on Unix enforces mode `0o600` (both when creating
+/// new files and when replacing existing files) before writing any bytes so
+/// secret-bearing configs are never world-readable.
+pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, true).await
+}
+
+async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -740,7 +833,7 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
         .await
         .with_context(|| format!("creating parent directory {}", dir.display()))?;
 
-    let (tmp_path, file) = create_unique_temp(dir, &name).await?;
+    let (tmp_path, file) = create_unique_temp(dir, &name, private).await?;
     let mut guard = TempFileGuard::new(tmp_path);
 
     let write_result = async {
@@ -753,13 +846,15 @@ pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
     .await;
     write_result.with_context(|| format!("writing temp file for {}", target.display()))?;
 
-    if let Ok(meta) = tokio::fs::metadata(&target).await {
-        if meta.is_file() {
-            tokio::fs::set_permissions(guard.path(), meta.permissions())
-                .await
-                .with_context(|| {
-                    format!("setting permissions on temp file for {}", target.display())
-                })?;
+    if !private {
+        if let Ok(meta) = tokio::fs::metadata(&target).await {
+            if meta.is_file() {
+                tokio::fs::set_permissions(guard.path(), meta.permissions())
+                    .await
+                    .with_context(|| {
+                        format!("setting permissions on temp file for {}", target.display())
+                    })?;
+            }
         }
     }
 
@@ -871,6 +966,41 @@ async fn terminate_process_group(child: &mut Child) {
 
 const VERIFY_TAIL_LINES: usize = 40;
 const MAX_VERIFY_LINE_BYTES: usize = 8 * 1024;
+const VERIFY_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+fn merge_tail_lines(
+    mut stdout_lines: VecDeque<String>,
+    stderr_lines: VecDeque<String>,
+    max_lines: usize,
+) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    while stdout_lines.len() > max_lines {
+        stdout_lines.pop_front();
+    }
+    for line in stderr_lines {
+        if stdout_lines.len() == max_lines {
+            stdout_lines.pop_front();
+        }
+        stdout_lines.push_back(line);
+    }
+    stdout_lines.make_contiguous().join("\n")
+}
+
+async fn drain_tail_task(
+    mut task: tokio::task::JoinHandle<VecDeque<String>>,
+    deadline: tokio::time::Instant,
+) -> VecDeque<String> {
+    match tokio::time::timeout_at(deadline, &mut task).await {
+        Ok(Ok(lines)) => lines,
+        Ok(Err(_)) => VecDeque::new(),
+        Err(_) => {
+            task.abort();
+            VecDeque::new()
+        }
+    }
+}
 
 fn push_tail_line(lines: &mut VecDeque<String>, raw: &[u8], max_lines: usize) {
     if max_lines == 0 {
@@ -939,7 +1069,25 @@ async fn read_tail_lines<R: AsyncRead + Unpin>(
 }
 
 pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
+    run_verify_with_shutdown(command, timeout, None).await
+}
+
+pub async fn run_verify_with_shutdown(
+    command: &str,
+    timeout: Duration,
+    mut shutdown: Option<ShutdownRx>,
+) -> VerifyReport {
     let started = Instant::now();
+    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+        return VerifyReport {
+            command: command.into(),
+            passed: false,
+            exit_code: None,
+            duration_ms: 0,
+            output_tail: format!("interrupted by {}", signal_label(sig)),
+            revert_errors: Vec::new(),
+        };
+    }
     #[cfg(windows)]
     let mut cmd = {
         // `arg` would escape inner quotes as `\"`, which cmd.exe doesn't understand,
@@ -1000,8 +1148,46 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
         }
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Err(_) => {
+    enum WaitOutcome {
+        TimedOut,
+        Shutdown(u8),
+        Finished(std::io::Result<std::process::ExitStatus>),
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        sig = wait_for_shutdown(&mut shutdown) => WaitOutcome::Shutdown(sig),
+        res = tokio::time::timeout(timeout, child.wait()) => match res {
+            Ok(status) => WaitOutcome::Finished(status),
+            Err(_) => WaitOutcome::TimedOut,
+        },
+    };
+
+    match outcome {
+        WaitOutcome::TimedOut => {
+            terminate_process_group(&mut child).await;
+            let drain_deadline = tokio::time::Instant::now() + VERIFY_DRAIN_GRACE;
+            let (stdout_lines, stderr_lines) = tokio::join!(
+                drain_tail_task(stdout_task, drain_deadline),
+                drain_tail_task(stderr_task, drain_deadline),
+            );
+            let tail = merge_tail_lines(stdout_lines, stderr_lines, VERIFY_TAIL_LINES);
+            let timeout_msg = format!("timed out after {}s", timeout.as_secs());
+            let output_tail = if tail.is_empty() {
+                timeout_msg
+            } else {
+                format!("{timeout_msg}\n{tail}")
+            };
+            VerifyReport {
+                command: command.into(),
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                output_tail,
+                revert_errors: Vec::new(),
+            }
+        }
+        WaitOutcome::Shutdown(sig) => {
             terminate_process_group(&mut child).await;
             stdout_task.abort();
             stderr_task.abort();
@@ -1010,11 +1196,11 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 passed: false,
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
-                output_tail: format!("timed out after {}s", timeout.as_secs()),
+                output_tail: format!("interrupted by {}", signal_label(sig)),
                 revert_errors: Vec::new(),
             }
         }
-        Ok(Err(e)) => {
+        WaitOutcome::Finished(Err(e)) => {
             stdout_task.abort();
             stderr_task.abort();
             VerifyReport {
@@ -1026,17 +1212,11 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
                 revert_errors: Vec::new(),
             }
         }
-        Ok(Ok(status)) => {
-            let mut lines = stdout_task.await.unwrap_or_default();
+        WaitOutcome::Finished(Ok(status)) => {
+            let stdout_lines = stdout_task.await.unwrap_or_default();
             let stderr_lines = stderr_task.await.unwrap_or_default();
             let duration_ms = started.elapsed().as_millis() as u64;
-            for line in stderr_lines {
-                if lines.len() == VERIFY_TAIL_LINES {
-                    lines.pop_front();
-                }
-                lines.push_back(line);
-            }
-            let tail = lines.make_contiguous().join("\n");
+            let tail = merge_tail_lines(stdout_lines, stderr_lines, VERIFY_TAIL_LINES);
             VerifyReport {
                 command: command.into(),
                 passed: status.success(),
@@ -1049,27 +1229,58 @@ pub async fn run_verify(command: &str, timeout: Duration) -> VerifyReport {
     }
 }
 
+/// Incremental progress update emitted as each concurrent job resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub failed: usize,
+    pub label: String,
+}
+
 /// Poll futures with `buffer_unordered` up to `concurrency.max(1)` in-flight
 /// slots and restore results to their exact input order before returning.
 /// Unlike `buffered`, a slow early job doesn't stop later slots from refilling.
 pub(crate) async fn run_unordered_in_order<I, T, Fut, F>(
     items: I,
     concurrency: usize,
-    mut f: F,
+    f: F,
 ) -> Vec<T>
 where
     I: IntoIterator,
     F: FnMut(I::Item) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+    run_unordered_in_order_with_progress(items, concurrency, f, None::<fn(usize, &T)>).await
+}
+
+/// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
+/// each future resolves in completion order before restoring input order.
+pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
+    items: I,
+    concurrency: usize,
+    mut f: F,
+    mut on_complete: Option<P>,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    P: FnMut(usize, &T),
+{
+    let mut s = stream::iter(items.into_iter().enumerate())
         .map(move |(idx, item)| {
             let fut = f(item);
             async move { (idx, fut.await) }
         })
-        .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(concurrency.max(1));
+    let mut indexed: Vec<(usize, T)> = Vec::new();
+    while let Some((idx, value)) = s.next().await {
+        if let Some(cb) = on_complete.as_mut() {
+            cb(idx, &value);
+        }
+        indexed.push((idx, value));
+    }
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1077,12 +1288,13 @@ where
 /// Like [`run_unordered_in_order`], but checks `stop` before dispatching each
 /// newly pulled item. Once `stop` is `true`, already in-flight futures run to
 /// completion while unstarted items are converted synchronously with `on_skip`.
+#[cfg(test)]
 pub(crate) async fn run_unordered_in_order_with_stop<I, T, Fut, F, S>(
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
-    mut f: F,
-    mut on_skip: S,
+    f: F,
+    on_skip: S,
 ) -> Vec<T>
 where
     I: IntoIterator,
@@ -1090,7 +1302,35 @@ where
     Fut: std::future::Future<Output = T>,
     S: FnMut(I::Item) -> T,
 {
-    let mut indexed: Vec<(usize, T)> = stream::iter(items.into_iter().enumerate())
+    run_unordered_in_order_with_stop_and_progress(
+        items,
+        concurrency,
+        stop,
+        f,
+        on_skip,
+        None::<fn(usize, &T)>,
+    )
+    .await
+}
+
+/// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
+/// as each item resolves in completion order, including skipped items.
+pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
+    items: I,
+    concurrency: usize,
+    stop: &AtomicBool,
+    mut f: F,
+    mut on_skip: S,
+    mut on_complete: Option<P>,
+) -> Vec<T>
+where
+    I: IntoIterator,
+    F: FnMut(I::Item) -> Fut,
+    Fut: std::future::Future<Output = T>,
+    S: FnMut(I::Item) -> T,
+    P: FnMut(usize, &T),
+{
+    let mut s = stream::iter(items.into_iter().enumerate())
         .map(move |(idx, item)| {
             if stop.load(Ordering::Acquire) {
                 Either::Left(std::future::ready((idx, on_skip(item))))
@@ -1099,9 +1339,14 @@ where
                 Either::Right(async move { (idx, fut.await) })
             }
         })
-        .buffer_unordered(concurrency.max(1))
-        .collect()
-        .await;
+        .buffer_unordered(concurrency.max(1));
+    let mut indexed: Vec<(usize, T)> = Vec::new();
+    while let Some((idx, value)) = s.next().await {
+        if let Some(cb) = on_complete.as_mut() {
+            cb(idx, &value);
+        }
+        indexed.push((idx, value));
+    }
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1130,17 +1375,17 @@ where
     .await
 }
 
-pub(crate) struct VerifyRollbackOutcome {
-    pub report: VerifyReport,
-    pub reverted: HashSet<PathBuf>,
-    pub failed: HashMap<PathBuf, String>,
+struct VerifyRollbackOutcome {
+    report: VerifyReport,
+    reverted: HashSet<PathBuf>,
+    failed: HashMap<PathBuf, String>,
 }
 
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
 /// written file atomically (bounded by `opts.concurrency`), record any failed
 /// restores on `report.revert_errors`, and return the outcome.
-pub(crate) async fn verify_and_rollback(
+async fn verify_and_rollback(
     opts: &RunOptions,
     written: &[(&Path, &str)],
 ) -> Option<VerifyRollbackOutcome> {
@@ -1148,7 +1393,8 @@ pub(crate) async fn verify_and_rollback(
         return None;
     }
     let cmd = opts.verify.as_deref()?;
-    let mut report = run_verify(cmd, opts.verify_timeout).await;
+    let mut report =
+        run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
     let mut reverted = HashSet::new();
     let mut failed = HashMap::new();
     if !report.passed {
@@ -1176,10 +1422,236 @@ pub(crate) async fn verify_and_rollback(
     })
 }
 
+/// Write staged file changes atomically, run post-write verification if enabled,
+/// roll back written files on verification failure, and update each `FileReport`.
+pub(crate) async fn commit_staged_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    commit_staged_writes_with(entries, opts, None, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+/// Write only the selected staged file changes atomically, run post-write
+/// verification if enabled and at least one file was written, roll back every
+/// written file on verification failure, and update each `FileReport`.
+pub async fn commit_selected_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    selected: &[bool],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    let mut commit_opts = opts.clone();
+    commit_opts.write = true;
+    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+async fn commit_staged_writes_with<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    selected: Option<&[bool]>,
+    writer: F,
+) -> Option<VerifyReport>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if !opts.write || opts.dry_run {
+        return None;
+    }
+
+    let to_write: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, report))| {
+            report.ok
+                && report.changed
+                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+        let msg = format!("interrupted by {}", signal_label(sig));
+        for i in to_write {
+            let (_, report) = &mut entries[i];
+            report.ok = false;
+            report.error = Some(msg.clone());
+        }
+        return None;
+    }
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                let (path, report) = &entries[i];
+                (*path, report.new_content.as_deref().unwrap_or_default())
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        let (_, report) = &mut entries[i];
+        match res {
+            Ok(()) => report.written = true,
+            Err(e) => {
+                report.ok = false;
+                report.error = Some(format!("{e:#}"));
+                report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+            }
+        }
+    }
+
+    let verify_outcome = {
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
+        let written: Vec<(&Path, &str)> = entries
+            .iter()
+            .filter_map(|(path, report)| {
+                if !report.written {
+                    return None;
+                }
+                let orig = report.original()?;
+                if seen_paths.insert(*path) {
+                    Some((*path, orig))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        verify_and_rollback(opts, &written).await
+    };
+
+    let verify_report = if let Some(outcome) = verify_outcome {
+        for (path, report) in entries.iter_mut() {
+            if report.written {
+                if outcome.reverted.contains(*path) {
+                    report.written = false;
+                    report.reverted = true;
+                } else if let Some(err) = outcome.failed.get(*path) {
+                    report.ok = false;
+                    report.error = Some(format!("rollback failed: {err}"));
+                    report.error_info = Some(crate::ErrorInfo::io());
+                }
+            }
+        }
+        Some(outcome.report)
+    } else {
+        None
+    };
+
+    if let Some(command) = opts.undo_command.as_deref() {
+        let verify_passed = verify_report.as_ref().is_none_or(|v| v.passed);
+        if verify_passed {
+            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+            let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
+            for (path, report) in entries.iter() {
+                if !report.written {
+                    continue;
+                }
+                let Some(original) = report.original() else {
+                    continue;
+                };
+                let canonical = normalize_target_path(path);
+                if !seen_paths.insert(canonical.clone()) {
+                    continue;
+                }
+                let new_content = report.new_content.as_deref().unwrap_or_default();
+                snapshot_entries.push(crate::undo::UndoFileEntry {
+                    path: canonical,
+                    original: original.to_string(),
+                    post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+                });
+            }
+            if !snapshot_entries.is_empty() {
+                if let (Some(undo_dir), Ok(cwd)) =
+                    (crate::config::default_undo_dir(), std::env::current_dir())
+                {
+                    let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+                    if let Err(err) = crate::undo::save_snapshot(
+                        &undo_dir,
+                        &workspace_root,
+                        command,
+                        snapshot_entries,
+                    )
+                    .await
+                    {
+                        eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    verify_report
+}
+
+/// Run a single job against in-memory content (e.g. stdin filter mode) without
+/// reading from or writing to disk.
+pub async fn run_in_memory_job(
+    client: &Client,
+    job: &FileJob,
+    original: String,
+    opts: &RunOptions,
+) -> RunReport {
+    let started = Instant::now();
+    let concurrency = if opts.dry_run {
+        1
+    } else {
+        opts.concurrency.max(1)
+    };
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let file = run_one_with_content(client, job, original, opts, &sem).await;
+
+    let mut usage = Usage::default();
+    if let Some(m) = &file.meta {
+        usage.add(&m.usage);
+    } else if let Some(p) = &file.dry_run {
+        usage.add(&Usage {
+            prompt_tokens: p.estimate.prompt_tokens,
+            completion_tokens: p.estimate.max_completion_tokens,
+            cost_usd: p.estimate.cost_usd,
+        });
+    }
+
+    let ok = file.ok;
+    RunReport {
+        ok,
+        dry_run: opts.dry_run,
+        files: vec![file],
+        verify: None,
+        usage,
+        wall_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
 /// Run every job concurrently, then (if asked) write all changes, verify once,
 /// and roll every write back on verification failure.
 pub async fn run_jobs(client: &Client, jobs: &[FileJob], opts: &RunOptions) -> RunReport {
-    run_jobs_with_normalized(client, jobs, opts, None).await
+    run_jobs_with_normalized(client, jobs, opts, None, None).await
+}
+
+/// Like [`run_jobs`], invoking `on_progress` as each file job completes.
+pub async fn run_jobs_with_progress<P>(
+    client: &Client,
+    jobs: &[FileJob],
+    opts: &RunOptions,
+    on_progress: P,
+) -> RunReport
+where
+    P: FnMut(ProgressEvent),
+{
+    run_jobs_with_normalized_and_writer(
+        client,
+        jobs,
+        opts,
+        None,
+        None,
+        |path, content| Box::pin(write_atomic(path, content)),
+        Some(on_progress),
+    )
+    .await
 }
 
 pub(crate) async fn run_jobs_with_normalized(
@@ -1187,10 +1659,17 @@ pub(crate) async fn run_jobs_with_normalized(
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
+    permits: Option<Arc<Semaphore>>,
 ) -> RunReport {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, normalized_paths, |path, content| {
-        Box::pin(write_atomic(path, content))
-    })
+    run_jobs_with_normalized_and_writer(
+        client,
+        jobs,
+        opts,
+        normalized_paths,
+        permits,
+        |path, content| Box::pin(write_atomic(path, content)),
+        None::<fn(ProgressEvent)>,
+    )
     .await
 }
 
@@ -1204,22 +1683,34 @@ async fn run_jobs_with_writer<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
-    run_jobs_with_normalized_and_writer(client, jobs, opts, None, writer).await
+    run_jobs_with_normalized_and_writer(
+        client,
+        jobs,
+        opts,
+        None,
+        None,
+        writer,
+        None::<fn(ProgressEvent)>,
+    )
+    .await
 }
 
-async fn run_jobs_with_normalized_and_writer<F>(
+async fn run_jobs_with_normalized_and_writer<F, P>(
     client: &Client,
     jobs: &[FileJob],
     opts: &RunOptions,
     normalized_paths: Option<&[PathBuf]>,
+    permits: Option<Arc<Semaphore>>,
     writer: F,
+    mut on_progress: Option<P>,
 ) -> RunReport
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+    P: FnMut(ProgressEvent),
 {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
-    let dups = if opts.write {
+    let dups = if opts.write || opts.check_duplicates {
         match normalized_paths {
             Some(normalized) if normalized.len() == jobs.len() => {
                 let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
@@ -1231,15 +1722,38 @@ where
         vec![None; jobs.len()]
     };
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
-    let mut files: Vec<FileReport> = run_unordered_in_order(0..jobs.len(), concurrency, |i| {
-        let dup = dups[i].clone();
-        async move {
-            match dup {
-                Some(e) => failed(&jobs[i].path, e),
-                None => run_one(client, &jobs[i], opts).await,
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
+    let total = jobs.len();
+    let mut completed = 0usize;
+    let mut failed_count = 0usize;
+    let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
+        0..jobs.len(),
+        concurrency,
+        |i| {
+            let dup = dups[i].clone();
+            let sem = Arc::clone(&sem);
+            async move {
+                match dup {
+                    Some(e) => failed(&jobs[i].path, e, Some(crate::ErrorInfo::usage())),
+                    None => run_one(client, &jobs[i], opts, &sem).await,
+                }
             }
-        }
-    })
+        },
+        on_progress.as_mut().map(|cb| {
+            move |_idx: usize, report: &FileReport| {
+                completed += 1;
+                if !report.ok {
+                    failed_count += 1;
+                }
+                cb(ProgressEvent {
+                    completed,
+                    total,
+                    failed: failed_count,
+                    label: report.path.clone(),
+                });
+            }
+        }),
+    )
     .await;
 
     let mut usage = Usage::default();
@@ -1255,62 +1769,14 @@ where
         }
     }
 
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        let to_write: Vec<usize> = files
+    let verify = {
+        let mut entries: Vec<(&Path, &mut FileReport)> = jobs
             .iter()
-            .enumerate()
-            .filter(|(_, f)| f.ok && f.changed)
-            .map(|(i, _)| i)
+            .map(|j| j.path.as_path())
+            .zip(files.iter_mut())
             .collect();
-        let write_results = {
-            let items: Vec<(&Path, &str)> = to_write
-                .iter()
-                .map(|&i| {
-                    (
-                        Path::new(&files[i].path),
-                        files[i].new_content.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            write_atomic_many_with(&items, opts.concurrency, writer).await
-        };
-        for (i, res) in to_write.into_iter().zip(write_results) {
-            match res {
-                Ok(()) => files[i].written = true,
-                Err(e) => {
-                    files[i].ok = false;
-                    files[i].error = Some(format!("{e:#}"));
-                }
-            }
-        }
-        let verify_outcome = {
-            let written: Vec<(&Path, &str)> = files
-                .iter()
-                .filter(|f| f.written)
-                .map(|f| {
-                    (
-                        Path::new(&f.path),
-                        f.original.as_deref().unwrap_or_default(),
-                    )
-                })
-                .collect();
-            verify_and_rollback(opts, &written).await
-        };
-        if let Some(outcome) = verify_outcome {
-            for f in files.iter_mut().filter(|f| f.written) {
-                let path = Path::new(&f.path);
-                if outcome.reverted.contains(path) {
-                    f.written = false;
-                    f.reverted = true;
-                } else if let Some(err) = outcome.failed.get(path) {
-                    f.ok = false;
-                    f.error = Some(format!("rollback failed: {err}"));
-                }
-            }
-            verify = Some(outcome.report);
-        }
-    }
+        commit_staged_writes_with(&mut entries, opts, None, writer).await
+    };
 
     let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
@@ -1324,6 +1790,8 @@ where
 }
 
 const MAX_CONTEXT_FILES: usize = 64;
+/// Maximum number of files expanded from target directories or globs by default.
+pub const MAX_TARGET_FILES: usize = MAX_CONTEXT_FILES;
 const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
@@ -1331,7 +1799,7 @@ fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
-fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| matches!(s, ".git" | ".hg" | ".svn" | "target" | "node_modules"))
 }
@@ -1480,6 +1948,32 @@ pub struct ContextOptions {
     pub include_ignored: bool,
 }
 
+/// Options controlling how [`expand_targets`] expands target directories and globs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetOptions {
+    /// When true, include `.gitignore`-ignored and hidden files when expanding
+    /// directories and globs (VCS/build noise directories in `is_skipped_dir`
+    /// and `max_expanded_files` still apply).
+    pub include_ignored: bool,
+    /// When `Some(marker)`, directory and glob expansion skips files that do
+    /// not contain `marker` (and errors if zero expanded files contain it).
+    /// Explicitly named literal files are kept even without the marker.
+    pub fill_marker: Option<String>,
+    /// Maximum number of files pulled in by directory/glob expansion
+    /// (explicit literal files are not counted).
+    pub max_expanded_files: usize,
+}
+
+impl Default for TargetOptions {
+    fn default() -> Self {
+        Self {
+            include_ignored: false,
+            fill_marker: None,
+            max_expanded_files: MAX_TARGET_FILES,
+        }
+    }
+}
+
 /// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
 /// When `allow_dot_wildcards` is false, wildcard segments do not match leading `.`
 /// unless the glob segment explicitly starts with `.`.
@@ -1487,6 +1981,7 @@ fn glob_to_regex(
     rel_glob: &str,
     raw_pattern: &Path,
     allow_dot_wildcards: bool,
+    scope: &str,
 ) -> Result<regex_lite::Regex> {
     let segments: Vec<&str> = rel_glob.split('/').collect();
     let mut re = String::with_capacity(rel_glob.len() * 2 + 2);
@@ -1520,7 +2015,7 @@ fn glob_to_regex(
     re.push('$');
     regex_lite::Regex::new(&re).map_err(|e| {
         UsageError::new(format!(
-            "invalid context glob pattern `{}`: {e}",
+            "invalid {scope} glob pattern `{}`: {e}",
             raw_pattern.display()
         ))
         .into()
@@ -1535,6 +2030,7 @@ fn compile_segment_regex(
     seg: &str,
     raw_pattern: &Path,
     allow_dot_wildcards: bool,
+    scope: &str,
 ) -> Result<regex_lite::Regex> {
     let mut re = String::with_capacity(seg.len() * 2 + 2);
     re.push('^');
@@ -1547,7 +2043,7 @@ fn compile_segment_regex(
     re.push('$');
     regex_lite::Regex::new(&re).map_err(|e| {
         UsageError::new(format!(
-            "invalid context glob pattern `{}`: {e}",
+            "invalid {scope} glob pattern `{}`: {e}",
             raw_pattern.display()
         ))
         .into()
@@ -1567,15 +2063,16 @@ struct GlobPlan {
 impl GlobPlan {
     #[cfg(test)]
     fn compile(rel_glob: &str, raw_pattern: &Path) -> Result<Self> {
-        Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false)
+        Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false, "context")
     }
 
     fn compile_with_dot_wildcards(
         rel_glob: &str,
         raw_pattern: &Path,
         allow_dot_wildcards: bool,
+        scope: &str,
     ) -> Result<Self> {
-        let regex = glob_to_regex(rel_glob, raw_pattern, allow_dot_wildcards)?;
+        let regex = glob_to_regex(rel_glob, raw_pattern, allow_dot_wildcards, scope)?;
         let segments: Vec<&str> = rel_glob.split('/').collect();
         let first_double_star = segments.iter().position(|&seg| seg == "**");
         let max_depth = first_double_star.is_none().then_some(segments.len());
@@ -1593,6 +2090,7 @@ impl GlobPlan {
                 seg,
                 raw_pattern,
                 allow_dot_wildcards,
+                scope,
             )?);
         }
 
@@ -1602,7 +2100,12 @@ impl GlobPlan {
                 let last_dir_end = segments.len().saturating_sub(1);
                 for &seg in segments[..last_dir_end].iter().skip(ds_idx + 1) {
                     if is_dot_segment(seg) {
-                        hidden_dir_matchers.push(compile_segment_regex(seg, raw_pattern, false)?);
+                        hidden_dir_matchers.push(compile_segment_regex(
+                            seg,
+                            raw_pattern,
+                            false,
+                            scope,
+                        )?);
                     }
                 }
             }
@@ -1624,12 +2127,14 @@ enum ExpandedOutcome {
     Matched,
     SkippedNonText,
     SkippedUnreadable,
+    SkippedUnmarked,
 }
 
 #[derive(Default)]
 struct WalkStats {
     matched: usize,
     skipped_non_text: usize,
+    skipped_unmarked: usize,
 }
 
 enum ZeroMatchReason {
@@ -1699,9 +2204,15 @@ fn build_context_walker(
     builder
 }
 
-fn is_readable_text_prefix(path: &Path) -> bool {
+pub(crate) enum TextPrefixOutcome {
+    Text { file: std::fs::File, buf: Vec<u8> },
+    NonText,
+    Unreadable,
+}
+
+pub(crate) fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
+        return TextPrefixOutcome::Unreadable;
     };
     let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
     if std::io::Read::read_to_end(
@@ -1710,10 +2221,38 @@ fn is_readable_text_prefix(path: &Path) -> bool {
     )
     .is_err()
     {
-        return false;
+        return TextPrefixOutcome::Unreadable;
     }
     let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
-    !buf.contains(&0) && is_valid_utf8_prefix(&buf, may_be_truncated)
+    if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
+        return TextPrefixOutcome::NonText;
+    }
+    TextPrefixOutcome::Text { file, buf }
+}
+
+fn match_walk_entry(
+    entry: &ignore::DirEntry,
+    root: &Path,
+    plan: Option<&GlobPlan>,
+) -> Option<String> {
+    let ft = entry.file_type()?;
+    let path = entry.path();
+    if !(ft.is_file() || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file()))) {
+        return None;
+    }
+    if plan.is_some_and(|p| entry.depth() < p.min_depth) {
+        return None;
+    }
+    let stripped = path.strip_prefix(root).ok()?;
+    let rel = stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
+        return None;
+    }
+    Some(rel)
 }
 
 /// Bounded probe that stops on the first readable text file matching the walk
@@ -1727,34 +2266,16 @@ fn probe_has_readable_text(
     let builder = build_context_walker(root, plan, allow_hidden, disable_git_ignore);
     let mut inspected = 0usize;
     for entry in builder.build().filter_map(Result::ok) {
-        let depth = entry.depth();
-        if depth == 0 {
+        if entry.depth() == 0 {
             continue;
         }
-        let Some(ft) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if !(ft.is_file()
-            || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
-        {
+        if match_walk_entry(&entry, root, plan).is_none() {
             continue;
         }
-        if plan.is_some_and(|p| depth < p.min_depth) {
-            continue;
-        }
-        let Ok(stripped) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = stripped
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
-            continue;
-        }
-        if is_readable_text_prefix(path) {
+        if matches!(
+            open_and_sniff_text_prefix(entry.path()),
+            TextPrefixOutcome::Text { .. }
+        ) {
             return true;
         }
         inspected += 1;
@@ -1791,13 +2312,14 @@ fn diagnose_zero_match(
 }
 
 fn format_zero_match_error(
+    scope: &str,
     kind: &str,
     verb: &str,
     target: &Path,
     reason: ZeroMatchReason,
 ) -> String {
     let base = format!(
-        "context {kind} `{}` {verb} no readable text files",
+        "{scope} {kind} `{}` {verb} no readable text files",
         target.display()
     );
     match reason {
@@ -1813,6 +2335,161 @@ fn format_zero_match_error(
             format!("{base} (files were excluded as hidden dotfiles; pass --include-ignored to include them)")
         }
     }
+}
+
+trait PathExpansionCollector {
+    fn scope(&self) -> &'static str;
+
+    fn fill_marker(&self) -> Option<&str> {
+        None
+    }
+
+    fn len(&self) -> usize;
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()>;
+
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome>;
+
+    fn sort_group(&mut self, start: usize);
+
+    #[cfg(test)]
+    fn record_visited(&mut self, _path: &Path) {}
+}
+
+fn walk_dir<C: PathExpansionCollector>(
+    collector: &mut C,
+    root: &Path,
+    strip_dot_prefix: bool,
+    plan: Option<&GlobPlan>,
+    include_ignored: bool,
+) -> Result<WalkStats> {
+    let mut stats = WalkStats::default();
+    let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || include_ignored;
+    let builder = build_context_walker(root, plan, allow_hidden, include_ignored);
+    for entry in builder.build().filter_map(Result::ok) {
+        if entry.depth() == 0 {
+            continue;
+        }
+        #[cfg(test)]
+        collector.record_visited(entry.path());
+        let Some(rel) = match_walk_entry(&entry, root, plan) else {
+            continue;
+        };
+        match collector.push_expanded(entry.path(), rel, strip_dot_prefix)? {
+            ExpandedOutcome::Matched => stats.matched += 1,
+            ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
+            ExpandedOutcome::SkippedUnmarked => stats.skipped_unmarked += 1,
+            ExpandedOutcome::SkippedUnreadable => {}
+        }
+    }
+    Ok(stats)
+}
+
+fn check_zero_match<C: PathExpansionCollector>(
+    collector: &C,
+    target: &Path,
+    root: &Path,
+    plan: Option<&GlobPlan>,
+    dot_plan: Option<&GlobPlan>,
+    include_ignored: bool,
+    stats: &WalkStats,
+) -> Result<()> {
+    if stats.matched > 0 {
+        return Ok(());
+    }
+    let scope = collector.scope();
+    let (kind, verb) = if plan.is_some() {
+        ("glob", "matched")
+    } else {
+        ("directory", "contained")
+    };
+    if let Some(marker) = collector.fill_marker() {
+        if stats.skipped_unmarked > 0 {
+            let noun = if stats.skipped_unmarked == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            bail!(
+                "{scope} {kind} `{}` {verb} no files with marker `{marker}` (checked {} readable text {noun})",
+                target.display(),
+                stats.skipped_unmarked
+            );
+        }
+    }
+    let ctx_opts = ContextOptions { include_ignored };
+    let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
+    bail!(
+        "{}",
+        format_zero_match_error(scope, kind, verb, target, reason)
+    );
+}
+
+fn expand_paths_sync<C: PathExpansionCollector>(
+    collector: &mut C,
+    paths: &[PathBuf],
+    include_ignored: bool,
+) -> Result<()> {
+    for p in paths {
+        let meta = std::fs::metadata(p).ok();
+        let start = collector.len();
+        if meta.as_ref().is_some_and(|m| m.is_file()) {
+            // A path that exists as a file is always literal, even if its name
+            // contains glob characters (e.g. `app/[id]/page.tsx`).
+            collector.push_explicit(p)?;
+        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+            let stats = walk_dir(collector, p, false, None, include_ignored)?;
+            check_zero_match(collector, p, p, None, None, include_ignored, &stats)?;
+        } else if has_glob_meta(&p.to_string_lossy()) {
+            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
+            let plan = GlobPlan::compile_with_dot_wildcards(
+                &rel_glob,
+                p,
+                include_ignored,
+                collector.scope(),
+            )?;
+            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+                walk_dir(
+                    collector,
+                    &root,
+                    synthesized_dot,
+                    Some(&plan),
+                    include_ignored,
+                )?
+            } else {
+                WalkStats::default()
+            };
+            let dot_plan = if stats.matched == 0 && !include_ignored {
+                Some(GlobPlan::compile_with_dot_wildcards(
+                    &rel_glob,
+                    p,
+                    true,
+                    collector.scope(),
+                )?)
+            } else {
+                None
+            };
+            check_zero_match(
+                collector,
+                p,
+                &root,
+                Some(&plan),
+                dot_plan.as_ref(),
+                include_ignored,
+                &stats,
+            )?;
+        } else {
+            collector.push_explicit(p)?;
+        }
+        // Keep the user's argument order; sort only within each expanded group.
+        collector.sort_group(start);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1843,6 +2520,27 @@ impl ContextCollector {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn walk_dir(
+        &mut self,
+        root: &Path,
+        strip_dot_prefix: bool,
+        plan: Option<&GlobPlan>,
+        opts: ContextOptions,
+    ) -> Result<WalkStats> {
+        walk_dir(self, root, strip_dot_prefix, plan, opts.include_ignored)
+    }
+}
+
+impl PathExpansionCollector for ContextCollector {
+    fn scope(&self) -> &'static str {
+        "context"
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn push_explicit(&mut self, path: &Path) -> Result<()> {
         let body = std::fs::read_to_string(path)
             .with_context(|| format!("reading context file {}", path.display()))?;
@@ -1856,27 +2554,21 @@ impl ContextCollector {
 
     /// Read a file found via directory/glob walk; returns whether the file
     /// matched (or was already seen), was skipped as binary/non-UTF-8, or was unreadable.
-    fn push_expanded(&mut self, path: &Path, display: String) -> Result<ExpandedOutcome> {
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome> {
         let canon = normalize_target_path(path);
         if self.seen.contains(&canon) {
             return Ok(ExpandedOutcome::Matched);
         }
-        let Ok(mut file) = std::fs::File::open(path) else {
-            return Ok(ExpandedOutcome::SkippedUnreadable);
+        let (file, mut buf) = match open_and_sniff_text_prefix(path) {
+            TextPrefixOutcome::Text { file, buf } => (file, buf),
+            TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
+            TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
         };
-        let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES);
-        if std::io::Read::read_to_end(
-            &mut std::io::Read::take(&mut file, BINARY_SNIFF_BYTES as u64),
-            &mut buf,
-        )
-        .is_err()
-        {
-            return Ok(ExpandedOutcome::SkippedUnreadable);
-        }
-        let may_be_truncated = buf.len() == BINARY_SNIFF_BYTES;
-        if buf.contains(&0) || !is_valid_utf8_prefix(&buf, may_be_truncated) {
-            return Ok(ExpandedOutcome::SkippedNonText);
-        }
         self.check_caps(0)?;
         let remaining = MAX_CONTEXT_BYTES.saturating_sub(self.total_bytes);
         if file
@@ -1896,6 +2588,11 @@ impl ContextCollector {
         let Ok(body) = String::from_utf8(buf) else {
             return Ok(ExpandedOutcome::SkippedNonText);
         };
+        let display = if strip_dot_prefix {
+            rel
+        } else {
+            path.display().to_string()
+        };
         self.seen.insert(canon);
         self.expanded_files += 1;
         self.total_bytes += body.len();
@@ -1903,103 +2600,19 @@ impl ContextCollector {
         Ok(ExpandedOutcome::Matched)
     }
 
-    fn walk_dir(
-        &mut self,
-        root: &Path,
-        strip_dot_prefix: bool,
-        plan: Option<&GlobPlan>,
-        opts: ContextOptions,
-    ) -> Result<WalkStats> {
-        let mut stats = WalkStats::default();
-        let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
-        let builder = build_context_walker(root, plan, allow_hidden, opts.include_ignored);
-        for entry in builder.build().filter_map(Result::ok) {
-            let depth = entry.depth();
-            if depth == 0 {
-                continue;
-            }
-            #[cfg(test)]
-            self.visited_paths.push(entry.path().to_path_buf());
-            let Some(ft) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if !(ft.is_file()
-                || (ft.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_file())))
-            {
-                continue;
-            }
-            if plan.is_some_and(|p| depth < p.min_depth) {
-                continue;
-            }
-            let Ok(stripped) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel = stripped
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            if plan.is_some_and(|p| !p.regex.is_match(&rel)) {
-                continue;
-            }
-            let display = if strip_dot_prefix {
-                rel
-            } else {
-                path.display().to_string()
-            };
-            match self.push_expanded(path, display)? {
-                ExpandedOutcome::Matched => stats.matched += 1,
-                ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
-                ExpandedOutcome::SkippedUnreadable => {}
-            }
-        }
-        Ok(stats)
+    fn sort_group(&mut self, start: usize) {
+        self.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    #[cfg(test)]
+    fn record_visited(&mut self, path: &Path) {
+        self.visited_paths.push(path.to_path_buf());
     }
 }
 
 fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(String, String)>> {
     let mut collector = ContextCollector::default();
-    for p in paths {
-        let meta = std::fs::metadata(p).ok();
-        let start = collector.entries.len();
-        if meta.as_ref().is_some_and(|m| m.is_file()) {
-            // A path that exists as a file is always literal, even if its name
-            // contains glob characters (e.g. `app/[id]/page.tsx`).
-            collector.push_explicit(p)?;
-        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            let stats = collector.walk_dir(p, false, None, opts)?;
-            if stats.matched == 0 {
-                let reason = diagnose_zero_match(p, None, None, opts, &stats);
-                bail!(
-                    "{}",
-                    format_zero_match_error("directory", "contained", p, reason)
-                );
-            }
-        } else if has_glob_meta(&p.to_string_lossy()) {
-            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
-            let plan = GlobPlan::compile_with_dot_wildcards(&rel_glob, p, opts.include_ignored)?;
-            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                collector.walk_dir(&root, synthesized_dot, Some(&plan), opts)?
-            } else {
-                WalkStats::default()
-            };
-            if stats.matched == 0 {
-                let dot_plan = if !opts.include_ignored {
-                    Some(GlobPlan::compile_with_dot_wildcards(&rel_glob, p, true)?)
-                } else {
-                    None
-                };
-                let reason =
-                    diagnose_zero_match(&root, Some(&plan), dot_plan.as_ref(), opts, &stats);
-                bail!("{}", format_zero_match_error("glob", "matched", p, reason));
-            }
-        } else {
-            collector.push_explicit(p)?;
-        }
-        // Keep the user's argument order; sort only within each expanded group.
-        collector.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
-    }
+    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
     Ok(collector.entries)
 }
 
@@ -2020,6 +2633,123 @@ pub async fn read_context_with_options(
     tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
         .await
         .context("context reader task panicked")?
+}
+
+struct TargetCollector<'a> {
+    seen_all: HashSet<PathBuf>,
+    seen_expanded: HashSet<PathBuf>,
+    paths: Vec<PathBuf>,
+    expanded_files: usize,
+    max_expanded_files: usize,
+    fill_marker: Option<&'a str>,
+}
+
+impl<'a> TargetCollector<'a> {
+    fn new(max_expanded_files: usize, fill_marker: Option<&'a str>) -> Self {
+        Self {
+            seen_all: HashSet::new(),
+            seen_expanded: HashSet::new(),
+            paths: Vec::new(),
+            expanded_files: 0,
+            max_expanded_files,
+            fill_marker,
+        }
+    }
+}
+
+impl PathExpansionCollector for TargetCollector<'_> {
+    fn scope(&self) -> &'static str {
+        "target"
+    }
+
+    fn fill_marker(&self) -> Option<&str> {
+        self.fill_marker
+    }
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()> {
+        let canon = normalize_target_path(path);
+        // Preserve duplicate explicit literal arguments (e.g. `a.rs ./a.rs`) so
+        // `duplicate_targets` still rejects them, while deduplicating overlaps
+        // with already-expanded directories or globs.
+        if self.seen_expanded.contains(&canon) {
+            return Ok(());
+        }
+        self.seen_all.insert(canon);
+        self.paths.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome> {
+        let canon = normalize_target_path(path);
+        if self.seen_all.contains(&canon) {
+            return Ok(ExpandedOutcome::Matched);
+        }
+        let (mut file, mut buf) = match open_and_sniff_text_prefix(path) {
+            TextPrefixOutcome::Text { file, buf } => (file, buf),
+            TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
+            TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
+        };
+        if let Some(marker) = self.fill_marker {
+            if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
+                return Ok(ExpandedOutcome::SkippedUnreadable);
+            }
+            if buf.contains(&0) {
+                return Ok(ExpandedOutcome::SkippedNonText);
+            }
+            let Ok(body) = String::from_utf8(buf) else {
+                return Ok(ExpandedOutcome::SkippedNonText);
+            };
+            if !body.contains(marker) {
+                return Ok(ExpandedOutcome::SkippedUnmarked);
+            }
+        }
+        if self.expanded_files >= self.max_expanded_files {
+            bail!(
+                "target expansion exceeds maximum of {} files; narrow the directory or glob pattern",
+                self.max_expanded_files
+            );
+        }
+        let pushed_path = if strip_dot_prefix {
+            PathBuf::from(rel)
+        } else {
+            path.to_path_buf()
+        };
+        self.seen_all.insert(canon.clone());
+        self.seen_expanded.insert(canon);
+        self.expanded_files += 1;
+        self.paths.push(pushed_path);
+        Ok(ExpandedOutcome::Matched)
+    }
+
+    fn sort_group(&mut self, start: usize) {
+        self.paths[start..].sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    }
+}
+
+fn expand_targets_sync(paths: &[PathBuf], opts: &TargetOptions) -> Result<Vec<PathBuf>> {
+    let mut collector = TargetCollector::new(opts.max_expanded_files, opts.fill_marker.as_deref());
+    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
+    Ok(collector.paths)
+}
+
+/// Expand target file, directory, and glob arguments into concrete file paths.
+pub async fn expand_targets(paths: &[PathBuf], opts: TargetOptions) -> Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || expand_targets_sync(&paths, &opts))
+        .await
+        .context("target expander task panicked")?
 }
 
 #[cfg(test)]
@@ -2044,6 +2774,32 @@ mod tests {
         write_atomic(&p, "new").await.unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_write_private_tightens_existing_0644_while_write_atomic_preserves_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("private.toml");
+        let pub_path = dir.path().join("public.toml");
+        std::fs::write(&priv_path, "old-secret").unwrap();
+        std::fs::write(&pub_path, "old-public").unwrap();
+        std::fs::set_permissions(&priv_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomic_private(&priv_path, "new-secret")
+            .await
+            .unwrap();
+        write_atomic(&pub_path, "new-public").await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&priv_path).unwrap(), "new-secret");
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), "new-public");
+        let priv_mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+        let pub_mode = std::fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(priv_mode, 0o600, "expected 0o600, got {priv_mode:o}");
+        assert_eq!(pub_mode, 0o644, "expected 0o644, got {pub_mode:o}");
     }
 
     #[tokio::test]
@@ -2126,7 +2882,7 @@ mod tests {
 
     #[test]
     fn glob_to_regex_invalid_character_range_returns_usage_error() {
-        let err = glob_to_regex("[z-a]", Path::new("[z-a]"), false).unwrap_err();
+        let err = glob_to_regex("[z-a]", Path::new("[z-a]"), false, "context").unwrap_err();
         assert!(
             err.chain().any(|c| c.is::<UsageError>()),
             "expected UsageError for invalid glob, got: {err:#}"
@@ -2274,6 +3030,86 @@ mod tests {
         assert_eq!(report.exit_code, Some(5));
         let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
         assert_eq!(lines, vec!["out-line", "err-line"]);
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_silent_keeps_only_timeout_message() {
+        let cmd = if cfg!(windows) {
+            "ping -n 10 127.0.0.1 >nul"
+        } else {
+            "sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(200)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        assert_eq!(report.output_tail, "timed out after 0s");
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_preserves_stdout_and_stderr() {
+        let cmd = if cfg!(windows) {
+            "(echo out-line)& (echo err-line 1>&2)& <nul set /p =partial-line& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "printf 'out-line\\n'; printf 'err-line\\n' >&2; printf 'partial-line'; sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(500)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines.first().copied(), Some("timed out after 0s"));
+        assert!(
+            lines.contains(&"out-line"),
+            "missing stdout line: {:?}",
+            lines
+        );
+        assert!(
+            lines.contains(&"partial-line"),
+            "missing partial stdout line: {:?}",
+            lines
+        );
+        assert!(
+            lines.contains(&"err-line"),
+            "missing stderr line: {:?}",
+            lines
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_timeout_truncates_captured_output_to_40_lines() {
+        let cmd = if cfg!(windows) {
+            "(for /L %i in (1,1,60) do @echo line-%i)& ping -n 10 127.0.0.1 >nul"
+        } else {
+            "i=1; while [ $i -le 60 ]; do echo \"line-$i\"; i=$((i+1)); done; sleep 10"
+        };
+        let report = run_verify(cmd, Duration::from_millis(500)).await;
+        assert!(!report.passed);
+        assert_eq!(report.exit_code, None);
+        let lines: Vec<&str> = report.output_tail.lines().map(str::trim).collect();
+        assert_eq!(lines.first().copied(), Some("timed out after 0s"));
+        let captured = &lines[1..];
+        assert_eq!(captured.len(), VERIFY_TAIL_LINES);
+        assert_eq!(captured.first().copied(), Some("line-21"));
+        assert_eq!(captured.last().copied(), Some("line-60"));
+    }
+
+    #[tokio::test]
+    async fn drain_tail_task_aborts_stalled_reader_at_deadline() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"stuck-line\n")
+            .await
+            .unwrap();
+        // Keep `writer` alive so `read_tail_lines` never observes EOF.
+        let task = tokio::spawn(async move {
+            read_tail_lines(reader, VERIFY_TAIL_LINES, MAX_VERIFY_LINE_BYTES)
+                .await
+                .unwrap_or_default()
+        });
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let lines = drain_tail_task(task, deadline).await;
+        assert!(lines.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(writer);
     }
 
     #[cfg(unix)]
@@ -2515,6 +3351,133 @@ mod tests {
         );
         assert_eq!(json["revert_errors"][0]["error"], failed_err.as_str());
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good");
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_with_skips_unchanged_and_deduplicates_rollback_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let changed_path = dir.path().join("changed.txt");
+        let unchanged_path = dir.path().join("unchanged.txt");
+        let failed_path = dir.path().join("failed.txt");
+        std::fs::write(&changed_path, "orig-first").unwrap();
+        std::fs::write(&unchanged_path, "keep-me").unwrap();
+        std::fs::write(&failed_path, "keep-failed").unwrap();
+
+        let make_report =
+            |path: &Path, ok: bool, changed: bool, orig: &str, new: &str| FileReport {
+                path: path.display().to_string(),
+                ok,
+                changed,
+                written: false,
+                reverted: false,
+                diff: String::new(),
+                error: None,
+                error_info: None,
+                meta: None,
+                dry_run: None,
+                new_content: Some(new.to_string()),
+                original: Some(orig.to_string()),
+            };
+
+        // Guard check: !write and dry_run skip writer and return None.
+        let mut guard_report = make_report(&changed_path, true, true, "orig-first", "new");
+        let mut guard_entries = vec![(changed_path.as_path(), &mut guard_report)];
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_c = called.clone();
+        let no_write = RunOptions {
+            write: false,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &no_write, None, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        let dry_run = RunOptions {
+            write: true,
+            dry_run: true,
+            verify: Some("exit 1".into()),
+            ..Default::default()
+        };
+        let called_c = called.clone();
+        assert!(
+            commit_staged_writes_with(&mut guard_entries, &dry_run, None, |_, _| {
+                let called_c = called_c.clone();
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .await
+            .is_none()
+        );
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Two entries targeting the same changed path (with distinct originals to confirm
+        // the first wins during deduplication), plus an unchanged entry and a failed entry.
+        let mut first = make_report(&changed_path, true, true, "orig-first", "new-1");
+        let mut dup = make_report(&changed_path, true, true, "orig-second", "new-2");
+        let mut unchanged = make_report(&unchanged_path, true, false, "keep-me", "ignored");
+        let mut failed_rep = make_report(&failed_path, false, true, "keep-failed", "ignored");
+
+        let written_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let written_paths_c = written_paths.clone();
+        let opts = RunOptions {
+            write: true,
+            concurrency: 1,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let verify = {
+            let mut entries = vec![
+                (changed_path.as_path(), &mut first),
+                (changed_path.as_path(), &mut dup),
+                (unchanged_path.as_path(), &mut unchanged),
+                (failed_path.as_path(), &mut failed_rep),
+            ];
+            commit_staged_writes_with(&mut entries, &opts, None, move |path, content| {
+                let written_paths_c = written_paths_c.clone();
+                let owned = path.to_path_buf();
+                Box::pin(async move {
+                    written_paths_c.lock().unwrap().push(owned);
+                    write_atomic(path, content).await
+                })
+            })
+            .await
+            .expect("verify should run")
+        };
+
+        assert!(!verify.passed);
+        assert!(verify.revert_errors.is_empty());
+        // Only the ok && changed entries were passed to the writer.
+        assert_eq!(
+            *written_paths.lock().unwrap(),
+            vec![changed_path.clone(), changed_path.clone()]
+        );
+        // Both duplicate entries are marked reverted and the file was restored to the first
+        // entry's original content (confirming path deduplication before rollback).
+        assert!(!first.written && first.reverted && first.ok);
+        assert!(!dup.written && dup.reverted && dup.ok);
+        assert!(!unchanged.written && !unchanged.reverted && unchanged.ok);
+        assert!(!failed_rep.written && !failed_rep.reverted && !failed_rep.ok);
+        assert_eq!(
+            std::fs::read_to_string(&changed_path).unwrap(),
+            "orig-first"
+        );
+        assert_eq!(std::fs::read_to_string(&unchanged_path).unwrap(), "keep-me");
+        assert_eq!(
+            std::fs::read_to_string(&failed_path).unwrap(),
+            "keep-failed"
+        );
     }
 
     #[tokio::test]
@@ -3681,6 +4644,173 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, "linked-toml");
     }
+
+    #[test]
+    fn build_file_request_edit_gates_instructions_and_merges_safety_guards() {
+        let original = "fn one() {}\nfn two() {}\n";
+        let base_opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// context".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.3),
+            max_tokens: Some(256),
+            skip_safety_guards: false,
+            ..Default::default()
+        };
+
+        // Instructions enabled, job-level and opts-level guards both false.
+        let job = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: Some("1:1".into()),
+                regex: None,
+                symbol: None,
+                system: Some("custom system".into()),
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        match build_file_request(&job, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.path, Path::new("src/demo.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.instruction, "rename fn");
+                assert_eq!(req.range.map(|r| (r.start, r.end)), Some((1, 1)));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("custom system"));
+                assert_eq!(req.temperature, Some(0.3));
+                assert_eq!(req.max_tokens, Some(256));
+                assert!(!req.skip_safety_guards);
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `no_instructions: true` suppresses `opts.instructions`, and job-level `skip_safety_guards` wins.
+        let job_suppressed = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "rename fn".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: true,
+                skip_safety_guards: true,
+            },
+        };
+        match build_file_request(&job_suppressed, original, &base_opts).unwrap() {
+            FileRequest::Edit(req) => {
+                assert_eq!(req.instructions, None);
+                assert!(req.skip_safety_guards);
+                assert!(req.range.is_none());
+            }
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+
+        // `opts.skip_safety_guards: true` also enables guard bypass when job-level is false.
+        let opts_skip = RunOptions {
+            skip_safety_guards: true,
+            ..base_opts
+        };
+        match build_file_request(&job, original, &opts_skip).unwrap() {
+            FileRequest::Edit(req) => assert!(req.skip_safety_guards),
+            FileRequest::Fill(_) => panic!("expected EditRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_fill_applies_default_marker_and_gates_instructions() {
+        let original = "fn main() {\n    // TODO: fill\n}\n";
+        let opts = RunOptions {
+            context: vec![("ctx.rs".into(), "// ctx".into())],
+            instructions: Some("project instructions".into()),
+            temperature: Some(0.4),
+            max_tokens: Some(128),
+            ..Default::default()
+        };
+
+        // Default marker fallback + instructions forwarded.
+        let default_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: None,
+                hint: Some("print hi".into()),
+                system: Some("fill system".into()),
+                no_instructions: false,
+            },
+        };
+        match build_file_request(&default_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.path, Path::new("src/main.rs"));
+                assert_eq!(req.original, original);
+                assert_eq!(req.marker, tasks::DEFAULT_FILL_MARKER);
+                assert_eq!(req.hint, Some("print hi"));
+                assert_eq!(req.context.len(), 1);
+                assert_eq!(req.instructions, Some("project instructions"));
+                assert_eq!(req.system, Some("fill system"));
+                assert_eq!(req.temperature, Some(0.4));
+                assert_eq!(req.max_tokens, Some(128));
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+
+        // Custom marker preserved + `no_instructions: true` suppresses `opts.instructions`.
+        let custom_job = FileJob {
+            path: PathBuf::from("src/main.rs"),
+            task: FileTask::Fill {
+                marker: Some("CUSTOM_MARKER".into()),
+                hint: None,
+                system: None,
+                no_instructions: true,
+            },
+        };
+        match build_file_request(&custom_job, original, &opts).unwrap() {
+            FileRequest::Fill(req) => {
+                assert_eq!(req.marker, "CUSTOM_MARKER");
+                assert_eq!(req.hint, None);
+                assert_eq!(req.instructions, None);
+                assert_eq!(req.system, None);
+            }
+            FileRequest::Edit(_) => panic!("expected FillRequest"),
+        }
+    }
+
+    #[test]
+    fn build_file_request_edit_rejects_invalid_range() {
+        let original = "line 1\nline 2\n";
+        let opts = RunOptions::default();
+
+        // Inverted line range fails.
+        let bad_lines = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("2:1".into()),
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&bad_lines, original, &opts).is_err());
+
+        // Conflicting selectors fail.
+        let conflicting = FileJob {
+            path: PathBuf::from("src/demo.rs"),
+            task: FileTask::Edit {
+                instruction: "change".into(),
+                lines: Some("1:1".into()),
+                regex: Some("line 1".into()),
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        assert!(build_file_request(&conflicting, original, &opts).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3745,6 +4875,58 @@ mod order_tests {
         assert_eq!(out, vec!["done-0", "fail-1", "skip-2", "skip-3", "skip-4"]);
     }
 
+    #[tokio::test]
+    async fn unordered_progress_fires_in_completion_order() {
+        let delays = [80u64, 10, 40];
+        let mut seen = Vec::new();
+        let out = run_unordered_in_order_with_progress(
+            delays.iter().enumerate(),
+            3,
+            |(i, &ms)| async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                i
+            },
+            Some(|idx: usize, value: &usize| seen.push((idx, *value))),
+        )
+        .await;
+        assert_eq!(out, vec![0, 1, 2]);
+        assert_eq!(seen, vec![(1, 1), (2, 2), (0, 0)]);
+    }
+
+    #[tokio::test]
+    async fn unordered_with_stop_progress_includes_skipped_items() {
+        let stop = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let out = run_unordered_in_order_with_stop_and_progress(
+            0..4usize,
+            2,
+            &stop,
+            |i| {
+                let stop = &stop;
+                async move {
+                    if i == 0 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        format!("done-{i}")
+                    } else {
+                        stop.store(true, Ordering::Release);
+                        format!("fail-{i}")
+                    }
+                }
+            },
+            |i| format!("skip-{i}"),
+            Some(|idx: usize, value: &String| seen.push((idx, value.clone()))),
+        )
+        .await;
+        assert_eq!(out, vec!["done-0", "fail-1", "skip-2", "skip-3"]);
+        assert_eq!(seen.len(), 4);
+        assert!(seen.iter().any(|(idx, v)| *idx == 2 && v == "skip-2"));
+        assert!(seen.iter().any(|(idx, v)| *idx == 3 && v == "skip-3"));
+        // Slow in-flight item 0 finishes after fast fail-1.
+        let pos_fail = seen.iter().position(|(idx, _)| *idx == 1).unwrap();
+        let pos_done = seen.iter().position(|(idx, _)| *idx == 0).unwrap();
+        assert!(pos_fail < pos_done);
+    }
+
     #[test]
     fn run_options_with_overrides_merges_exec_and_verify_settings() {
         let base = RunOptions {
@@ -3799,5 +4981,789 @@ mod order_tests {
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
         assert_eq!(merged_timeout.temperature, Some(0.2));
+    }
+
+    #[test]
+    fn dry_run_preview_to_json_envelope_inserts_ok_and_dry_run() {
+        let preview = DryRunPreview {
+            estimate: RequestEstimate {
+                provider: "stub".into(),
+                model: "stub-model".into(),
+                diffusion: true,
+                prompt_tokens: 42,
+                max_completion_tokens: 128,
+                cost_usd: Some(0.0015),
+            },
+            lines: None,
+            line: None,
+            messages: vec![Message::user("hello")],
+        };
+
+        let val = preview.to_json_envelope().unwrap();
+        assert_eq!(val["ok"], json!(true));
+        assert_eq!(val["dry_run"], json!(true));
+        assert_eq!(val["provider"], json!("stub"));
+        assert_eq!(val["model"], json!("stub-model"));
+        assert_eq!(val["diffusion"], json!(true));
+        assert_eq!(val["prompt_tokens"], json!(42));
+        assert_eq!(val["max_completion_tokens"], json!(128));
+        assert_eq!(val["cost_usd"], json!(0.0015));
+        assert_eq!(val["messages"].as_array().unwrap().len(), 1);
+        assert!(val.get("lines").is_none());
+        assert!(val.get("line").is_none());
+    }
+
+    #[test]
+    fn dry_run_preview_for_gen_prepares_messages_and_charges_estimate() {
+        let mut provider = crate::test_support::stub_provider("http://127.0.0.1:1/v1");
+        provider.price_in_per_mtok = Some(1.0);
+        provider.price_out_per_mtok = Some(2.0);
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(Some(1.0)),
+        );
+        let req = GenRequest {
+            prompt: "Write a helper".into(),
+            system: None,
+            instructions: None,
+            context: vec![],
+            code_only: false,
+            schema: None,
+            max_tokens: Some(64),
+            temperature: None,
+        };
+
+        let preview = DryRunPreview::for_gen(&client, &req).unwrap();
+        assert_eq!(preview.estimate.provider, "stub");
+        assert_eq!(preview.estimate.max_completion_tokens, 64);
+        assert!(preview.lines.is_none());
+        assert!(preview.line.is_none());
+        assert!(!preview.messages.is_empty());
+        assert!(client.ledger.spent() > 0.0);
+
+        let envelope = preview.to_json_envelope().unwrap();
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["dry_run"], json!(true));
+        assert_eq!(envelope["provider"], json!("stub"));
+    }
+
+    #[tokio::test]
+    async fn multi_file_fill_respects_concurrency_cap_and_is_deterministic() {
+        use std::sync::atomic::AtomicUsize;
+
+        for cap in [4usize, 8usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let rate_limited = Arc::new(AtomicUsize::new(0));
+
+            let in_flight_bg = Arc::clone(&in_flight);
+            let peak_bg = Arc::clone(&peak);
+            let rate_limited_bg = Arc::clone(&rate_limited);
+
+            let server = crate::test_support::MockServer::start_concurrent_with_handler(
+                move |_n, body| {
+                    let cur = in_flight_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_bg.fetch_max(cur, Ordering::SeqCst);
+                    if cur > cap {
+                        rate_limited_bg.fetch_add(1, Ordering::SeqCst);
+                        in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                        return (
+                            429,
+                            serde_json::json!({ "error": { "message": "concurrency limit exceeded" } }),
+                        );
+                    }
+
+                    // Extract the slot tag from the fill prompt and stagger delays in reverse
+                    // order so markers complete out of order.
+                    let tag = body
+                        .split("What belongs in the hole: slot_")
+                        .nth(1)
+                        .and_then(|rest| {
+                            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .next()
+                        })
+                        .unwrap_or("unknown");
+                    let marker_idx: u64 = tag
+                        .rsplit('_')
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let delay_ms = 20 + ((cap as u64).saturating_sub(marker_idx)) * 5;
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+
+                    in_flight_bg.fetch_sub(1, Ordering::SeqCst);
+                    (
+                        200,
+                        crate::test_support::ok_completion_body(&format!(
+                            "```rust\nlet v_{tag} = {marker_idx};\n```"
+                        )),
+                    )
+                },
+            );
+
+            let client = Client::new(
+                vec![(
+                    "stub".into(),
+                    crate::test_support::stub_provider(&server.url),
+                )],
+                crate::provider::Ledger::new(None),
+            );
+
+            let mut jobs = Vec::with_capacity(cap);
+            let mut expected = Vec::with_capacity(cap);
+            for f in 0..cap {
+                let path = dir.path().join(format!("f{f}.rs"));
+                let mut src = String::from("fn run() {\n");
+                let mut exp = String::from("fn run() {\n");
+                for m in 0..cap {
+                    src.push_str(&format!("    // MERCURY:FILL slot_{f}_{m}\n"));
+                    exp.push_str(&format!("    let v_{f}_{m} = {m};\n"));
+                }
+                src.push_str("}\n");
+                exp.push_str("}\n");
+                std::fs::write(&path, &src).unwrap();
+                expected.push(exp);
+                jobs.push(FileJob {
+                    path,
+                    task: FileTask::Fill {
+                        marker: None,
+                        hint: None,
+                        system: None,
+                        no_instructions: false,
+                    },
+                });
+            }
+
+            let opts = RunOptions {
+                concurrency: cap,
+                ..Default::default()
+            };
+            let report = run_jobs(&client, &jobs, &opts).await;
+
+            assert!(report.ok, "cap={cap}: expected all files ok: {report:?}");
+            assert_eq!(
+                rate_limited.load(Ordering::SeqCst),
+                0,
+                "cap={cap}: expected 0 HTTP 429 errors"
+            );
+            let observed_peak = peak.load(Ordering::SeqCst);
+            assert!(
+                observed_peak <= cap,
+                "cap={cap}: peak in-flight {observed_peak} exceeded cap"
+            );
+            assert!(
+                observed_peak >= 2,
+                "cap={cap}: expected concurrent execution, got peak={observed_peak}"
+            );
+            assert_eq!(server.count(), (cap * cap) as u64);
+
+            for (idx, file) in report.files.iter().enumerate() {
+                assert!(file.ok, "cap={cap} file {idx} failed: {:?}", file.error);
+                assert_eq!(
+                    file.new_content.as_deref(),
+                    Some(expected[idx].as_str()),
+                    "cap={cap} file {idx} output was not deterministic"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_selected_writes_writes_only_approved_and_rolls_back_on_verify_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        let c = dir.path().join("c.rs");
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&b, "orig-b\n").unwrap();
+        std::fs::write(&c, "orig-c\n").unwrap();
+
+        let make = |p: &Path, orig: &str, new: &str| FileReport {
+            path: p.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            error: None,
+            error_info: None,
+            meta: None,
+            dry_run: None,
+            new_content: Some(new.to_string()),
+            original: Some(orig.to_string()),
+        };
+
+        // 1. Declining all files skips --verify and leaves disk untouched.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut entries = vec![(a.as_path(), &mut ra), (b.as_path(), &mut rb)];
+        let opts_fail_verify = RunOptions {
+            concurrency: 2,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify).await;
+        assert!(verify.is_none(), "verify must not run when nothing written");
+        assert!(!ra.written && !ra.reverted);
+        assert!(!rb.written && !rb.reverted);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+
+        // 2. Approving a and c (skipping b) without verify writes only a and c.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut rc = make(&c, "orig-c\n", "new-c\n");
+        let mut entries = vec![
+            (a.as_path(), &mut ra),
+            (b.as_path(), &mut rb),
+            (c.as_path(), &mut rc),
+        ];
+        let opts_no_verify = RunOptions {
+            concurrency: 2,
+            ..Default::default()
+        };
+        assert!(
+            commit_selected_writes(&mut entries, &[true, false, true], &opts_no_verify)
+                .await
+                .is_none()
+        );
+        assert!(ra.written && !rb.written && rc.written);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "new-c\n");
+
+        // Reset disk for rollback test.
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&c, "orig-c\n").unwrap();
+
+        // 3. Approving a and c with failing verify rolls back only a and c.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut rc = make(&c, "orig-c\n", "new-c\n");
+        let mut entries = vec![
+            (a.as_path(), &mut ra),
+            (b.as_path(), &mut rb),
+            (c.as_path(), &mut rc),
+        ];
+        let verify = commit_selected_writes(&mut entries, &[true, false, true], &opts_fail_verify)
+            .await
+            .expect("verify report");
+        assert!(!verify.passed);
+        assert!(!ra.written && ra.reverted);
+        assert!(!rb.written && !rb.reverted);
+        assert!(!rc.written && rc.reverted);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "orig-c\n");
+    }
+
+    #[tokio::test]
+    async fn run_jobs_check_duplicates_rejects_duplicate_target_without_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let alias = dir.path().join(".").join("dup.rs");
+
+        let server = crate::test_support::MockServer::start(|_| {
+            (
+                200,
+                crate::test_support::ok_completion_body(
+                    "```rust\nfn main() { println!(\"hi\"); }\n```",
+                ),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let make_job = |p: PathBuf| FileJob {
+            path: p,
+            task: FileTask::Edit {
+                instruction: "print hi".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        let opts = RunOptions {
+            write: false,
+            check_duplicates: true,
+            concurrency: 2,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &[make_job(path.clone()), make_job(alias)], &opts).await;
+        assert_eq!(
+            server.count(),
+            1,
+            "duplicate target must fail before model call"
+        );
+        assert!(report.files[0].ok && !report.files[0].written && report.files[0].changed);
+        assert!(!report.files[1].ok);
+        assert!(report.files[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("duplicate target"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn main() {}\n");
+    }
+
+    #[tokio::test]
+    async fn expand_targets_directory_glob_gitignore_binary_and_include_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "ignored.rs\nignored_dir/\n").unwrap();
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src/ignored_dir")).unwrap();
+        std::fs::create_dir_all(root.join("src/.hidden")).unwrap();
+        std::fs::create_dir_all(root.join("src/target")).unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/sub/c.rs"), "fn c() {}\n").unwrap();
+        std::fs::write(root.join("src/ignored.rs"), "fn ignored() {}\n").unwrap();
+        std::fs::write(root.join("src/ignored_dir/d.rs"), "fn d() {}\n").unwrap();
+        std::fs::write(root.join("src/.hidden/h.rs"), "fn h() {}\n").unwrap();
+        std::fs::write(root.join("src/target/t.rs"), "fn t() {}\n").unwrap();
+        std::fs::write(root.join("src/bin.rs"), [0u8, 1, 2, 3]).unwrap();
+
+        // Directory expansion skips .gitignore, hidden, target/, and binary files.
+        let expanded = expand_targets(&[root.join("src")], TargetOptions::default())
+            .await
+            .unwrap();
+        let rels: Vec<String> = expanded
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(rels, vec!["src/a.rs", "src/b.rs", "src/sub/c.rs"]);
+
+        // Recursive glob expansion produces the same filtered set.
+        let glob_pat = root.join("src/**/*.rs");
+        let globbed = expand_targets(&[glob_pat], TargetOptions::default())
+            .await
+            .unwrap();
+        let glob_rels: Vec<String> = globbed
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(glob_rels, vec!["src/a.rs", "src/b.rs", "src/sub/c.rs"]);
+
+        // include_ignored includes .gitignore'd and hidden files, but still skips target/ and binary.
+        let all = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                include_ignored: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let all_rels: Vec<String> = all
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            all_rels,
+            vec![
+                "src/.hidden/h.rs",
+                "src/a.rs",
+                "src/b.rs",
+                "src/ignored.rs",
+                "src/ignored_dir/d.rs",
+                "src/sub/c.rs",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn expand_targets_preserves_order_deduplicates_and_handles_bracket_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let bracket_file = root.join("app/[id]/page.tsx");
+        std::fs::write(&bracket_file, "export default function Page() {}\n").unwrap();
+        let z_file = root.join("src/z.rs");
+        let a_file = root.join("src/a.rs");
+        let m_file = root.join("src/m.rs");
+        std::fs::write(&z_file, "fn z() {}\n").unwrap();
+        std::fs::write(&a_file, "fn a() {}\n").unwrap();
+        std::fs::write(&m_file, "fn m() {}\n").unwrap();
+
+        // Argument order preserved, expanded group sorted, overlaps deduplicated,
+        // and existing literal path with brackets treated as literal.
+        let expanded = expand_targets(
+            &[
+                z_file.clone(),
+                root.join("src"),
+                bracket_file.clone(),
+                root.join("src/*.rs"),
+            ],
+            TargetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded, vec![z_file, a_file, m_file, bracket_file]);
+
+        // Duplicate explicit literal arguments remain intact for duplicate_targets rejection.
+        let explicit_dups = expand_targets(
+            &[root.join("src/a.rs"), root.join("src/./a.rs")],
+            TargetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit_dups.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expand_targets_fill_marker_skips_unmarked_and_keeps_explicit_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let marked = root.join("src/marked.rs");
+        let unmarked = root.join("src/unmarked.rs");
+        let custom = root.join("src/custom.rs");
+        std::fs::write(&marked, "fn a() {\n    // MERCURY:FILL body\n}\n").unwrap();
+        std::fs::write(&unmarked, "fn b() {}\n").unwrap();
+        std::fs::write(&custom, "fn c() {\n    // CUSTOM:HOLE\n}\n").unwrap();
+
+        let opts = TargetOptions {
+            fill_marker: Some("MERCURY:FILL".into()),
+            ..Default::default()
+        };
+        let expanded = expand_targets(&[root.join("src")], opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(expanded, vec![marked]);
+
+        // Explicit literal file without marker is preserved so prepare_fill reports it strictly.
+        let explicit = expand_targets(std::slice::from_ref(&unmarked), opts)
+            .await
+            .unwrap();
+        assert_eq!(explicit, vec![unmarked]);
+
+        // Directory with zero files matching the requested marker fails with diagnostic.
+        let err = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                fill_marker: Some("MISSING:MARKER".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("MISSING:MARKER"), "got: {msg}");
+        assert!(msg.contains("checked 3 readable text files"), "got: {msg}");
+
+        // Custom marker works on glob expansion.
+        let custom_expanded = expand_targets(
+            &[root.join("src/*.rs")],
+            TargetOptions {
+                fill_marker: Some("CUSTOM:HOLE".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom_expanded, vec![custom]);
+    }
+
+    #[tokio::test]
+    async fn expand_targets_enforces_cap_and_diagnoses_zero_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("many")).unwrap();
+        for i in 0..4 {
+            std::fs::write(
+                root.join(format!("many/f{i}.rs")),
+                format!("fn f{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let err = expand_targets(
+            &[root.join("many")],
+            TargetOptions {
+                max_expanded_files: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum of 3 files"),
+            "got: {err}"
+        );
+
+        // Gitignored-only directory names .gitignore and --include-ignored.
+        std::fs::write(root.join(".gitignore"), "ignored_only/*.rs\n").unwrap();
+        std::fs::create_dir_all(root.join("ignored_only")).unwrap();
+        std::fs::write(root.join("ignored_only/x.rs"), "fn x() {}\n").unwrap();
+        let err = expand_targets(&[root.join("ignored_only")], TargetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(".gitignore"), "got: {err}");
+        assert!(err.to_string().contains("--include-ignored"), "got: {err}");
+
+        // Binary-only directory names binary skipping.
+        std::fs::create_dir_all(root.join("bin_only")).unwrap();
+        std::fs::write(root.join("bin_only/data.bin"), [0u8, 0, 1, 2]).unwrap();
+        let err = expand_targets(&[root.join("bin_only")], TargetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("binary or non-UTF-8"),
+            "got: {err}"
+        );
+
+        // Invalid glob returns UsageError.
+        let err = expand_targets(&[root.join("[z-a].rs")], TargetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_jobs_preserves_partial_meta_and_usage_on_failed_fill_and_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fill_path = dir.path().join("multi.rs");
+        let fill_orig = "\
+fn demo() {
+    // MERCURY:FILL marker-a
+    // MERCURY:FILL marker-b
+    // MERCURY:FILL marker-c
+}
+";
+        std::fs::write(&fill_path, fill_orig).unwrap();
+
+        let edit_path = dir.path().join("edit.rs");
+        let edit_orig = "fn main() {}\n";
+        std::fs::write(&edit_path, edit_orig).unwrap();
+
+        let missing_path = dir.path().join("missing.rs");
+
+        let server = crate::test_support::MockServer::start_with_handler(|_, body| {
+            let (content, finish, prompt_tok, comp_tok) =
+                if body.contains("What belongs in the hole: marker-a") {
+                    ("```rs\nlet a = 1;\n```", "stop", 10, 5)
+                } else if body.contains("What belongs in the hole: marker-b") {
+                    ("```rs\nlet b = 2;\n```", "stop", 20, 10)
+                } else if body.contains("What belongs in the hole: marker-c") {
+                    ("```rs\n\n```", "stop", 30, 15)
+                } else {
+                    ("```rs\nfn main(", "length", 40, 20)
+                };
+            (
+                200,
+                serde_json::json!({
+                    "model": "test-model",
+                    "choices": [{
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": finish,
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tok,
+                        "completion_tokens": comp_tok,
+                    }
+                }),
+            )
+        });
+        let client = crate::test_support::mock_client_for_url(&server.url);
+        let jobs = vec![
+            FileJob {
+                path: fill_path.clone(),
+                task: FileTask::Fill {
+                    marker: None,
+                    hint: None,
+                    system: None,
+                    no_instructions: false,
+                },
+            },
+            FileJob {
+                path: edit_path.clone(),
+                task: FileTask::Edit {
+                    instruction: "update".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: missing_path,
+                task: FileTask::Fill {
+                    marker: None,
+                    hint: None,
+                    system: None,
+                    no_instructions: false,
+                },
+            },
+        ];
+        let opts = RunOptions {
+            write: true,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &jobs, &opts).await;
+
+        assert!(!report.ok);
+        assert_eq!(report.files.len(), 3);
+
+        // Multi-marker fill: 2 succeeded + 1 empty -> failed with aggregated Meta
+        let fill_rep = &report.files[0];
+        assert!(!fill_rep.ok);
+        assert!(!fill_rep.written);
+        assert!(fill_rep
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("multi.rs:4: model returned an empty fill"));
+        let fill_meta = fill_rep.meta.as_ref().expect("fill should preserve Meta");
+        assert_eq!(fill_meta.usage.prompt_tokens, 60);
+        assert_eq!(fill_meta.usage.completion_tokens, 30);
+
+        // Truncated edit -> failed with Meta
+        let edit_rep = &report.files[1];
+        assert!(!edit_rep.ok);
+        assert!(!edit_rep.written);
+        assert!(edit_rep
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("finish_reason=length"));
+        let edit_meta = edit_rep.meta.as_ref().expect("edit should preserve Meta");
+        assert_eq!(edit_meta.usage.prompt_tokens, 40);
+        assert_eq!(edit_meta.usage.completion_tokens, 20);
+
+        // Missing file -> failed before LLM call -> meta is None
+        assert!(!report.files[2].ok);
+        assert!(report.files[2].meta.is_none());
+
+        // Total RunReport.usage sums all partial spend
+        assert_eq!(report.usage.prompt_tokens, 100);
+        assert_eq!(report.usage.completion_tokens, 50);
+
+        // Files remain untouched on disk
+        assert_eq!(std::fs::read_to_string(&fill_path).unwrap(), fill_orig);
+        assert_eq!(std::fs::read_to_string(&edit_path).unwrap(), edit_orig);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_verify_with_shutdown_terminates_process_group_on_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("verify.pid");
+        let tmp_pid = dir.path().join("verify.pid.tmp");
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}' && mv '{}' '{}' && wait",
+            tmp_pid.display(),
+            tmp_pid.display(),
+            pid_file.display()
+        );
+        let (tx, rx) = watch::channel(None);
+        let verify_fut = tokio::spawn(async move {
+            run_verify_with_shutdown(&cmd, Duration::from_secs(30), Some(rx)).await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let child_pid: libc::pid_t = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "verify subprocess did not publish its PID in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Trigger SIGTERM shutdown on the watch channel.
+        tx.send(Some(143)).unwrap();
+        let report = verify_fut.await.unwrap();
+        assert!(!report.passed);
+        assert!(
+            report.output_tail.contains("SIGTERM"),
+            "expected SIGTERM in output_tail, got: {:?}",
+            report.output_tail
+        );
+
+        // Descendant process in the verify process group must be gone.
+        // SAFETY: signal 0 only checks process existence.
+        let rc = unsafe { libc::kill(child_pid, 0) };
+        assert_eq!(rc, -1, "verify descendant PID {child_pid} is still alive");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_staged_writes_skips_writes_when_shutdown_already_signaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+
+        let (tx, rx) = watch::channel(Some(143));
+        let _keep_tx = tx;
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 0".into()),
+            verify_timeout: Duration::from_secs(5),
+            concurrency: 1,
+            shutdown: Some(rx),
+            ..Default::default()
+        };
+
+        let mut report = FileReport {
+            path: target.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            meta: None,
+            error: None,
+            error_info: None,
+            dry_run: None,
+            new_content: Some("modified\n".into()),
+            original: Some("original\n".into()),
+        };
+        let mut entries = [(target.as_path(), &mut report)];
+        let verify = commit_staged_writes(&mut entries, &opts).await;
+        assert!(verify.is_none());
+        assert!(!report.ok);
+        assert!(!report.written);
+        assert!(report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("SIGTERM")));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
     }
 }
