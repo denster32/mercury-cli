@@ -10,7 +10,9 @@ use std::fmt;
 
 pub mod batch;
 pub mod bench;
+pub mod cache;
 pub mod config;
+pub mod conversations;
 pub mod init_wizard;
 pub mod keys;
 pub mod logs;
@@ -135,6 +137,7 @@ impl ErrorInfo {
                 provider: Some(provider.clone()),
                 ..Self::new("budget_unpriced", false)
             },
+            ProviderError::Cancelled { .. } => Self::cancelled(),
             ProviderError::AllFailed { attempts } => {
                 if attempts.is_empty() {
                     return Self::new("provider_not_configured", false);
@@ -356,6 +359,15 @@ mod tests {
         let wrapped = ErrorInfo::from_anyhow(&wrapped_provider);
         assert_eq!(wrapped.error_code, "rate_limited");
         assert_eq!(wrapped.retry_after_ms, Some(500));
+
+        let cancelled = ErrorInfo::from_provider(&ProviderError::Cancelled { signal: 143 });
+        assert_eq!(cancelled, ErrorInfo::cancelled());
+        assert_eq!(
+            ErrorInfo::from_anyhow(&anyhow::Error::new(ProviderError::Cancelled {
+                signal: 130
+            })),
+            ErrorInfo::cancelled()
+        );
 
         let fallback = ErrorInfo::from_anyhow(&anyhow::anyhow!("unexpected boom"));
         assert_eq!(fallback.error_code, "internal_error");

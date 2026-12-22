@@ -109,6 +109,8 @@ pub enum ProviderError {
     AllFailed {
         attempts: Vec<(String, ProviderError)>,
     },
+    #[error("interrupted by {}", crate::ops::signal_label(*signal))]
+    Cancelled { signal: u8 },
 }
 
 fn is_local_endpoint(provider: &str, url: &str) -> bool {
@@ -123,7 +125,9 @@ fn is_local_endpoint(provider: &str, url: &str) -> bool {
 }
 
 fn display_endpoint(url: &str) -> &str {
-    url.strip_suffix("/chat/completions").unwrap_or(url)
+    url.strip_suffix("/chat/completions")
+        .or_else(|| url.strip_suffix("/models"))
+        .unwrap_or(url)
 }
 
 fn fmt_connect(provider: &str, url: &str, kind: ConnectKind) -> String {
@@ -255,7 +259,8 @@ impl ProviderError {
             }
             ProviderError::Budget { .. }
             | ProviderError::UnpricedBudget { .. }
-            | ProviderError::AllFailed { .. } => false,
+            | ProviderError::AllFailed { .. }
+            | ProviderError::Cancelled { .. } => false,
         }
     }
 
@@ -301,7 +306,8 @@ impl ProviderError {
             } => fmt_malformed(base_url, detail),
             ProviderError::Budget { .. }
             | ProviderError::UnpricedBudget { .. }
-            | ProviderError::AllFailed { .. } => self.to_string(),
+            | ProviderError::AllFailed { .. }
+            | ProviderError::Cancelled { .. } => self.to_string(),
         }
     }
 }
@@ -344,6 +350,12 @@ impl Message {
     pub fn user(c: impl Into<String>) -> Self {
         Self {
             role: "user".into(),
+            content: c.into(),
+        }
+    }
+    pub fn assistant(c: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
             content: c.into(),
         }
     }
@@ -615,9 +627,11 @@ pub struct Client {
     pub capability_ttl: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     logger: Option<Arc<crate::logs::RequestLogger>>,
+    cache: Option<Arc<crate::cache::ResponseCache>>,
     pub verbose: bool,
     structured_cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     capabilities: Arc<Mutex<HashMap<CapabilityKey, CachedCapabilities>>>,
+    shutdown: Option<crate::ops::ShutdownRx>,
 }
 
 #[derive(Deserialize)]
@@ -757,38 +771,98 @@ fn extract_json_error(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// The API key (already resolved) plus any secret-bearing custom header
+/// values configured for `provider`, for redaction.
+fn provider_secrets(api_key: Option<&str>, provider: &Provider) -> Vec<String> {
+    api_key
+        .map(str::to_string)
+        .into_iter()
+        .chain(provider.header_secret_values())
+        .collect()
+}
+
+/// Attach `provider`'s custom headers and its API key (in its configured
+/// auth header and prefix, `Authorization: Bearer` by default) to `req`.
+fn apply_provider_auth(
+    mut req: reqwest::RequestBuilder,
+    provider: &Provider,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for (k, v) in &provider.headers {
+        if let (Ok(hname), Ok(mut hval)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            if crate::config::is_secret_key(k) {
+                hval.set_sensitive(true);
+            }
+            header_map.insert(hname, hval);
+        }
+    }
+    if let Some(key) = api_key {
+        let auth_name = provider.effective_auth_header();
+        let auth_raw = format!("{}{key}", provider.effective_auth_prefix());
+        if let (Ok(hname), Ok(mut hval)) = (
+            reqwest::header::HeaderName::from_bytes(auth_name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&auth_raw),
+        ) {
+            hval.set_sensitive(true);
+            header_map.insert(hname, hval);
+        } else {
+            if let Ok(hname) = reqwest::header::HeaderName::from_bytes(auth_name.as_bytes()) {
+                header_map.remove(&hname);
+            }
+            req = req.header(auth_name, auth_raw);
+        }
+    }
+    if !header_map.is_empty() {
+        req = req.headers(header_map);
+    }
+    req
+}
+
+/// Redact a single optional secret (an API key) from `text`.
 pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
     match secret {
-        Some(k) if k.len() >= 4 && text.contains(k) => text.replace(k, "[REDACTED]"),
-        _ => text,
+        Some(k) => redact_secrets(text, &[k.to_string()]),
+        None => text,
     }
+}
+
+pub(crate) fn redact_secrets(mut text: String, secrets: &[String]) -> String {
+    for secret in secrets {
+        if secret.len() >= 4 && text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    text
 }
 
 /// Maximum byte length for redacted upstream HTTP error bodies emitted in
 /// `--verbose` mode on stderr.
 const VERBOSE_BODY_MAX_BYTES: usize = 4096;
 
-/// Redact URL userinfo, secret query parameters, and any configured API key
+/// Redact URL userinfo, secret query parameters, and any configured provider secrets
 /// before emitting a request URL in verbose traces or connection errors.
-fn redact_trace_url(url: &str, secret: Option<&str>) -> String {
-    redact_secret(crate::config::redact_url(url), secret)
+fn redact_trace_url(url: &str, secrets: &[String]) -> String {
+    redact_secrets(crate::config::redact_url(url), secrets)
 }
 
-/// Redact any echoed API key or secret token patterns from a raw upstream HTTP
-/// error body and cap its byte length for `--verbose` stderr diagnostics.
-fn verbose_http_body(raw: &str, secret: Option<&str>) -> String {
+/// Redact any echoed API key, secret header values, or secret token patterns from a
+/// raw upstream HTTP error body and cap its byte length for `--verbose` stderr diagnostics.
+fn verbose_http_body(raw: &str, secrets: &[String]) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
-    let redacted = crate::logs::redact_text(trimmed, &secrets);
+    let redacted = crate::logs::redact_text(trimmed, secrets);
     truncate(&redacted, VERBOSE_BODY_MAX_BYTES)
 }
 
 /// Extract a concise, single-line summary from an upstream HTTP error body,
-/// stripping JSON envelopes and HTML pages and redacting any echoed API key.
-fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
+/// stripping JSON envelopes and HTML pages and redacting any echoed secrets.
+fn summarize_http_body(raw: &str, secrets: &[String]) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -800,7 +874,7 @@ fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
     } else {
         collapse_whitespace(trimmed)
     };
-    truncate(&redact_secret(summary, secret), 160)
+    truncate(&redact_secrets(summary, secrets), 160)
 }
 
 const STRUCTURED_OUTPUT_SIGNALS: &[&str] = &[
@@ -905,9 +979,13 @@ impl Client {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
             });
-            if let Some(ref secret) = resolved {
-                if !secret.is_empty() && !secrets.contains(secret) {
-                    secrets.push(secret.clone());
+            for secret in resolved
+                .iter()
+                .cloned()
+                .chain(provider.header_secret_values())
+            {
+                if !secret.is_empty() && !secrets.contains(&secret) {
+                    secrets.push(secret);
                 }
             }
             keys.push(resolved);
@@ -939,9 +1017,11 @@ impl Client {
             capability_ttl: DEFAULT_CAPABILITY_TTL,
             cooldowns,
             logger: None,
+            cache: None,
             verbose: false,
             structured_cooldowns,
             capabilities,
+            shutdown: None,
         }
     }
 
@@ -949,6 +1029,39 @@ impl Client {
     pub fn with_logger(mut self, logger: Option<Arc<crate::logs::RequestLogger>>) -> Self {
         self.logger = logger;
         self
+    }
+
+    /// Attach an opt-in disk response cache to this client.
+    pub fn with_cache(mut self, cache: Option<Arc<crate::cache::ResponseCache>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Attach a shutdown channel so in-flight HTTP requests, response streams,
+    /// and retry backoffs abort promptly on termination signals.
+    pub fn with_shutdown(mut self, shutdown: Option<crate::ops::ShutdownRx>) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    fn check_shutdown(&self) -> Result<(), ProviderError> {
+        if let Some(signal) = crate::ops::shutdown_signal(self.shutdown.as_ref()) {
+            return Err(ProviderError::Cancelled { signal });
+        }
+        Ok(())
+    }
+
+    async fn or_shutdown<F, T>(&self, fut: F) -> Result<T, ProviderError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        self.check_shutdown()?;
+        let mut rx = self.shutdown.clone();
+        tokio::select! {
+            biased;
+            signal = crate::ops::wait_for_shutdown(&mut rx) => Err(ProviderError::Cancelled { signal }),
+            val = fut => Ok(val),
+        }
     }
 
     fn trace(&self, args: std::fmt::Arguments<'_>) {
@@ -1163,9 +1276,11 @@ impl Client {
             capability_ttl: self.capability_ttl,
             cooldowns: self.cooldowns.clone(),
             logger: self.logger.clone(),
+            cache: self.cache.clone(),
             verbose: self.verbose,
             structured_cooldowns: self.structured_cooldowns.clone(),
             capabilities: self.capabilities.clone(),
+            shutdown: self.shutdown.clone(),
         }
     }
 
@@ -1466,18 +1581,64 @@ impl Client {
         mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let started = Instant::now();
+        self.check_shutdown()?;
         let structured = opts.response_format.is_some();
         let skip = self.cooldown_skip_mask(structured);
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
         let mut last_attempt: Option<(String, String, bool)> = None;
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
+            self.check_shutdown()?;
             if skip[idx] {
                 self.trace(format_args!("skipping provider `{name}` (cooling down)"));
                 passed_over.push(name.clone());
                 continue;
             }
             last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
+            let cache_key = self.cache.as_ref().map(|cache| {
+                cache.key_for(
+                    name,
+                    provider,
+                    messages,
+                    opts,
+                    self.profile.as_deref(),
+                    &self.extra,
+                )
+            });
+            if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                if let Some(entry) = cache.get(key).await {
+                    if let Some(outer) = sink.as_deref_mut() {
+                        if !entry.text.is_empty() {
+                            outer.push(&entry.text);
+                        }
+                    }
+                    self.trace(format_args!(
+                        "cache hit for provider `{name}` model={} key={}",
+                        entry.model,
+                        &key[..12.min(key.len())]
+                    ));
+                    self.clear_cooldown(idx);
+                    if structured {
+                        self.clear_structured_cooldown(idx);
+                    }
+                    let completion = Completion {
+                        text: entry.text,
+                        finish_reason: entry.finish_reason,
+                        provider: name.clone(),
+                        model: entry.model,
+                        diffusion: provider.diffusion,
+                        usage: Usage {
+                            prompt_tokens: entry.prompt_tokens,
+                            completion_tokens: entry.completion_tokens,
+                            cost_usd: Some(0.0),
+                        },
+                        latency_ms: 0,
+                        fell_back_from: passed_over,
+                    };
+                    self.log_completion(messages, &completion);
+                    return Ok(completion);
+                }
+            }
             let preflight = if self.ledger.limit_usd.is_some() {
                 if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
                     self.ledger.reserve(estimated).map(Some)
@@ -1544,6 +1705,15 @@ impl Client {
                     if structured {
                         self.clear_structured_cooldown(idx);
                     }
+                    if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                        if !c.text.is_empty() && !c.truncated() {
+                            if let Err(err) = cache.put(key, &c).await {
+                                self.trace(format_args!(
+                                    "cache write failed for provider `{name}`: {err}"
+                                ));
+                            }
+                        }
+                    }
                     c.fell_back_from = passed_over;
                     self.log_completion(messages, &c);
                     return Ok(c);
@@ -1566,7 +1736,8 @@ impl Client {
                             .enumerate()
                             .find(|(offset, _)| !skip[idx + 1 + offset])
                             .map(|(_, (n, _))| n.as_str());
-                        let reason = redact_secret(e.to_string(), api_key);
+                        let reason =
+                            redact_secrets(e.to_string(), &provider_secrets(api_key, provider));
                         match next {
                             Some(next_name) => self.trace(format_args!(
                                 "provider `{name}` failed ({reason}); falling back to `{next_name}`"
@@ -1726,8 +1897,10 @@ impl Client {
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
+            self.check_shutdown()?;
             let started = Instant::now();
-            let safe_url = redact_trace_url(&url, api_key);
+            let secrets = provider_secrets(api_key, provider);
+            let safe_url = redact_trace_url(&url, &secrets);
             if self.verbose {
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
@@ -1735,11 +1908,12 @@ impl Client {
                     attempt + 1
                 ));
             }
-            let mut req = self.http.post(&url).timeout(timeout).json(&body);
-            if let Some(key) = api_key {
-                req = req.bearer_auth(key);
-            }
-            let result = req.send().await;
+            let req = apply_provider_auth(
+                self.http.post(&url).timeout(timeout).json(&body),
+                provider,
+                api_key,
+            );
+            let result = self.or_shutdown(req.send()).await?;
             let (err, wait) = match result {
                 Err(e) => {
                     let fast_fail = e.is_connect();
@@ -1751,7 +1925,7 @@ impl Client {
                         kind: ConnectKind::from_reqwest(&e),
                     };
                     if self.verbose {
-                        let safe_err = redact_secret(err.to_string(), api_key);
+                        let safe_err = redact_secrets(err.to_string(), &secrets);
                         self.trace(format_args!("request to `{name}` failed: {safe_err}"));
                     }
                     // A refused connection will not heal in a few hundred ms; fail over fast.
@@ -1782,10 +1956,12 @@ impl Client {
                                 reservation,
                             );
                         }
-                        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
-                            provider: name.into(),
-                            base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.without_url().to_string()),
+                        let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
+                            ProviderError::Malformed {
+                                provider: name.into(),
+                                base_url: provider.base_url.clone(),
+                                detail: collapse_whitespace(&e.without_url().to_string()),
+                            }
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1797,9 +1973,9 @@ impl Client {
                         return Ok(c);
                     }
                     let wait = retry_after(&resp);
-                    let text = resp.text().await.unwrap_or_default();
-                    let redacted_raw = redact_secret(text, api_key);
-                    let error_body = summarize_http_body(&redacted_raw, api_key);
+                    let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
+                    let redacted_raw = redact_secrets(text, &secrets);
+                    let error_body = summarize_http_body(&redacted_raw, &secrets);
                     if status == 400
                         && injected_stream_options
                         && is_stream_options_http_400(&redacted_raw, &error_body)
@@ -1843,7 +2019,7 @@ impl Client {
                         continue;
                     }
                     if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, api_key);
+                        let detail = verbose_http_body(&redacted_raw, &secrets);
                         if !detail.is_empty() {
                             self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
                         }
@@ -1877,7 +2053,7 @@ impl Client {
                 delay.as_millis(),
                 if wait.is_some() { " (Retry-After)" } else { "" }
             ));
-            tokio::time::sleep(delay).await;
+            self.or_shutdown(tokio::time::sleep(delay)).await?;
         }
     }
 
@@ -1938,7 +2114,7 @@ impl Client {
         let mut done = false;
         let mut saw_done = false;
         while !done {
-            let chunk = resp.chunk().await.map_err(|e| {
+            let chunk = self.or_shutdown(resp.chunk()).await?.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
                     collapse_whitespace(&e.without_url().to_string())
@@ -2067,6 +2243,114 @@ impl Client {
             fell_back_from: Vec::new(),
         })
     }
+
+    /// Query `GET {base_url}/models` on a single OpenAI-compatible provider.
+    ///
+    /// Applies a bounded 20-second default timeout unless `provider.timeout_secs` is set,
+    /// attaches bearer authentication when configured, and redacts credentials from
+    /// error messages and `--verbose` trace logs.
+    pub async fn list_models(
+        &self,
+        name: &str,
+        provider: &Provider,
+    ) -> Result<ModelList, ProviderError> {
+        let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+        let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(20));
+        let started = Instant::now();
+        let api_key = provider.api_key();
+        let secrets = provider_secrets(api_key.as_deref(), provider);
+        let safe_url = redact_trace_url(&url, &secrets);
+        if self.verbose {
+            self.trace(format_args!("GET {safe_url} provider={name}"));
+        }
+        let req = apply_provider_auth(
+            self.http.get(&url).timeout(timeout),
+            provider,
+            api_key.as_deref(),
+        );
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = ProviderError::Connect {
+                    provider: name.into(),
+                    url: safe_url,
+                    model: provider.model.clone(),
+                    api_key_env: provider.api_key_env.clone(),
+                    kind: ConnectKind::from_reqwest(&e),
+                };
+                if self.verbose {
+                    let safe_err = redact_secrets(err.to_string(), &secrets);
+                    self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status().as_u16();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
+        if !resp.status().is_success() {
+            let wait = retry_after(&resp);
+            let text = resp.text().await.unwrap_or_default();
+            let redacted_raw = redact_secrets(text, &secrets);
+            let error_body = summarize_http_body(&redacted_raw, &secrets);
+            if self.verbose {
+                let detail = verbose_http_body(&redacted_raw, &secrets);
+                if !detail.is_empty() {
+                    self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+                }
+            }
+            return Err(ProviderError::Http {
+                provider: name.into(),
+                status,
+                body: error_body,
+                base_url: crate::config::redact_url(&provider.base_url),
+                model: provider.model.clone(),
+                api_key_env: provider.api_key_env.clone(),
+                structured_output_rejection: false,
+                retry_after_ms: wait.map(|d| d.as_millis() as u64),
+            });
+        }
+        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
+            provider: name.into(),
+            base_url: crate::config::redact_url(&provider.base_url),
+            detail: redact_secret(
+                collapse_whitespace(&e.without_url().to_string()),
+                api_key.as_deref(),
+            ),
+        })?;
+        let parsed: ModelsResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
+                provider: name.into(),
+                base_url: crate::config::redact_url(&provider.base_url),
+                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+            })?;
+        let mut models: Vec<String> = parsed
+            .data
+            .into_iter()
+            .map(|entry| entry.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
+        Ok(ModelList { models, latency_ms })
+    }
+}
+
+/// Result of querying a provider's OpenAI-compatible `GET /models` endpoint.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
 }
 
 #[cfg(test)]
@@ -2613,43 +2897,43 @@ mod tests {
         assert_eq!(
             summarize_http_body(
                 r#"{"error":{"message":"Invalid API key: sk-secret-9999","type":"auth"}}"#,
-                Some("sk-secret-9999")
+                &["sk-secret-9999".to_string()]
             ),
             "Invalid API key: [REDACTED]"
         );
-        assert_eq!(summarize_http_body(r#"{"error":"busy"}"#, None), "busy");
+        assert_eq!(summarize_http_body(r#"{"error":"busy"}"#, &[]), "busy");
         assert_eq!(
-            summarize_http_body(r#"{"message":"Rate limit\n  exceeded"}"#, None),
+            summarize_http_body(r#"{"message":"Rate limit\n  exceeded"}"#, &[]),
             "Rate limit exceeded"
         );
         assert_eq!(
             summarize_http_body(
                 "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>",
-                None
+                &[]
             ),
             "502 Bad Gateway"
         );
         assert_eq!(
-            summarize_http_body("<html><body><p>Oops</p></body></html>", None),
+            summarize_http_body("<html><body><p>Oops</p></body></html>", &[]),
             "HTML error page"
         );
         assert_eq!(
-            summarize_http_body("  plain\n\ttext   body  ", None),
+            summarize_http_body("  plain\n\ttext   body  ", &[]),
             "plain text body"
         );
-        assert_eq!(summarize_http_body("   ", None), "");
+        assert_eq!(summarize_http_body("   ", &[]), "");
     }
 
     #[test]
     fn verbose_http_body_redacts_secrets_and_caps_at_4096_bytes() {
-        assert_eq!(verbose_http_body("   \n\t  ", None), "");
+        assert_eq!(verbose_http_body("   \n\t  ", &[]), "");
 
         let secret = "sk-verbose-secret-12345";
         let raw = format!(
             "{{\"error\":{{\"message\":\"bad key {secret}\",\"detail\":\"{}\"}}}}",
             "x".repeat(5000)
         );
-        let out = verbose_http_body(&raw, Some(secret));
+        let out = verbose_http_body(&raw, &[secret.to_string()]);
         assert!(!out.contains(secret), "secret leaked: {out}");
         assert!(out.contains("[REDACTED]"));
         assert!(out.ends_with('…'));
@@ -2662,7 +2946,7 @@ mod tests {
 
         // Multi-byte UTF-8 boundary safety around 4096 bytes.
         let utf8_body = "é".repeat(3000);
-        let utf8_out = verbose_http_body(&utf8_body, None);
+        let utf8_out = verbose_http_body(&utf8_body, &[]);
         assert!(utf8_out.ends_with('…'));
         assert!(utf8_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
     }
@@ -2675,7 +2959,7 @@ mod tests {
         let raw = format!(
             "Authorization: Bearer {bearer}; key={sk_key}; x-api-key: {header_key}; api_key={header_key}"
         );
-        let out = verbose_http_body(&raw, None);
+        let out = verbose_http_body(&raw, &[]);
         assert!(!out.contains(bearer), "Bearer token leaked: {out}");
         assert!(!out.contains(sk_key), "sk- key leaked: {out}");
         assert!(!out.contains(header_key), "x-api-key leaked: {out}");
@@ -2686,7 +2970,7 @@ mod tests {
         // A token straddling the 4096-byte boundary must be redacted before truncation.
         let boundary_token = "sk-boundarySecretToken1234567890";
         let boundary_raw = format!("{}{boundary_token}", "a".repeat(VERBOSE_BODY_MAX_BYTES - 8));
-        let boundary_out = verbose_http_body(&boundary_raw, None);
+        let boundary_out = verbose_http_body(&boundary_raw, &[]);
         assert!(
             !boundary_out.contains("sk-boundary"),
             "partial boundary token leaked: {boundary_out}"
@@ -2700,14 +2984,14 @@ mod tests {
         assert_eq!(
             redact_trace_url(
                 "https://alice:topsecret@api.example.com:8443/v1/chat/completions?api_key=querysecret&model=foo#frag",
-                None,
+                &[],
             ),
             "https://[REDACTED]@api.example.com:8443/v1/chat/completions?api_key=[REDACTED]&model=foo#frag"
         );
         assert_eq!(
             redact_trace_url(
                 "https://alice:topsecret@api.example.com/v1/my-configured-secret/chat/completions?token=qtok&model=foo",
-                Some("my-configured-secret"),
+                &["my-configured-secret".to_string()],
             ),
             "https://[REDACTED]@api.example.com/v1/[REDACTED]/chat/completions?token=[REDACTED]&model=foo"
         );
@@ -2726,6 +3010,9 @@ mod tests {
             request_usage_cost: false,
             extra: Default::default(),
             profiles: Default::default(),
+            headers: Default::default(),
+            auth_header: None,
+            auth_prefix: None,
         };
         let mut client = Client::new(vec![("p".into(), p)], Ledger::new(None));
         assert!(!client.verbose);
@@ -2736,8 +3023,9 @@ mod tests {
     #[test]
     fn http_400_classifier_matches_structured_output_rejections_and_ignores_unrelated_errors() {
         let classify = |raw: &str, secret: Option<&str>| {
-            let redacted = redact_secret(raw.to_string(), secret);
-            let summary = summarize_http_body(&redacted, secret);
+            let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+            let redacted = redact_secrets(raw.to_string(), &secrets);
+            let summary = summarize_http_body(&redacted, &secrets);
             is_structured_output_http_400(&redacted, &summary)
         };
 
@@ -2797,8 +3085,9 @@ mod tests {
     #[test]
     fn http_400_classifier_matches_stream_options_rejections_and_ignores_unrelated_errors() {
         let classify = |raw: &str, secret: Option<&str>| {
-            let redacted = redact_secret(raw.to_string(), secret);
-            let summary = summarize_http_body(&redacted, secret);
+            let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+            let redacted = redact_secrets(raw.to_string(), &secrets);
+            let summary = summarize_http_body(&redacted, &secrets);
             is_stream_options_http_400(&redacted, &summary)
         };
 
@@ -3442,6 +3731,9 @@ mod tests {
             timeout_secs: None,
             extra: std::collections::BTreeMap::new(),
             profiles: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         };
         let messages = vec![
             Message::system("You are a helper."),
@@ -3502,6 +3794,9 @@ mod tests {
             timeout_secs: Some(20),
             extra: std::collections::BTreeMap::new(),
             profiles: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         };
         provider.profiles.insert(
             "fast".into(),
@@ -4364,5 +4659,268 @@ mod tests {
                 &next.candidate_secrets
             ));
         }
+    }
+
+    type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    fn start_models_server(status: u16, body: &'static str) -> (String, RecordedModelRequests) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.strip_prefix("authorization:").or_else(|| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| &line["authorization:".len()..])
+                    }) {
+                        auth = Some(v.trim().to_string());
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push((request_line.trim().to_string(), auth));
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_sorts_dedups_and_sends_bearer_auth() {
+        let (url, seen) = start_models_server(
+            200,
+            r#"{"object":"list","data":[{"id":"z-model"},{"id":"a-model"},{"id":"a-model"},{"id":"   "}]}"#,
+        );
+        let env_var = "MERCURY_TEST_LIST_MODELS_KEY";
+        std::env::set_var(env_var, "sk-test-models-secret");
+        let mut provider = stub_provider(&format!("{url}/"));
+        provider.api_key_env = Some(env_var.into());
+
+        let client = Client::new(vec![("stub".into(), provider.clone())], Ledger::new(None));
+        let list = client.list_models("stub", &provider).await.unwrap();
+        std::env::remove_var(env_var);
+
+        assert_eq!(list.models, vec!["a-model", "z-model"]);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].0.starts_with("GET /v1/models "),
+            "unexpected request line: {}",
+            requests[0].0
+        );
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("Bearer sk-test-models-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_handles_http_404_500_malformed_and_redacts_secrets() {
+        let (url_404, _) = start_models_server(404, r#"{"error":{"message":"not found"}}"#);
+        let p404 = stub_provider(&url_404);
+        let client = Client::new(vec![("p404".into(), p404.clone())], Ledger::new(None));
+        let err = client.list_models("p404", &p404).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 404, .. }));
+
+        let (url_500, _) =
+            start_models_server(500, r#"{"error":{"message":"leaked sk-secret-5000 boom"}}"#);
+        let env_var = "MERCURY_TEST_LIST_MODELS_REDACT_KEY";
+        std::env::set_var(env_var, "sk-secret-5000");
+        let mut p500 = stub_provider(&url_500.replace("http://", "http://user:topsecret@"));
+        p500.api_key_env = Some(env_var.into());
+        let err500 = client.list_models("p500", &p500).await.unwrap_err();
+        std::env::remove_var(env_var);
+        let msg = err500.to_string();
+        assert!(matches!(err500, ProviderError::Http { status: 500, .. }));
+        assert!(!msg.contains("sk-secret-5000"), "secret leaked: {msg}");
+        assert!(!msg.contains("topsecret"), "url creds leaked: {msg}");
+
+        let (url_bad, _) = start_models_server(200, r#"{"unexpected": true}"#);
+        let pbad = stub_provider(&url_bad);
+        let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
+        assert!(matches!(err_bad, ProviderError::Malformed { .. }));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_inflight_http_without_fallback_or_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_hits_bg = slow_hits.clone();
+        let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(req_seen_tx);
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                slow_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(t) = tx.take() {
+                    let _ = t.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let fallback_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback_hits_bg = fallback_hits.clone();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = fallback_listener.accept().await {
+                fallback_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let mut primary = crate::test_support::stub_provider(&format!("http://{slow_addr}/v1"));
+        primary.timeout_secs = Some(30);
+        let fallback = crate::test_support::stub_provider(&format!("http://{fallback_addr}/v1"));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let client = Client::new(
+            vec![("primary".into(), primary), ("fallback".into(), fallback)],
+            Ledger::new(None),
+        )
+        .with_shutdown(Some(shutdown_rx));
+
+        let started = Instant::now();
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let chat_fut = client.chat(&msgs, &opts);
+        tokio::pin!(chat_fut);
+
+        let err = tokio::select! {
+            res = &mut chat_fut => res.unwrap_err(),
+            _ = req_seen_rx => {
+                let _ = shutdown_tx.send(Some(143));
+                chat_fut.await.unwrap_err()
+            }
+        };
+
+        assert!(
+            matches!(err, ProviderError::Cancelled { signal: 143 }),
+            "expected Cancelled(143), got {err:?}"
+        );
+        assert!(!err.is_transport());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(slow_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fallback_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !client.cooldown_skip_mask(false)[0],
+            "cancellation must not record a provider cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_retry_backoff_and_sse_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Retry backoff cancellation on HTTP 503 with long Retry-After.
+        let retry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let retry_addr = retry_listener.local_addr().unwrap();
+        let (retry_seen_tx, retry_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = retry_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nretry-after: 30\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                let _ = retry_seen_tx.send(());
+            }
+        });
+        let p_retry = crate::test_support::stub_provider(&format!("http://{retry_addr}/v1"));
+        let (tx1, rx1) = tokio::sync::watch::channel(None);
+        let client1 =
+            Client::new(vec![("p".into(), p_retry)], Ledger::new(None)).with_shutdown(Some(rx1));
+        let started1 = Instant::now();
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let fut1 = client1.chat(&msgs, &opts);
+        tokio::pin!(fut1);
+        let err1 = tokio::select! {
+            res = &mut fut1 => res.unwrap_err(),
+            _ = retry_seen_rx => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx1.send(Some(130));
+                fut1.await.unwrap_err()
+            }
+        };
+        assert!(matches!(err1, ProviderError::Cancelled { signal: 130 }));
+        assert!(started1.elapsed() < Duration::from_secs(1));
+
+        // 2. SSE stream chunk cancellation.
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        let (sse_seen_tx, sse_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = sse_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let ev = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n";
+                let _ = sock.write_all(ev.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sse_seen_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        struct CollectSink(String);
+        impl StreamSink for CollectSink {
+            fn push(&mut self, delta: &str) -> bool {
+                self.0.push_str(delta);
+                !delta.is_empty()
+            }
+        }
+        let p_sse = crate::test_support::stub_provider(&format!("http://{sse_addr}/v1"));
+        let (tx2, rx2) = tokio::sync::watch::channel(None);
+        let client2 =
+            Client::new(vec![("sse".into(), p_sse)], Ledger::new(None)).with_shutdown(Some(rx2));
+        let mut sink = CollectSink(String::new());
+        let started2 = Instant::now();
+        let fut2 = client2.chat_stream(&msgs, &opts, &mut sink);
+        tokio::pin!(fut2);
+        let err2 = tokio::select! {
+            res = &mut fut2 => res.unwrap_err(),
+            _ = sse_seen_rx => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx2.send(Some(143));
+                fut2.await.unwrap_err()
+            }
+        };
+        assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
+        assert!(started2.elapsed() < Duration::from_secs(1));
     }
 }
