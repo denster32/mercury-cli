@@ -389,6 +389,7 @@ async fn parse_job_value(
                     )
                     .await
                     .with_context(|| label.to_string())?,
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,
@@ -580,6 +581,10 @@ pub fn load_checkpoint(path: &Path, jobs: &[Job]) -> Result<HashMap<usize, Check
 pub struct BatchControl {
     pub stop: Option<Arc<AtomicBool>>,
     pub interrupted: Option<Arc<AtomicBool>>,
+    /// Immediate cancellation channel (e.g. `SIGTERM`) that aborts in-flight jobs
+    /// without waiting for them to drain. When `interrupted` is set and
+    /// `hard_shutdown` is `None`, in-flight jobs drain cooperatively on `SIGINT`.
+    pub hard_shutdown: Option<ops::ShutdownRx>,
     pub checkpoint: Option<Arc<CheckpointWriter>>,
     pub replayed: HashMap<usize, CheckpointRecord>,
 }
@@ -654,7 +659,7 @@ pub async fn run_with_confirm_and_control_with_progress<F, P>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
-    mut control: BatchControl,
+    control: BatchControl,
     mut confirm: F,
     on_progress: Option<P>,
 ) -> BatchReport
@@ -662,11 +667,7 @@ where
     F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
     P: FnMut(ProgressEvent),
 {
-    let was_interrupted = control
-        .interrupted
-        .clone()
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    control.interrupted = Some(Arc::clone(&was_interrupted));
+    let was_interrupted = control.interrupted.clone();
     let gen_opts = RunOptions {
         write: false,
         check_duplicates: true,
@@ -686,7 +687,9 @@ where
     .await;
 
     let verify = if opts.dry_run
-        || was_interrupted.load(Ordering::Acquire)
+        || was_interrupted
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
         || ops::shutdown_signal(opts.shutdown.as_ref()).is_some()
     {
         None
@@ -695,9 +698,7 @@ where
             let readonly: Vec<(&Path, &FileReport)> = outcomes
                 .iter()
                 .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } => {
-                        Some((path.as_path(), report.as_ref()))
-                    }
+                    JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
                     JobOutcome::Json(_) => None,
                 })
                 .collect();
@@ -706,7 +707,7 @@ where
         let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
                 JobOutcome::Json(_) => None,
             })
             .collect();
@@ -777,36 +778,41 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
+struct FileOutcome {
+    id: Value,
+    path: PathBuf,
+    task: FileTask,
+    client: Client,
+    opts: RunOptions,
+    report: FileReport,
+}
+
 enum JobOutcome {
-    File {
-        id: Value,
-        path: PathBuf,
-        report: Box<FileReport>,
-    },
+    File(Box<FileOutcome>),
     Json(Value),
 }
 
 impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::File(file) => file.report.ok,
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
 
     fn to_checkpoint_record(&self, index: usize, raw_line: String) -> CheckpointRecord {
         match self {
-            JobOutcome::File { id, report, .. } => {
-                let mut result = serde_json::to_value(report.as_ref()).unwrap_or_default();
-                result["id"] = id.clone();
-                let new_content = if report.ok {
-                    report.new_content.clone()
+            JobOutcome::File(file) => {
+                let mut result = serde_json::to_value(&file.report).unwrap_or_default();
+                result["id"] = file.id.clone();
+                let new_content = if file.report.ok {
+                    file.report.new_content.clone()
                 } else {
                     None
                 };
                 CheckpointRecord {
                     index,
-                    id: id.clone(),
+                    id: file.id.clone(),
                     raw_line,
                     result,
                     new_content,
@@ -827,9 +833,9 @@ fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
     outcomes
         .into_iter()
         .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
+            JobOutcome::File(file) => {
+                let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                v["id"] = file.id;
                 v
             }
             JobOutcome::Json(v) => v,
@@ -866,41 +872,51 @@ async fn run_with_report_inner<P>(
     normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
-    mut control: BatchControl,
+    control: BatchControl,
     on_progress: Option<P>,
 ) -> BatchReport
 where
     P: FnMut(ProgressEvent),
 {
-    let was_interrupted = control
-        .interrupted
-        .clone()
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    control.interrupted = Some(Arc::clone(&was_interrupted));
+    let was_interrupted = control.interrupted.clone();
 
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut outcomes = execute_outcomes(
         client,
         jobs,
         opts,
         normalized_file_paths,
         fail_fast_reason,
-        permits,
+        Some(Arc::clone(&sem)),
         control,
         on_progress,
     )
     .await;
 
-    let verify = if was_interrupted.load(Ordering::Acquire) {
+    let verify = if was_interrupted
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire))
+    {
         None
     } else {
-        let mut entries: Vec<_> = outcomes
+        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some(ops::RepairTarget {
+                    path: file.path.as_path(),
+                    report: &mut file.report,
+                    task: &file.task,
+                    client: &file.client,
+                    opts: &file.opts,
+                }),
                 JobOutcome::Json(_) => None,
             })
             .collect();
-        ops::commit_staged_writes(&mut entries, opts).await
+        ops::commit_and_verify_with_retries(&mut targets, opts, &sem, None, |path, content| {
+            Box::pin(ops::write_atomic(path, content))
+        })
+        .await
     };
 
     BatchReport {
@@ -923,11 +939,19 @@ async fn execute_outcomes<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let graceful_drain = control.interrupted.is_some();
+    let loop_shutdown = if graceful_drain {
+        control.hard_shutdown
+    } else {
+        control.hard_shutdown.or_else(|| opts.shutdown.clone())
+    };
     let base_per_job = RunOptions {
         write: false,
         check_duplicates: false,
         verify: None,
+        verify_retries: 0,
         concurrency: opts.concurrency,
+        shutdown: loop_shutdown.clone(),
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
@@ -972,13 +996,21 @@ where
     let total = labels.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
+    let job_ids: Vec<Value> = jobs.iter().map(|j| j.id().clone()).collect();
     let mut outcomes: Vec<Option<JobOutcome>> = (0..n).map(|_| None).collect();
     let mut pending = Vec::with_capacity(n);
     for (idx, (job, dup)) in jobs.into_iter().zip(dups).enumerate() {
         if let Some(record) = replayed.remove(&idx) {
             let outcome = match job {
                 Job::Gen { .. } => JobOutcome::Json(record.result),
-                Job::File { id, job, .. } => {
+                Job::File {
+                    id,
+                    job,
+                    max_tokens,
+                    temperature,
+                    profile,
+                    ..
+                } => {
                     let mut report: FileReport = serde_json::from_value(record.result)
                         .expect("validated file checkpoint record");
                     report.written = false;
@@ -1001,11 +1033,25 @@ where
                             }
                         }
                     }
-                    JobOutcome::File {
+                    let job_client = client
+                        .with_optional_profile(profile.as_deref())
+                        .unwrap_or_else(|_| client.clone());
+                    let per_job = base_per_job.with_overrides(
+                        &ExecOverrides {
+                            max_tokens,
+                            temperature,
+                            profile: None,
+                        },
+                        None,
+                    );
+                    JobOutcome::File(Box::new(FileOutcome {
                         id,
                         path: job.path,
-                        report: Box::new(report),
-                    }
+                        task: job.task,
+                        client: job_client,
+                        opts: per_job,
+                        report,
+                    }))
                 }
             };
             completed += 1;
@@ -1031,6 +1077,7 @@ where
             pending,
             concurrency,
             &stop,
+            loop_shutdown,
             |(idx, job, dup)| {
                 let mut per_job = base_per_job.clone();
                 let stop = Arc::clone(&stop);
@@ -1084,7 +1131,8 @@ where
                                         };
                                         per_job = per_job.with_overrides(&overrides, None);
                                         let path = job.path.clone();
-                                        let mut report = ops::run_jobs_with_normalized(
+                                        let task = job.task.clone();
+                                        let report = ops::run_jobs_with_normalized(
                                             &job_client,
                                             &[job],
                                             &per_job,
@@ -1092,11 +1140,20 @@ where
                                             Some(Arc::clone(&sem)),
                                         )
                                         .await;
-                                        let file = report.files.remove(0);
-                                        JobOutcome::File {
-                                            id,
-                                            path,
-                                            report: Box::new(file),
+                                        match report.files.into_iter().next() {
+                                            Some(file) => JobOutcome::File(Box::new(FileOutcome {
+                                                id,
+                                                path,
+                                                task,
+                                                client: job_client,
+                                                opts: per_job,
+                                                report: file,
+                                            })),
+                                            None => JobOutcome::Json(job_error_json(
+                                                &id,
+                                                "interrupted",
+                                                &crate::ErrorInfo::cancelled(),
+                                            )),
                                         }
                                     }
                                 }
@@ -1224,7 +1281,16 @@ where
     }
     let outcomes: Vec<JobOutcome> = outcomes
         .into_iter()
-        .map(|o| o.expect("every job index populated"))
+        .enumerate()
+        .map(|(idx, o)| {
+            o.unwrap_or_else(|| {
+                JobOutcome::Json(job_error_json(
+                    &job_ids[idx],
+                    "interrupted",
+                    &crate::ErrorInfo::cancelled(),
+                ))
+            })
+        })
         .collect();
 
     if let Some(ckpt) = &checkpoint {
