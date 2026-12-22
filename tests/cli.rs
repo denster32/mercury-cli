@@ -18910,3 +18910,259 @@ fn keys_usage_errors_and_loose_permission_warning() {
         assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
     }
 }
+
+#[test]
+fn truncated_gen_emits_output_truncated_across_cli_batch_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "model": "stub-dllm",
+                "choices": [{
+                    "message": { "role": "assistant", "content": "partial output" },
+                    "finish_reason": "length"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 16 }
+            }),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. CLI `mercury gen --json`
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "write a long poem", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["output"], "partial output");
+    assert_eq!(v["error_code"], "output_truncated");
+    assert_eq!(v["retryable"], false);
+    assert!(v["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("finish_reason=length")));
+    assert_eq!(v["meta"]["provider"], "stub");
+
+    // 2. CLI `mercury gen --json --output <path>` keeps written: false and output_path alongside error fields
+    let out_file = dir.path().join("cut.txt");
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "write a long poem", "--json", "--output", "cut.txt"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out_file.exists());
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["output_path"], "cut.txt");
+    assert_eq!(v["written"], false);
+    assert_eq!(v["error_code"], "output_truncated");
+    assert_eq!(v["retryable"], false);
+    assert!(v["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("finish_reason=length")));
+
+    // 3. CLI `mercury batch --json` with truncated `gen` job
+    let jobs_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &jobs_path,
+        "{\"id\":\"g1\",\"op\":\"gen\",\"prompt\":\"hi\"}\n",
+    )
+    .unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", jobs_path.to_str().unwrap(), "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    let r0 = &v["results"][0];
+    assert_eq!(r0["id"], "g1");
+    assert_eq!(r0["ok"], false);
+    assert_eq!(r0["truncated"], true);
+    assert_eq!(r0["output"], "partial output");
+    assert_eq!(r0["error_code"], "output_truncated");
+    assert_eq!(r0["retryable"], false);
+    assert!(r0["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("finish_reason=length")));
+    assert_eq!(r0["meta"]["provider"], "stub");
+
+    // 4. MCP `mercury_generate` schema + truncated structuredContent
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+        }),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "mercury_generate", "arguments": {"prompt": "hi"}}
+        }),
+    ];
+    let stdin: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    let out = mercury(dir.path(), &cfg)
+        .arg("mcp")
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    let list_resp = responses.iter().find(|r| r["id"] == 2).unwrap();
+    let gen_tool = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_generate")
+        .unwrap();
+    let gen_props = &gen_tool["outputSchema"]["properties"];
+    assert_eq!(gen_props["error"]["type"], "string");
+    assert_eq!(gen_props["error_code"]["type"], "string");
+    assert_eq!(gen_props["retryable"]["type"], "boolean");
+    assert_eq!(gen_props["retry_after_ms"]["type"], "integer");
+    assert_eq!(gen_props["http_status"]["type"], "integer");
+    assert_eq!(gen_tool["outputSchema"]["required"], json!(["ok"]));
+
+    let call_resp = responses.iter().find(|r| r["id"] == 3).unwrap();
+    assert_eq!(call_resp["result"]["isError"], true);
+    let sc = &call_resp["result"]["structuredContent"];
+    assert_eq!(sc["ok"], false);
+    assert_eq!(sc["truncated"], true);
+    assert_eq!(sc["output"], "partial output");
+    assert_eq!(sc["error_code"], "output_truncated");
+    assert_eq!(sc["retryable"], false);
+    assert!(sc["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("finish_reason=length")));
+    assert_matches_schema(sc, &gen_tool["outputSchema"], "mercury_generate_truncated");
+}
+
+#[test]
+fn safety_refusals_emit_typed_error_codes_for_undo_and_clean_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn v() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Missing undo snapshot -> `no_undo_snapshot`, exit 1
+    let no_snap_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let no_snap: Value = serde_json::from_slice(&no_snap_out.stdout).unwrap();
+    assert_eq!(no_snap["ok"], false);
+    assert_eq!(no_snap["error_code"], "no_undo_snapshot");
+    assert_eq!(no_snap["retryable"], false);
+    assert!(no_snap["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("no undo snapshot")));
+
+    // 2. Post-write undo drift -> `undo_drift`, exit 1
+    let f = dir.path().join("v.rs");
+    std::fs::write(&f, "fn v() -> i32 { 1 }\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "v.rs", "-i", "return 2", "--write"])
+        .assert()
+        .success();
+    std::fs::write(&f, "fn v() -> i32 { 99 }\n").unwrap();
+    let drift_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let drift: Value = serde_json::from_slice(&drift_out.stdout).unwrap();
+    assert_eq!(drift["ok"], false);
+    assert_eq!(drift["error_code"], "undo_drift");
+    assert_eq!(drift["retryable"], false);
+    assert!(drift["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("changed since mercury wrote them")));
+
+    // 3. `--require-clean-git` outside a git repo stays distinct from `dirty_git`
+    let non_git_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "v.rs",
+            "-i",
+            "return 3",
+            "--write",
+            "--require-clean-git",
+            "--json",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let non_git: Value = serde_json::from_slice(&non_git_out.stdout).unwrap();
+    assert_eq!(non_git["ok"], false);
+    assert_ne!(non_git["error_code"], "dirty_git");
+    assert_eq!(non_git["retryable"], false);
+
+    // 4. Dirty git target -> `dirty_git`, exit 1
+    let git_dir = tempfile::tempdir().unwrap();
+    let git_cfg = stub_config(git_dir.path(), &stub.url);
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(git_dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-q"]);
+    let tracked = git_dir.path().join("tracked.rs");
+    std::fs::write(&tracked, "fn v() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "tracked.rs"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    std::fs::write(&tracked, "fn v() -> i32 { 42 }\n").unwrap();
+
+    let dirty_out = mercury(git_dir.path(), &git_cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "tracked.rs",
+            "-i",
+            "return 2",
+            "--write",
+            "--require-clean-git",
+            "--json",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let dirty: Value = serde_json::from_slice(&dirty_out.stdout).unwrap();
+    assert_eq!(dirty["ok"], false);
+    assert_eq!(dirty["error_code"], "dirty_git");
+    assert_eq!(dirty["retryable"], false);
+    assert!(dirty["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("--require-clean-git")));
+}

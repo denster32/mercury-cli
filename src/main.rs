@@ -472,6 +472,35 @@ struct GenJsonOutput<'a> {
     output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     written: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(flatten)]
+    error_info: Option<ErrorInfo>,
+}
+
+impl<'a> GenJsonOutput<'a> {
+    fn new(
+        result: &'a tasks::GenResult,
+        output_path: Option<String>,
+        written: Option<bool>,
+    ) -> Self {
+        let (error, error_info) = if result.truncated {
+            (
+                Some(mercury::OUTPUT_TRUNCATED_MSG.to_string()),
+                Some(ErrorInfo::output_truncated()),
+            )
+        } else {
+            (None, None)
+        };
+        Self {
+            ok: !result.truncated,
+            result,
+            output_path,
+            written,
+            error,
+            error_info,
+        }
+    }
 }
 
 fn fmt_cost(c: Option<f64>) -> String {
@@ -1245,12 +1274,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&GenJsonOutput {
-                        ok: !r.truncated,
-                        result: &r,
-                        output_path,
-                        written,
-                    })?
+                    serde_json::to_string_pretty(&GenJsonOutput::new(&r, output_path, written))?
                 );
             } else if let Some((path, written)) = &output_meta {
                 if *written {
@@ -3961,12 +3985,11 @@ mod tests {
             truncated: false,
             meta: meta.clone(),
         };
-        let v = serde_json::to_value(GenJsonOutput {
-            ok: !complete.truncated,
-            result: &complete,
-            output_path: Some("out.txt".into()),
-            written: Some(true),
-        })
+        let v = serde_json::to_value(GenJsonOutput::new(
+            &complete,
+            Some("out.txt".into()),
+            Some(true),
+        ))
         .unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["output"], "hello");
@@ -3974,21 +3997,21 @@ mod tests {
         assert_eq!(v["output_path"], "out.txt");
         assert_eq!(v["written"], true);
         assert_eq!(v["meta"]["provider"], "stub");
+        assert!(v.get("error").is_none());
+        assert!(v.get("error_code").is_none());
+        assert!(v.get("retryable").is_none());
 
         let truncated = tasks::GenResult {
             output: "cut".into(),
             truncated: true,
             meta,
         };
-        let v = serde_json::to_value(GenJsonOutput {
-            ok: !truncated.truncated,
-            result: &truncated,
-            output_path: None,
-            written: None,
-        })
-        .unwrap();
+        let v = serde_json::to_value(GenJsonOutput::new(&truncated, None, None)).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["truncated"], true);
+        assert_eq!(v["error"], mercury::OUTPUT_TRUNCATED_MSG);
+        assert_eq!(v["error_code"], "output_truncated");
+        assert_eq!(v["retryable"], false);
         assert!(v.get("output_path").is_none());
         assert!(v.get("written").is_none());
     }
