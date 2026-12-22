@@ -19099,7 +19099,9 @@ diffusion = true
     );
     assert_eq!(ok_reply["result"]["isError"], false, "{ok_reply}");
     assert_eq!(
-        std::fs::read_to_string(&edit_file).unwrap(),
+        std::fs::read_to_string(&edit_file)
+            .unwrap()
+            .replace("\r\n", "\n"),
         "fn updated() -> i32 { 2 }\n"
     );
 }
