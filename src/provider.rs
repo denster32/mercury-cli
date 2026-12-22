@@ -123,7 +123,9 @@ fn is_local_endpoint(provider: &str, url: &str) -> bool {
 }
 
 fn display_endpoint(url: &str) -> &str {
-    url.strip_suffix("/chat/completions").unwrap_or(url)
+    url.strip_suffix("/chat/completions")
+        .or_else(|| url.strip_suffix("/models"))
+        .unwrap_or(url)
 }
 
 fn fmt_connect(provider: &str, url: &str, kind: ConnectKind) -> String {
@@ -2102,6 +2104,112 @@ impl Client {
             fell_back_from: Vec::new(),
         })
     }
+
+    /// Query `GET {base_url}/models` on a single OpenAI-compatible provider.
+    ///
+    /// Applies a bounded 20-second default timeout unless `provider.timeout_secs` is set,
+    /// attaches bearer authentication when configured, and redacts credentials from
+    /// error messages and `--verbose` trace logs.
+    pub async fn list_models(
+        &self,
+        name: &str,
+        provider: &Provider,
+    ) -> Result<ModelList, ProviderError> {
+        let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+        let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(20));
+        let started = Instant::now();
+        let api_key = provider.api_key();
+        let safe_url = redact_trace_url(&url, api_key.as_deref());
+        if self.verbose {
+            self.trace(format_args!("GET {safe_url} provider={name}"));
+        }
+        let mut req = self.http.get(&url).timeout(timeout);
+        if let Some(key) = api_key.as_deref() {
+            req = req.bearer_auth(key);
+        }
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = ProviderError::Connect {
+                    provider: name.into(),
+                    url: safe_url,
+                    model: provider.model.clone(),
+                    api_key_env: provider.api_key_env.clone(),
+                    kind: ConnectKind::from_reqwest(&e),
+                };
+                if self.verbose {
+                    let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                    self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status().as_u16();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
+        if !resp.status().is_success() {
+            let wait = retry_after(&resp);
+            let text = resp.text().await.unwrap_or_default();
+            let redacted_raw = redact_secret(text, api_key.as_deref());
+            let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+            if self.verbose {
+                let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                if !detail.is_empty() {
+                    self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+                }
+            }
+            return Err(ProviderError::Http {
+                provider: name.into(),
+                status,
+                body: error_body,
+                base_url: crate::config::redact_url(&provider.base_url),
+                model: provider.model.clone(),
+                api_key_env: provider.api_key_env.clone(),
+                structured_output_rejection: false,
+                retry_after_ms: wait.map(|d| d.as_millis() as u64),
+            });
+        }
+        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
+            provider: name.into(),
+            base_url: crate::config::redact_url(&provider.base_url),
+            detail: redact_secret(
+                collapse_whitespace(&e.without_url().to_string()),
+                api_key.as_deref(),
+            ),
+        })?;
+        let parsed: ModelsResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
+                provider: name.into(),
+                base_url: crate::config::redact_url(&provider.base_url),
+                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+            })?;
+        let mut models: Vec<String> = parsed
+            .data
+            .into_iter()
+            .map(|entry| entry.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
+        Ok(ModelList { models, latency_ms })
+    }
+}
+
+/// Result of querying a provider's OpenAI-compatible `GET /models` endpoint.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
 }
 
 #[cfg(test)]
@@ -4399,5 +4507,113 @@ mod tests {
                 &next.candidate_secrets
             ));
         }
+    }
+
+    type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    fn start_models_server(status: u16, body: &'static str) -> (String, RecordedModelRequests) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.strip_prefix("authorization:").or_else(|| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| &line["authorization:".len()..])
+                    }) {
+                        auth = Some(v.trim().to_string());
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push((request_line.trim().to_string(), auth));
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_sorts_dedups_and_sends_bearer_auth() {
+        let (url, seen) = start_models_server(
+            200,
+            r#"{"object":"list","data":[{"id":"z-model"},{"id":"a-model"},{"id":"a-model"},{"id":"   "}]}"#,
+        );
+        let env_var = "MERCURY_TEST_LIST_MODELS_KEY";
+        std::env::set_var(env_var, "sk-test-models-secret");
+        let mut provider = stub_provider(&format!("{url}/"));
+        provider.api_key_env = Some(env_var.into());
+
+        let client = Client::new(vec![("stub".into(), provider.clone())], Ledger::new(None));
+        let list = client.list_models("stub", &provider).await.unwrap();
+        std::env::remove_var(env_var);
+
+        assert_eq!(list.models, vec!["a-model", "z-model"]);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].0.starts_with("GET /v1/models "),
+            "unexpected request line: {}",
+            requests[0].0
+        );
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("Bearer sk-test-models-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_handles_http_404_500_malformed_and_redacts_secrets() {
+        let (url_404, _) = start_models_server(404, r#"{"error":{"message":"not found"}}"#);
+        let p404 = stub_provider(&url_404);
+        let client = Client::new(vec![("p404".into(), p404.clone())], Ledger::new(None));
+        let err = client.list_models("p404", &p404).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 404, .. }));
+
+        let (url_500, _) =
+            start_models_server(500, r#"{"error":{"message":"leaked sk-secret-5000 boom"}}"#);
+        let env_var = "MERCURY_TEST_LIST_MODELS_REDACT_KEY";
+        std::env::set_var(env_var, "sk-secret-5000");
+        let mut p500 = stub_provider(&url_500.replace("http://", "http://user:topsecret@"));
+        p500.api_key_env = Some(env_var.into());
+        let err500 = client.list_models("p500", &p500).await.unwrap_err();
+        std::env::remove_var(env_var);
+        let msg = err500.to_string();
+        assert!(matches!(err500, ProviderError::Http { status: 500, .. }));
+        assert!(!msg.contains("sk-secret-5000"), "secret leaked: {msg}");
+        assert!(!msg.contains("topsecret"), "url creds leaked: {msg}");
+
+        let (url_bad, _) = start_models_server(200, r#"{"unexpected": true}"#);
+        let pbad = stub_provider(&url_bad);
+        let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
+        assert!(matches!(err_bad, ProviderError::Malformed { .. }));
     }
 }
