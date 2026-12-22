@@ -5,7 +5,6 @@
 //! Process environment variables always take precedence over stored keys.
 
 use std::collections::{BTreeMap, HashSet};
-use std::env;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -43,27 +42,15 @@ pub struct ResolvedKeyName {
     pub provider: Option<String>,
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
 /// Resolve the default key store path:
 /// `MERCURY_KEYS_FILE` > `$XDG_CONFIG_HOME/mercury/keys.json` > `$HOME/.config/mercury/keys.json`
 /// (`%USERPROFILE%` on Windows).
 pub fn default_keys_path() -> Option<PathBuf> {
-    if let Some(p) = non_empty_env("MERCURY_KEYS_FILE") {
+    if let Some(p) = crate::config::non_empty_env("MERCURY_KEYS_FILE") {
         return Some(PathBuf::from(p));
     }
-    if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(xdg).join("mercury").join("keys.json"));
-    }
-    let home = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"))?;
     Some(
-        PathBuf::from(home)
-            .join(".config")
+        crate::config::xdg_config_dir()?
             .join("mercury")
             .join("keys.json"),
     )
