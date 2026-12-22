@@ -236,7 +236,7 @@ impl VerifyOptions {
 /// `SIGINT`, `143` for `SIGTERM`) once a termination signal is received.
 pub type ShutdownRx = watch::Receiver<Option<u8>>;
 
-pub(crate) fn signal_label(code: u8) -> &'static str {
+pub fn signal_label(code: u8) -> &'static str {
     match code {
         130 => "SIGINT",
         143 => "SIGTERM",
@@ -248,7 +248,7 @@ pub(crate) fn shutdown_signal(rx: Option<&ShutdownRx>) -> Option<u8> {
     rx.and_then(|r| *r.borrow())
 }
 
-pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
+pub async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
     match rx.as_mut() {
         Some(rx) => {
             if let Some(code) = *rx.borrow() {
@@ -1250,14 +1250,17 @@ where
     F: FnMut(I::Item) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    run_unordered_in_order_with_progress(items, concurrency, f, None::<fn(usize, &T)>).await
+    run_unordered_in_order_with_progress(items, concurrency, None, f, None::<fn(usize, &T)>).await
 }
 
 /// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
 /// each future resolves in completion order before restoring input order.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
     items: I,
     concurrency: usize,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_complete: Option<P>,
 ) -> Vec<T>
@@ -1274,12 +1277,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1305,6 +1317,7 @@ where
         items,
         concurrency,
         stop,
+        None,
         f,
         on_skip,
         None::<fn(usize, &T)>,
@@ -1314,10 +1327,13 @@ where
 
 /// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
 /// as each item resolves in completion order, including skipped items.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_skip: S,
     mut on_complete: Option<P>,
@@ -1340,12 +1356,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1707,6 +1732,7 @@ where
     let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
         0..jobs.len(),
         concurrency,
+        opts.shutdown.clone(),
         |i| {
             let dup = dups[i].clone();
             let sem = Arc::clone(&sem);
@@ -1756,7 +1782,9 @@ where
         commit_staged_writes_with(&mut entries, opts, writer).await
     };
 
-    let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
+        && files.iter().all(|f| f.ok)
+        && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
         dry_run: opts.dry_run,
@@ -4828,6 +4856,7 @@ mod order_tests {
         let out = run_unordered_in_order_with_progress(
             delays.iter().enumerate(),
             3,
+            None,
             |(i, &ms)| async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 i
@@ -4847,6 +4876,7 @@ mod order_tests {
             0..4usize,
             2,
             &stop,
+            None,
             |i| {
                 let stop = &stop;
                 async move {
@@ -4871,6 +4901,107 @@ mod order_tests {
         let pos_fail = seen.iter().position(|(idx, _)| *idx == 1).unwrap();
         let pos_done = seen.iter().position(|(idx, _)| *idx == 0).unwrap();
         assert!(pos_fail < pos_done);
+    }
+
+    #[tokio::test]
+    async fn unordered_job_loops_cancel_active_futures_and_skip_queued_on_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. run_unordered_in_order_with_progress
+        let (tx, rx) = watch::channel(None);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (active_tx, active_rx) = tokio::sync::oneshot::channel();
+        let active_tx = Arc::new(std::sync::Mutex::new(Some(active_tx)));
+
+        let started_c = started.clone();
+        let dropped_c = dropped.clone();
+        let active_tx_c = active_tx.clone();
+        let fut = run_unordered_in_order_with_progress(
+            0..5usize,
+            2,
+            Some(rx),
+            move |i| {
+                let started = started_c.clone();
+                let dropped = dropped_c.clone();
+                let active_tx = active_tx_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut);
+        let out = tokio::select! {
+            res = &mut fut => res,
+            _ = active_rx => {
+                let _ = tx.send(Some(143));
+                fut.await
+            }
+        };
+        assert!(out.is_empty());
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+        // 2. run_unordered_in_order_with_stop_and_progress
+        let stop = AtomicBool::new(false);
+        let (tx2, rx2) = watch::channel(None);
+        let started2 = Arc::new(AtomicUsize::new(0));
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (active_tx2, active_rx2) = tokio::sync::oneshot::channel();
+        let active_tx2 = Arc::new(std::sync::Mutex::new(Some(active_tx2)));
+
+        let started2_c = started2.clone();
+        let dropped2_c = dropped2.clone();
+        let active_tx2_c = active_tx2.clone();
+        let fut2 = run_unordered_in_order_with_stop_and_progress(
+            0..5usize,
+            2,
+            &stop,
+            Some(rx2),
+            move |i| {
+                let started = started2_c.clone();
+                let dropped = dropped2_c.clone();
+                let active_tx = active_tx2_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            |i| i,
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut2);
+        let out2 = tokio::select! {
+            res = &mut fut2 => res,
+            _ = active_rx2 => {
+                let _ = tx2.send(Some(130));
+                fut2.await
+            }
+        };
+        assert!(out2.is_empty());
+        assert_eq!(started2.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped2.load(Ordering::SeqCst), 2);
     }
 
     #[test]

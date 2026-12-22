@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -398,10 +398,21 @@ fn parse_extra(items: &[String]) -> Result<serde_json::Map<String, Value>> {
     Ok(map)
 }
 
-fn read_stdin() -> Result<String> {
+async fn read_stdin(shutdown: &ops::ShutdownRx) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut rx = Some(shutdown.clone());
     let mut s = String::new();
-    std::io::stdin().read_to_string(&mut s)?;
-    Ok(s)
+    let mut stdin = tokio::io::stdin();
+    tokio::select! {
+        biased;
+        sig = ops::wait_for_shutdown(&mut rx) => {
+            bail!("interrupted by {}", ops::signal_label(sig));
+        }
+        res = stdin.read_to_string(&mut s) => {
+            res?;
+            Ok(s)
+        }
+    }
 }
 
 struct Ctx {
@@ -442,7 +453,9 @@ impl Ctx {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source)?);
+        let mut client = Client::new(candidates, ledger)
+            .with_logger(self.logger(source)?)
+            .with_shutdown(Some(self.shutdown.clone()));
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -976,6 +989,7 @@ async fn run_init(
     dry_run: bool,
     json: bool,
     quiet: bool,
+    shutdown: ops::ShutdownRx,
 ) -> Result<u8> {
     if let Some(host) = mcp {
         let cfg = Config::load(config_path.as_deref())?;
@@ -1040,13 +1054,9 @@ async fn run_init(
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
     if interactive {
-        let wizard = {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let mut reader = stdin.lock();
-            let mut writer = stdout.lock();
-            init_wizard::run_wizard(&mut reader, &mut writer)?
-        };
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut writer = std::io::stdout();
+        let wizard = init_wizard::run_wizard(&mut reader, &mut writer, Some(shutdown)).await?;
         ops::write_atomic(&path, &wizard.toml).await?;
         print!("{}", init_wizard::format_next_steps(&path, &wizard));
         return Ok(exit::OK);
@@ -1089,6 +1099,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 cli.global.dry_run,
                 cli.global.json,
                 cli.global.quiet,
+                shutdown,
             )
             .await;
         }
@@ -1140,10 +1151,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             output,
         } => {
             let prompt = match prompt.as_deref() {
-                None | Some("-") => read_stdin()?,
+                None | Some("-") => read_stdin(&ctx.shutdown).await?,
                 Some(p) => {
                     if !std::io::stdin().is_terminal() {
-                        let stdin = read_stdin()?;
+                        let stdin = read_stdin(&ctx.shutdown).await?;
                         if stdin.trim().is_empty() {
                             p.to_string()
                         } else if p.trim().is_empty() {
@@ -1301,7 +1312,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         } => {
             let stdin_target = has_stdin_target(&files);
             let instruction = if instruction == "-" {
-                read_stdin()?
+                read_stdin(&ctx.shutdown).await?
             } else {
                 instruction
             };
@@ -1327,7 +1338,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
                     .await?;
             if stdin_target {
-                let original = read_stdin()?;
+                let original = read_stdin(&ctx.shutdown).await?;
                 let job = FileJob {
                     path: filename.unwrap_or_else(|| PathBuf::from("-")),
                     task,
@@ -1375,7 +1386,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
                     .await?;
             if stdin_target {
-                let original = read_stdin()?;
+                let original = read_stdin(&ctx.shutdown).await?;
                 let job = FileJob {
                     path: filename.unwrap_or_else(|| PathBuf::from("-")),
                     task,
@@ -1414,7 +1425,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             let input = match file {
                 Some(p) if p.as_os_str() != "-" => std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?,
-                _ => read_stdin()?,
+                _ => read_stdin(&ctx.shutdown).await?,
             };
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
@@ -2070,7 +2081,8 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 provider.timeout_secs = provider.timeout_secs.or(Some(20));
                 // Validated above; providers that lack the profile probe without it.
                 let mut client =
-                    Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile);
+                    Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile)
+                        .with_shutdown(Some(ctx.shutdown.clone()));
                 client.verbose = ctx.g.verbose;
                 let opts = ChatOptions {
                     max_tokens: Some(8),
@@ -2346,7 +2358,8 @@ async fn run_keys(ctx: &Ctx, action: KeysAction) -> Result<u8> {
         KeysAction::Path => unreachable!("handled before config load"),
         KeysAction::Set { name } => {
             let resolved = keys::resolve_key_name(&ctx.cfg, &name)?;
-            let secret = keys::read_secret_from_stdin(&resolved.key)?;
+            let secret =
+                keys::read_secret_from_stdin(&resolved.key, Some(ctx.shutdown.clone())).await?;
             let masked = keys::mask_secret(&secret);
             let mut stored = keys::load_keys(&path)?;
             stored.insert(resolved.key.clone(), secret);
@@ -2775,6 +2788,7 @@ fn spawn_shutdown_listener() -> ops::ShutdownRx {
                     let _ = tx.send(Some(first));
                     // A second signal during cleanup exits promptly to avoid deadlock.
                     if let Some(second) = wait_unix_signal(&mut sigint, &mut sigterm).await {
+                        keys::restore_terminal_echo();
                         std::process::exit(i32::from(second));
                     }
                 }
@@ -2851,6 +2865,7 @@ async fn main() -> ExitCode {
         Err(e) => handle_run_error(&e, json, &mut std::io::stdout(), &mut std::io::stderr()),
     };
     if let Some(sig) = *shutdown.borrow() {
+        keys::restore_terminal_echo();
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         // `tokio::io::stdin()` reads on a blocking thread that cannot be

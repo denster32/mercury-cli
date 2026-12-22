@@ -109,6 +109,8 @@ pub enum ProviderError {
     AllFailed {
         attempts: Vec<(String, ProviderError)>,
     },
+    #[error("interrupted by {}", crate::ops::signal_label(*signal))]
+    Cancelled { signal: u8 },
 }
 
 fn is_local_endpoint(provider: &str, url: &str) -> bool {
@@ -255,7 +257,8 @@ impl ProviderError {
             }
             ProviderError::Budget { .. }
             | ProviderError::UnpricedBudget { .. }
-            | ProviderError::AllFailed { .. } => false,
+            | ProviderError::AllFailed { .. }
+            | ProviderError::Cancelled { .. } => false,
         }
     }
 
@@ -301,7 +304,8 @@ impl ProviderError {
             } => fmt_malformed(base_url, detail),
             ProviderError::Budget { .. }
             | ProviderError::UnpricedBudget { .. }
-            | ProviderError::AllFailed { .. } => self.to_string(),
+            | ProviderError::AllFailed { .. }
+            | ProviderError::Cancelled { .. } => self.to_string(),
         }
     }
 }
@@ -616,6 +620,7 @@ pub struct Client {
     pub verbose: bool,
     structured_cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     capabilities: Arc<Mutex<HashMap<CapabilityKey, CachedCapabilities>>>,
+    shutdown: Option<crate::ops::ShutdownRx>,
 }
 
 #[derive(Deserialize)]
@@ -911,6 +916,7 @@ impl Client {
             verbose: false,
             structured_cooldowns,
             capabilities,
+            shutdown: None,
         }
     }
 
@@ -918,6 +924,33 @@ impl Client {
     pub fn with_logger(mut self, logger: Option<Arc<crate::logs::RequestLogger>>) -> Self {
         self.logger = logger;
         self
+    }
+
+    /// Attach a shutdown channel so in-flight HTTP requests, response streams,
+    /// and retry backoffs abort promptly on termination signals.
+    pub fn with_shutdown(mut self, shutdown: Option<crate::ops::ShutdownRx>) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    fn check_shutdown(&self) -> Result<(), ProviderError> {
+        if let Some(signal) = crate::ops::shutdown_signal(self.shutdown.as_ref()) {
+            return Err(ProviderError::Cancelled { signal });
+        }
+        Ok(())
+    }
+
+    async fn or_shutdown<F, T>(&self, fut: F) -> Result<T, ProviderError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        self.check_shutdown()?;
+        let mut rx = self.shutdown.clone();
+        tokio::select! {
+            biased;
+            signal = crate::ops::wait_for_shutdown(&mut rx) => Err(ProviderError::Cancelled { signal }),
+            val = fut => Ok(val),
+        }
     }
 
     fn trace(&self, args: std::fmt::Arguments<'_>) {
@@ -1106,6 +1139,7 @@ impl Client {
             verbose: self.verbose,
             structured_cooldowns: self.structured_cooldowns.clone(),
             capabilities: self.capabilities.clone(),
+            shutdown: self.shutdown.clone(),
         }
     }
 
@@ -1409,12 +1443,14 @@ impl Client {
         mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let started = Instant::now();
+        self.check_shutdown()?;
         let structured = opts.response_format.is_some();
         let skip = self.cooldown_skip_mask(structured);
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
         let mut last_attempt: Option<(String, String, bool)> = None;
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
+            self.check_shutdown()?;
             if skip[idx] {
                 self.trace(format_args!("skipping provider `{name}` (cooling down)"));
                 passed_over.push(name.clone());
@@ -1665,6 +1701,7 @@ impl Client {
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
+            self.check_shutdown()?;
             let started = Instant::now();
             let api_key = provider.api_key();
             let safe_url = redact_trace_url(&url, api_key.as_deref());
@@ -1679,7 +1716,7 @@ impl Client {
             if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
-            let result = req.send().await;
+            let result = self.or_shutdown(req.send()).await?;
             let (err, wait) = match result {
                 Err(e) => {
                     let fast_fail = e.is_connect();
@@ -1722,10 +1759,12 @@ impl Client {
                                 reservation,
                             );
                         }
-                        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
-                            provider: name.into(),
-                            base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.without_url().to_string()),
+                        let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
+                            ProviderError::Malformed {
+                                provider: name.into(),
+                                base_url: provider.base_url.clone(),
+                                detail: collapse_whitespace(&e.without_url().to_string()),
+                            }
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1737,7 +1776,7 @@ impl Client {
                         return Ok(c);
                     }
                     let wait = retry_after(&resp);
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
                     let redacted_raw = redact_secret(text, api_key.as_deref());
                     let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
                     if status == 400
@@ -1817,7 +1856,7 @@ impl Client {
                 delay.as_millis(),
                 if wait.is_some() { " (Retry-After)" } else { "" }
             ));
-            tokio::time::sleep(delay).await;
+            self.or_shutdown(tokio::time::sleep(delay)).await?;
         }
     }
 
@@ -1878,7 +1917,7 @@ impl Client {
         let mut done = false;
         let mut saw_done = false;
         while !done {
-            let chunk = resp.chunk().await.map_err(|e| {
+            let chunk = self.or_shutdown(resp.chunk()).await?.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
                     collapse_whitespace(&e.without_url().to_string())
@@ -4049,5 +4088,160 @@ mod tests {
             Client::log_prompt_prefix(&no_user, 50),
             Client::log_prompt_text(&no_user)
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_inflight_http_without_fallback_or_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_hits_bg = slow_hits.clone();
+        let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(req_seen_tx);
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                slow_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(t) = tx.take() {
+                    let _ = t.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let fallback_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback_hits_bg = fallback_hits.clone();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = fallback_listener.accept().await {
+                fallback_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let mut primary = crate::test_support::stub_provider(&format!("http://{slow_addr}/v1"));
+        primary.timeout_secs = Some(30);
+        let fallback = crate::test_support::stub_provider(&format!("http://{fallback_addr}/v1"));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let client = Client::new(
+            vec![("primary".into(), primary), ("fallback".into(), fallback)],
+            Ledger::new(None),
+        )
+        .with_shutdown(Some(shutdown_rx));
+
+        let started = Instant::now();
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let chat_fut = client.chat(&msgs, &opts);
+        tokio::pin!(chat_fut);
+
+        let err = tokio::select! {
+            res = &mut chat_fut => res.unwrap_err(),
+            _ = req_seen_rx => {
+                let _ = shutdown_tx.send(Some(143));
+                chat_fut.await.unwrap_err()
+            }
+        };
+
+        assert!(
+            matches!(err, ProviderError::Cancelled { signal: 143 }),
+            "expected Cancelled(143), got {err:?}"
+        );
+        assert!(!err.is_transport());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(slow_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fallback_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !client.cooldown_skip_mask(false)[0],
+            "cancellation must not record a provider cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_retry_backoff_and_sse_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Retry backoff cancellation on HTTP 503 with long Retry-After.
+        let retry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let retry_addr = retry_listener.local_addr().unwrap();
+        let (retry_seen_tx, retry_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = retry_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nretry-after: 30\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                let _ = retry_seen_tx.send(());
+            }
+        });
+        let p_retry = crate::test_support::stub_provider(&format!("http://{retry_addr}/v1"));
+        let (tx1, rx1) = tokio::sync::watch::channel(None);
+        let client1 =
+            Client::new(vec![("p".into(), p_retry)], Ledger::new(None)).with_shutdown(Some(rx1));
+        let started1 = Instant::now();
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let fut1 = client1.chat(&msgs, &opts);
+        tokio::pin!(fut1);
+        let err1 = tokio::select! {
+            res = &mut fut1 => res.unwrap_err(),
+            _ = retry_seen_rx => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx1.send(Some(130));
+                fut1.await.unwrap_err()
+            }
+        };
+        assert!(matches!(err1, ProviderError::Cancelled { signal: 130 }));
+        assert!(started1.elapsed() < Duration::from_secs(1));
+
+        // 2. SSE stream chunk cancellation.
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        let (sse_seen_tx, sse_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = sse_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let ev = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n";
+                let _ = sock.write_all(ev.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sse_seen_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        struct CollectSink(String);
+        impl StreamSink for CollectSink {
+            fn push(&mut self, delta: &str) -> bool {
+                self.0.push_str(delta);
+                !delta.is_empty()
+            }
+        }
+        let p_sse = crate::test_support::stub_provider(&format!("http://{sse_addr}/v1"));
+        let (tx2, rx2) = tokio::sync::watch::channel(None);
+        let client2 =
+            Client::new(vec![("sse".into(), p_sse)], Ledger::new(None)).with_shutdown(Some(rx2));
+        let mut sink = CollectSink(String::new());
+        let started2 = Instant::now();
+        let fut2 = client2.chat_stream(&msgs, &opts, &mut sink);
+        tokio::pin!(fut2);
+        let err2 = tokio::select! {
+            res = &mut fut2 => res.unwrap_err(),
+            _ = sse_seen_rx => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx2.send(Some(143));
+                fut2.await.unwrap_err()
+            }
+        };
+        assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
+        assert!(started2.elapsed() < Duration::from_secs(1));
     }
 }
