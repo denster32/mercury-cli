@@ -702,10 +702,22 @@ where
                             let res = tasks::generate(&job_client, &req).await;
                             drop(_permit);
                             match res {
-                                Ok(r) => json!({
-                                    "id": id, "ok": !r.truncated, "output": r.output,
-                                    "truncated": r.truncated, "meta": r.meta
-                                }),
+                                Ok(r) => {
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert("id".into(), json!(id));
+                                    obj.insert("ok".into(), json!(!r.truncated));
+                                    obj.insert("output".into(), json!(r.output));
+                                    obj.insert("truncated".into(), json!(r.truncated));
+                                    obj.insert("meta".into(), json!(r.meta));
+                                    if r.truncated {
+                                        obj.insert(
+                                            "error".into(),
+                                            json!(crate::OUTPUT_TRUNCATED_MSG),
+                                        );
+                                        crate::ErrorInfo::output_truncated().insert_into(&mut obj);
+                                    }
+                                    serde_json::Value::Object(obj)
+                                }
                                 Err(e) => job_error_json(
                                     &id,
                                     format!("{e:#}"),

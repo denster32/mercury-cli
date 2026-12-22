@@ -14,6 +14,27 @@ pub const MAX_SNAPSHOTS_PER_WORKSPACE: usize = 20;
 
 const SNAPSHOT_VERSION: u32 = 1;
 
+/// Typed safety refusal errors emitted by undo and dirty-git checks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UndoError {
+    #[error("no undo snapshot found for workspace {workspace}")]
+    NoSnapshot { workspace: String },
+    #[error("refusing to undo: {count} file(s) changed since mercury wrote them (re-run with --force to overwrite):\n  {details}")]
+    Drift { count: usize, details: String },
+    #[error("refusing to write: {count} target file(s) have uncommitted or untracked git changes (--require-clean-git):\n  {details}")]
+    DirtyGit { count: usize, details: String },
+}
+
+impl UndoError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::NoSnapshot { .. } => "no_undo_snapshot",
+            Self::Drift { .. } => "undo_drift",
+            Self::DirtyGit { .. } => "dirty_git",
+        }
+    }
+}
+
 /// One file recorded in a pre-write undo snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoFileEntry {
@@ -162,10 +183,10 @@ pub async fn restore_latest(
     let dir = workspace_undo_dir(state_undo_dir, workspace_root);
     let files = list_snapshot_files(&dir).await?;
     let Some(snapshot_path) = files.last().cloned() else {
-        bail!(
-            "no undo snapshot found for workspace {}",
-            workspace_root.display()
-        );
+        return Err(UndoError::NoSnapshot {
+            workspace: workspace_root.display().to_string(),
+        }
+        .into());
     };
 
     let raw = tokio::fs::read_to_string(&snapshot_path)
@@ -192,11 +213,11 @@ pub async fn restore_latest(
             }
         }
         if !drifted.is_empty() {
-            bail!(
-                "refusing to undo: {} file(s) changed since mercury wrote them (re-run with --force to overwrite):\n  {}",
-                drifted.len(),
-                drifted.join("\n  ")
-            );
+            return Err(UndoError::Drift {
+                count: drifted.len(),
+                details: drifted.join("\n  "),
+            }
+            .into());
         }
     }
 
@@ -279,11 +300,11 @@ pub async fn check_clean_git(targets: &[PathBuf]) -> Result<()> {
         .collect();
 
     if !dirty.is_empty() {
-        bail!(
-            "refusing to write: {} target file(s) have uncommitted or untracked git changes (--require-clean-git):\n  {}",
-            dirty.len(),
-            dirty.join("\n  ")
-        );
+        return Err(UndoError::DirtyGit {
+            count: dirty.len(),
+            details: dirty.join("\n  "),
+        }
+        .into());
     }
 
     Ok(())
