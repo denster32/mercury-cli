@@ -196,6 +196,10 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .env_remove("MERCURY_PROFILE")
         .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
         .env("MERCURY_KEYS_FILE", dir.join(".mercury-test-keys.json"))
+        .env(
+            "MERCURY_CONVERSATIONS_FILE",
+            dir.join(".mercury-test-conversations.jsonl"),
+        )
         .env_remove("MERCURY_NO_LOG")
         .env_remove("MERCURY_VERBOSE");
     cmd
@@ -8705,6 +8709,8 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--schema",
         "--stream",
         "--output",
+        "--continue",
+        "--cid",
         "--profile",
         "--config",
         "--max-cost",
@@ -18908,5 +18914,320 @@ fn keys_usage_errors_and_loose_permission_warning() {
         let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
+    }
+}
+
+#[test]
+fn gen_continue_replays_history_independent_of_logging_and_no_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| match n {
+        1 => (200, reply("SELECT * FROM users;")),
+        _ => (200, reply("SELECT * FROM users LIMIT 20 OFFSET 0;")),
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // First turn with --no-log (and default [logging] content = "none")
+    let first = mercury(dir.path(), &cfg)
+        .args(["--no-log", "--json", "gen", "First prompt"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first_json["ok"], true);
+    assert_eq!(first_json["output"], "SELECT * FROM users;");
+    let cid = first_json["conversation_id"]
+        .as_str()
+        .expect("expected conversation_id in GenJsonOutput")
+        .to_string();
+    assert!(!cid.is_empty());
+    let first_stderr = String::from_utf8(first.stderr).unwrap();
+    assert!(
+        first_stderr.contains(&format!("cid {cid}")),
+        "expected cid in stderr stats, got: {first_stderr}"
+    );
+    // Request log was skipped by --no-log, yet conversation store was written
+    assert!(!dir.path().join(".mercury-test-logs.jsonl").exists());
+    assert!(dir
+        .path()
+        .join(".mercury-test-conversations.jsonl")
+        .exists());
+
+    // Second turn with --continue and --no-log
+    let second = mercury(dir.path(), &cfg)
+        .args(["--no-log", "gen", "--continue", "Follow-up"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let second_stdout = String::from_utf8(second.stdout).unwrap();
+    assert!(second_stdout.contains("LIMIT 20 OFFSET 0"));
+    let second_stderr = String::from_utf8(second.stderr).unwrap();
+    assert!(
+        second_stderr.contains(&format!("cid {cid}")),
+        "expected same cid in stderr stats, got: {second_stderr}"
+    );
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0]["messages"],
+        json!([
+            {"role": "user", "content": "First prompt"}
+        ])
+    );
+    assert_eq!(
+        reqs[1]["messages"],
+        json!([
+            {"role": "user", "content": "First prompt"},
+            {"role": "assistant", "content": "SELECT * FROM users;"},
+            {"role": "user", "content": "Follow-up"}
+        ])
+    );
+}
+
+#[test]
+fn gen_cid_and_conversation_alias_replay_specific_thread_in_non_stream_and_stream_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, n| {
+        if req["stream"] == json!(true) {
+            (
+                200,
+                json!({
+                    "__sse": [
+                        json!({"model": "stub-dllm", "choices": [{"delta": {"content": "streamed "}}]}),
+                        json!({"model": "stub-dllm", "choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 5}})
+                    ]
+                }),
+            )
+        } else {
+            (200, reply(&format!("reply-{n}")))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Create thread A
+    let out_a = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "Thread A turn 1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid_a = serde_json::from_slice::<Value>(&out_a.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Create thread B (now the latest thread)
+    let out_b = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "Thread B turn 1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid_b = serde_json::from_slice::<Value>(&out_b.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(cid_a, cid_b);
+
+    // Resume thread A explicitly via --cid (non-streaming)
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--cid", &cid_a, "Thread A turn 2"])
+        .assert()
+        .success();
+
+    // Resume thread A again via --conversation alias in --stream mode
+    let stream_out = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--conversation",
+            &cid_a,
+            "--stream",
+            "Thread A turn 3",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(stream_out.stdout).unwrap().trim(),
+        "streamed answer"
+    );
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(
+        reqs[2]["messages"],
+        json!([
+            {"role": "user", "content": "Thread A turn 1"},
+            {"role": "assistant", "content": "reply-1"},
+            {"role": "user", "content": "Thread A turn 2"}
+        ])
+    );
+    assert_eq!(
+        reqs[3]["messages"],
+        json!([
+            {"role": "user", "content": "Thread A turn 1"},
+            {"role": "assistant", "content": "reply-1"},
+            {"role": "user", "content": "Thread A turn 2"},
+            {"role": "assistant", "content": "reply-3"},
+            {"role": "user", "content": "Thread A turn 3"}
+        ])
+    );
+}
+
+#[test]
+fn gen_continue_dry_run_previews_history_without_modifying_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("Initial answer")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    mercury(dir.path(), &cfg)
+        .args(["gen", "Start question"])
+        .assert()
+        .success();
+    let before = std::fs::read_to_string(&conv_file).unwrap();
+
+    let preview_out = mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "--json",
+            "gen",
+            "--continue",
+            "Check follow-up",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let preview: Value = serde_json::from_slice(&preview_out.stdout).unwrap();
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(
+        preview["messages"],
+        json!([
+            {"role": "user", "content": "Start question"},
+            {"role": "assistant", "content": "Initial answer"},
+            {"role": "user", "content": "Check follow-up"}
+        ])
+    );
+    assert_eq!(stub.count(), 1, "dry-run must not call the provider");
+    assert_eq!(
+        std::fs::read_to_string(&conv_file).unwrap(),
+        before,
+        "dry-run must not modify conversations.jsonl"
+    );
+}
+
+#[test]
+fn gen_conversation_usage_errors_and_skip_saving_on_truncated_or_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("truncate") {
+            (
+                200,
+                json!({
+                    "model": "stub-dllm",
+                    "choices": [{ "message": { "role": "assistant", "content": "partial..." }, "finish_reason": "length" }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+                }),
+            )
+        } else {
+            (200, reply("   "))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    // --continue with no saved conversations -> exit code 2
+    let no_saved = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "--continue", "Follow-up"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let no_saved_json: Value = serde_json::from_slice(&no_saved.stdout).unwrap();
+    assert_eq!(no_saved_json["ok"], false);
+    assert_eq!(no_saved_json["error_code"], "usage_error");
+
+    // --cid with unknown ID -> exit code 2
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--cid", "doesnotexist", "Follow-up"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("unknown conversation id"));
+
+    // --continue + --cid combined -> exit code 2
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--continue", "--cid", "abc", "Follow-up"])
+        .assert()
+        .code(2);
+
+    // Truncated response -> exit code 4, no conversation saved, conversation_id omitted
+    let trunc = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "please truncate"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let trunc_json: Value = serde_json::from_slice(&trunc.stdout).unwrap();
+    assert_eq!(trunc_json["ok"], false);
+    assert!(trunc_json.get("conversation_id").is_none());
+    assert!(!conv_file.exists());
+
+    // Empty response -> exit code 0, no conversation saved, conversation_id omitted
+    let empty = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "empty please"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let empty_json: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(empty_json["ok"], true);
+    assert!(empty_json.get("conversation_id").is_none());
+    assert!(!conv_file.exists());
+}
+
+#[test]
+fn gen_conversation_store_redacts_api_keys_and_enforces_private_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk-test-secret-key-987654321";
+    let stub = Stub::start(|_, _| (200, reply("Echoed sk-test-secret-key-987654321 back")));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "TEST_STUB_API_KEY"
+"#,
+            stub.url
+        ),
+    );
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    mercury(dir.path(), &cfg)
+        .env("TEST_STUB_API_KEY", secret)
+        .args(["gen", "Prompt containing sk-test-secret-key-987654321"])
+        .assert()
+        .success();
+
+    let raw = std::fs::read_to_string(&conv_file).unwrap();
+    assert!(
+        !raw.contains(secret),
+        "conversations.jsonl must not persist raw configured API keys: {raw}"
+    );
+    assert!(raw.contains("[REDACTED]"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&conv_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

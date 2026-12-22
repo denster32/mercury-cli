@@ -4973,6 +4973,7 @@ mod order_tests {
             system: None,
             instructions: None,
             context: vec![],
+            history: vec![],
             code_only: false,
             schema: None,
             max_tokens: Some(64),

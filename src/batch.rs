@@ -387,6 +387,7 @@ async fn parse_job_value(
                     )
                     .await
                     .with_context(|| label.to_string())?,
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,

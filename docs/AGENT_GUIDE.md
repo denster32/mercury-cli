@@ -37,6 +37,7 @@ mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl
 mercury gen --code "..." -c path/for/context.rs -c "src/types/*.rs"
 mercury gen --schema schema.json -o fixtures.json "20 realistic user fixtures"  # structured JSON written atomically
 mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code, --schema, --json, --output, or --dry-run
+mercury gen --continue "Add pagination"                       # replay the latest `mercury gen` thread (or `--cid <ID>` / `--conversation <ID>`)
 
 # 5. Benchmark configured providers before a batch (table or --json)
 mercury bench --json
@@ -82,6 +83,7 @@ Useful flags:
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
+- `gen --continue` / `gen --cid ID` (alias `--conversation ID`): continue the latest or a specific `mercury gen` conversation thread stored privately (`0o600` on Unix, secret-redacted) in `$XDG_STATE_HOME/mercury/conversations.jsonl` (`MERCURY_CONVERSATIONS_FILE`), independent of `[logging].content` and `--no-log`. Surfaces `conversation_id` in stderr stats and `--json` output; `--dry-run` previews replayed turns without writing.
 - `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`). Supported on all commands except `completions`, `gen --stream`, and `mcp`.
 - `providers [-v|--verbose]`: list configured providers with pricing (`$in/$out` or `unpriced`), `usage-cost` billing mode, `timeout <N>s`, missing key env var names (`no $VAR`), and profile names; pass `--verbose` to also print `extra` fields and per-profile parameter values. Under `--json`, each provider object includes `name`, `base_url`, `model`, `diffusion`, `api_key_env`, `profiles`, `ready`, `price_in_per_mtok`, `price_out_per_mtok`, `request_usage_cost`, `timeout_secs`, `extra`, and `profile_params`.
 - `config [show|path]`: inspect merged settings, effective `[logging]` settings (including `MERCURY_NO_LOG` / `MERCURY_LOG_FILE` `env` overrides), active `instructions`/`instructions_file` (truncated preview by default, full text with `-v`/`--verbose`), per-setting source attribution (`preset`, `global`, `project`, `explicit`, `env`), redacted provider config (`show`, default), or resolved global/project/explicit config paths (`path`) completely offline (supports `--json` with structured `logging` and `instructions` objects, and `--config`).

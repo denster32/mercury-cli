@@ -1172,6 +1172,7 @@ async fn call_tool(
                 )
                 .await
                 .map_err(classify_mcp_error)?,
+                history: Vec::new(),
                 code_only: parsed.code_only,
                 schema,
                 max_tokens: opts.max_tokens,
@@ -3030,6 +3031,7 @@ mod tests {
             instructions: None,
             system: None,
             context: Vec::new(),
+            history: Vec::new(),
             code_only: false,
             schema: Some(compiled),
             max_tokens: None,
