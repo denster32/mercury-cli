@@ -2315,6 +2315,161 @@ fn format_zero_match_error(
     }
 }
 
+trait PathExpansionCollector {
+    fn scope(&self) -> &'static str;
+
+    fn fill_marker(&self) -> Option<&str> {
+        None
+    }
+
+    fn len(&self) -> usize;
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()>;
+
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome>;
+
+    fn sort_group(&mut self, start: usize);
+
+    #[cfg(test)]
+    fn record_visited(&mut self, _path: &Path) {}
+}
+
+fn walk_dir<C: PathExpansionCollector>(
+    collector: &mut C,
+    root: &Path,
+    strip_dot_prefix: bool,
+    plan: Option<&GlobPlan>,
+    include_ignored: bool,
+) -> Result<WalkStats> {
+    let mut stats = WalkStats::default();
+    let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || include_ignored;
+    let builder = build_context_walker(root, plan, allow_hidden, include_ignored);
+    for entry in builder.build().filter_map(Result::ok) {
+        if entry.depth() == 0 {
+            continue;
+        }
+        #[cfg(test)]
+        collector.record_visited(entry.path());
+        let Some(rel) = match_walk_entry(&entry, root, plan) else {
+            continue;
+        };
+        match collector.push_expanded(entry.path(), rel, strip_dot_prefix)? {
+            ExpandedOutcome::Matched => stats.matched += 1,
+            ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
+            ExpandedOutcome::SkippedUnmarked => stats.skipped_unmarked += 1,
+            ExpandedOutcome::SkippedUnreadable => {}
+        }
+    }
+    Ok(stats)
+}
+
+fn check_zero_match<C: PathExpansionCollector>(
+    collector: &C,
+    target: &Path,
+    root: &Path,
+    plan: Option<&GlobPlan>,
+    dot_plan: Option<&GlobPlan>,
+    include_ignored: bool,
+    stats: &WalkStats,
+) -> Result<()> {
+    if stats.matched > 0 {
+        return Ok(());
+    }
+    let scope = collector.scope();
+    let (kind, verb) = if plan.is_some() {
+        ("glob", "matched")
+    } else {
+        ("directory", "contained")
+    };
+    if let Some(marker) = collector.fill_marker() {
+        if stats.skipped_unmarked > 0 {
+            let noun = if stats.skipped_unmarked == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            bail!(
+                "{scope} {kind} `{}` {verb} no files with marker `{marker}` (checked {} readable text {noun})",
+                target.display(),
+                stats.skipped_unmarked
+            );
+        }
+    }
+    let ctx_opts = ContextOptions { include_ignored };
+    let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
+    bail!(
+        "{}",
+        format_zero_match_error(scope, kind, verb, target, reason)
+    );
+}
+
+fn expand_paths_sync<C: PathExpansionCollector>(
+    collector: &mut C,
+    paths: &[PathBuf],
+    include_ignored: bool,
+) -> Result<()> {
+    for p in paths {
+        let meta = std::fs::metadata(p).ok();
+        let start = collector.len();
+        if meta.as_ref().is_some_and(|m| m.is_file()) {
+            // A path that exists as a file is always literal, even if its name
+            // contains glob characters (e.g. `app/[id]/page.tsx`).
+            collector.push_explicit(p)?;
+        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+            let stats = walk_dir(collector, p, false, None, include_ignored)?;
+            check_zero_match(collector, p, p, None, None, include_ignored, &stats)?;
+        } else if has_glob_meta(&p.to_string_lossy()) {
+            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
+            let plan = GlobPlan::compile_with_dot_wildcards(
+                &rel_glob,
+                p,
+                include_ignored,
+                collector.scope(),
+            )?;
+            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+                walk_dir(
+                    collector,
+                    &root,
+                    synthesized_dot,
+                    Some(&plan),
+                    include_ignored,
+                )?
+            } else {
+                WalkStats::default()
+            };
+            let dot_plan = if stats.matched == 0 && !include_ignored {
+                Some(GlobPlan::compile_with_dot_wildcards(
+                    &rel_glob,
+                    p,
+                    true,
+                    collector.scope(),
+                )?)
+            } else {
+                None
+            };
+            check_zero_match(
+                collector,
+                p,
+                &root,
+                Some(&plan),
+                dot_plan.as_ref(),
+                include_ignored,
+                &stats,
+            )?;
+        } else {
+            collector.push_explicit(p)?;
+        }
+        // Keep the user's argument order; sort only within each expanded group.
+        collector.sort_group(start);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct ContextCollector {
     seen: HashSet<PathBuf>,
@@ -2343,6 +2498,27 @@ impl ContextCollector {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn walk_dir(
+        &mut self,
+        root: &Path,
+        strip_dot_prefix: bool,
+        plan: Option<&GlobPlan>,
+        opts: ContextOptions,
+    ) -> Result<WalkStats> {
+        walk_dir(self, root, strip_dot_prefix, plan, opts.include_ignored)
+    }
+}
+
+impl PathExpansionCollector for ContextCollector {
+    fn scope(&self) -> &'static str {
+        "context"
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn push_explicit(&mut self, path: &Path) -> Result<()> {
         let body = std::fs::read_to_string(path)
             .with_context(|| format!("reading context file {}", path.display()))?;
@@ -2356,7 +2532,12 @@ impl ContextCollector {
 
     /// Read a file found via directory/glob walk; returns whether the file
     /// matched (or was already seen), was skipped as binary/non-UTF-8, or was unreadable.
-    fn push_expanded(&mut self, path: &Path, display: String) -> Result<ExpandedOutcome> {
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome> {
         let canon = normalize_target_path(path);
         if self.seen.contains(&canon) {
             return Ok(ExpandedOutcome::Matched);
@@ -2385,6 +2566,11 @@ impl ContextCollector {
         let Ok(body) = String::from_utf8(buf) else {
             return Ok(ExpandedOutcome::SkippedNonText);
         };
+        let display = if strip_dot_prefix {
+            rel
+        } else {
+            path.display().to_string()
+        };
         self.seen.insert(canon);
         self.expanded_files += 1;
         self.total_bytes += body.len();
@@ -2392,93 +2578,19 @@ impl ContextCollector {
         Ok(ExpandedOutcome::Matched)
     }
 
-    fn walk_dir(
-        &mut self,
-        root: &Path,
-        strip_dot_prefix: bool,
-        plan: Option<&GlobPlan>,
-        opts: ContextOptions,
-    ) -> Result<WalkStats> {
-        let mut stats = WalkStats::default();
-        let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
-        let builder = build_context_walker(root, plan, allow_hidden, opts.include_ignored);
-        for entry in builder.build().filter_map(Result::ok) {
-            if entry.depth() == 0 {
-                continue;
-            }
-            #[cfg(test)]
-            self.visited_paths.push(entry.path().to_path_buf());
-            let Some(rel) = match_walk_entry(&entry, root, plan) else {
-                continue;
-            };
-            let path = entry.path();
-            let display = if strip_dot_prefix {
-                rel
-            } else {
-                path.display().to_string()
-            };
-            match self.push_expanded(path, display)? {
-                ExpandedOutcome::Matched => stats.matched += 1,
-                ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
-                ExpandedOutcome::SkippedUnreadable | ExpandedOutcome::SkippedUnmarked => {}
-            }
-        }
-        Ok(stats)
+    fn sort_group(&mut self, start: usize) {
+        self.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    #[cfg(test)]
+    fn record_visited(&mut self, path: &Path) {
+        self.visited_paths.push(path.to_path_buf());
     }
 }
 
 fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(String, String)>> {
     let mut collector = ContextCollector::default();
-    for p in paths {
-        let meta = std::fs::metadata(p).ok();
-        let start = collector.entries.len();
-        if meta.as_ref().is_some_and(|m| m.is_file()) {
-            // A path that exists as a file is always literal, even if its name
-            // contains glob characters (e.g. `app/[id]/page.tsx`).
-            collector.push_explicit(p)?;
-        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            let stats = collector.walk_dir(p, false, None, opts)?;
-            if stats.matched == 0 {
-                let reason = diagnose_zero_match(p, None, None, opts, &stats);
-                bail!(
-                    "{}",
-                    format_zero_match_error("context", "directory", "contained", p, reason)
-                );
-            }
-        } else if has_glob_meta(&p.to_string_lossy()) {
-            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
-            let plan = GlobPlan::compile_with_dot_wildcards(
-                &rel_glob,
-                p,
-                opts.include_ignored,
-                "context",
-            )?;
-            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                collector.walk_dir(&root, synthesized_dot, Some(&plan), opts)?
-            } else {
-                WalkStats::default()
-            };
-            if stats.matched == 0 {
-                let dot_plan = if !opts.include_ignored {
-                    Some(GlobPlan::compile_with_dot_wildcards(
-                        &rel_glob, p, true, "context",
-                    )?)
-                } else {
-                    None
-                };
-                let reason =
-                    diagnose_zero_match(&root, Some(&plan), dot_plan.as_ref(), opts, &stats);
-                bail!(
-                    "{}",
-                    format_zero_match_error("context", "glob", "matched", p, reason)
-                );
-            }
-        } else {
-            collector.push_explicit(p)?;
-        }
-        // Keep the user's argument order; sort only within each expanded group.
-        collector.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
-    }
+    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
     Ok(collector.entries)
 }
 
@@ -2501,42 +2613,59 @@ pub async fn read_context_with_options(
         .context("context reader task panicked")?
 }
 
-struct TargetCollector {
+struct TargetCollector<'a> {
     seen_all: HashSet<PathBuf>,
     seen_expanded: HashSet<PathBuf>,
     paths: Vec<PathBuf>,
     expanded_files: usize,
     max_expanded_files: usize,
+    fill_marker: Option<&'a str>,
 }
 
-impl TargetCollector {
-    fn new(max_expanded_files: usize) -> Self {
+impl<'a> TargetCollector<'a> {
+    fn new(max_expanded_files: usize, fill_marker: Option<&'a str>) -> Self {
         Self {
             seen_all: HashSet::new(),
             seen_expanded: HashSet::new(),
             paths: Vec::new(),
             expanded_files: 0,
             max_expanded_files,
+            fill_marker,
         }
     }
+}
 
-    fn push_explicit(&mut self, path: &Path) {
+impl PathExpansionCollector for TargetCollector<'_> {
+    fn scope(&self) -> &'static str {
+        "target"
+    }
+
+    fn fill_marker(&self) -> Option<&str> {
+        self.fill_marker
+    }
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()> {
         let canon = normalize_target_path(path);
         // Preserve duplicate explicit literal arguments (e.g. `a.rs ./a.rs`) so
         // `duplicate_targets` still rejects them, while deduplicating overlaps
         // with already-expanded directories or globs.
         if self.seen_expanded.contains(&canon) {
-            return;
+            return Ok(());
         }
         self.seen_all.insert(canon);
         self.paths.push(path.to_path_buf());
+        Ok(())
     }
 
     fn push_expanded(
         &mut self,
         path: &Path,
-        pushed_path: PathBuf,
-        fill_marker: Option<&str>,
+        rel: String,
+        strip_dot_prefix: bool,
     ) -> Result<ExpandedOutcome> {
         let canon = normalize_target_path(path);
         if self.seen_all.contains(&canon) {
@@ -2547,7 +2676,7 @@ impl TargetCollector {
             TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
             TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
         };
-        if let Some(marker) = fill_marker {
+        if let Some(marker) = self.fill_marker {
             if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
                 return Ok(ExpandedOutcome::SkippedUnreadable);
             }
@@ -2567,6 +2696,11 @@ impl TargetCollector {
                 self.max_expanded_files
             );
         }
+        let pushed_path = if strip_dot_prefix {
+            PathBuf::from(rel)
+        } else {
+            path.to_path_buf()
+        };
         self.seen_all.insert(canon.clone());
         self.seen_expanded.insert(canon);
         self.expanded_files += 1;
@@ -2574,116 +2708,14 @@ impl TargetCollector {
         Ok(ExpandedOutcome::Matched)
     }
 
-    fn walk_dir(
-        &mut self,
-        root: &Path,
-        strip_dot_prefix: bool,
-        plan: Option<&GlobPlan>,
-        opts: &TargetOptions,
-    ) -> Result<WalkStats> {
-        let mut stats = WalkStats::default();
-        let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
-        let builder = build_context_walker(root, plan, allow_hidden, opts.include_ignored);
-        for entry in builder.build().filter_map(Result::ok) {
-            if entry.depth() == 0 {
-                continue;
-            }
-            let Some(rel) = match_walk_entry(&entry, root, plan) else {
-                continue;
-            };
-            let path = entry.path();
-            let pushed_path = if strip_dot_prefix {
-                PathBuf::from(&rel)
-            } else {
-                path.to_path_buf()
-            };
-            match self.push_expanded(path, pushed_path, opts.fill_marker.as_deref())? {
-                ExpandedOutcome::Matched => stats.matched += 1,
-                ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
-                ExpandedOutcome::SkippedUnmarked => stats.skipped_unmarked += 1,
-                ExpandedOutcome::SkippedUnreadable => {}
-            }
-        }
-        Ok(stats)
+    fn sort_group(&mut self, start: usize) {
+        self.paths[start..].sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
     }
-}
-
-fn check_zero_target_match(
-    is_glob: bool,
-    target: &Path,
-    root: &Path,
-    plan: Option<&GlobPlan>,
-    dot_plan: Option<&GlobPlan>,
-    opts: &TargetOptions,
-    stats: &WalkStats,
-) -> Result<()> {
-    if stats.matched > 0 {
-        return Ok(());
-    }
-    let (kind, verb) = if is_glob {
-        ("glob", "matched")
-    } else {
-        ("directory", "contained")
-    };
-    if let Some(marker) = opts.fill_marker.as_deref() {
-        if stats.skipped_unmarked > 0 {
-            let noun = if stats.skipped_unmarked == 1 {
-                "file"
-            } else {
-                "files"
-            };
-            bail!(
-                "target {kind} `{}` {verb} no files with marker `{marker}` (checked {} readable text {noun})",
-                target.display(),
-                stats.skipped_unmarked
-            );
-        }
-    }
-    let ctx_opts = ContextOptions {
-        include_ignored: opts.include_ignored,
-    };
-    let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
-    bail!(
-        "{}",
-        format_zero_match_error("target", kind, verb, target, reason)
-    );
 }
 
 fn expand_targets_sync(paths: &[PathBuf], opts: &TargetOptions) -> Result<Vec<PathBuf>> {
-    let mut collector = TargetCollector::new(opts.max_expanded_files);
-    for p in paths {
-        let meta = std::fs::metadata(p).ok();
-        let start = collector.paths.len();
-        if meta.as_ref().is_some_and(|m| m.is_file()) {
-            // A path that exists as a file is always literal, even if its name
-            // contains glob characters (e.g. `app/[id]/page.tsx`).
-            collector.push_explicit(p);
-        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            let stats = collector.walk_dir(p, false, None, opts)?;
-            check_zero_target_match(false, p, p, None, None, opts, &stats)?;
-        } else if has_glob_meta(&p.to_string_lossy()) {
-            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
-            let plan =
-                GlobPlan::compile_with_dot_wildcards(&rel_glob, p, opts.include_ignored, "target")?;
-            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                collector.walk_dir(&root, synthesized_dot, Some(&plan), opts)?
-            } else {
-                WalkStats::default()
-            };
-            let dot_plan = if stats.matched == 0 && !opts.include_ignored {
-                Some(GlobPlan::compile_with_dot_wildcards(
-                    &rel_glob, p, true, "target",
-                )?)
-            } else {
-                None
-            };
-            check_zero_target_match(true, p, &root, Some(&plan), dot_plan.as_ref(), opts, &stats)?;
-        } else {
-            collector.push_explicit(p);
-        }
-        // Keep the user's argument order; sort only within each expanded group.
-        collector.paths[start..].sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
-    }
+    let mut collector = TargetCollector::new(opts.max_expanded_files, opts.fill_marker.as_deref());
+    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
     Ok(collector.paths)
 }
 
