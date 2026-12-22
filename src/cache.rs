@@ -1,0 +1,674 @@
+//! Opt-in content-addressed disk response cache.
+//!
+//! Stores non-empty, non-truncated chat completions as atomic `0o600` JSON files
+//! inside a `0o700` directory, keyed by a pure-Rust FIPS 180-4 SHA-256 digest of
+//! the canonical request parameters.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::config::Provider;
+use crate::ops;
+use crate::provider::{redact_secret, ChatOptions, Completion, Message};
+
+/// On-disk cache entry format version. Bump when the entry schema or key layout changes.
+pub const CACHE_VERSION: u32 = 1;
+
+/// Default cache entry time-to-live: 14 days (in seconds). `0` disables expiration.
+pub const DEFAULT_CACHE_TTL_SECS: u64 = 1_209_600;
+
+/// Serializable completion record persisted on disk (contains no API keys or secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub version: u32,
+    pub created_at_secs: u64,
+    pub provider: String,
+    pub model: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+}
+
+/// Summary statistics for `mercury cache stats`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CacheStats {
+    pub path: String,
+    pub exists: bool,
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    pub entries: usize,
+    pub valid_entries: usize,
+    pub expired_entries: usize,
+    pub invalid_entries: usize,
+    pub bytes: u64,
+}
+
+/// Result of `mercury cache clear`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ClearReport {
+    pub path: String,
+    pub cleared: bool,
+    pub removed_entries: usize,
+    pub freed_bytes: u64,
+}
+
+/// Content-addressed disk cache for chat completions.
+#[derive(Debug, Clone)]
+pub struct ResponseCache {
+    dir: PathBuf,
+    ttl_secs: u64,
+}
+
+impl ResponseCache {
+    pub fn new(dir: PathBuf, ttl_secs: u64) -> Self {
+        Self { dir, ttl_secs }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn ttl_secs(&self) -> u64 {
+        self.ttl_secs
+    }
+
+    fn entry_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.json"))
+    }
+
+    /// Compute the deterministic SHA-256 hex cache key for a request.
+    pub fn key_for(
+        &self,
+        provider_name: &str,
+        provider: &Provider,
+        messages: &[Message],
+        opts: &ChatOptions,
+        profile: Option<&str>,
+        client_extra: &Map<String, Value>,
+    ) -> String {
+        compute_cache_key(
+            provider_name,
+            provider,
+            messages,
+            opts,
+            profile,
+            client_extra,
+        )
+    }
+
+    /// Look up a cached completion. Returns `None` on miss, expiration,
+    /// corruption, or any I/O error (lazily removing expired or invalid files).
+    pub async fn get(&self, key: &str) -> Option<CacheEntry> {
+        let path = self.entry_path(key);
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+        let entry: CacheEntry = match serde_json::from_str(&raw) {
+            Ok(e) => e,
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&path).await;
+                return None;
+            }
+        };
+        if !is_entry_usable(&entry) || is_expired(entry.created_at_secs, self.ttl_secs, now_secs())
+        {
+            let _ = tokio::fs::remove_file(&path).await;
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// Persist a successful, non-empty, non-truncated completion atomically with
+    /// `0o700` directory permissions and `0o600` file permissions on Unix.
+    pub async fn put(&self, key: &str, completion: &Completion) -> Result<()> {
+        if completion.text.is_empty() || completion.truncated() {
+            return Ok(());
+        }
+        ensure_private_dir(&self.dir)?;
+        let entry = CacheEntry {
+            version: CACHE_VERSION,
+            created_at_secs: now_secs(),
+            provider: completion.provider.clone(),
+            model: completion.model.clone(),
+            text: completion.text.clone(),
+            finish_reason: completion.finish_reason.clone(),
+            prompt_tokens: completion.usage.prompt_tokens,
+            completion_tokens: completion.usage.completion_tokens,
+        };
+        let mut rendered = serde_json::to_string(&entry)?;
+        rendered.push('\n');
+        let path = self.entry_path(key);
+        ops::write_atomic_private(&path, &rendered).await?;
+        Ok(())
+    }
+
+    /// Inspect cache directory contents and return entry counts and disk usage.
+    pub fn stats(&self, enabled: bool) -> Result<CacheStats> {
+        let exists = self.dir.is_dir();
+        let mut entries = 0usize;
+        let mut valid_entries = 0usize;
+        let mut expired_entries = 0usize;
+        let mut invalid_entries = 0usize;
+        let mut bytes = 0u64;
+
+        if exists {
+            let now = now_secs();
+            let rd = std::fs::read_dir(&self.dir)
+                .with_context(|| format!("reading cache directory {}", self.dir.display()))?;
+            for item in rd {
+                let Ok(dir_entry) = item else {
+                    continue;
+                };
+                let path = dir_entry.path();
+                if !is_cache_json_file(&path) {
+                    continue;
+                }
+                let Ok(meta) = dir_entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                entries += 1;
+                bytes = bytes.saturating_add(meta.len());
+                match std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<CacheEntry>(&raw).ok())
+                {
+                    Some(entry) if is_entry_usable(&entry) => {
+                        if is_expired(entry.created_at_secs, self.ttl_secs, now) {
+                            expired_entries += 1;
+                        } else {
+                            valid_entries += 1;
+                        }
+                    }
+                    _ => invalid_entries += 1,
+                }
+            }
+        }
+
+        Ok(CacheStats {
+            path: self.dir.display().to_string(),
+            exists,
+            enabled,
+            ttl_secs: self.ttl_secs,
+            entries,
+            valid_entries,
+            expired_entries,
+            invalid_entries,
+            bytes,
+        })
+    }
+
+    /// Remove all cached `.json` response files from the cache directory.
+    pub fn clear(&self) -> Result<ClearReport> {
+        let mut removed_entries = 0usize;
+        let mut freed_bytes = 0u64;
+
+        if self.dir.is_dir() {
+            let rd = std::fs::read_dir(&self.dir)
+                .with_context(|| format!("reading cache directory {}", self.dir.display()))?;
+            for item in rd {
+                let dir_entry = item
+                    .with_context(|| format!("iterating cache directory {}", self.dir.display()))?;
+                let path = dir_entry.path();
+                if !is_cache_json_file(&path) {
+                    continue;
+                }
+                let Ok(meta) = dir_entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing cache file {}", path.display()))?;
+                removed_entries += 1;
+                freed_bytes = freed_bytes.saturating_add(meta.len());
+            }
+        }
+
+        Ok(ClearReport {
+            path: self.dir.display().to_string(),
+            cleared: removed_entries > 0,
+            removed_entries,
+            freed_bytes,
+        })
+    }
+}
+
+/// Compute the canonical SHA-256 hex digest for a chat request.
+///
+/// Includes cache format version, provider name, redacted `base_url`, resolved
+/// `model`, `messages`, `temperature`, `max_tokens`, `stop`, `response_format`,
+/// and merged `profile` + `extra` fields. Excludes API keys, `stream`,
+/// `stream_options`, and `usage`.
+pub fn compute_cache_key(
+    provider_name: &str,
+    provider: &Provider,
+    messages: &[Message],
+    opts: &ChatOptions,
+    profile: Option<&str>,
+    client_extra: &Map<String, Value>,
+) -> String {
+    let api_key = provider.api_key();
+    let base_url = redact_secret(
+        crate::config::redact_url(provider.base_url.trim_end_matches('/')),
+        api_key.as_deref(),
+    );
+
+    let mut merged_extra = BTreeMap::<String, Value>::new();
+    for (k, v) in &provider.extra {
+        merged_extra.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+    }
+    if let Some(fields) = profile.and_then(|p| provider.profiles.get(p)) {
+        for (k, v) in fields {
+            merged_extra.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
+        }
+    }
+    for (k, v) in client_extra {
+        merged_extra.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &opts.extra {
+        merged_extra.insert(k.clone(), v.clone());
+    }
+    merged_extra.remove("stream");
+    merged_extra.remove("stream_options");
+    merged_extra.remove("usage");
+
+    let temperature = opts.temperature.map(|t| if t == 0.0 { 0.0 } else { t });
+
+    let payload = json!({
+        "version": CACHE_VERSION,
+        "provider": provider_name,
+        "base_url": base_url,
+        "model": provider.model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": opts.max_tokens,
+        "stop": opts.stop,
+        "response_format": opts.response_format,
+        "extra": merged_extra,
+    });
+    let canonical = canonical_json(&payload);
+    sha256_hex(canonical.as_bytes())
+}
+
+fn is_cache_json_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("json")
+}
+
+fn is_entry_usable(entry: &CacheEntry) -> bool {
+    entry.version == CACHE_VERSION
+        && !entry.text.is_empty()
+        && entry.finish_reason.as_deref() != Some("length")
+}
+
+fn is_expired(created_at_secs: u64, ttl_secs: u64, now: u64) -> bool {
+    ttl_secs > 0 && now.saturating_sub(created_at_secs) >= ttl_secs
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .with_context(|| format!("creating cache directory {}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Serialize a JSON value with recursively sorted object keys for deterministic hashing.
+fn canonical_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).expect("string key"));
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push_str(&serde_json::to_string(value).expect("primitive JSON value"));
+        }
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 returning a lowercase 64-character hex digest.
+pub fn sha256_hex(input: &[u8]) -> String {
+    let digest = sha256(input);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 digest.
+pub fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut chunks = input.chunks_exact(64);
+    for block in &mut chunks {
+        compress(&mut state, block, &K);
+    }
+
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &tail[..64], &K);
+    if total_tail == 128 {
+        compress(&mut state, &tail[64..128], &K);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn compress(state: &mut [u32; 8], block: &[u8], k: &[u32; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(k[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Usage;
+    use crate::test_support::stub_provider;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn cache_key_excludes_stream_usage_and_secrets_and_includes_request_fields() {
+        let mut p1 = stub_provider("https://user:secret@example.com/v1/");
+        p1.model = "llada-2".into();
+        let mut p2 = stub_provider("https://other:pw@example.com/v1");
+        p2.model = "llada-2".into();
+
+        let msgs = [Message::user("hello")];
+        let mut opts1 = ChatOptions {
+            temperature: Some(0.2),
+            max_tokens: Some(128),
+            stop: vec!["END".into()],
+            response_format: Some(json!({"type": "json_object"})),
+            extra: Map::new(),
+        };
+        opts1.extra.insert("stream".into(), json!(true));
+        opts1
+            .extra
+            .insert("stream_options".into(), json!({"include_usage": true}));
+        opts1.extra.insert("usage".into(), json!({"include": true}));
+
+        let opts2 = ChatOptions {
+            temperature: Some(0.2),
+            max_tokens: Some(128),
+            stop: vec!["END".into()],
+            response_format: Some(json!({"type": "json_object"})),
+            extra: Map::new(),
+        };
+
+        let k1 = compute_cache_key("stub", &p1, &msgs, &opts1, None, &Map::new());
+        let k2 = compute_cache_key("stub", &p2, &msgs, &opts2, None, &Map::new());
+        assert_eq!(
+            k1, k2,
+            "redacted base_url, stream, stream_options, and usage must not alter cache key"
+        );
+
+        let mut opts3 = opts2.clone();
+        opts3.temperature = Some(0.7);
+        let k3 = compute_cache_key("stub", &p1, &msgs, &opts3, None, &Map::new());
+        assert_ne!(k1, k3, "temperature change must alter cache key");
+
+        let mut extra = Map::new();
+        extra.insert("steps".into(), json!(32));
+        let k4 = compute_cache_key("stub", &p1, &msgs, &opts2, None, &extra);
+        assert_ne!(k1, k4, "extra field must alter cache key");
+    }
+
+    #[tokio::test]
+    async fn cache_put_get_ttl_corruption_and_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("responses");
+        let cache = ResponseCache::new(dir.clone(), 60);
+
+        let completion = Completion {
+            text: "cached answer".into(),
+            finish_reason: Some("stop".into()),
+            provider: "stub".into(),
+            model: "m1".into(),
+            diffusion: false,
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: Some(0.01),
+            },
+            latency_ms: 42,
+            fell_back_from: vec![],
+        };
+
+        let key = sha256_hex(b"test-key");
+        cache.put(&key, &completion).await.unwrap();
+
+        let hit = cache.get(&key).await.expect("expected cache hit");
+        assert_eq!(hit.text, "cached answer");
+        assert_eq!(hit.model, "m1");
+        assert_eq!(hit.prompt_tokens, 10);
+        assert_eq!(hit.completion_tokens, 5);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "expected 0700 cache dir");
+            let file_mode = std::fs::metadata(dir.join(format!("{key}.json")))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "expected 0600 cache file");
+        }
+
+        // Empty and truncated completions must not be stored.
+        let mut empty = completion.clone();
+        empty.text.clear();
+        let empty_key = sha256_hex(b"empty-key");
+        cache.put(&empty_key, &empty).await.unwrap();
+        assert!(cache.get(&empty_key).await.is_none());
+
+        let mut trunc = completion.clone();
+        trunc.finish_reason = Some("length".into());
+        let trunc_key = sha256_hex(b"trunc-key");
+        cache.put(&trunc_key, &trunc).await.unwrap();
+        assert!(cache.get(&trunc_key).await.is_none());
+
+        // Corrupted JSON file is treated as miss and lazily removed.
+        let bad_key = sha256_hex(b"bad-key");
+        let bad_path = dir.join(format!("{bad_key}.json"));
+        std::fs::write(&bad_path, "{not valid json").unwrap();
+        assert!(cache.get(&bad_key).await.is_none());
+        assert!(!bad_path.exists(), "corrupted file should be removed");
+
+        // Expired entry is treated as miss and lazily removed.
+        let expired_key = sha256_hex(b"expired-key");
+        let expired_path = dir.join(format!("{expired_key}.json"));
+        let expired_entry = CacheEntry {
+            version: CACHE_VERSION,
+            created_at_secs: 1,
+            provider: "stub".into(),
+            model: "m1".into(),
+            text: "old".into(),
+            finish_reason: Some("stop".into()),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        };
+        std::fs::write(
+            &expired_path,
+            serde_json::to_string(&expired_entry).unwrap(),
+        )
+        .unwrap();
+        assert!(cache.get(&expired_key).await.is_none());
+        assert!(!expired_path.exists(), "expired file should be removed");
+
+        // ttl_secs = 0 disables expiration.
+        let immortal = ResponseCache::new(dir.clone(), 0);
+        std::fs::write(
+            &expired_path,
+            serde_json::to_string(&expired_entry).unwrap(),
+        )
+        .unwrap();
+        assert!(immortal.get(&expired_key).await.is_some());
+
+        // Stats and clear.
+        let stats = cache.stats(true).unwrap();
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.valid_entries, 1);
+        assert_eq!(stats.expired_entries, 1);
+
+        let cleared = cache.clear().unwrap();
+        assert!(cleared.cleared);
+        assert_eq!(cleared.removed_entries, 2);
+        assert_eq!(cache.stats(true).unwrap().entries, 0);
+    }
+}
