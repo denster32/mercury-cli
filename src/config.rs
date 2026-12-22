@@ -904,6 +904,35 @@ pub fn default_log_path() -> Option<PathBuf> {
     default_state_dir().map(|dir| dir.join("logs.jsonl"))
 }
 
+/// Default JSONL conversation store path following `MERCURY_CONVERSATIONS_FILE`,
+/// `XDG_STATE_HOME`, or `$HOME/.local/state/mercury/conversations.jsonl`
+/// (`%USERPROFILE%` on Windows).
+pub fn default_conversations_path() -> Option<PathBuf> {
+    if let Ok(p) = env::var("MERCURY_CONVERSATIONS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    default_state_dir().map(|dir| dir.join("conversations.jsonl"))
+}
+
+/// Resolve the effective JSONL conversation store path, expanding leading `~/`
+/// on `MERCURY_CONVERSATIONS_FILE`.
+pub fn resolve_conversations_path() -> Result<Option<PathBuf>> {
+    if let Ok(p) = env::var("MERCURY_CONVERSATIONS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(resolve_config_path(
+                trimmed,
+                None,
+                "MERCURY_CONVERSATIONS_FILE",
+            )?));
+        }
+    }
+    Ok(default_state_dir().map(|dir| dir.join("conversations.jsonl")))
+}
+
 /// Default response cache directory following `MERCURY_CACHE_DIR`,
 /// `XDG_CACHE_HOME`, or `$HOME/.cache/mercury/responses`
 /// (`%USERPROFILE%\.cache\mercury\responses` on Windows).

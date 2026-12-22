@@ -353,6 +353,12 @@ impl Message {
             content: c.into(),
         }
     }
+    pub fn assistant(c: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: c.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
