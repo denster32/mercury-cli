@@ -9,7 +9,7 @@
 //! Each output line is the result for one job, in input order.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -472,6 +472,82 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
         .await
 }
 
+/// Run all jobs with writes deferred, invoke `confirm` on the resulting file
+/// reports (skipped in `--dry-run`), write only the approved files atomically,
+/// and optionally verify + roll back written files if `opts.verify` is set.
+pub async fn run_with_confirm<F>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    confirm: F,
+) -> BatchReport
+where
+    F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
+{
+    run_with_confirm_with_progress(client, jobs, opts, confirm, None::<fn(ProgressEvent)>).await
+}
+
+/// Like [`run_with_confirm`], invoking `on_progress` as each job resolves
+/// before invoking `confirm`.
+pub async fn run_with_confirm_with_progress<F, P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    mut confirm: F,
+    on_progress: Option<P>,
+) -> BatchReport
+where
+    F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
+    P: FnMut(ProgressEvent),
+{
+    let gen_opts = RunOptions {
+        write: false,
+        check_duplicates: true,
+        verify: None,
+        ..opts.clone()
+    };
+    let mut outcomes = execute_outcomes(
+        client,
+        jobs,
+        &gen_opts,
+        None,
+        "skipped due to --fail-fast",
+        None,
+        on_progress,
+    )
+    .await;
+
+    let verify = if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        None
+    } else {
+        let selected = {
+            let readonly: Vec<(&Path, &FileReport)> = outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    JobOutcome::File { path, report, .. } => {
+                        Some((path.as_path(), report.as_ref()))
+                    }
+                    JobOutcome::Json(_) => None,
+                })
+                .collect();
+            confirm(&readonly)
+        };
+        let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
+            .iter_mut()
+            .filter_map(|outcome| match outcome {
+                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::Json(_) => None,
+            })
+            .collect();
+        ops::commit_selected_writes(&mut entries, &selected, opts).await
+    };
+
+    BatchReport {
+        results: serialize_outcomes(outcomes),
+        verify,
+    }
+}
+
 /// Like [`run_with_report`], invoking `on_progress` as each job resolves
 /// (including jobs skipped due to `--fail-fast`).
 pub async fn run_with_report_with_progress<P>(
@@ -526,6 +602,20 @@ impl JobOutcome {
     }
 }
 
+fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
+    outcomes
+        .into_iter()
+        .map(|outcome| match outcome {
+            JobOutcome::File { id, report, .. } => {
+                let mut v = serde_json::to_value(&*report).unwrap_or_default();
+                v["id"] = id;
+                v
+            }
+            JobOutcome::Json(v) => v,
+        })
+        .collect()
+}
+
 pub(crate) async fn run_with_report_and_normalized(
     client: &Client,
     jobs: Vec<Job>,
@@ -553,19 +643,60 @@ async fn run_with_report_and_normalized_with_progress<P>(
     normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
-    mut on_progress: Option<P>,
+    on_progress: Option<P>,
 ) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
+    let mut outcomes = execute_outcomes(
+        client,
+        jobs,
+        opts,
+        normalized_file_paths,
+        fail_fast_reason,
+        permits,
+        on_progress,
+    )
+    .await;
+
+    let verify = {
+        let mut entries: Vec<_> = outcomes
+            .iter_mut()
+            .filter_map(|outcome| match outcome {
+                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::Json(_) => None,
+            })
+            .collect();
+        ops::commit_staged_writes(&mut entries, opts).await
+    };
+
+    BatchReport {
+        results: serialize_outcomes(outcomes),
+        verify,
+    }
+}
+
+async fn execute_outcomes<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    normalized_file_paths: Option<&[PathBuf]>,
+    fail_fast_reason: &str,
+    permits: Option<Arc<Semaphore>>,
+    mut on_progress: Option<P>,
+) -> Vec<JobOutcome>
 where
     P: FnMut(ProgressEvent),
 {
     let base_per_job = RunOptions {
         write: false,
+        check_duplicates: false,
         verify: None,
         concurrency: opts.concurrency,
         ..opts.clone()
     };
     // Two jobs writing the same file would race; refuse the later duplicates.
-    let mut dup_iter = if opts.write {
+    let mut dup_iter = if opts.write || opts.check_duplicates {
         let file_paths: Vec<PathBuf> = jobs
             .iter()
             .filter_map(|j| match j {
@@ -598,7 +729,7 @@ where
     let total = labels.len();
     let mut completed = 0usize;
     let mut failed_count = 0usize;
-    let mut outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop_and_progress(
+    let outcomes: Vec<JobOutcome> = ops::run_unordered_in_order_with_stop_and_progress(
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
@@ -742,10 +873,22 @@ where
                             let res = tasks::generate(&job_client, &req).await;
                             drop(_permit);
                             match res {
-                                Ok(r) => json!({
-                                    "id": id, "ok": !r.truncated, "output": r.output,
-                                    "truncated": r.truncated, "meta": r.meta
-                                }),
+                                Ok(r) => {
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert("id".into(), json!(id));
+                                    obj.insert("ok".into(), json!(!r.truncated));
+                                    obj.insert("output".into(), json!(r.output));
+                                    obj.insert("truncated".into(), json!(r.truncated));
+                                    obj.insert("meta".into(), json!(r.meta));
+                                    if r.truncated {
+                                        obj.insert(
+                                            "error".into(),
+                                            json!(crate::OUTPUT_TRUNCATED_MSG),
+                                        );
+                                        crate::ErrorInfo::output_truncated().insert_into(&mut obj);
+                                    }
+                                    serde_json::Value::Object(obj)
+                                }
                                 Err(e) => job_error_json(
                                     &id,
                                     format!("{e:#}"),
@@ -785,31 +928,7 @@ where
         }),
     )
     .await;
-
-    let verify = {
-        let mut entries: Vec<_> = outcomes
-            .iter_mut()
-            .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
-                JobOutcome::Json(_) => None,
-            })
-            .collect();
-        ops::commit_staged_writes(&mut entries, opts).await
-    };
-
-    let results = outcomes
-        .into_iter()
-        .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
-                v
-            }
-            JobOutcome::Json(v) => v,
-        })
-        .collect();
-
-    BatchReport { results, verify }
+    outcomes
 }
 
 fn job_error_json(id: &Value, msg: impl Into<String>, info: &crate::ErrorInfo) -> Value {
@@ -2123,6 +2242,99 @@ mod tests {
             "expected concurrent execution, got peak={observed_peak}"
         );
         assert_eq!(server.count(), 12);
+    }
+
+    #[tokio::test]
+    async fn run_with_confirm_selectively_writes_checks_duplicates_and_rolls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+
+        let server = crate::test_support::MockServer::start_with_handler(|_, body| {
+            let reply = if body.contains("fn a()") {
+                "```rust\nfn a() { let x = 1; }\n```"
+            } else if body.contains("fn b()") {
+                "```rust\nfn b() { let y = 2; }\n```"
+            } else {
+                "generated"
+            };
+            (200, crate::test_support::ok_completion_body(reply))
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+
+        let alias_a = dir.path().join(".").join("a.rs");
+        let input = [
+            json!({ "id": "e1", "op": "edit", "file": a, "instruction": "update a" }),
+            json!({ "id": "g1", "op": "gen", "prompt": "say hi" }),
+            json!({ "id": "e2", "op": "edit", "file": b, "instruction": "update b" }),
+            json!({ "id": "dup", "op": "edit", "file": alias_a, "instruction": "dup a" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        // 1. Approve only a.rs (skip b.rs); duplicate alias_a fails before hitting model.
+        let jobs = parse(&input).await.unwrap();
+        let opts = RunOptions {
+            concurrency: 2,
+            ..Default::default()
+        };
+        let report = run_with_confirm(&client, jobs, &opts, |entries| {
+            assert_eq!(entries.len(), 2);
+            assert!(entries[0].1.ok && entries[0].1.changed);
+            assert!(entries[1].1.ok && entries[1].1.changed);
+            vec![true, false]
+        })
+        .await;
+        assert_eq!(server.count(), 3, "duplicate job must not hit model");
+        assert_eq!(report.results[0]["written"], true);
+        assert_eq!(report.results[1]["ok"], true);
+        assert_eq!(report.results[2]["written"], false);
+        assert_eq!(report.results[3]["ok"], false);
+        assert!(report.results[3]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("duplicate target"));
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() { let x = 1; }\n"
+        );
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
+
+        // 2. Reset a.rs and run with failing verify: approved file rolls back and reports reverted=true.
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        let input2 = [
+            json!({ "id": "e1", "op": "edit", "file": a, "instruction": "update a" }),
+            json!({ "id": "e2", "op": "edit", "file": b, "instruction": "update b" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let jobs2 = parse(&input2).await.unwrap();
+        let opts_verify = RunOptions {
+            concurrency: 2,
+            verify: Some("exit 1".into()),
+            verify_timeout: std::time::Duration::from_secs(10),
+            ..Default::default()
+        };
+        let report2 = run_with_confirm(&client, jobs2, &opts_verify, |_| vec![true, false]).await;
+        assert!(!report2.verify.as_ref().unwrap().passed);
+        assert_eq!(report2.results[0]["written"], false);
+        assert_eq!(report2.results[0]["reverted"], true);
+        assert_eq!(report2.results[1]["written"], false);
+        assert!(report2.results[1].get("reverted").is_none());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
     }
 
     #[tokio::test]
