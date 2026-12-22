@@ -5,7 +5,6 @@
 //! Process environment variables always take precedence over stored keys.
 
 use std::collections::{BTreeMap, HashSet};
-use std::env;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -43,27 +42,15 @@ pub struct ResolvedKeyName {
     pub provider: Option<String>,
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
 /// Resolve the default key store path:
 /// `MERCURY_KEYS_FILE` > `$XDG_CONFIG_HOME/mercury/keys.json` > `$HOME/.config/mercury/keys.json`
 /// (`%USERPROFILE%` on Windows).
 pub fn default_keys_path() -> Option<PathBuf> {
-    if let Some(p) = non_empty_env("MERCURY_KEYS_FILE") {
+    if let Some(p) = crate::config::non_empty_env("MERCURY_KEYS_FILE") {
         return Some(PathBuf::from(p));
     }
-    if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(xdg).join("mercury").join("keys.json"));
-    }
-    let home = non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"))?;
     Some(
-        PathBuf::from(home)
-            .join(".config")
+        crate::config::xdg_config_dir()?
             .join("mercury")
             .join("keys.json"),
     )
@@ -174,15 +161,14 @@ pub fn load_keys(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-/// Look up a single key by name from the default user key store.
-/// Returns `None` when the store is missing, unreadable, or lacks a non-empty entry.
-pub fn lookup_key(name: &str) -> Option<String> {
-    let path = default_keys_path()?;
+/// Load all stored keys from the default user key store, warning at most once
+/// per path on read/parse failure and returning an empty map on error or absence.
+pub(crate) fn load_default_keys() -> BTreeMap<String, String> {
+    let Some(path) = default_keys_path() else {
+        return BTreeMap::new();
+    };
     match load_keys(&path) {
-        Ok(map) => map
-            .get(name)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty()),
+        Ok(map) => map,
         Err(err) => {
             static WARNED_ERR: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
             let set = WARNED_ERR.get_or_init(|| Mutex::new(HashSet::new()));
@@ -190,9 +176,18 @@ pub fn lookup_key(name: &str) -> Option<String> {
             if guard.insert(path) {
                 eprintln!("mercury: warning: {err:#}");
             }
-            None
+            BTreeMap::new()
         }
     }
+}
+
+/// Look up a single key by name from the default user key store.
+/// Returns `None` when the store is missing, unreadable, or lacks a non-empty entry.
+pub fn lookup_key(name: &str) -> Option<String> {
+    load_default_keys()
+        .get(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Create missing parent directories with `0o700` permissions on Unix.
