@@ -270,6 +270,7 @@ pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
+    pub check_duplicates: bool,
     pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
@@ -1427,7 +1428,23 @@ pub(crate) async fn commit_staged_writes(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
 ) -> Option<VerifyReport> {
-    commit_staged_writes_with(entries, opts, |path, content| {
+    commit_staged_writes_with(entries, opts, None, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+/// Write only the selected staged file changes atomically, run post-write
+/// verification if enabled and at least one file was written, roll back every
+/// written file on verification failure, and update each `FileReport`.
+pub async fn commit_selected_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    selected: &[bool],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    let mut commit_opts = opts.clone();
+    commit_opts.write = true;
+    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
         Box::pin(write_atomic(path, content))
     })
     .await
@@ -1436,6 +1453,7 @@ pub(crate) async fn commit_staged_writes(
 async fn commit_staged_writes_with<F>(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
+    selected: Option<&[bool]>,
     writer: F,
 ) -> Option<VerifyReport>
 where
@@ -1448,7 +1466,11 @@ where
     let to_write: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, (_, report))| report.ok && report.changed)
+        .filter(|(i, (_, report))| {
+            report.ok
+                && report.changed
+                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
+        })
         .map(|(i, _)| i)
         .collect();
     if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
@@ -1688,7 +1710,7 @@ where
 {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
-    let dups = if opts.write {
+    let dups = if opts.write || opts.check_duplicates {
         match normalized_paths {
             Some(normalized) if normalized.len() == jobs.len() => {
                 let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
@@ -1753,7 +1775,7 @@ where
             .map(|j| j.path.as_path())
             .zip(files.iter_mut())
             .collect();
-        commit_staged_writes_with(&mut entries, opts, writer).await
+        commit_staged_writes_with(&mut entries, opts, None, writer).await
     };
 
     let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
@@ -3368,7 +3390,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            commit_staged_writes_with(&mut guard_entries, &no_write, |_, _| {
+            commit_staged_writes_with(&mut guard_entries, &no_write, None, |_, _| {
                 let called_c = called_c.clone();
                 Box::pin(async move {
                     called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3386,7 +3408,7 @@ mod tests {
         };
         let called_c = called.clone();
         assert!(
-            commit_staged_writes_with(&mut guard_entries, &dry_run, |_, _| {
+            commit_staged_writes_with(&mut guard_entries, &dry_run, None, |_, _| {
                 let called_c = called_c.clone();
                 Box::pin(async move {
                     called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3422,7 +3444,7 @@ mod tests {
                 (unchanged_path.as_path(), &mut unchanged),
                 (failed_path.as_path(), &mut failed_rep),
             ];
-            commit_staged_writes_with(&mut entries, &opts, move |path, content| {
+            commit_staged_writes_with(&mut entries, &opts, None, move |path, content| {
                 let written_paths_c = written_paths_c.clone();
                 let owned = path.to_path_buf();
                 Box::pin(async move {
@@ -5145,6 +5167,152 @@ mod order_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn commit_selected_writes_writes_only_approved_and_rolls_back_on_verify_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        let c = dir.path().join("c.rs");
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&b, "orig-b\n").unwrap();
+        std::fs::write(&c, "orig-c\n").unwrap();
+
+        let make = |p: &Path, orig: &str, new: &str| FileReport {
+            path: p.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            error: None,
+            error_info: None,
+            meta: None,
+            dry_run: None,
+            new_content: Some(new.to_string()),
+            original: Some(orig.to_string()),
+        };
+
+        // 1. Declining all files skips --verify and leaves disk untouched.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut entries = vec![(a.as_path(), &mut ra), (b.as_path(), &mut rb)];
+        let opts_fail_verify = RunOptions {
+            concurrency: 2,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify).await;
+        assert!(verify.is_none(), "verify must not run when nothing written");
+        assert!(!ra.written && !ra.reverted);
+        assert!(!rb.written && !rb.reverted);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+
+        // 2. Approving a and c (skipping b) without verify writes only a and c.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut rc = make(&c, "orig-c\n", "new-c\n");
+        let mut entries = vec![
+            (a.as_path(), &mut ra),
+            (b.as_path(), &mut rb),
+            (c.as_path(), &mut rc),
+        ];
+        let opts_no_verify = RunOptions {
+            concurrency: 2,
+            ..Default::default()
+        };
+        assert!(
+            commit_selected_writes(&mut entries, &[true, false, true], &opts_no_verify)
+                .await
+                .is_none()
+        );
+        assert!(ra.written && !rb.written && rc.written);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "new-c\n");
+
+        // Reset disk for rollback test.
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&c, "orig-c\n").unwrap();
+
+        // 3. Approving a and c with failing verify rolls back only a and c.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut rc = make(&c, "orig-c\n", "new-c\n");
+        let mut entries = vec![
+            (a.as_path(), &mut ra),
+            (b.as_path(), &mut rb),
+            (c.as_path(), &mut rc),
+        ];
+        let verify = commit_selected_writes(&mut entries, &[true, false, true], &opts_fail_verify)
+            .await
+            .expect("verify report");
+        assert!(!verify.passed);
+        assert!(!ra.written && ra.reverted);
+        assert!(!rb.written && !rb.reverted);
+        assert!(!rc.written && rc.reverted);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "orig-c\n");
+    }
+
+    #[tokio::test]
+    async fn run_jobs_check_duplicates_rejects_duplicate_target_without_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let alias = dir.path().join(".").join("dup.rs");
+
+        let server = crate::test_support::MockServer::start(|_| {
+            (
+                200,
+                crate::test_support::ok_completion_body(
+                    "```rust\nfn main() { println!(\"hi\"); }\n```",
+                ),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let make_job = |p: PathBuf| FileJob {
+            path: p,
+            task: FileTask::Edit {
+                instruction: "print hi".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        let opts = RunOptions {
+            write: false,
+            check_duplicates: true,
+            concurrency: 2,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &[make_job(path.clone()), make_job(alias)], &opts).await;
+        assert_eq!(
+            server.count(),
+            1,
+            "duplicate target must fail before model call"
+        );
+        assert!(report.files[0].ok && !report.files[0].written && report.files[0].changed);
+        assert!(!report.files[1].ok);
+        assert!(report.files[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("duplicate target"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn main() {}\n");
     }
 
     #[tokio::test]

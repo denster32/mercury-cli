@@ -8708,6 +8708,7 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--failed-out",
         "--fail-fast",
         "--write",
+        "--confirm",
         "--verify",
         "--verify-timeout",
         "--code",
@@ -16275,6 +16276,330 @@ fn mcp_concurrent_multi_file_fill_respects_concurrency_cap() {
         "expected concurrent MCP execution, got peak={observed_peak}"
     );
     assert_eq!(stub.count(), 32);
+}
+
+#[test]
+fn confirm_rejects_invalid_combinations_before_http_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.rs");
+    std::fs::write(&file, "fn main() {}\n// MERCURY:FILL body\n").unwrap();
+    let jobs_path = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &jobs_path,
+        format!(
+            "{}\n",
+            json!({ "id": "1", "op": "edit", "file": file, "instruction": "update" })
+        ),
+    )
+    .unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn main() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let cases: &[(&[&str], Option<&str>, &str)] = &[
+        (
+            &["edit", "sample.rs", "-i", "x", "--confirm", "--write"],
+            None,
+            "--write",
+        ),
+        (
+            &["fill", "sample.rs", "--confirm", "--write"],
+            None,
+            "--write",
+        ),
+        (
+            &["batch", "jobs.jsonl", "--confirm", "--write"],
+            None,
+            "--write",
+        ),
+        (
+            &["edit", "sample.rs", "-i", "x", "--confirm", "--json"],
+            None,
+            "--json",
+        ),
+        (
+            &["fill", "sample.rs", "--confirm", "--json"],
+            None,
+            "--json",
+        ),
+        (
+            &["batch", "jobs.jsonl", "--confirm", "--json"],
+            None,
+            "--json",
+        ),
+        (
+            &["edit", "sample.rs", "-i", "x", "--confirm"],
+            None,
+            "interactive terminal",
+        ),
+        (
+            &["fill", "sample.rs", "--confirm"],
+            None,
+            "interactive terminal",
+        ),
+        (
+            &["batch", "jobs.jsonl", "--confirm"],
+            None,
+            "interactive terminal",
+        ),
+        (
+            &["edit", "sample.rs", "-i", "-", "--confirm"],
+            Some("change it\n"),
+            "-i -",
+        ),
+        (
+            &["batch", "-", "--confirm"],
+            Some("{\"op\":\"gen\",\"prompt\":\"hi\"}\n"),
+            "stdin",
+        ),
+        (
+            &["batch", "--confirm"],
+            Some("{\"op\":\"gen\",\"prompt\":\"hi\"}\n"),
+            "stdin",
+        ),
+    ];
+
+    for (args, stdin, expected_needle) in cases {
+        let mut cmd = mercury(dir.path(), &cfg);
+        cmd.args(*args);
+        if let Some(input) = stdin {
+            cmd.write_stdin(*input);
+        }
+        let out = cmd.assert().code(2).get_output().clone();
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains(expected_needle),
+            "args={args:?} expected `{expected_needle}` in output: {combined}"
+        );
+    }
+    assert_eq!(
+        stub.count(),
+        0,
+        "invalid --confirm invocations must not call provider"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn confirm_interactive_pty_edit_fill_verify_and_batch() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let c = dir.path().join("c.rs");
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    std::fs::write(&c, "fn c() {}\n").unwrap();
+
+    let stub = Stub::start(|body, _| {
+        let text = body.to_string();
+        if text.contains("fn a()") {
+            (200, reply("```rust\nfn a() { let v = 1; }\n```"))
+        } else if text.contains("fn b()") {
+            (200, reply("```rust\nfn b() { let v = 2; }\n```"))
+        } else if text.contains("fn c()") {
+            (200, reply("```rust\nfn c() { let v = 3; }\n```"))
+        } else {
+            (200, reply("```rust\nlet filled = 42;\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let bin = assert_cmd::cargo::cargo_bin!("mercury");
+
+    let run_pty = |args: &[&str], replies: &[&str]| -> (i32, String, String) {
+        let script = r#"
+import json, os, pty, select, subprocess, sys
+
+cwd = sys.argv[1]
+replies = json.loads(sys.argv[2])
+cmd = sys.argv[3:]
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    cmd,
+    cwd=cwd,
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+os.close(slave)
+stdout_chunks = []
+stderr_chunks = []
+out_fd = proc.stdout.fileno()
+err_fd = proc.stderr.fileno()
+reply_idx = 0
+err_buf = b""
+open_fds = [out_fd, err_fd]
+while open_fds:
+    r, _, _ = select.select(open_fds, [], [], 5.0)
+    if not r:
+        break
+    for fd in r:
+        data = os.read(fd, 4096)
+        if not data:
+            open_fds.remove(fd)
+            continue
+        if fd == out_fd:
+            stdout_chunks.append(data)
+        else:
+            stderr_chunks.append(data)
+            err_buf += data
+            while reply_idx < len(replies) and b"[y/N/a/q] " in err_buf:
+                _, err_buf = err_buf.split(b"[y/N/a/q] ", 1)
+                os.write(master, (replies[reply_idx] + "\n").encode())
+                reply_idx += 1
+rc = proc.wait(timeout=15)
+os.close(master)
+print(json.dumps({
+    "code": rc,
+    "stdout": b"".join(stdout_chunks).decode("utf-8", "replace"),
+    "stderr": b"".join(stderr_chunks).decode("utf-8", "replace"),
+}))
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c")
+            .arg(script)
+            .arg(dir.path())
+            .arg(serde_json::to_string(replies).unwrap())
+            .arg(bin)
+            .arg("--config")
+            .arg(&cfg)
+            .args(args)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_PROFILE")
+            .env("MERCURY_NO_LOG", "1");
+        let output = cmd.output().expect("python3 PTY harness failed to run");
+        assert!(
+            output.status.success(),
+            "PTY harness exited with {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (
+            parsed["code"].as_i64().unwrap() as i32,
+            parsed["stdout"].as_str().unwrap().to_string(),
+            parsed["stderr"].as_str().unwrap().to_string(),
+        )
+    };
+
+    // 1. Multi-file edit --confirm: approve a.rs (y), skip b.rs (Enter), approve remaining c.rs (a).
+    let (code, _stdout, stderr) = run_pty(
+        &["edit", "a.rs", "b.rs", "c.rs", "-i", "update", "--confirm"],
+        &["y", "", "a"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stub.count(),
+        3,
+        "must generate once per file with zero extra LLM calls"
+    );
+    assert!(stderr.contains("Apply changes to a.rs (+1/-1)? [y/N/a/q] "));
+    assert!(stderr.contains("Apply changes to b.rs (+1/-1)? [y/N/a/q] "));
+    assert!(stderr.contains("Apply changes to c.rs (+1/-1)? [y/N/a/q] "));
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a() { let v = 1; }\n"
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
+    assert_eq!(
+        std::fs::read_to_string(&c).unwrap(),
+        "fn c() { let v = 3; }\n"
+    );
+
+    // 2. edit --confirm --verify CMD: when user declines all, verify is skipped (exit 0).
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    let (code, _stdout, stderr) = run_pty(
+        &[
+            "edit",
+            "a.rs",
+            "-i",
+            "update",
+            "--confirm",
+            "--verify",
+            "exit 1",
+        ],
+        &["n"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+
+    // 3. edit --confirm --verify CMD: when user approves a.rs and verify fails -> exit 3 + rollback.
+    let (code, _stdout, stderr) = run_pty(
+        &[
+            "edit",
+            "a.rs",
+            "b.rs",
+            "-i",
+            "update",
+            "--confirm",
+            "--verify",
+            "exit 1",
+        ],
+        &["y", "n"],
+    );
+    assert_eq!(code, 3, "stderr: {stderr}");
+    assert!(stderr.contains("reverted a.rs"), "stderr: {stderr}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "fn a() {}\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
+
+    // 4. fill --confirm with `q` skips remaining files without writing.
+    let f1 = dir.path().join("f1.rs");
+    let f2 = dir.path().join("f2.rs");
+    std::fs::write(&f1, "// MERCURY:FILL one\n").unwrap();
+    std::fs::write(&f2, "// MERCURY:FILL two\n").unwrap();
+    let (code, _stdout, stderr) = run_pty(&["fill", "f1.rs", "f2.rs", "--confirm"], &["q"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.contains("Apply changes to f1.rs"));
+    assert!(!stderr.contains("Apply changes to f2.rs"));
+    assert_eq!(
+        std::fs::read_to_string(&f1).unwrap(),
+        "// MERCURY:FILL one\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&f2).unwrap(),
+        "// MERCURY:FILL two\n"
+    );
+
+    // 5. batch --confirm keeps stdout JSONL intact and prompts on stderr.
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    let jobs_path = dir.path().join("batch_confirm.jsonl");
+    std::fs::write(
+        &jobs_path,
+        format!(
+            "{}\n{}\n",
+            json!({ "id": "j1", "op": "edit", "file": "a.rs", "instruction": "update" }),
+            json!({ "id": "j2", "op": "edit", "file": "b.rs", "instruction": "update" }),
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) =
+        run_pty(&["batch", "batch_confirm.jsonl", "--confirm"], &["y", "n"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.contains("Apply changes to a.rs"));
+    assert!(stderr.contains("Apply changes to b.rs"));
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("stdout must remain valid JSONL"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["id"], "j1");
+    assert_eq!(lines[0]["written"], true);
+    assert_eq!(lines[1]["id"], "j2");
+    assert_eq!(lines[1]["written"], false);
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a() { let v = 1; }\n"
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "fn b() {}\n");
 }
 
 #[cfg(unix)]
