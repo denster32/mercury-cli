@@ -109,6 +109,8 @@ pub enum ProviderError {
     AllFailed {
         attempts: Vec<(String, ProviderError)>,
     },
+    #[error("interrupted by {}", crate::ops::signal_label(*signal))]
+    Cancelled { signal: u8 },
 }
 
 fn is_local_endpoint(provider: &str, url: &str) -> bool {
@@ -123,7 +125,9 @@ fn is_local_endpoint(provider: &str, url: &str) -> bool {
 }
 
 fn display_endpoint(url: &str) -> &str {
-    url.strip_suffix("/chat/completions").unwrap_or(url)
+    url.strip_suffix("/chat/completions")
+        .or_else(|| url.strip_suffix("/models"))
+        .unwrap_or(url)
 }
 
 fn fmt_connect(provider: &str, url: &str, kind: ConnectKind) -> String {
@@ -255,7 +259,8 @@ impl ProviderError {
             }
             ProviderError::Budget { .. }
             | ProviderError::UnpricedBudget { .. }
-            | ProviderError::AllFailed { .. } => false,
+            | ProviderError::AllFailed { .. }
+            | ProviderError::Cancelled { .. } => false,
         }
     }
 
@@ -301,7 +306,8 @@ impl ProviderError {
             } => fmt_malformed(base_url, detail),
             ProviderError::Budget { .. }
             | ProviderError::UnpricedBudget { .. }
-            | ProviderError::AllFailed { .. } => self.to_string(),
+            | ProviderError::AllFailed { .. }
+            | ProviderError::Cancelled { .. } => self.to_string(),
         }
     }
 }
@@ -604,6 +610,8 @@ struct CachedCapabilities {
 pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
+    candidate_keys: Arc<[Option<String>]>,
+    candidate_secrets: Arc<[String]>,
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
     pub base_backoff_ms: u64,
@@ -613,9 +621,11 @@ pub struct Client {
     pub capability_ttl: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     logger: Option<Arc<crate::logs::RequestLogger>>,
+    cache: Option<Arc<crate::cache::ResponseCache>>,
     pub verbose: bool,
     structured_cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     capabilities: Arc<Mutex<HashMap<CapabilityKey, CachedCapabilities>>>,
+    shutdown: Option<crate::ops::ShutdownRx>,
 }
 
 #[derive(Deserialize)]
@@ -887,18 +897,47 @@ fn is_stream_options_http_400(redacted_raw: &str, summary: &str) -> bool {
 }
 
 impl Client {
+    fn resolve_candidate_keys(
+        candidates: &[(String, Provider)],
+    ) -> (Arc<[Option<String>]>, Arc<[String]>) {
+        let mut store: Option<std::collections::BTreeMap<String, String>> = None;
+        let mut keys = Vec::with_capacity(candidates.len());
+        let mut secrets = Vec::new();
+        for (_, provider) in candidates {
+            let resolved = provider.api_key_env.as_deref().and_then(|name| {
+                if let Some(val) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+                    return Some(val);
+                }
+                let map = store.get_or_insert_with(crate::keys::load_default_keys);
+                map.get(name)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+            if let Some(ref secret) = resolved {
+                if !secret.is_empty() && !secrets.contains(secret) {
+                    secrets.push(secret.clone());
+                }
+            }
+            keys.push(resolved);
+        }
+        (Arc::from(keys), Arc::from(secrets))
+    }
+
     pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building HTTP client");
+        let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
         let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let capabilities = Arc::new(Mutex::new(HashMap::new()));
         Self {
             http,
             candidates,
+            candidate_keys,
+            candidate_secrets,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
@@ -908,9 +947,11 @@ impl Client {
             capability_ttl: DEFAULT_CAPABILITY_TTL,
             cooldowns,
             logger: None,
+            cache: None,
             verbose: false,
             structured_cooldowns,
             capabilities,
+            shutdown: None,
         }
     }
 
@@ -918,6 +959,39 @@ impl Client {
     pub fn with_logger(mut self, logger: Option<Arc<crate::logs::RequestLogger>>) -> Self {
         self.logger = logger;
         self
+    }
+
+    /// Attach an opt-in disk response cache to this client.
+    pub fn with_cache(mut self, cache: Option<Arc<crate::cache::ResponseCache>>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// Attach a shutdown channel so in-flight HTTP requests, response streams,
+    /// and retry backoffs abort promptly on termination signals.
+    pub fn with_shutdown(mut self, shutdown: Option<crate::ops::ShutdownRx>) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    fn check_shutdown(&self) -> Result<(), ProviderError> {
+        if let Some(signal) = crate::ops::shutdown_signal(self.shutdown.as_ref()) {
+            return Err(ProviderError::Cancelled { signal });
+        }
+        Ok(())
+    }
+
+    async fn or_shutdown<F, T>(&self, fut: F) -> Result<T, ProviderError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        self.check_shutdown()?;
+        let mut rx = self.shutdown.clone();
+        tokio::select! {
+            biased;
+            signal = crate::ops::wait_for_shutdown(&mut rx) => Err(ProviderError::Cancelled { signal }),
+            val = fut => Ok(val),
+        }
     }
 
     fn trace(&self, args: std::fmt::Arguments<'_>) {
@@ -1094,6 +1168,8 @@ impl Client {
         Self {
             http: self.http.clone(),
             candidates: self.candidates.clone(),
+            candidate_keys: self.candidate_keys.clone(),
+            candidate_secrets: self.candidate_secrets.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
             max_retries: self.max_retries,
             base_backoff_ms: self.base_backoff_ms,
@@ -1103,17 +1179,16 @@ impl Client {
             capability_ttl: self.capability_ttl,
             cooldowns: self.cooldowns.clone(),
             logger: self.logger.clone(),
+            cache: self.cache.clone(),
             verbose: self.verbose,
             structured_cooldowns: self.structured_cooldowns.clone(),
             capabilities: self.capabilities.clone(),
+            shutdown: self.shutdown.clone(),
         }
     }
 
-    fn candidate_secrets(&self) -> Vec<String> {
-        self.candidates
-            .iter()
-            .filter_map(|(_, p)| p.api_key())
-            .collect()
+    fn candidate_secrets(&self) -> &[String] {
+        &self.candidate_secrets
     }
 
     fn log_prompt_text(messages: &[Message]) -> String {
@@ -1194,8 +1269,8 @@ impl Client {
             crate::config::LogContentMode::None => (None, None),
             _ => {
                 let secrets = self.candidate_secrets();
-                let prompt = Self::capture_prompt(logger, messages, &secrets);
-                let response = logger.capture_text(&c.text, &secrets);
+                let prompt = Self::capture_prompt(logger, messages, secrets);
+                let response = logger.capture_text(&c.text, secrets);
                 (prompt, response)
             }
         };
@@ -1227,9 +1302,9 @@ impl Client {
             return;
         };
         let secrets = self.candidate_secrets();
-        let prompt = Self::capture_prompt(logger, messages, &secrets);
+        let prompt = Self::capture_prompt(logger, messages, secrets);
         let summary = truncate(
-            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), &secrets),
+            &crate::logs::redact_text(&collapse_whitespace(&err.to_string()), secrets),
             512,
         );
         let info = crate::ErrorInfo::from_provider(err);
@@ -1409,18 +1484,64 @@ impl Client {
         mut sink: Option<&mut dyn StreamSink>,
     ) -> Result<Completion, ProviderError> {
         let started = Instant::now();
+        self.check_shutdown()?;
         let structured = opts.response_format.is_some();
         let skip = self.cooldown_skip_mask(structured);
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
         let mut last_attempt: Option<(String, String, bool)> = None;
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
+            self.check_shutdown()?;
             if skip[idx] {
                 self.trace(format_args!("skipping provider `{name}` (cooling down)"));
                 passed_over.push(name.clone());
                 continue;
             }
             last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
+            let cache_key = self.cache.as_ref().map(|cache| {
+                cache.key_for(
+                    name,
+                    provider,
+                    messages,
+                    opts,
+                    self.profile.as_deref(),
+                    &self.extra,
+                )
+            });
+            if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                if let Some(entry) = cache.get(key).await {
+                    if let Some(outer) = sink.as_deref_mut() {
+                        if !entry.text.is_empty() {
+                            outer.push(&entry.text);
+                        }
+                    }
+                    self.trace(format_args!(
+                        "cache hit for provider `{name}` model={} key={}",
+                        entry.model,
+                        &key[..12.min(key.len())]
+                    ));
+                    self.clear_cooldown(idx);
+                    if structured {
+                        self.clear_structured_cooldown(idx);
+                    }
+                    let completion = Completion {
+                        text: entry.text,
+                        finish_reason: entry.finish_reason,
+                        provider: name.clone(),
+                        model: entry.model,
+                        diffusion: provider.diffusion,
+                        usage: Usage {
+                            prompt_tokens: entry.prompt_tokens,
+                            completion_tokens: entry.completion_tokens,
+                            cost_usd: Some(0.0),
+                        },
+                        latency_ms: 0,
+                        fell_back_from: passed_over,
+                    };
+                    self.log_completion(messages, &completion);
+                    return Ok(completion);
+                }
+            }
             let preflight = if self.ledger.limit_usd.is_some() {
                 if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
                     self.ledger.reserve(estimated).map(Some)
@@ -1442,6 +1563,7 @@ impl Client {
                     continue;
                 }
             };
+            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
@@ -1467,6 +1589,7 @@ impl Client {
                     self.chat_one(
                         name,
                         provider,
+                        api_key,
                         messages,
                         opts,
                         reservation,
@@ -1475,7 +1598,7 @@ impl Client {
                     .await
                 }
                 None => {
-                    self.chat_one(name, provider, messages, opts, reservation, None)
+                    self.chat_one(name, provider, api_key, messages, opts, reservation, None)
                         .await
                 }
             };
@@ -1484,6 +1607,15 @@ impl Client {
                     self.clear_cooldown(idx);
                     if structured {
                         self.clear_structured_cooldown(idx);
+                    }
+                    if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                        if !c.text.is_empty() && !c.truncated() {
+                            if let Err(err) = cache.put(key, &c).await {
+                                self.trace(format_args!(
+                                    "cache write failed for provider `{name}`: {err}"
+                                ));
+                            }
+                        }
                     }
                     c.fell_back_from = passed_over;
                     self.log_completion(messages, &c);
@@ -1507,7 +1639,7 @@ impl Client {
                             .enumerate()
                             .find(|(offset, _)| !skip[idx + 1 + offset])
                             .map(|(_, (n, _))| n.as_str());
-                        let reason = redact_secret(e.to_string(), provider.api_key().as_deref());
+                        let reason = redact_secret(e.to_string(), api_key);
                         match next {
                             Some(next_name) => self.trace(format_args!(
                                 "provider `{name}` failed ({reason}); falling back to `{next_name}`"
@@ -1595,10 +1727,12 @@ impl Client {
         body
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn chat_one(
         &self,
         name: &str,
         provider: &Provider,
+        api_key: Option<&str>,
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
@@ -1665,9 +1799,9 @@ impl Client {
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(120));
         let mut attempt = 0u32;
         loop {
+            self.check_shutdown()?;
             let started = Instant::now();
-            let api_key = provider.api_key();
-            let safe_url = redact_trace_url(&url, api_key.as_deref());
+            let safe_url = redact_trace_url(&url, api_key);
             if self.verbose {
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
@@ -1676,10 +1810,10 @@ impl Client {
                 ));
             }
             let mut req = self.http.post(&url).timeout(timeout).json(&body);
-            if let Some(key) = api_key.as_deref() {
+            if let Some(key) = api_key {
                 req = req.bearer_auth(key);
             }
-            let result = req.send().await;
+            let result = self.or_shutdown(req.send()).await?;
             let (err, wait) = match result {
                 Err(e) => {
                     let fast_fail = e.is_connect();
@@ -1691,7 +1825,7 @@ impl Client {
                         kind: ConnectKind::from_reqwest(&e),
                     };
                     if self.verbose {
-                        let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                        let safe_err = redact_secret(err.to_string(), api_key);
                         self.trace(format_args!("request to `{name}` failed: {safe_err}"));
                     }
                     // A refused connection will not heal in a few hundred ms; fail over fast.
@@ -1722,10 +1856,12 @@ impl Client {
                                 reservation,
                             );
                         }
-                        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
-                            provider: name.into(),
-                            base_url: provider.base_url.clone(),
-                            detail: collapse_whitespace(&e.without_url().to_string()),
+                        let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
+                            ProviderError::Malformed {
+                                provider: name.into(),
+                                base_url: provider.base_url.clone(),
+                                detail: collapse_whitespace(&e.without_url().to_string()),
+                            }
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
                         let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
@@ -1737,9 +1873,9 @@ impl Client {
                         return Ok(c);
                     }
                     let wait = retry_after(&resp);
-                    let text = resp.text().await.unwrap_or_default();
-                    let redacted_raw = redact_secret(text, api_key.as_deref());
-                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+                    let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
+                    let redacted_raw = redact_secret(text, api_key);
+                    let error_body = summarize_http_body(&redacted_raw, api_key);
                     if status == 400
                         && injected_stream_options
                         && is_stream_options_http_400(&redacted_raw, &error_body)
@@ -1783,7 +1919,7 @@ impl Client {
                         continue;
                     }
                     if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                        let detail = verbose_http_body(&redacted_raw, api_key);
                         if !detail.is_empty() {
                             self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
                         }
@@ -1817,7 +1953,7 @@ impl Client {
                 delay.as_millis(),
                 if wait.is_some() { " (Retry-After)" } else { "" }
             ));
-            tokio::time::sleep(delay).await;
+            self.or_shutdown(tokio::time::sleep(delay)).await?;
         }
     }
 
@@ -1878,7 +2014,7 @@ impl Client {
         let mut done = false;
         let mut saw_done = false;
         while !done {
-            let chunk = resp.chunk().await.map_err(|e| {
+            let chunk = self.or_shutdown(resp.chunk()).await?.map_err(|e| {
                 malformed(format!(
                     "stream interrupted: {}",
                     collapse_whitespace(&e.without_url().to_string())
@@ -2007,6 +2143,112 @@ impl Client {
             fell_back_from: Vec::new(),
         })
     }
+
+    /// Query `GET {base_url}/models` on a single OpenAI-compatible provider.
+    ///
+    /// Applies a bounded 20-second default timeout unless `provider.timeout_secs` is set,
+    /// attaches bearer authentication when configured, and redacts credentials from
+    /// error messages and `--verbose` trace logs.
+    pub async fn list_models(
+        &self,
+        name: &str,
+        provider: &Provider,
+    ) -> Result<ModelList, ProviderError> {
+        let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
+        let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(20));
+        let started = Instant::now();
+        let api_key = provider.api_key();
+        let safe_url = redact_trace_url(&url, api_key.as_deref());
+        if self.verbose {
+            self.trace(format_args!("GET {safe_url} provider={name}"));
+        }
+        let mut req = self.http.get(&url).timeout(timeout);
+        if let Some(key) = api_key.as_deref() {
+            req = req.bearer_auth(key);
+        }
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = ProviderError::Connect {
+                    provider: name.into(),
+                    url: safe_url,
+                    model: provider.model.clone(),
+                    api_key_env: provider.api_key_env.clone(),
+                    kind: ConnectKind::from_reqwest(&e),
+                };
+                if self.verbose {
+                    let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                    self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+                }
+                return Err(err);
+            }
+        };
+        let status = resp.status().as_u16();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
+        if !resp.status().is_success() {
+            let wait = retry_after(&resp);
+            let text = resp.text().await.unwrap_or_default();
+            let redacted_raw = redact_secret(text, api_key.as_deref());
+            let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+            if self.verbose {
+                let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                if !detail.is_empty() {
+                    self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+                }
+            }
+            return Err(ProviderError::Http {
+                provider: name.into(),
+                status,
+                body: error_body,
+                base_url: crate::config::redact_url(&provider.base_url),
+                model: provider.model.clone(),
+                api_key_env: provider.api_key_env.clone(),
+                structured_output_rejection: false,
+                retry_after_ms: wait.map(|d| d.as_millis() as u64),
+            });
+        }
+        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
+            provider: name.into(),
+            base_url: crate::config::redact_url(&provider.base_url),
+            detail: redact_secret(
+                collapse_whitespace(&e.without_url().to_string()),
+                api_key.as_deref(),
+            ),
+        })?;
+        let parsed: ModelsResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
+                provider: name.into(),
+                base_url: crate::config::redact_url(&provider.base_url),
+                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+            })?;
+        let mut models: Vec<String> = parsed
+            .data
+            .into_iter()
+            .map(|entry| entry.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        models.sort();
+        models.dedup();
+        Ok(ModelList { models, latency_ms })
+    }
+}
+
+/// Result of querying a provider's OpenAI-compatible `GET /models` endpoint.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
 }
 
 #[cfg(test)]
@@ -4049,5 +4291,523 @@ mod tests {
             Client::log_prompt_prefix(&no_user, 50),
             Client::log_prompt_text(&no_user)
         );
+    }
+
+    static KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for &(key, val) in vars {
+                prev.push((key, std::env::var_os(key)));
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in self.prev.drain(..).rev() {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn write_test_keys_file(path: &std::path::Path, entries: &[(&str, &str)]) {
+        let map: std::collections::BTreeMap<&str, &str> = entries.iter().copied().collect();
+        std::fs::write(path, serde_json::to_string(&map).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn client_snapshots_keys_file_for_auth_and_log_redaction_without_rereading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        let log_path = dir.path().join("logs.jsonl");
+        let secret = "sk-snap-secret-9999";
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_SNAP_KEY", secret)]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_auth = format!("authorization: bearer {secret}");
+        let server = tokio::spawn(async move {
+            let responses = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"choices\":[{{\"message\":{{\"content\":\"echo {secret}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":2}}}}"
+                ),
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nrejected key {secret}"
+                ),
+            ];
+            for resp in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    req.contains(&expected_auth),
+                    "expected snapshotted bearer token in request, got:\n{req}"
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let logger = Arc::new(crate::logs::RequestLogger::new(
+            log_path.clone(),
+            crate::logs::LogSource::Cli,
+            crate::config::LogContentMode::Full,
+            512,
+            true,
+        ));
+        let mut p = stub_provider(&format!("http://{addr}/v1"));
+        p.api_key_env = Some("MERCURY_TEST_SNAP_KEY".into());
+
+        let mut client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_SNAP_KEY", None),
+            ]);
+            let client =
+                Client::new(vec![("p".into(), p)], Ledger::new(None)).with_logger(Some(logger));
+            // Remove keys.json after Client::new; subsequent chat/logging must use the snapshot.
+            std::fs::remove_file(&keys_path).unwrap();
+            client
+        };
+        client.max_retries = 0;
+
+        let ok = client
+            .chat(
+                &[Message::user(format!("prompt with {secret}"))],
+                &ChatOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(ok.text.contains(secret));
+
+        let err = client
+            .chat(
+                &[Message::user(format!("error prompt {secret}"))],
+                &ChatOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains(secret));
+
+        server.await.unwrap();
+        // Drop client (the sole owner of the logger Arc) so RequestLogger flushes to disk.
+        drop(client);
+
+        let entries = crate::logs::read_entries(&log_path).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let ok_entry = &entries[0];
+        assert_eq!(ok_entry.status, crate::logs::LogStatus::Ok);
+        let ok_prompt = ok_entry.prompt.as_deref().unwrap();
+        let ok_response = ok_entry.response.as_deref().unwrap();
+        assert!(
+            !ok_prompt.contains(secret),
+            "prompt leaked secret: {ok_prompt}"
+        );
+        assert!(ok_prompt.contains("[REDACTED]"));
+        assert!(
+            !ok_response.contains(secret),
+            "response leaked secret: {ok_response}"
+        );
+        assert!(ok_response.contains("[REDACTED]"));
+
+        let err_entry = &entries[1];
+        assert_eq!(err_entry.status, crate::logs::LogStatus::Error);
+        let err_prompt = err_entry.prompt.as_deref().unwrap();
+        let err_summary = err_entry.error.as_deref().unwrap();
+        assert!(
+            !err_prompt.contains(secret),
+            "error prompt leaked secret: {err_prompt}"
+        );
+        assert!(err_prompt.contains("[REDACTED]"));
+        assert!(
+            !err_summary.contains(secret),
+            "error summary leaked secret: {err_summary}"
+        );
+    }
+
+    #[test]
+    fn client_snapshots_env_var_over_keys_file_and_deduplicates_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(
+            &keys_path,
+            &[
+                ("MERCURY_TEST_PREC_ENV", "sk-from-store-1111"),
+                ("MERCURY_TEST_PREC_STORE", "  sk-from-store-2222  "),
+                ("MERCURY_TEST_PREC_DUP", "sk-from-env-1111"),
+            ],
+        );
+
+        let mut p_env = provider();
+        p_env.api_key_env = Some("MERCURY_TEST_PREC_ENV".into());
+        let mut p_store = provider();
+        p_store.api_key_env = Some("MERCURY_TEST_PREC_STORE".into());
+        let mut p_dup = provider();
+        p_dup.api_key_env = Some("MERCURY_TEST_PREC_DUP".into());
+        let p_none = provider();
+
+        let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&[
+            ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+            ("MERCURY_TEST_PREC_ENV", Some("sk-from-env-1111")),
+            ("MERCURY_TEST_PREC_STORE", Some("   ")),
+            ("MERCURY_TEST_PREC_DUP", None),
+        ]);
+
+        let client = Client::new(
+            vec![
+                ("p_env".into(), p_env),
+                ("p_store".into(), p_store),
+                ("p_dup".into(), p_dup),
+                ("p_none".into(), p_none),
+            ],
+            Ledger::new(None),
+        );
+
+        assert_eq!(
+            client.candidate_keys.as_ref(),
+            &[
+                Some("sk-from-env-1111".to_string()),
+                Some("sk-from-store-2222".to_string()),
+                Some("sk-from-env-1111".to_string()),
+                None,
+            ]
+        );
+        assert_eq!(
+            client.candidate_secrets(),
+            &[
+                "sk-from-env-1111".to_string(),
+                "sk-from-store-2222".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn client_clone_profile_and_fresh_ledger_preserve_snapshotted_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_CLONE_KEY", "sk-clone-3333")]);
+
+        let mut p = provider();
+        p.api_key_env = Some("MERCURY_TEST_CLONE_KEY".into());
+        let mut fast = std::collections::BTreeMap::new();
+        fast.insert("steps".into(), toml::Value::Integer(8));
+        p.profiles.insert("fast".into(), fast);
+
+        let client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_CLONE_KEY", None),
+            ]);
+            let client = Client::new(vec![("p".into(), p)], Ledger::new(Some(1.0)));
+            std::fs::remove_file(&keys_path).unwrap();
+            client
+        };
+
+        let derived = [
+            client.clone(),
+            client.with_profile("fast").unwrap(),
+            client.with_optional_profile(Some("fast")).unwrap(),
+            client.with_fresh_ledger(),
+        ];
+        for next in derived {
+            assert_eq!(
+                next.candidate_keys.as_ref(),
+                &[Some("sk-clone-3333".to_string())]
+            );
+            assert_eq!(next.candidate_secrets(), &["sk-clone-3333".to_string()]);
+            assert!(Arc::ptr_eq(&client.candidate_keys, &next.candidate_keys));
+            assert!(Arc::ptr_eq(
+                &client.candidate_secrets,
+                &next.candidate_secrets
+            ));
+        }
+    }
+
+    type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    fn start_models_server(status: u16, body: &'static str) -> (String, RecordedModelRequests) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(clone);
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.strip_prefix("authorization:").or_else(|| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| &line["authorization:".len()..])
+                    }) {
+                        auth = Some(v.trim().to_string());
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push((request_line.trim().to_string(), auth));
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_sorts_dedups_and_sends_bearer_auth() {
+        let (url, seen) = start_models_server(
+            200,
+            r#"{"object":"list","data":[{"id":"z-model"},{"id":"a-model"},{"id":"a-model"},{"id":"   "}]}"#,
+        );
+        let env_var = "MERCURY_TEST_LIST_MODELS_KEY";
+        std::env::set_var(env_var, "sk-test-models-secret");
+        let mut provider = stub_provider(&format!("{url}/"));
+        provider.api_key_env = Some(env_var.into());
+
+        let client = Client::new(vec![("stub".into(), provider.clone())], Ledger::new(None));
+        let list = client.list_models("stub", &provider).await.unwrap();
+        std::env::remove_var(env_var);
+
+        assert_eq!(list.models, vec!["a-model", "z-model"]);
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].0.starts_with("GET /v1/models "),
+            "unexpected request line: {}",
+            requests[0].0
+        );
+        assert_eq!(
+            requests[0].1.as_deref(),
+            Some("Bearer sk-test-models-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_handles_http_404_500_malformed_and_redacts_secrets() {
+        let (url_404, _) = start_models_server(404, r#"{"error":{"message":"not found"}}"#);
+        let p404 = stub_provider(&url_404);
+        let client = Client::new(vec![("p404".into(), p404.clone())], Ledger::new(None));
+        let err = client.list_models("p404", &p404).await.unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 404, .. }));
+
+        let (url_500, _) =
+            start_models_server(500, r#"{"error":{"message":"leaked sk-secret-5000 boom"}}"#);
+        let env_var = "MERCURY_TEST_LIST_MODELS_REDACT_KEY";
+        std::env::set_var(env_var, "sk-secret-5000");
+        let mut p500 = stub_provider(&url_500.replace("http://", "http://user:topsecret@"));
+        p500.api_key_env = Some(env_var.into());
+        let err500 = client.list_models("p500", &p500).await.unwrap_err();
+        std::env::remove_var(env_var);
+        let msg = err500.to_string();
+        assert!(matches!(err500, ProviderError::Http { status: 500, .. }));
+        assert!(!msg.contains("sk-secret-5000"), "secret leaked: {msg}");
+        assert!(!msg.contains("topsecret"), "url creds leaked: {msg}");
+
+        let (url_bad, _) = start_models_server(200, r#"{"unexpected": true}"#);
+        let pbad = stub_provider(&url_bad);
+        let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
+        assert!(matches!(err_bad, ProviderError::Malformed { .. }));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_inflight_http_without_fallback_or_cooldown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_hits_bg = slow_hits.clone();
+        let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(req_seen_tx);
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                slow_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                if let Some(t) = tx.take() {
+                    let _ = t.send(());
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let fallback_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback_hits_bg = fallback_hits.clone();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = fallback_listener.accept().await {
+                fallback_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let mut primary = crate::test_support::stub_provider(&format!("http://{slow_addr}/v1"));
+        primary.timeout_secs = Some(30);
+        let fallback = crate::test_support::stub_provider(&format!("http://{fallback_addr}/v1"));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
+        let client = Client::new(
+            vec![("primary".into(), primary), ("fallback".into(), fallback)],
+            Ledger::new(None),
+        )
+        .with_shutdown(Some(shutdown_rx));
+
+        let started = Instant::now();
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let chat_fut = client.chat(&msgs, &opts);
+        tokio::pin!(chat_fut);
+
+        let err = tokio::select! {
+            res = &mut chat_fut => res.unwrap_err(),
+            _ = req_seen_rx => {
+                let _ = shutdown_tx.send(Some(143));
+                chat_fut.await.unwrap_err()
+            }
+        };
+
+        assert!(
+            matches!(err, ProviderError::Cancelled { signal: 143 }),
+            "expected Cancelled(143), got {err:?}"
+        );
+        assert!(!err.is_transport());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(slow_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(fallback_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !client.cooldown_skip_mask(false)[0],
+            "cancellation must not record a provider cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_retry_backoff_and_sse_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Retry backoff cancellation on HTTP 503 with long Retry-After.
+        let retry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let retry_addr = retry_listener.local_addr().unwrap();
+        let (retry_seen_tx, retry_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = retry_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nretry-after: 30\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                let _ = retry_seen_tx.send(());
+            }
+        });
+        let p_retry = crate::test_support::stub_provider(&format!("http://{retry_addr}/v1"));
+        let (tx1, rx1) = tokio::sync::watch::channel(None);
+        let client1 =
+            Client::new(vec![("p".into(), p_retry)], Ledger::new(None)).with_shutdown(Some(rx1));
+        let started1 = Instant::now();
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+        let fut1 = client1.chat(&msgs, &opts);
+        tokio::pin!(fut1);
+        let err1 = tokio::select! {
+            res = &mut fut1 => res.unwrap_err(),
+            _ = retry_seen_rx => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx1.send(Some(130));
+                fut1.await.unwrap_err()
+            }
+        };
+        assert!(matches!(err1, ProviderError::Cancelled { signal: 130 }));
+        assert!(started1.elapsed() < Duration::from_secs(1));
+
+        // 2. SSE stream chunk cancellation.
+        let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sse_addr = sse_listener.local_addr().unwrap();
+        let (sse_seen_tx, sse_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = sse_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let ev = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n";
+                let _ = sock.write_all(ev.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sse_seen_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        struct CollectSink(String);
+        impl StreamSink for CollectSink {
+            fn push(&mut self, delta: &str) -> bool {
+                self.0.push_str(delta);
+                !delta.is_empty()
+            }
+        }
+        let p_sse = crate::test_support::stub_provider(&format!("http://{sse_addr}/v1"));
+        let (tx2, rx2) = tokio::sync::watch::channel(None);
+        let client2 =
+            Client::new(vec![("sse".into(), p_sse)], Ledger::new(None)).with_shutdown(Some(rx2));
+        let mut sink = CollectSink(String::new());
+        let started2 = Instant::now();
+        let fut2 = client2.chat_stream(&msgs, &opts, &mut sink);
+        tokio::pin!(fut2);
+        let err2 = tokio::select! {
+            res = &mut fut2 => res.unwrap_err(),
+            _ = sse_seen_rx => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx2.send(Some(143));
+                fut2.await.unwrap_err()
+            }
+        };
+        assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
+        assert!(started2.elapsed() < Duration::from_secs(1));
     }
 }
