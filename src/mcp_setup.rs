@@ -774,6 +774,9 @@ args = ["serve"]
                 profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: false,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         cfg.providers.insert(
@@ -789,6 +792,9 @@ args = ["serve"]
                 profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: false,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
 

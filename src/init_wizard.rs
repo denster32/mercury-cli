@@ -373,6 +373,9 @@ mod tests {
                 profiles: BTreeMap::new(),
                 timeout_secs: Some(300),
                 request_usage_cost: false,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         map.insert(
@@ -388,6 +391,9 @@ mod tests {
                 profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: false,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         map.insert(
@@ -403,6 +409,9 @@ mod tests {
                 profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: true,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         map

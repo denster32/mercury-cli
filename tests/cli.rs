@@ -15,6 +15,7 @@ type Handler = dyn Fn(&Value, usize) -> (u16, Value) + Send + Sync;
 struct Stub {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    headers: Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
 }
 
 impl Stub {
@@ -22,29 +23,37 @@ impl Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let headers = Arc::new(Mutex::new(Vec::new()));
         let reqs = requests.clone();
+        let hdrs = headers.clone();
         let handler: Arc<Handler> = Arc::new(handler);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut len = 0usize;
+                let mut req_headers = std::collections::BTreeMap::new();
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
                         break;
                     }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(v) = lower.strip_prefix("content-length:") {
-                        len = v.trim().parse().unwrap_or(0);
-                    }
                     if line == "\r\n" {
                         break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim().to_string();
+                        if key == "content-length" {
+                            len = val.parse().unwrap_or(0);
+                        }
+                        req_headers.insert(key, val);
                     }
                 }
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).ok();
                 let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                hdrs.lock().unwrap().push(req_headers);
                 let n = {
                     let mut r = reqs.lock().unwrap();
                     r.push(req.clone());
@@ -82,7 +91,11 @@ impl Stub {
                 );
             }
         });
-        Self { url, requests }
+        Self {
+            url,
+            requests,
+            headers,
+        }
     }
 
     fn start_concurrent(
@@ -91,32 +104,41 @@ impl Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let headers = Arc::new(Mutex::new(Vec::new()));
         let reqs = requests.clone();
+        let hdrs = headers.clone();
         let handler: Arc<Handler> = Arc::new(handler);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let reqs = reqs.clone();
+                let hdrs = hdrs.clone();
                 let handler = handler.clone();
                 thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut len = 0usize;
+                    let mut req_headers = std::collections::BTreeMap::new();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).unwrap_or(0) == 0 {
                             break;
                         }
-                        let lower = line.to_ascii_lowercase();
-                        if let Some(v) = lower.strip_prefix("content-length:") {
-                            len = v.trim().parse().unwrap_or(0);
-                        }
                         if line == "\r\n" {
                             break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            let key = k.trim().to_ascii_lowercase();
+                            let val = v.trim().to_string();
+                            if key == "content-length" {
+                                len = val.parse().unwrap_or(0);
+                            }
+                            req_headers.insert(key, val);
                         }
                     }
                     let mut body = vec![0; len];
                     reader.read_exact(&mut body).ok();
                     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    hdrs.lock().unwrap().push(req_headers);
                     let n = {
                         let mut r = reqs.lock().unwrap();
                         r.push(req.clone());
@@ -132,7 +154,11 @@ impl Stub {
                 });
             }
         });
-        Self { url, requests }
+        Self {
+            url,
+            requests,
+            headers,
+        }
     }
 
     fn count(&self) -> usize {
@@ -141,6 +167,10 @@ impl Stub {
 
     fn last(&self) -> Value {
         self.requests.lock().unwrap().last().cloned().unwrap()
+    }
+
+    fn last_headers(&self) -> std::collections::BTreeMap<String, String> {
+        self.headers.lock().unwrap().last().cloned().unwrap()
     }
 }
 
@@ -18909,4 +18939,251 @@ fn keys_usage_errors_and_loose_permission_warning() {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
     }
+}
+
+#[test]
+fn provider_custom_headers_and_auth_header_are_sent_on_chat_and_doctor() {
+    let stub = Stub::start(|_, _| (200, reply("ok")));
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "azure"
+fallback = ["azure", "prefixed"]
+
+[providers.azure]
+base_url = "{url}"
+model = "gpt-4o"
+api_key_env = "TEST_AZURE_KEY"
+auth_header = "api-key"
+headers = {{ "HTTP-Referer" = "https://mercury.example", "X-Title" = "MercuryCLI" }}
+
+[providers.prefixed]
+base_url = "{url}"
+model = "gpt-4o-mini"
+api_key_env = "TEST_AZURE_KEY"
+auth_header = "X-Gateway-Auth"
+auth_prefix = "Token "
+headers = {{ "X-Team" = "platform" }}
+"#,
+            url = stub.url
+        ),
+    );
+
+    // 1. `mercury gen` sends custom HTTP headers and custom `api-key` header (no Bearer prefix).
+    mercury(dir.path(), &cfg)
+        .env("TEST_AZURE_KEY", "az-secret-key-9876")
+        .args(["gen", "say ok"])
+        .assert()
+        .success();
+    let hdrs = stub.last_headers();
+    assert_eq!(
+        hdrs.get("http-referer").map(String::as_str),
+        Some("https://mercury.example")
+    );
+    assert_eq!(hdrs.get("x-title").map(String::as_str), Some("MercuryCLI"));
+    assert_eq!(
+        hdrs.get("api-key").map(String::as_str),
+        Some("az-secret-key-9876")
+    );
+    assert!(
+        !hdrs.contains_key("authorization"),
+        "custom auth_header should not send Authorization: {hdrs:?}"
+    );
+
+    // 2. `mercury doctor` inherits custom headers and custom auth_header automatically.
+    mercury(dir.path(), &cfg)
+        .env("TEST_AZURE_KEY", "az-secret-key-9876")
+        .args(["--provider", "azure", "doctor"])
+        .assert()
+        .success();
+    let doc_hdrs = stub.last_headers();
+    assert_eq!(
+        doc_hdrs.get("http-referer").map(String::as_str),
+        Some("https://mercury.example")
+    );
+    assert_eq!(
+        doc_hdrs.get("api-key").map(String::as_str),
+        Some("az-secret-key-9876")
+    );
+
+    // 3. Custom `auth_prefix` is prepended to the API key in `auth_header`.
+    mercury(dir.path(), &cfg)
+        .env("TEST_AZURE_KEY", "az-secret-key-9876")
+        .args(["--provider", "prefixed", "gen", "say ok"])
+        .assert()
+        .success();
+    let pref_hdrs = stub.last_headers();
+    assert_eq!(
+        pref_hdrs.get("x-gateway-auth").map(String::as_str),
+        Some("Token az-secret-key-9876")
+    );
+    assert_eq!(
+        pref_hdrs.get("x-team").map(String::as_str),
+        Some("platform")
+    );
+}
+
+#[test]
+fn provider_secret_headers_are_redacted_across_config_providers_verbose_and_logs() {
+    let secret_hdr = "gw-super-secret-header-value-4242";
+    let secret_env = "az-super-secret-env-key-7777";
+    let stub = Stub::start(move |_, _| {
+        (
+            401,
+            json!({
+                "error": {
+                    "message": format!("rejected header {secret_hdr} and key {secret_env}")
+                }
+            }),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "gw"
+fallback = ["gw"]
+
+[logging]
+enabled = true
+content = "full"
+
+[providers.gw]
+base_url = "{url}"
+model = "gw-model"
+api_key_env = "TEST_GW_KEY"
+auth_header = "api-key"
+headers = {{ "X-Title" = "Mercury", "X-API-Key" = "{secret_hdr}" }}
+"#,
+            url = stub.url
+        ),
+    );
+
+    // 1. `mercury config show` (text & JSON) redacts secret headers while keeping non-secret ones.
+    let show_text = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("TEST_GW_KEY", secret_env)
+            .args(["config", "show"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(show_text.contains("auth_header: api-key"), "{show_text}");
+    assert!(show_text.contains("X-Title"), "{show_text}");
+    assert!(show_text.contains("Mercury"), "{show_text}");
+    assert!(show_text.contains("[REDACTED]"), "{show_text}");
+    assert!(
+        !show_text.contains(secret_hdr),
+        "secret leaked: {show_text}"
+    );
+
+    let show_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("TEST_GW_KEY", secret_env)
+            .args(["config", "show", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(show_json["providers"]["gw"]["auth_header"], "api-key");
+    assert_eq!(
+        show_json["providers"]["gw"]["headers"]["X-Title"],
+        "Mercury"
+    );
+    assert_eq!(
+        show_json["providers"]["gw"]["headers"]["X-API-Key"],
+        "[REDACTED]"
+    );
+
+    // 2. `mercury providers --verbose` and `providers --json` redact secret headers.
+    let prov_text = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("TEST_GW_KEY", secret_env)
+            .args(["providers", "--verbose"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(prov_text.contains("auth_header: api-key"), "{prov_text}");
+    assert!(prov_text.contains("X-Title=Mercury"), "{prov_text}");
+    assert!(prov_text.contains("X-API-Key=[REDACTED]"), "{prov_text}");
+    assert!(
+        !prov_text.contains(secret_hdr),
+        "secret leaked: {prov_text}"
+    );
+
+    let prov_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("TEST_GW_KEY", secret_env)
+            .args(["providers", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let gw_row = prov_json["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "gw")
+        .unwrap();
+    assert_eq!(gw_row["auth_header"], "api-key");
+    assert_eq!(gw_row["headers"]["X-Title"], "Mercury");
+    assert_eq!(gw_row["headers"]["X-API-Key"], "[REDACTED]");
+
+    // 3. `--verbose` error trace and JSONL logs redact both the secret header value and API key.
+    let err_out = mercury(dir.path(), &cfg)
+        .env("TEST_GW_KEY", secret_env)
+        .args(["--verbose", "gen", "hello"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(
+        !stderr.contains(secret_hdr),
+        "header secret leaked in stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains(secret_env),
+        "env key leaked in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("[REDACTED]"),
+        "expected redaction in stderr: {stderr}"
+    );
+
+    let logs_raw = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("TEST_GW_KEY", secret_env)
+            .args(["logs", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        !logs_raw.contains(secret_hdr),
+        "header secret leaked in logs: {logs_raw}"
+    );
+    assert!(
+        !logs_raw.contains(secret_env),
+        "env key leaked in logs: {logs_raw}"
+    );
+    assert!(
+        logs_raw.contains("[REDACTED]"),
+        "expected redaction in logs: {logs_raw}"
+    );
 }

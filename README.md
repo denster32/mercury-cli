@@ -222,6 +222,14 @@ base_url = "https://openrouter.ai/api/v1"
 model = "qwen/qwen3.7-flash"
 api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
+headers = { "HTTP-Referer" = "https://your-app.example", "X-Title" = "your-app" }
+
+[providers.azure]                         # non-Bearer auth header (e.g. Azure OpenAI)
+base_url = "https://YOUR-RESOURCE.openai.azure.com/openai/deployments/YOUR-DEPLOYMENT"
+model = "gpt-4o"
+api_key_env = "AZURE_OPENAI_API_KEY"
+auth_header = "api-key"                   # default: "Authorization"
+# auth_prefix = ""                        # default: "Bearer " for Authorization, "" for custom auth_header
 ```
 
 Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`. Process environment variables always take precedence over keys stored via `mercury keys set`.

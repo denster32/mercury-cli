@@ -755,38 +755,39 @@ fn extract_json_error(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
-    match secret {
-        Some(k) if k.len() >= 4 && text.contains(k) => text.replace(k, "[REDACTED]"),
-        _ => text,
+pub(crate) fn redact_secrets(mut text: String, secrets: &[String]) -> String {
+    for secret in secrets {
+        if secret.len() >= 4 && text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), "[REDACTED]");
+        }
     }
+    text
 }
 
 /// Maximum byte length for redacted upstream HTTP error bodies emitted in
 /// `--verbose` mode on stderr.
 const VERBOSE_BODY_MAX_BYTES: usize = 4096;
 
-/// Redact URL userinfo, secret query parameters, and any configured API key
+/// Redact URL userinfo, secret query parameters, and any configured provider secrets
 /// before emitting a request URL in verbose traces or connection errors.
-fn redact_trace_url(url: &str, secret: Option<&str>) -> String {
-    redact_secret(crate::config::redact_url(url), secret)
+fn redact_trace_url(url: &str, secrets: &[String]) -> String {
+    redact_secrets(crate::config::redact_url(url), secrets)
 }
 
-/// Redact any echoed API key or secret token patterns from a raw upstream HTTP
-/// error body and cap its byte length for `--verbose` stderr diagnostics.
-fn verbose_http_body(raw: &str, secret: Option<&str>) -> String {
+/// Redact any echoed API key, secret header values, or secret token patterns from a
+/// raw upstream HTTP error body and cap its byte length for `--verbose` stderr diagnostics.
+fn verbose_http_body(raw: &str, secrets: &[String]) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
-    let redacted = crate::logs::redact_text(trimmed, &secrets);
+    let redacted = crate::logs::redact_text(trimmed, secrets);
     truncate(&redacted, VERBOSE_BODY_MAX_BYTES)
 }
 
 /// Extract a concise, single-line summary from an upstream HTTP error body,
-/// stripping JSON envelopes and HTML pages and redacting any echoed API key.
-fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
+/// stripping JSON envelopes and HTML pages and redacting any echoed secrets.
+fn summarize_http_body(raw: &str, secrets: &[String]) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -798,7 +799,7 @@ fn summarize_http_body(raw: &str, secret: Option<&str>) -> String {
     } else {
         collapse_whitespace(trimmed)
     };
-    truncate(&redact_secret(summary, secret), 160)
+    truncate(&redact_secrets(summary, secrets), 160)
 }
 
 const STRUCTURED_OUTPUT_SIGNALS: &[&str] = &[
@@ -1112,7 +1113,7 @@ impl Client {
     fn candidate_secrets(&self) -> Vec<String> {
         self.candidates
             .iter()
-            .filter_map(|(_, p)| p.api_key())
+            .flat_map(|(_, p)| p.secret_values())
             .collect()
     }
 
@@ -1507,7 +1508,7 @@ impl Client {
                             .enumerate()
                             .find(|(offset, _)| !skip[idx + 1 + offset])
                             .map(|(_, (n, _))| n.as_str());
-                        let reason = redact_secret(e.to_string(), provider.api_key().as_deref());
+                        let reason = redact_secrets(e.to_string(), &provider.secret_values());
                         match next {
                             Some(next_name) => self.trace(format_args!(
                                 "provider `{name}` failed ({reason}); falling back to `{next_name}`"
@@ -1667,7 +1668,8 @@ impl Client {
         loop {
             let started = Instant::now();
             let api_key = provider.api_key();
-            let safe_url = redact_trace_url(&url, api_key.as_deref());
+            let secrets = provider.secret_values();
+            let safe_url = redact_trace_url(&url, &secrets);
             if self.verbose {
                 self.trace(format_args!(
                     "POST {safe_url} provider={name} model={} attempt={}",
@@ -1675,9 +1677,38 @@ impl Client {
                     attempt + 1
                 ));
             }
+            let mut header_map = reqwest::header::HeaderMap::new();
+            for (k, v) in &provider.headers {
+                if let (Ok(hname), Ok(mut hval)) = (
+                    reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(v),
+                ) {
+                    if crate::config::is_secret_key(k) {
+                        hval.set_sensitive(true);
+                    }
+                    header_map.insert(hname, hval);
+                }
+            }
             let mut req = self.http.post(&url).timeout(timeout).json(&body);
             if let Some(key) = api_key.as_deref() {
-                req = req.bearer_auth(key);
+                let auth_name = provider.effective_auth_header();
+                let auth_raw = format!("{}{key}", provider.effective_auth_prefix());
+                if let (Ok(hname), Ok(mut hval)) = (
+                    reqwest::header::HeaderName::from_bytes(auth_name.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(&auth_raw),
+                ) {
+                    hval.set_sensitive(true);
+                    header_map.insert(hname, hval);
+                } else {
+                    if let Ok(hname) = reqwest::header::HeaderName::from_bytes(auth_name.as_bytes())
+                    {
+                        header_map.remove(&hname);
+                    }
+                    req = req.header(auth_name, auth_raw);
+                }
+            }
+            if !header_map.is_empty() {
+                req = req.headers(header_map);
             }
             let result = req.send().await;
             let (err, wait) = match result {
@@ -1691,7 +1722,7 @@ impl Client {
                         kind: ConnectKind::from_reqwest(&e),
                     };
                     if self.verbose {
-                        let safe_err = redact_secret(err.to_string(), api_key.as_deref());
+                        let safe_err = redact_secrets(err.to_string(), &secrets);
                         self.trace(format_args!("request to `{name}` failed: {safe_err}"));
                     }
                     // A refused connection will not heal in a few hundred ms; fail over fast.
@@ -1738,8 +1769,8 @@ impl Client {
                     }
                     let wait = retry_after(&resp);
                     let text = resp.text().await.unwrap_or_default();
-                    let redacted_raw = redact_secret(text, api_key.as_deref());
-                    let error_body = summarize_http_body(&redacted_raw, api_key.as_deref());
+                    let redacted_raw = redact_secrets(text, &secrets);
+                    let error_body = summarize_http_body(&redacted_raw, &secrets);
                     if status == 400
                         && injected_stream_options
                         && is_stream_options_http_400(&redacted_raw, &error_body)
@@ -1783,7 +1814,7 @@ impl Client {
                         continue;
                     }
                     if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, api_key.as_deref());
+                        let detail = verbose_http_body(&redacted_raw, &secrets);
                         if !detail.is_empty() {
                             self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
                         }
@@ -2553,43 +2584,43 @@ mod tests {
         assert_eq!(
             summarize_http_body(
                 r#"{"error":{"message":"Invalid API key: sk-secret-9999","type":"auth"}}"#,
-                Some("sk-secret-9999")
+                &["sk-secret-9999".to_string()]
             ),
             "Invalid API key: [REDACTED]"
         );
-        assert_eq!(summarize_http_body(r#"{"error":"busy"}"#, None), "busy");
+        assert_eq!(summarize_http_body(r#"{"error":"busy"}"#, &[]), "busy");
         assert_eq!(
-            summarize_http_body(r#"{"message":"Rate limit\n  exceeded"}"#, None),
+            summarize_http_body(r#"{"message":"Rate limit\n  exceeded"}"#, &[]),
             "Rate limit exceeded"
         );
         assert_eq!(
             summarize_http_body(
                 "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>",
-                None
+                &[]
             ),
             "502 Bad Gateway"
         );
         assert_eq!(
-            summarize_http_body("<html><body><p>Oops</p></body></html>", None),
+            summarize_http_body("<html><body><p>Oops</p></body></html>", &[]),
             "HTML error page"
         );
         assert_eq!(
-            summarize_http_body("  plain\n\ttext   body  ", None),
+            summarize_http_body("  plain\n\ttext   body  ", &[]),
             "plain text body"
         );
-        assert_eq!(summarize_http_body("   ", None), "");
+        assert_eq!(summarize_http_body("   ", &[]), "");
     }
 
     #[test]
     fn verbose_http_body_redacts_secrets_and_caps_at_4096_bytes() {
-        assert_eq!(verbose_http_body("   \n\t  ", None), "");
+        assert_eq!(verbose_http_body("   \n\t  ", &[]), "");
 
         let secret = "sk-verbose-secret-12345";
         let raw = format!(
             "{{\"error\":{{\"message\":\"bad key {secret}\",\"detail\":\"{}\"}}}}",
             "x".repeat(5000)
         );
-        let out = verbose_http_body(&raw, Some(secret));
+        let out = verbose_http_body(&raw, &[secret.to_string()]);
         assert!(!out.contains(secret), "secret leaked: {out}");
         assert!(out.contains("[REDACTED]"));
         assert!(out.ends_with('…'));
@@ -2602,7 +2633,7 @@ mod tests {
 
         // Multi-byte UTF-8 boundary safety around 4096 bytes.
         let utf8_body = "é".repeat(3000);
-        let utf8_out = verbose_http_body(&utf8_body, None);
+        let utf8_out = verbose_http_body(&utf8_body, &[]);
         assert!(utf8_out.ends_with('…'));
         assert!(utf8_out.len() <= VERBOSE_BODY_MAX_BYTES + '…'.len_utf8());
     }
@@ -2615,7 +2646,7 @@ mod tests {
         let raw = format!(
             "Authorization: Bearer {bearer}; key={sk_key}; x-api-key: {header_key}; api_key={header_key}"
         );
-        let out = verbose_http_body(&raw, None);
+        let out = verbose_http_body(&raw, &[]);
         assert!(!out.contains(bearer), "Bearer token leaked: {out}");
         assert!(!out.contains(sk_key), "sk- key leaked: {out}");
         assert!(!out.contains(header_key), "x-api-key leaked: {out}");
@@ -2626,7 +2657,7 @@ mod tests {
         // A token straddling the 4096-byte boundary must be redacted before truncation.
         let boundary_token = "sk-boundarySecretToken1234567890";
         let boundary_raw = format!("{}{boundary_token}", "a".repeat(VERBOSE_BODY_MAX_BYTES - 8));
-        let boundary_out = verbose_http_body(&boundary_raw, None);
+        let boundary_out = verbose_http_body(&boundary_raw, &[]);
         assert!(
             !boundary_out.contains("sk-boundary"),
             "partial boundary token leaked: {boundary_out}"
@@ -2640,14 +2671,14 @@ mod tests {
         assert_eq!(
             redact_trace_url(
                 "https://alice:topsecret@api.example.com:8443/v1/chat/completions?api_key=querysecret&model=foo#frag",
-                None,
+                &[],
             ),
             "https://[REDACTED]@api.example.com:8443/v1/chat/completions?api_key=[REDACTED]&model=foo#frag"
         );
         assert_eq!(
             redact_trace_url(
                 "https://alice:topsecret@api.example.com/v1/my-configured-secret/chat/completions?token=qtok&model=foo",
-                Some("my-configured-secret"),
+                &["my-configured-secret".to_string()],
             ),
             "https://[REDACTED]@api.example.com/v1/[REDACTED]/chat/completions?token=[REDACTED]&model=foo"
         );
@@ -2666,6 +2697,9 @@ mod tests {
             request_usage_cost: false,
             extra: Default::default(),
             profiles: Default::default(),
+            headers: Default::default(),
+            auth_header: None,
+            auth_prefix: None,
         };
         let mut client = Client::new(vec![("p".into(), p)], Ledger::new(None));
         assert!(!client.verbose);
@@ -2676,8 +2710,9 @@ mod tests {
     #[test]
     fn http_400_classifier_matches_structured_output_rejections_and_ignores_unrelated_errors() {
         let classify = |raw: &str, secret: Option<&str>| {
-            let redacted = redact_secret(raw.to_string(), secret);
-            let summary = summarize_http_body(&redacted, secret);
+            let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+            let redacted = redact_secrets(raw.to_string(), &secrets);
+            let summary = summarize_http_body(&redacted, &secrets);
             is_structured_output_http_400(&redacted, &summary)
         };
 
@@ -2737,8 +2772,9 @@ mod tests {
     #[test]
     fn http_400_classifier_matches_stream_options_rejections_and_ignores_unrelated_errors() {
         let classify = |raw: &str, secret: Option<&str>| {
-            let redacted = redact_secret(raw.to_string(), secret);
-            let summary = summarize_http_body(&redacted, secret);
+            let secrets: Vec<String> = secret.into_iter().map(str::to_string).collect();
+            let redacted = redact_secrets(raw.to_string(), &secrets);
+            let summary = summarize_http_body(&redacted, &secrets);
             is_stream_options_http_400(&redacted, &summary)
         };
 
@@ -3382,6 +3418,9 @@ mod tests {
             timeout_secs: None,
             extra: std::collections::BTreeMap::new(),
             profiles: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         };
         let messages = vec![
             Message::system("You are a helper."),
@@ -3442,6 +3481,9 @@ mod tests {
             timeout_secs: Some(20),
             extra: std::collections::BTreeMap::new(),
             profiles: std::collections::BTreeMap::new(),
+            headers: std::collections::BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         };
         provider.profiles.insert(
             "fast".into(),
