@@ -93,7 +93,7 @@ mercury providers --verbose
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
-mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
+mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 

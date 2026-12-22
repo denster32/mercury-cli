@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +33,7 @@ const OUT_OF_ORDER_GRACE_MS: i64 = 2 * 60 * 60 * 1000;
 const CONSECUTIVE_OLD_STOP_THRESHOLD: usize = 8;
 
 /// Where a logged model request originated.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum LogSource {
     Cli,
@@ -49,7 +50,7 @@ impl LogSource {
 }
 
 /// Outcome of a logged model request.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum LogStatus {
     Ok,
@@ -825,6 +826,9 @@ pub fn read_entries(path: &Path) -> Result<Vec<LogEntry>> {
 pub struct LogFilter<'a> {
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
+    pub status: Option<LogStatus>,
+    pub source: Option<LogSource>,
+    pub query: Option<&'a str>,
     pub since_ms: Option<i64>,
     pub limit: Option<usize>,
 }
@@ -834,18 +838,38 @@ impl LogFilter<'_> {
         self.since_ms.is_some()
             || self.provider.is_some_and(|p| p != "auto")
             || self.model.is_some()
+            || self.status.is_some()
+            || self.source.is_some()
     }
 
-    fn matches(&self, provider: &str, model: &str, timestamp: &str) -> bool {
+    fn has_query(&self) -> bool {
+        self.query.is_some_and(|q| !q.is_empty())
+    }
+
+    fn matches_header(
+        &self,
+        provider: &str,
+        model: &str,
+        status: LogStatus,
+        source: LogSource,
+        timestamp: &str,
+    ) -> bool {
         let parsed_ts = if self.since_ms.is_some() {
             parse_utc_timestamp_ms(timestamp)
         } else {
             None
         };
-        self.matches_with_parsed_ts(provider, model, parsed_ts)
+        self.matches_header_with_parsed_ts(provider, model, status, source, parsed_ts)
     }
 
-    fn matches_with_parsed_ts(&self, provider: &str, model: &str, parsed_ts: Option<i64>) -> bool {
+    fn matches_header_with_parsed_ts(
+        &self,
+        provider: &str,
+        model: &str,
+        status: LogStatus,
+        source: LogSource,
+        parsed_ts: Option<i64>,
+    ) -> bool {
         if let Some(p) = self.provider.filter(|p| *p != "auto") {
             if provider != p {
                 return false;
@@ -853,6 +877,16 @@ impl LogFilter<'_> {
         }
         if let Some(m) = self.model {
             if model != m {
+                return false;
+            }
+        }
+        if let Some(st) = self.status {
+            if status != st {
+                return false;
+            }
+        }
+        if let Some(src) = self.source {
+            if source != src {
                 return false;
             }
         }
@@ -866,14 +900,50 @@ impl LogFilter<'_> {
         }
         true
     }
+
+    fn matches_query(&self, entry: &LogEntry) -> bool {
+        let Some(needle) = self.query.filter(|q| !q.is_empty()) else {
+            return true;
+        };
+        let needle_lower = needle.to_lowercase();
+        [
+            entry.prompt.as_deref(),
+            entry.response.as_deref(),
+            entry.error.as_deref(),
+            entry.error_code.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.to_lowercase().contains(&needle_lower))
+    }
+
+    fn matches_entry(&self, entry: &LogEntry) -> bool {
+        self.matches_header(
+            &entry.provider,
+            &entry.model,
+            entry.status,
+            entry.source,
+            &entry.timestamp,
+        ) && self.matches_query(entry)
+    }
+
+    fn matches_stats_row(&self, row: &StatsRow) -> bool {
+        self.matches_header(
+            &row.provider,
+            &row.model,
+            row.status,
+            row.source,
+            &row.timestamp,
+        )
+    }
 }
 
-/// Filter entries by provider, model, and timestamp cutoff, then take the most
-/// recent `limit` entries (preserving chronological order).
+/// Filter entries by provider, model, status, source, text query, and timestamp cutoff,
+/// then take the most recent `limit` entries (preserving chronological order).
 pub fn filter_entries(entries: Vec<LogEntry>, filter: &LogFilter<'_>) -> Vec<LogEntry> {
     let mut matched: Vec<LogEntry> = entries
         .into_iter()
-        .filter(|e| filter.matches(&e.provider, &e.model, &e.timestamp))
+        .filter(|e| filter.matches_entry(e))
         .collect();
 
     if let Some(limit) = filter.limit {
@@ -995,6 +1065,18 @@ impl StatsCollector {
         });
     }
 
+    fn add_entry(&mut self, e: &LogEntry) {
+        self.add(StatsSample {
+            provider: &e.provider,
+            status: e.status,
+            fell_back: !e.fell_back_from.is_empty(),
+            prompt_tokens: e.prompt_tokens,
+            completion_tokens: e.completion_tokens,
+            cost_usd: e.cost_usd,
+            latency_ms: e.latency_ms,
+        });
+    }
+
     fn finish(self) -> LogStatsReport {
         let providers = self
             .by_provider
@@ -1110,6 +1192,8 @@ struct LogLineHeader<'a> {
     provider: Cow<'a, str>,
     #[serde(borrow)]
     model: Cow<'a, str>,
+    source: LogSource,
+    status: LogStatus,
 }
 
 /// Result of querying a JSONL request log file along with scan diagnostics.
@@ -1138,18 +1222,20 @@ where
     R: Read + Seek,
     T: serde::de::DeserializeOwned,
 {
-    Ok(read_reverse_matching_seekable_with_counts(reader, file_len, path, filter)?.0)
+    Ok(read_reverse_matching_seekable_with_counts(reader, file_len, path, filter, |_| true)?.0)
 }
 
-fn read_reverse_matching_seekable_with_counts<R, T>(
+fn read_reverse_matching_seekable_with_counts<R, T, F>(
     reader: &mut R,
     file_len: u64,
     path: &Path,
     filter: &LogFilter<'_>,
+    matches: F,
 ) -> Result<(Vec<T>, ScanCounts)>
 where
     R: Read + Seek,
     T: serde::de::DeserializeOwned,
+    F: Fn(&T) -> bool,
 {
     let mut scan = ScanCounts::default();
     if filter.limit == Some(0) || file_len == 0 {
@@ -1192,9 +1278,11 @@ where
                     consecutive_old = 0;
                 }
             }
-            if !filter.matches_with_parsed_ts(
+            if !filter.matches_header_with_parsed_ts(
                 header.provider.as_ref(),
                 header.model.as_ref(),
+                header.status,
+                header.source,
                 parsed_ts,
             ) {
                 scan.valid_entries += 1;
@@ -1204,10 +1292,12 @@ where
         match serde_json::from_str::<T>(trimmed) {
             Ok(item) => {
                 scan.valid_entries += 1;
-                collected.push(item);
-                if let Some(limit) = filter.limit {
-                    if collected.len() >= limit {
-                        return Ok(false);
+                if matches(&item) {
+                    collected.push(item);
+                    if let Some(limit) = filter.limit {
+                        if collected.len() >= limit {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -1247,8 +1337,9 @@ where
         });
     }
     if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
-        let (data, scan) =
-            read_reverse_matching_seekable_with_counts(&mut file, file_len, path, filter)?;
+        let (data, scan) = read_reverse_matching_seekable_with_counts(
+            &mut file, file_len, path, filter, &matches,
+        )?;
         return Ok(LogQueryResult {
             data,
             exists: true,
@@ -1315,9 +1406,7 @@ pub fn query_entries_with_diagnostics(
     filter: &LogFilter<'_>,
 ) -> Result<LogQueryResult<Vec<LogEntry>>> {
     if filter.limit.is_some() || filter.since_ms.is_some() {
-        return query_reverse_records(path, filter, |e: &LogEntry| {
-            filter.matches(&e.provider, &e.model, &e.timestamp)
-        });
+        return query_reverse_records(path, filter, |e: &LogEntry| filter.matches_entry(e));
     }
     let Some(file) = open_log_file_optional(path)? else {
         return Ok(LogQueryResult {
@@ -1333,7 +1422,7 @@ pub fn query_entries_with_diagnostics(
         match serde_json::from_str::<LogEntry>(trimmed) {
             Ok(entry) => {
                 scan.valid_entries += 1;
-                if filter.matches(&entry.provider, &entry.model, &entry.timestamp) {
+                if filter.matches_entry(&entry) {
                     entries.push(entry);
                 }
             }
@@ -1356,17 +1445,57 @@ pub fn query_entries(path: &Path, filter: &LogFilter<'_>) -> Result<Vec<LogEntry
 }
 
 /// Stream and aggregate log statistics directly from `path` without materializing
-/// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`),
-/// along with file existence and skipped malformed-line diagnostics.
+/// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`) unless
+/// `filter.query` is set, along with file existence and skipped malformed-line diagnostics.
 pub fn query_stats_with_diagnostics(
     path: &Path,
     filter: &LogFilter<'_>,
 ) -> Result<LogQueryResult<LogStatsReport>> {
+    if filter.has_query() {
+        if filter.limit.is_some() || filter.since_ms.is_some() {
+            let res: LogQueryResult<Vec<LogEntry>> =
+                query_reverse_records(path, filter, |e: &LogEntry| filter.matches_entry(e))?;
+            return Ok(LogQueryResult {
+                data: compute_stats(&res.data),
+                exists: res.exists,
+                total_entries: res.total_entries,
+                skipped_lines: res.skipped_lines,
+            });
+        }
+        let Some(file) = open_log_file_optional(path)? else {
+            return Ok(LogQueryResult {
+                data: StatsCollector::default().finish(),
+                exists: false,
+                total_entries: 0,
+                skipped_lines: 0,
+            });
+        };
+        let mut collector = StatsCollector::default();
+        let mut scan = ScanCounts::default();
+        for_each_line_forward(file, path, |trimmed| {
+            match serde_json::from_str::<LogEntry>(trimmed) {
+                Ok(entry) => {
+                    scan.valid_entries += 1;
+                    if filter.matches_entry(&entry) {
+                        collector.add_entry(&entry);
+                    }
+                }
+                Err(_) => {
+                    scan.skipped_lines += 1;
+                }
+            }
+        })?;
+        return Ok(LogQueryResult {
+            data: collector.finish(),
+            exists: true,
+            total_entries: scan.valid_entries,
+            skipped_lines: scan.skipped_lines,
+        });
+    }
+
     if filter.limit.is_some() || filter.since_ms.is_some() {
         let res: LogQueryResult<Vec<StatsRow>> =
-            query_reverse_records(path, filter, |r: &StatsRow| {
-                filter.matches(&r.provider, &r.model, &r.timestamp)
-            })?;
+            query_reverse_records(path, filter, |r: &StatsRow| filter.matches_stats_row(r))?;
         let mut collector = StatsCollector::default();
         for row in &res.data {
             collector.add_row(row);
@@ -1392,7 +1521,7 @@ pub fn query_stats_with_diagnostics(
         match serde_json::from_str::<StatsRow>(trimmed) {
             Ok(row) => {
                 scan.valid_entries += 1;
-                if filter.matches(&row.provider, &row.model, &row.timestamp) {
+                if filter.matches_stats_row(&row) {
                     collector.add_row(&row);
                 }
             }
@@ -1444,15 +1573,7 @@ pub struct LogStatsReport {
 pub fn compute_stats(entries: &[LogEntry]) -> LogStatsReport {
     let mut collector = StatsCollector::default();
     for e in entries {
-        collector.add(StatsSample {
-            provider: &e.provider,
-            status: e.status,
-            fell_back: !e.fell_back_from.is_empty(),
-            prompt_tokens: e.prompt_tokens,
-            completion_tokens: e.completion_tokens,
-            cost_usd: e.cost_usd,
-            latency_ms: e.latency_ms,
-        });
+        collector.add_entry(e);
     }
     collector.finish()
 }
@@ -1666,9 +1787,9 @@ mod tests {
             entries.clone(),
             &LogFilter {
                 provider: Some("zenmux"),
-                model: None,
                 since_ms: parse_utc_timestamp_ms("2026-12-18T10:30:00.000Z"),
                 limit: Some(5),
+                ..Default::default()
             },
         );
         assert_eq!(filtered.len(), 1);
@@ -1983,10 +2104,8 @@ mod tests {
                 assert_query_parity(
                     path,
                     &LogFilter {
-                        provider: None,
-                        model: None,
-                        since_ms: None,
                         limit,
+                        ..Default::default()
                     },
                 );
             }
@@ -2000,10 +2119,8 @@ mod tests {
         assert_query_parity(
             &populated,
             &LogFilter {
-                provider: None,
-                model: None,
-                since_ms: None,
                 limit: Some(0),
+                ..Default::default()
             },
         );
     }
@@ -2072,35 +2189,28 @@ mod tests {
 
             let since_1030 = parse_utc_timestamp_ms("2026-12-18T10:30:00.000Z");
             let filters = [
-                LogFilter {
-                    provider: None,
-                    model: None,
-                    since_ms: None,
-                    limit: None,
-                },
+                LogFilter::default(),
                 LogFilter {
                     provider: Some("auto"),
-                    model: None,
-                    since_ms: None,
                     limit: Some(3),
+                    ..Default::default()
                 },
                 LogFilter {
                     provider: Some("zenmux"),
                     model: Some("llada"),
                     since_ms: since_1030,
                     limit: Some(2),
+                    ..Default::default()
                 },
                 LogFilter {
-                    provider: None,
-                    model: None,
                     since_ms: since_1030,
                     limit: Some(4),
+                    ..Default::default()
                 },
                 LogFilter {
                     provider: Some("openrouter"),
-                    model: None,
-                    since_ms: None,
                     limit: Some(1),
+                    ..Default::default()
                 },
             ];
             for filter in &filters {
@@ -2153,10 +2263,8 @@ mod tests {
 
         // Confirm query_entries with limit 20 succeeds and returns the exact last 20 entries.
         let filter = LogFilter {
-            provider: None,
-            model: None,
-            since_ms: None,
             limit: Some(20),
+            ..Default::default()
         };
         let tail = query_entries(&path, &filter).unwrap();
         assert_eq!(tail.len(), 20);
@@ -2263,40 +2371,37 @@ mod tests {
 
         let filters = [
             LogFilter {
-                provider: None,
-                model: None,
                 since_ms: since_1200,
-                limit: None,
+                ..Default::default()
             },
             LogFilter {
-                provider: None,
-                model: None,
                 since_ms: since_1200,
                 limit: Some(20),
+                ..Default::default()
             },
             LogFilter {
-                provider: None,
-                model: None,
                 since_ms: since_1200,
                 limit: Some(2),
+                ..Default::default()
             },
             LogFilter {
                 provider: Some("openrouter"),
-                model: None,
                 since_ms: since_1200,
-                limit: None,
+                ..Default::default()
             },
             LogFilter {
                 provider: Some("openrouter"),
                 model: Some("deepseek/r1\"escaped"),
                 since_ms: since_1200,
                 limit: Some(5),
+                ..Default::default()
             },
             LogFilter {
                 provider: Some("zenmux"),
                 model: Some("llada"),
                 since_ms: since_1200,
                 limit: Some(20),
+                ..Default::default()
             },
         ];
         for filter in &filters {
@@ -2363,10 +2468,8 @@ mod tests {
 
         // 1) `--stats --since` (`limit: None`) must succeed without reading byte 0.
         let stats_filter = LogFilter {
-            provider: None,
-            model: None,
             since_ms: since_1130,
-            limit: None,
+            ..Default::default()
         };
         let stats = query_stats(&path, &stats_filter).unwrap();
         assert_eq!(stats, compute_stats(&expected_recent));
@@ -2392,9 +2495,9 @@ mod tests {
         // 2) Sparse `--since --limit 20 --provider openrouter` (only 3 matches) must also stop early.
         let sparse_filter = LogFilter {
             provider: Some("openrouter"),
-            model: None,
             since_ms: since_1130,
             limit: Some(20),
+            ..Default::default()
         };
         let sparse_entries = query_entries(&path, &sparse_filter).unwrap();
         let expected_openrouter: Vec<LogEntry> = expected_recent
@@ -2451,10 +2554,8 @@ mod tests {
             fs::write(&fifo_writer, writer_payload).unwrap();
         });
         let filter = LogFilter {
-            provider: None,
-            model: None,
-            since_ms: None,
             limit: Some(3),
+            ..Default::default()
         };
         let got = query_entries(&fifo, &filter).unwrap();
         writer.join().unwrap();
@@ -2471,10 +2572,8 @@ mod tests {
 
         // Also verify `--since` with `limit: None` falls back cleanly on a non-seekable FIFO.
         let since_filter = LogFilter {
-            provider: None,
-            model: None,
             since_ms: parse_utc_timestamp_ms("2026-12-18T11:59:00.000Z"),
-            limit: None,
+            ..Default::default()
         };
         let fifo_writer3 = fifo.clone();
         let writer3 = std::thread::spawn(move || {
@@ -2606,5 +2705,121 @@ mod tests {
         };
         assert_eq!(empty_file.empty_reason(), Some(EmptyLogReason::EmptyFile));
         assert!(empty_file.format_empty_message().contains("is empty"));
+    }
+
+    #[test]
+    fn query_entries_and_stats_filter_by_status_source_and_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filter_search.jsonl");
+
+        let mut e1 = sample_entry("zenmux", "llada", "2026-12-18T10:00:00.000Z", true);
+        e1.source = LogSource::Cli;
+        e1.prompt = Some("Write a Rust Fibonacci function".into());
+        e1.response = Some("```rust\nfn fib(n: u64) -> u64 { n }\n```".into());
+
+        let mut e2 = sample_entry("openrouter", "deepseek", "2026-12-18T10:05:00.000Z", false);
+        e2.source = LogSource::Mcp;
+        e2.error = Some("HTTP 429 Too Many Requests".into());
+        e2.error_code = Some("rate_limited".into());
+
+        let mut e3 = sample_entry("zenmux", "llada", "2026-12-18T10:10:00.000Z", true);
+        e3.source = LogSource::Mcp;
+        e3.prompt = Some("Refactor parser".into());
+        e3.response = Some("Updated FIBONACCI helper".into());
+
+        let mut e4 = sample_entry("zenmux", "llada", "2026-12-18T10:15:00.000Z", true);
+        e4.source = LogSource::Cli;
+        e4.prompt = Some("Unrelated prompt".into());
+        e4.response = Some("Unrelated response".into());
+
+        let lines: Vec<String> = [&e1, &e2, &e3, &e4]
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_jsonl_lines(&path, &line_refs, "\n", true);
+
+        let filters = [
+            // Status filtering
+            LogFilter {
+                status: Some(LogStatus::Error),
+                ..Default::default()
+            },
+            LogFilter {
+                status: Some(LogStatus::Ok),
+                limit: Some(2),
+                ..Default::default()
+            },
+            // Source filtering
+            LogFilter {
+                source: Some(LogSource::Mcp),
+                ..Default::default()
+            },
+            LogFilter {
+                source: Some(LogSource::Cli),
+                status: Some(LogStatus::Ok),
+                ..Default::default()
+            },
+            // Case-insensitive query across prompt & response, with and without limit
+            LogFilter {
+                query: Some("fibonacci"),
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("FIBONACCI"),
+                limit: Some(1),
+                ..Default::default()
+            },
+            // Query matching error and error_code
+            LogFilter {
+                query: Some("too many"),
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("RATE_LIMITED"),
+                limit: Some(5),
+                ..Default::default()
+            },
+            // Combined header + query + since + limit
+            LogFilter {
+                source: Some(LogSource::Mcp),
+                status: Some(LogStatus::Ok),
+                query: Some("parser"),
+                since_ms: parse_utc_timestamp_ms("2026-12-18T10:00:00.000Z"),
+                limit: Some(5),
+                ..Default::default()
+            },
+        ];
+
+        for filter in &filters {
+            assert_query_parity(&path, filter);
+        }
+
+        // Verify limit applies *after* --query filtering during reverse scan:
+        // e4 is newer than e3 and e1, does not match "fibonacci", so limit=1 must return e3.
+        let latest_fib = query_entries(
+            &path,
+            &LogFilter {
+                query: Some("fibonacci"),
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(latest_fib, vec![e3.clone()]);
+
+        // Verify stats with --query aggregates only matching entries.
+        let err_stats = query_stats(
+            &path,
+            &LogFilter {
+                query: Some("rate_limited"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(err_stats.total.calls, 1);
+        assert_eq!(err_stats.total.errors, 1);
+        assert_eq!(err_stats.providers.len(), 1);
+        assert_eq!(err_stats.providers[0].provider, "openrouter");
     }
 }

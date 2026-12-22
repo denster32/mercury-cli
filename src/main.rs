@@ -15,7 +15,7 @@ use mercury::bench::{self, BenchOptions};
 use mercury::config::{self, Config};
 use mercury::init_wizard;
 use mercury::keys::{self, KeySource};
-use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
+use mercury::logs::{self, LogFilter, LogSource, LogStatus, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
@@ -287,6 +287,21 @@ enum Command {
         /// Only include entries since a relative duration (e.g. 30m, 24h, 7d) or ISO-8601 UTC timestamp.
         #[arg(long)]
         since: Option<String>,
+        /// Only include entries with this status (ok or error).
+        #[arg(long, value_enum)]
+        status: Option<LogStatus>,
+        /// Only include entries from this source (cli or mcp).
+        #[arg(long, value_enum)]
+        source: Option<LogSource>,
+        /// Case-insensitive substring search across prompt, response, error, and error_code.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+        /// Print the raw response text of the most recent matching entry.
+        #[arg(short = 'r', long)]
+        response: bool,
+        /// Extract the first fenced code block from the most recent matching entry's response.
+        #[arg(short = 'x', long)]
+        extract: bool,
         /// Show aggregated call counts, tokens, spend, and fallbacks grouped by provider.
         #[arg(long)]
         stats: bool,
@@ -1658,8 +1673,26 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             action,
             limit,
             since,
+            status,
+            source,
+            query,
+            response,
+            extract,
             stats,
-        } => run_logs(&ctx, action, limit, since.as_deref(), stats),
+        } => run_logs(
+            &ctx,
+            LogsRunArgs {
+                action,
+                limit,
+                since: since.as_deref(),
+                status,
+                source,
+                query: query.as_deref(),
+                response,
+                extract,
+                stats,
+            },
+        ),
         Command::Keys { action } => run_keys(&ctx, action).await,
         Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
@@ -2169,13 +2202,30 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
     })
 }
 
-fn run_logs(
-    ctx: &Ctx,
+struct LogsRunArgs<'a> {
     action: Option<LogsAction>,
     limit: Option<usize>,
-    since: Option<&str>,
+    since: Option<&'a str>,
+    status: Option<LogStatus>,
+    source: Option<LogSource>,
+    query: Option<&'a str>,
+    response: bool,
+    extract: bool,
     stats: bool,
-) -> Result<u8> {
+}
+
+fn run_logs(ctx: &Ctx, args: LogsRunArgs<'_>) -> Result<u8> {
+    let LogsRunArgs {
+        action,
+        limit,
+        since,
+        status,
+        source,
+        query,
+        response,
+        extract,
+        stats,
+    } = args;
     let path = ctx
         .cfg
         .resolve_log_path()?
@@ -2236,6 +2286,9 @@ fn run_logs(
     let filter = LogFilter {
         provider: ctx.g.provider.as_deref(),
         model: ctx.g.model.as_deref(),
+        status,
+        source,
+        query,
         since_ms,
         limit: effective_limit,
     };
@@ -2292,6 +2345,28 @@ fn run_logs(
                 diag.skipped_lines,
                 path.display()
             );
+        }
+        if response || extract {
+            let Some(raw) = filtered
+                .iter()
+                .rev()
+                .find_map(|e| e.response.as_deref().filter(|r| !r.trim().is_empty()))
+            else {
+                let msg = if ctx.cfg.logging.content == config::LogContentMode::None {
+                    "no matching log entry contains a non-empty response (hint: set `[logging] content = \"full\"` or `\"preview\"` to persist responses)"
+                } else {
+                    "no matching log entry contains a non-empty response"
+                };
+                return Err(UsageError::new(msg).into());
+            };
+            if extract {
+                println!("{}", tasks::extract_code(raw));
+            } else if raw.ends_with('\n') {
+                print!("{raw}");
+            } else {
+                println!("{raw}");
+            }
+            return Ok(exit::OK);
         }
         if ctx.g.json {
             let mut obj = serde_json::Map::new();
@@ -2707,10 +2782,48 @@ fn check_usage(
             limit,
             since,
             stats,
+            ..
         } if limit.is_some() || since.is_some() || *stats => match action {
             LogsAction::Path => "logs path cannot be combined with --limit, --since, or --stats",
             LogsAction::Clear => "logs clear cannot be combined with --limit, --since, or --stats",
         },
+        Command::Logs {
+            action: Some(action),
+            status,
+            source,
+            query,
+            response,
+            extract,
+            ..
+        } if status.is_some() || source.is_some() || query.is_some() || *response || *extract => {
+            match action {
+                LogsAction::Path => {
+                    "logs path cannot be combined with --status, --source, --query, --response, or --extract"
+                }
+                LogsAction::Clear => {
+                    "logs clear cannot be combined with --status, --source, --query, --response, or --extract"
+                }
+            }
+        }
+        Command::Logs {
+            response: true,
+            extract: true,
+            ..
+        } => "--response and --extract cannot be combined",
+        Command::Logs {
+            response: true,
+            stats: true,
+            ..
+        } => "--response cannot be combined with --stats",
+        Command::Logs {
+            extract: true,
+            stats: true,
+            ..
+        } => "--extract cannot be combined with --stats",
+        Command::Logs { response: true, .. } if json => {
+            "--response cannot be combined with --json"
+        }
+        Command::Logs { extract: true, .. } if json => "--extract cannot be combined with --json",
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -3427,12 +3540,22 @@ mod tests {
                 action: None,
                 limit: None,
                 since: None,
+                status: None,
+                source: None,
+                query: None,
+                response: false,
+                extract: false,
                 stats: false,
             },
             Command::Logs {
                 action: Some(LogsAction::Clear),
                 limit: None,
                 since: None,
+                status: None,
+                source: None,
+                query: None,
+                response: false,
+                extract: false,
                 stats: false,
             },
         ];
@@ -3647,6 +3770,11 @@ mod tests {
                 action: Some(action.clone()),
                 limit: None,
                 since: None,
+                status: None,
+                source: None,
+                query: None,
+                response: false,
+                extract: false,
                 stats: false,
             };
             let mut stdout = Vec::new();
@@ -3661,18 +3789,33 @@ mod tests {
                     action: Some(action.clone()),
                     limit: Some(5),
                     since: None,
+                    status: None,
+                    source: None,
+                    query: None,
+                    response: false,
+                    extract: false,
                     stats: false,
                 },
                 Command::Logs {
                     action: Some(action.clone()),
                     limit: None,
                     since: Some("24h".into()),
+                    status: None,
+                    source: None,
+                    query: None,
+                    response: false,
+                    extract: false,
                     stats: false,
                 },
                 Command::Logs {
                     action: Some(action.clone()),
                     limit: None,
                     since: None,
+                    status: None,
+                    source: None,
+                    query: None,
+                    response: false,
+                    extract: false,
                     stats: true,
                 },
             ];
@@ -3701,6 +3844,114 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("cannot be combined with --limit, --since, or --stats"));
+            }
+        }
+    }
+
+    #[test]
+    fn logs_validates_new_flag_conflicts() {
+        let mk =
+            |action, status, source, query: Option<&str>, response, extract, stats| Command::Logs {
+                action,
+                limit: None,
+                since: None,
+                status,
+                source,
+                query: query.map(str::to_string),
+                response,
+                extract,
+                stats,
+            };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        // New flags rejected with `logs path` and `logs clear`.
+        for action in [LogsAction::Path, LogsAction::Clear] {
+            let cases = [
+                mk(
+                    Some(action.clone()),
+                    Some(LogStatus::Error),
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                ),
+                mk(
+                    Some(action.clone()),
+                    None,
+                    Some(LogSource::Mcp),
+                    None,
+                    false,
+                    false,
+                    false,
+                ),
+                mk(
+                    Some(action.clone()),
+                    None,
+                    None,
+                    Some("boom"),
+                    false,
+                    false,
+                    false,
+                ),
+                mk(Some(action.clone()), None, None, None, true, false, false),
+                mk(Some(action.clone()), None, None, None, false, true, false),
+            ];
+            for cmd in &cases {
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(std::str::from_utf8(&stderr).unwrap().contains(
+                    "cannot be combined with --status, --source, --query, --response, or --extract"
+                ));
+            }
+        }
+
+        // `-r/--response` and `-x/--extract` conflict with each other, `--stats`, and `--json`.
+        let conflicts = [
+            (
+                mk(None, None, None, None, true, true, false),
+                false,
+                "--response and --extract cannot be combined",
+            ),
+            (
+                mk(None, None, None, None, true, false, true),
+                false,
+                "--response cannot be combined with --stats",
+            ),
+            (
+                mk(None, None, None, None, false, true, true),
+                false,
+                "--extract cannot be combined with --stats",
+            ),
+            (
+                mk(None, None, None, None, true, false, false),
+                true,
+                "--response cannot be combined with --json",
+            ),
+            (
+                mk(None, None, None, None, false, true, false),
+                true,
+                "--extract cannot be combined with --json",
+            ),
+        ];
+        for (cmd, json, expected) in conflicts {
+            stdout.clear();
+            stderr.clear();
+            assert_eq!(
+                check_usage(&cmd, false, json, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            if json {
+                let v: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(v["ok"], false);
+                assert!(v["error"].as_str().unwrap().contains(expected));
+            } else {
+                assert!(std::str::from_utf8(&stderr).unwrap().contains(expected));
             }
         }
     }

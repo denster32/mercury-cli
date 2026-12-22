@@ -18910,3 +18910,195 @@ fn keys_usage_errors_and_loose_permission_warning() {
         assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
     }
 }
+
+#[test]
+fn logs_status_source_query_response_and_extract() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("search_extract.jsonl");
+
+    let cfg_full = dir.path().join("full.toml");
+    std::fs::write(
+        &cfg_full,
+        r#"[logging]
+content = "full"
+"#,
+    )
+    .unwrap();
+    let cfg_none = dir.path().join("none.toml");
+    std::fs::write(
+        &cfg_none,
+        r#"[logging]
+content = "none"
+"#,
+    )
+    .unwrap();
+
+    let entries = [
+        json!({
+            "timestamp": "2026-12-18T10:00:00.000Z",
+            "source": "cli",
+            "provider": "zenmux",
+            "model": "llada",
+            "diffusion": true,
+            "latency_ms": 120,
+            "prompt_tokens": 50,
+            "completion_tokens": 30,
+            "cost_usd": 0.001,
+            "status": "ok",
+            "prompt": "Write a Rust add helper",
+            "response": "Here is the code:\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\nEnjoy!"
+        }),
+        json!({
+            "timestamp": "2026-12-18T10:05:00.000Z",
+            "source": "mcp",
+            "provider": "openrouter",
+            "model": "deepseek",
+            "diffusion": false,
+            "latency_ms": 200,
+            "prompt_tokens": 40,
+            "completion_tokens": 0,
+            "status": "error",
+            "error": "HTTP 429 Too Many Requests",
+            "error_code": "rate_limited",
+            "retryable": true,
+            "http_status": 429
+        }),
+        json!({
+            "timestamp": "2026-12-18T10:10:00.000Z",
+            "source": "mcp",
+            "provider": "zenmux",
+            "model": "llada",
+            "diffusion": true,
+            "latency_ms": 95,
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "cost_usd": 0.0005,
+            "status": "ok",
+            "prompt": "Plain greeting",
+            "response": "\nHello plain world!\n"
+        }),
+    ];
+    let payload: String = entries.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(&log_file, payload).unwrap();
+
+    // 1) --status error
+    let out = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--status", "error", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let list = v["entries"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["error_code"], "rate_limited");
+
+    // 2) --source mcp --status ok
+    let out = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--source", "mcp", "--status", "ok", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let list = v["entries"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["prompt"], "Plain greeting");
+
+    // 3) --query (case-insensitive across prompt, response, error, error_code) + --stats
+    let out = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--query", "RATE_LIMITED", "--stats", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["total"]["calls"], 1);
+    assert_eq!(v["total"]["errors"], 1);
+    assert_eq!(v["providers"][0]["provider"], "openrouter");
+
+    // 4) -r / --response prints raw response of most recent matching entry
+    let out = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--query", "rust add", "-r"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Here is the code:\n```rust\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n```\nEnjoy!\n"
+    );
+
+    // 5) -x / --extract prints first fenced code block
+    let out = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--query", "rust add", "-x"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n"
+    );
+
+    // 6) -x / --extract on unfenced response returns trimmed response text
+    let out = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--extract"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "Hello plain world!\n"
+    );
+
+    // 7) No matching non-empty response exits 2; includes content hint when content = "none"
+    let err_none = mercury(dir.path(), &cfg_none)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--status", "error", "-r"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let stderr_none = String::from_utf8(err_none.stderr).unwrap();
+    assert!(stderr_none.contains("non-empty response"));
+    assert!(stderr_none.contains("content = \"full\""));
+
+    let err_full = mercury(dir.path(), &cfg_full)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--status", "error", "-x"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let stderr_full = String::from_utf8(err_full.stderr).unwrap();
+    assert!(stderr_full.contains("non-empty response"));
+    assert!(!stderr_full.contains("content = \"full\""));
+
+    // 8) Conflict validation exits 2
+    for bad_args in [
+        &["logs", "-r", "-x"][..],
+        &["logs", "-r", "--stats"][..],
+        &["logs", "-x", "--stats"][..],
+        &["logs", "-r", "--json"][..],
+        &["logs", "-x", "--json"][..],
+        &["logs", "--status", "error", "path"][..],
+        &["logs", "--source", "mcp", "clear"][..],
+        &["logs", "--query", "foo", "clear"][..],
+        &["logs", "-r", "path"][..],
+        &["logs", "-x", "clear"][..],
+    ] {
+        mercury(dir.path(), &cfg_full)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(bad_args)
+            .assert()
+            .code(2);
+    }
+}
