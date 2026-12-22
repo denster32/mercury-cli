@@ -280,6 +280,8 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub undo_command: Option<String>,
     pub shutdown: Option<ShutdownRx>,
 }

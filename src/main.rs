@@ -1530,6 +1530,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             base.instructions = ctx.cfg.instructions.clone();
             base.temperature = ctx.g.temperature;
             base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
+            base.require_clean_git = ctx.cfg.require_clean_git;
+            base.undo = ctx.cfg.undo;
             base.shutdown = Some(ctx.shutdown.clone());
             mcp::serve(client, base).await?;
             Ok(exit::OK)

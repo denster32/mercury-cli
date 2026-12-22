@@ -15,7 +15,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 ```
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
-- **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` tools.
+- **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools.
 - **Safe by default.** Shows diffs unless you pass `--write`. `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
@@ -184,7 +184,7 @@ ZENMUX_API_KEY = "your-zenmux-key"
 }
 ```
 
-Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `context`/`code` aliases, `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`, and `-32602` pre-flight validation), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
+Use an absolute `mercury` binary path in `command` if your MCP client runs with a stripped `PATH`, and set `ZENMUX_API_KEY`, `OPENROUTER_API_KEY`, or `MERCURY_LOCAL_URL` in `env`. See [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) for MCP tool schemas (including `context`/`code` aliases, `require_clean_git`/`no_undo` write-safety parameters, `mercury_undo`, `mercury_batch`'s discriminated `oneOf` job schemas and batch-level `fail_fast` / `no_instructions`, and `-32602` pre-flight validation), global flags (`--profile`, `--provider`, `--config`, `--max-cost`), and other clients.
 
 ## Configuration
 

@@ -889,7 +889,8 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_edit",
             "mercury_fill",
             "mercury_generate",
-            "mercury_batch"
+            "mercury_batch",
+            "mercury_undo"
         ]
     );
     assert_eq!(by_id(3)["result"]["isError"], false);
@@ -3680,7 +3681,7 @@ fn mcp_tools_list_declares_additional_properties_false() {
         .clone();
     let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for tool in tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],
@@ -4706,10 +4707,10 @@ fn mcp_profiles_switch_without_leaking_and_reject_unknown() {
             .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
     };
 
-    // All four tools expose `profile` in inputSchema.properties.
+    // All four model-calling tools expose `profile` in inputSchema.properties.
     let tools = by_id(2)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
-    for tool in tools {
+    assert_eq!(tools.len(), 5);
+    for tool in tools.iter().filter(|t| t["name"] != "mercury_undo") {
         assert_eq!(
             tool["inputSchema"]["properties"]["profile"]["type"], "string",
             "tool {} missing string profile property",
@@ -5304,7 +5305,12 @@ fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
             .find(|t| t["name"] == name)
             .unwrap_or_else(|| panic!("tool {name}"))
     };
-    for name in ["mercury_edit", "mercury_fill", "mercury_batch"] {
+    for name in [
+        "mercury_edit",
+        "mercury_fill",
+        "mercury_batch",
+        "mercury_undo",
+    ] {
         assert_eq!(tool(name)["annotations"]["readOnlyHint"], false, "{name}");
         assert_eq!(tool(name)["annotations"]["destructiveHint"], true, "{name}");
     }
@@ -5314,7 +5320,12 @@ fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
     );
     for t in tools {
         assert_eq!(t["outputSchema"]["type"], "object", "{}", t["name"]);
-        assert_eq!(t["annotations"]["openWorldHint"], true, "{}", t["name"]);
+        let expected_open_world = t["name"] != "mercury_undo";
+        assert_eq!(
+            t["annotations"]["openWorldHint"], expected_open_world,
+            "{}",
+            t["name"]
+        );
     }
 
     for (reply, name) in replies[1..].iter().zip([
@@ -18909,4 +18920,380 @@ fn keys_usage_errors_and_loose_permission_warning() {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
     }
+}
+
+#[test]
+fn mcp_require_clean_git_config_and_per_call_guards_all_write_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run_git(&["init", "-q"]);
+    let edit_file = dir.path().join("edit.rs");
+    let fill_file = dir.path().join("fill.rs");
+    let batch_file = dir.path().join("batch.rs");
+    std::fs::write(&edit_file, "fn e() -> i32 { 1 }\n").unwrap();
+    std::fs::write(
+        &fill_file,
+        "fn f() -> i32 {\n    // MERCURY:FILL return 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(&batch_file, "fn b() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "edit.rs", "fill.rs", "batch.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let stub = Stub::start(|req, _| {
+        let text = req.to_string();
+        if text.contains("MERCURY:FILL") {
+            (200, reply("```rust\n    2\n```"))
+        } else {
+            (200, reply("```rust\nfn updated() -> i32 { 2 }\n```"))
+        }
+    });
+
+    // Config with `require_clean_git = true`
+    let strict_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+require_clean_git = true
+
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+diffusion = true
+"#,
+            stub.url
+        ),
+    );
+
+    // Dirty all three tracked files.
+    let dirty_edit = "fn e() -> i32 { 42 }\n";
+    let dirty_fill = "fn f() -> i32 {\n    // MERCURY:FILL return 42\n}\n";
+    let dirty_batch = "fn b() -> i32 { 42 }\n";
+    std::fs::write(&edit_file, dirty_edit).unwrap();
+    std::fs::write(&fill_file, dirty_fill).unwrap();
+    std::fs::write(&batch_file, dirty_batch).unwrap();
+
+    let call_mcp = |cfg_path: &Path, req: Value| -> Value {
+        let out = mercury(dir.path(), cfg_path)
+            .env("XDG_STATE_HOME", state_dir.path())
+            .arg("mcp")
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap()
+    };
+
+    // 1. With `require_clean_git = true` in config, write=true refuses dirty targets for edit/fill/batch without calling the model.
+    for (id, name, arguments, expected_file) in [
+        (
+            1,
+            "mercury_edit",
+            json!({"files": ["edit.rs"], "instruction": "update", "write": true}),
+            "edit.rs",
+        ),
+        (
+            2,
+            "mercury_fill",
+            json!({"file": "fill.rs", "write": true}),
+            "fill.rs",
+        ),
+        (
+            3,
+            "mercury_batch",
+            json!({"jobs": [{"op": "edit", "file": "batch.rs", "instruction": "update"}], "write": true}),
+            "batch.rs",
+        ),
+    ] {
+        let reply = call_mcp(
+            &strict_cfg,
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains(expected_file) && text.contains("--require-clean-git"),
+            "{name} should name dirty path {expected_file}: {text}"
+        );
+    }
+    assert_eq!(
+        stub.count(),
+        0,
+        "dirty targets must be refused before model calls"
+    );
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), dirty_edit);
+    assert_eq!(std::fs::read_to_string(&fill_file).unwrap(), dirty_fill);
+    assert_eq!(std::fs::read_to_string(&batch_file).unwrap(), dirty_batch);
+
+    // 2. dry_run=true and diff-only (write=false) bypass clean-git guard even on dirty files.
+    let dry_reply = call_mcp(
+        &strict_cfg,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "mercury_edit", "arguments": {"files": ["edit.rs"], "instruction": "update", "write": true, "dry_run": true}}}),
+    );
+    assert_eq!(dry_reply["result"]["isError"], false, "{dry_reply}");
+    assert_eq!(stub.count(), 0);
+
+    let diff_reply = call_mcp(
+        &strict_cfg,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "mercury_edit", "arguments": {"files": ["edit.rs"], "instruction": "update", "write": false}}}),
+    );
+    assert_eq!(diff_reply["result"]["isError"], false, "{diff_reply}");
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), dirty_edit);
+    let calls_after_diff = stub.count();
+    assert_eq!(calls_after_diff, 1);
+
+    // 3. Per-call `require_clean_git: true` enforces the guard even when config has `require_clean_git = false`.
+    let loose_cfg = stub_config(dir.path(), &stub.url);
+    for (id, name, arguments, expected_file) in [
+        (
+            20,
+            "mercury_edit",
+            json!({"files": ["edit.rs"], "instruction": "update", "write": true, "require_clean_git": true}),
+            "edit.rs",
+        ),
+        (
+            21,
+            "mercury_fill",
+            json!({"file": "fill.rs", "write": true, "require_clean_git": true}),
+            "fill.rs",
+        ),
+        (
+            22,
+            "mercury_batch",
+            json!({"jobs": [{"op": "edit", "file": "batch.rs", "instruction": "update"}], "write": true, "require_clean_git": true}),
+            "batch.rs",
+        ),
+    ] {
+        let reply = call_mcp(
+            &loose_cfg,
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains(expected_file), "{name}: {text}");
+    }
+    assert_eq!(stub.count(), calls_after_diff);
+
+    // 4. Clean targets succeed even with `require_clean_git = true`.
+    run_git(&["checkout", "--", "edit.rs"]);
+    let ok_reply = call_mcp(
+        &strict_cfg,
+        json!({"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "mercury_edit", "arguments": {"files": ["edit.rs"], "instruction": "update", "write": true}}}),
+    );
+    assert_eq!(ok_reply["result"]["isError"], false, "{ok_reply}");
+    assert_eq!(
+        std::fs::read_to_string(&edit_file).unwrap(),
+        "fn updated() -> i32 { 2 }\n"
+    );
+}
+
+#[test]
+fn mcp_undo_records_snapshots_and_supports_dry_run_drift_force_and_no_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|req, _| {
+        let text = req.to_string();
+        if text.contains("MERCURY:FILL") {
+            (200, reply("```rust\n    99\n```"))
+        } else {
+            (200, reply("```rust\nfn v() -> i32 { 2 }\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let call_mcp = |cfg_path: &Path, req: Value| -> Value {
+        let out = mercury(dir.path(), cfg_path)
+            .env("XDG_STATE_HOME", state_dir.path())
+            .arg("mcp")
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap()
+    };
+
+    // Fetch mercury_undo outputSchema from tools/list.
+    let list_reply = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}),
+    );
+    let undo_schema = list_reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_undo")
+        .expect("mercury_undo tool present")["outputSchema"]
+        .clone();
+
+    // 1. `mercury_edit` write -> `mercury_undo` dry_run -> drift refusal -> `force: true` -> consumed.
+    let f = dir.path().join("v.rs");
+    let orig = "fn v() -> i32 { 1 }\n";
+    std::fs::write(&f, orig).unwrap();
+
+    let edit_reply = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "mercury_edit", "arguments": {"files": ["v.rs"], "instruction": "return 2", "write": true}}}),
+    );
+    assert_eq!(edit_reply["result"]["isError"], false, "{edit_reply}");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn v() -> i32 { 2 }\n"
+    );
+
+    let dry_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {"dry_run": true}}}),
+    );
+    assert_eq!(dry_undo["result"]["isError"], false, "{dry_undo}");
+    let dry_sc = &dry_undo["result"]["structuredContent"];
+    assert_matches_schema(dry_sc, &undo_schema, "mercury_undo_dry_run");
+    assert_eq!(dry_sc["ok"], true);
+    assert_eq!(dry_sc["dry_run"], true);
+    assert_eq!(dry_sc["command"], "edit");
+    assert_eq!(dry_sc["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "fn v() -> i32 { 2 }\n"
+    );
+
+    // External modification triggers drift refusal without force=true.
+    let manual = "fn v() -> i32 { 777 }\n";
+    std::fs::write(&f, manual).unwrap();
+    let drift_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {}}}),
+    );
+    assert_eq!(drift_undo["result"]["isError"], true, "{drift_undo}");
+    assert!(drift_undo["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("changed since mercury wrote them"));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), manual);
+
+    // `force: true` overrides drift and consumes the snapshot.
+    let force_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {"force": true}}}),
+    );
+    assert_eq!(force_undo["result"]["isError"], false, "{force_undo}");
+    let force_sc = &force_undo["result"]["structuredContent"];
+    assert_matches_schema(force_sc, &undo_schema, "mercury_undo_force");
+    assert_eq!(force_sc["ok"], true);
+    assert_eq!(force_sc["dry_run"], false);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+
+    // Second undo fails because the snapshot was consumed.
+    let empty_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {}}}),
+    );
+    assert_eq!(empty_undo["result"]["isError"], true, "{empty_undo}");
+    assert!(empty_undo["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no undo snapshot found"));
+
+    // 2. `mercury_fill` and `mercury_batch` also record snapshots restored by `mercury_undo`.
+    let fill_file = dir.path().join("fill.rs");
+    let fill_orig = "fn hole() -> i32 {\n    // MERCURY:FILL return 99\n}\n";
+    std::fs::write(&fill_file, fill_orig).unwrap();
+    let fill_reply = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "mercury_fill", "arguments": {"file": "fill.rs", "write": true}}}),
+    );
+    assert_eq!(fill_reply["result"]["isError"], false, "{fill_reply}");
+    let fill_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {}}}),
+    );
+    assert_eq!(fill_undo["result"]["isError"], false, "{fill_undo}");
+    assert_eq!(fill_undo["result"]["structuredContent"]["command"], "fill");
+    assert_eq!(std::fs::read_to_string(&fill_file).unwrap(), fill_orig);
+
+    let batch_reply = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "mercury_batch", "arguments": {"jobs": [{"op": "edit", "file": "v.rs", "instruction": "return 2"}], "write": true}}}),
+    );
+    assert_eq!(batch_reply["result"]["isError"], false, "{batch_reply}");
+    let batch_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {}}}),
+    );
+    assert_eq!(batch_undo["result"]["isError"], false, "{batch_undo}");
+    assert_eq!(
+        batch_undo["result"]["structuredContent"]["command"],
+        "batch"
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), orig);
+
+    // 3. `no_undo: true` per-call and `undo = false` in config skip snapshot creation.
+    let no_undo_reply = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "mercury_edit", "arguments": {"files": ["v.rs"], "instruction": "return 2", "write": true, "no_undo": true}}}),
+    );
+    assert_eq!(no_undo_reply["result"]["isError"], false, "{no_undo_reply}");
+    let after_no_undo = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {}}}),
+    );
+    assert_eq!(after_no_undo["result"]["isError"], true, "{after_no_undo}");
+
+    let no_undo_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+undo = false
+
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+diffusion = true
+"#,
+            stub.url
+        ),
+    );
+    std::fs::write(&f, orig).unwrap();
+    let cfg_no_undo_reply = call_mcp(
+        &no_undo_cfg,
+        json!({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "mercury_edit", "arguments": {"files": ["v.rs"], "instruction": "return 2", "write": true}}}),
+    );
+    assert_eq!(
+        cfg_no_undo_reply["result"]["isError"], false,
+        "{cfg_no_undo_reply}"
+    );
+    let after_cfg_no_undo = call_mcp(
+        &no_undo_cfg,
+        json!({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {}}}),
+    );
+    assert_eq!(
+        after_cfg_no_undo["result"]["isError"], true,
+        "{after_cfg_no_undo}"
+    );
+
+    // 4. Invalid / unknown params on `mercury_undo` return JSON-RPC -32602.
+    let bad_args = call_mcp(
+        &cfg,
+        json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "mercury_undo", "arguments": {"extra": true}}}),
+    );
+    assert_eq!(bad_args["error"]["code"], -32602, "{bad_args}");
 }
