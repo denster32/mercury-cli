@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::keys::KeySource;
 use crate::UsageError;
 
 /// One OpenAI-compatible endpoint.
@@ -53,11 +54,21 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// Resolve the active API key and its source (`env` takes precedence over `keys.json`).
+    pub fn api_key_with_source(&self) -> Option<(String, KeySource)> {
+        let name = self.api_key_env.as_deref()?;
+        if let Some(val) = env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+            return Some((val, KeySource::Env));
+        }
+        crate::keys::lookup_key(name).map(|v| (v, KeySource::Store))
+    }
+
     pub fn api_key(&self) -> Option<String> {
-        self.api_key_env
-            .as_ref()
-            .and_then(|name| env::var(name).ok())
-            .filter(|v| !v.trim().is_empty())
+        self.api_key_with_source().map(|(v, _)| v)
+    }
+
+    pub fn api_key_source(&self) -> Option<KeySource> {
+        self.api_key_with_source().map(|(_, src)| src)
     }
 
     /// A provider is usable when it needs no key, or its key is present.
@@ -114,10 +125,13 @@ impl ProviderReadiness {
                 "not_configured",
                 "set MERCURY_LOCAL_URL or add [providers.local] in config".to_string(),
             )),
-            Self::MissingKey => Some((
-                "missing_key",
-                format!("set ${}", provider.api_key_env.as_deref().unwrap_or("")),
-            )),
+            Self::MissingKey => {
+                let var = provider.api_key_env.as_deref().unwrap_or("");
+                Some((
+                    "missing_key",
+                    format!("set ${var} or run `mercury keys set {var}`"),
+                ))
+            }
         }
     }
 }
@@ -324,6 +338,54 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Partial `[cache]` table from a config file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfigOverride {
+    /// Enable or disable the opt-in disk response cache (default: false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Override cache directory path (default: `$XDG_CACHE_HOME/mercury/responses` or `$HOME/.cache/mercury/responses`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Cache entry TTL in seconds (default: 1_209_600 = 14 days; 0 disables expiration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl CacheConfigOverride {
+    fn merge(&mut self, over: Self) {
+        if over.enabled.is_some() {
+            self.enabled = over.enabled;
+        }
+        if over.dir.is_some() {
+            self.dir = over.dir;
+        }
+        if over.ttl_secs.is_some() {
+            self.ttl_secs = over.ttl_secs;
+        }
+    }
+}
+
+/// Resolved disk response cache configuration.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    pub ttl_secs: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            ttl_secs: crate::cache::DEFAULT_CACHE_TTL_SECS,
+        }
+    }
+}
+
 /// On-disk config file shape. Every field is optional so files can be partial.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -343,6 +405,9 @@ pub struct ConfigFile {
     /// Append-only JSONL request log settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<LoggingConfigOverride>,
+    /// Opt-in disk response cache settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheConfigOverride>,
     /// Persistent project or user instructions appended to system prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -390,6 +455,7 @@ pub struct Config {
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
     pub logging: LoggingConfig,
+    pub cache: CacheConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -423,7 +489,7 @@ fn normalize_env_value(val: Option<String>) -> Option<String> {
     val.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     normalize_env_value(env::var(name).ok())
 }
 
@@ -447,6 +513,21 @@ pub fn no_log_env() -> bool {
 
 fn log_file_env() -> Option<String> {
     non_empty_env("MERCURY_LOG_FILE")
+}
+
+/// Parses `MERCURY_CACHE` as an optional boolean (`1`/`true`/`yes`/`on` => `Some(true)`,
+/// `0`/`false`/`no`/`off` => `Some(false)`, unset or empty => `None`).
+pub fn cache_env() -> Option<bool> {
+    let val = non_empty_env("MERCURY_CACHE")?;
+    match val.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn cache_dir_env() -> Option<String> {
+    non_empty_env("MERCURY_CACHE_DIR")
 }
 
 /// Returns true when a USD budget limit is a finite number strictly greater than 0.
@@ -595,6 +676,12 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
             None => base.logging = Some(over_logging),
         }
     }
+    if let Some(over_cache) = over.cache {
+        match &mut base.cache {
+            Some(base_cache) => base_cache.merge(over_cache),
+            None => base.cache = Some(over_cache),
+        }
+    }
     if over.instructions.is_some() || over.instructions_file.is_some() {
         base.instructions = over.instructions;
         base.instructions_file = over.instructions_file;
@@ -615,38 +702,45 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
+pub(crate) fn home_dir_with<F>(get_var: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    normalize_env_value(get_var("HOME"))
+        .or_else(|| normalize_env_value(get_var("USERPROFILE")))
         .map(PathBuf::from)
+}
+
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    home_dir_with(|name| env::var(name).ok())
+}
+
+pub(crate) fn xdg_config_dir_with<F>(get_var: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(xdg) = normalize_env_value(get_var("XDG_CONFIG_HOME")) {
+        return Some(PathBuf::from(xdg));
+    }
+    home_dir_with(get_var).map(|home| home.join(".config"))
+}
+
+pub(crate) fn xdg_config_dir() -> Option<PathBuf> {
+    xdg_config_dir_with(|name| env::var(name).ok())
 }
 
 pub fn global_config_path() -> Option<PathBuf> {
     if let Some(p) = mercury_config_env() {
         return Some(p);
     }
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury").join("config.toml"));
-        }
-    }
-    let home = home_dir()?;
-    Some(home.join(".config").join("mercury").join("config.toml"))
+    Some(xdg_config_dir()?.join("mercury").join("config.toml"))
 }
 
 /// Default state directory following `XDG_STATE_HOME` or `$HOME/.local/state/mercury`
 /// (`%USERPROFILE%\.local\state\mercury` on Windows).
 pub fn default_state_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("mercury"));
-        }
+    if let Some(xdg) = non_empty_env("XDG_STATE_HOME") {
+        return Some(PathBuf::from(xdg).join("mercury"));
     }
     let home = home_dir()?;
     Some(home.join(".local").join("state").join("mercury"))
@@ -667,6 +761,26 @@ pub fn default_log_path() -> Option<PathBuf> {
         }
     }
     default_state_dir().map(|dir| dir.join("logs.jsonl"))
+}
+
+/// Default response cache directory following `MERCURY_CACHE_DIR`,
+/// `XDG_CACHE_HOME`, or `$HOME/.cache/mercury/responses`
+/// (`%USERPROFILE%\.cache\mercury\responses` on Windows).
+pub fn default_cache_dir() -> Option<PathBuf> {
+    if let Ok(p) = env::var("MERCURY_CACHE_DIR") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("mercury").join("responses"));
+        }
+    }
+    let home = home_dir()?;
+    Some(home.join(".cache").join("mercury").join("responses"))
 }
 
 pub fn find_project_config(start: &Path) -> Option<PathBuf> {
@@ -757,6 +871,17 @@ fn resolve_layer_paths(cfg: &mut ConfigFile, base_dir: Option<&Path>) -> Result<
             }
         }
     }
+    if let Some(cache) = cfg.cache.as_mut() {
+        if let Some(raw_dir) = cache.dir.as_ref() {
+            let raw = raw_dir.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                cache.dir = None;
+            } else {
+                cache.dir = Some(resolve_config_path(trimmed, base_dir, "[cache].dir")?);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -802,6 +927,21 @@ fn record_layer_sources(
         }
         if logging.max_chars.is_some() {
             setting_sources.insert("logging.max_chars".to_string(), source);
+        }
+    }
+    if let Some(cache) = &file.cache {
+        if cache.enabled.is_some() {
+            setting_sources.insert("cache.enabled".to_string(), source);
+        }
+        if let Some(d) = &cache.dir {
+            if d.as_os_str().is_empty() {
+                setting_sources.insert("cache.dir".to_string(), ConfigSource::Preset);
+            } else {
+                setting_sources.insert("cache.dir".to_string(), source);
+            }
+        }
+        if cache.ttl_secs.is_some() {
+            setting_sources.insert("cache.ttl_secs".to_string(), source);
         }
     }
     if file.instructions.is_some() || file.instructions_file.is_some() {
@@ -935,6 +1075,9 @@ impl Config {
             "logging.path",
             "logging.content",
             "logging.max_chars",
+            "cache.enabled",
+            "cache.dir",
+            "cache.ttl_secs",
         ] {
             setting_sources.insert(key.to_string(), ConfigSource::Preset);
         }
@@ -1025,6 +1168,21 @@ impl Config {
             logging.path = Some(resolve_config_path(p, None, "MERCURY_LOG_FILE")?);
             setting_sources.insert("logging.path".to_string(), ConfigSource::Env);
         }
+        let cache_over = merged.cache.unwrap_or_default();
+        let cache_defaults = CacheConfig::default();
+        let mut cache = CacheConfig {
+            enabled: cache_over.enabled.unwrap_or(cache_defaults.enabled),
+            dir: cache_over.dir.filter(|p| !p.as_os_str().is_empty()),
+            ttl_secs: cache_over.ttl_secs.unwrap_or(cache_defaults.ttl_secs),
+        };
+        if let Some(enabled) = cache_env() {
+            cache.enabled = enabled;
+            setting_sources.insert("cache.enabled".to_string(), ConfigSource::Env);
+        }
+        if let Some(d) = cache_dir_env() {
+            cache.dir = Some(resolve_config_path(&d, None, "MERCURY_CACHE_DIR")?);
+            setting_sources.insert("cache.dir".to_string(), ConfigSource::Env);
+        }
         let instructions_file = match merged
             .instructions_file
             .as_deref()
@@ -1069,6 +1227,7 @@ impl Config {
             concurrency: merged.concurrency.unwrap_or(8).max(1),
             max_cost_usd: merged.max_cost_usd,
             logging,
+            cache,
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             require_clean_git: merged.require_clean_git.unwrap_or(false),
@@ -1100,6 +1259,29 @@ impl Config {
             }
         }
         Ok(default_log_path())
+    }
+
+    /// Resolve the effective response cache directory:
+    /// `MERCURY_CACHE_DIR` > `[cache].dir` > `$XDG_CACHE_HOME/mercury/responses` > `$HOME/.cache/mercury/responses`.
+    pub fn resolve_cache_dir(&self) -> Result<Option<PathBuf>> {
+        if let Ok(p) = env::var("MERCURY_CACHE_DIR") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(resolve_config_path(
+                    trimmed,
+                    None,
+                    "MERCURY_CACHE_DIR",
+                )?));
+            }
+        }
+        if let Some(p) = &self.cache.dir {
+            let raw = p.to_string_lossy();
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(resolve_config_path(trimmed, None, "[cache].dir")?));
+            }
+        }
+        Ok(default_cache_dir())
     }
 
     pub fn is_local_configured(&self) -> bool {
@@ -1172,7 +1354,7 @@ impl Config {
             let p = self.get_provider(name)?;
             if !p.is_ready() {
                 bail!(
-                    "provider `{name}` needs ${} to be set",
+                    "provider `{name}` needs ${} to be set (or run `mercury keys set {name}`)",
                     p.api_key_env.as_deref().unwrap_or("?")
                 );
             }
@@ -1190,9 +1372,10 @@ impl Config {
             .collect();
         if list.is_empty() {
             bail!(
-                "no provider is ready. Set ZENMUX_API_KEY (hosted diffusion LLM), \
-                 OPENROUTER_API_KEY (fast fallback), or MERCURY_LOCAL_URL for a local \
-                 server. Run `mercury doctor` for details."
+                "no provider is ready. Run `mercury keys set zenmux` (hosted diffusion LLM) \
+                 or `mercury keys set openrouter` (fast fallback), or set ZENMUX_API_KEY, \
+                 OPENROUTER_API_KEY, or MERCURY_LOCAL_URL for a local server. Run `mercury doctor` \
+                 for details."
             );
         }
         Ok(list)
@@ -1228,6 +1411,7 @@ impl Config {
                     .iter()
                     .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|f| (f.to_string(), *v)))
                     .collect();
+                let api_key_source = p.api_key_source();
                 let report = ProviderReport {
                     name: name.clone(),
                     source: self
@@ -1239,7 +1423,8 @@ impl Config {
                     model: p.model.clone(),
                     diffusion: p.diffusion,
                     api_key_env: p.api_key_env.clone(),
-                    api_key_set: p.api_key().is_some(),
+                    api_key_set: api_key_source.is_some(),
+                    api_key_source,
                     ready: self.is_provider_ready(name),
                     price_in_per_mtok: p.price_in_per_mtok,
                     price_out_per_mtok: p.price_out_per_mtok,
@@ -1370,6 +1555,8 @@ pub struct ProviderReport {
     pub diffusion: bool,
     pub api_key_env: Option<String>,
     pub api_key_set: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_source: Option<KeySource>,
     pub ready: bool,
     pub price_in_per_mtok: Option<f64>,
     pub price_out_per_mtok: Option<f64>,
@@ -1655,7 +1842,7 @@ pub const STARTER_CONFIG: &str = r#"# Mercury config. Every provider is an OpenA
 # Built-in presets: local, zenmux, openrouter. Entries here override or extend them.
 
 # Provider used when --provider is not given. "auto" tries `fallback` in order,
-# skipping providers whose API key env var is unset.
+# skipping providers whose API key is not set (via `mercury keys set <provider>` or env var).
 default = "auto"
 # fallback = ["local", "zenmux", "openrouter"]
 
@@ -2463,6 +2650,80 @@ instructions = "  Keep functions small. "
     }
 
     #[test]
+    fn home_dir_with_trims_and_falls_back_to_userprofile() {
+        let padded_home = |name: &str| match name {
+            "HOME" => Some("  /home/alice \t".to_string()),
+            "USERPROFILE" => Some("C:\\Users\\Alice".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            home_dir_with(padded_home),
+            Some(PathBuf::from("/home/alice"))
+        );
+
+        let blank_home_with_userprofile = |name: &str| match name {
+            "HOME" => Some("   \n\t ".to_string()),
+            "USERPROFILE" => Some("  C:\\Users\\Alice  ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            home_dir_with(blank_home_with_userprofile),
+            Some(PathBuf::from("C:\\Users\\Alice"))
+        );
+
+        let all_blank = |name: &str| match name {
+            "HOME" => Some("   ".to_string()),
+            "USERPROFILE" => Some("".to_string()),
+            _ => None,
+        };
+        assert_eq!(home_dir_with(all_blank), None);
+        assert_eq!(home_dir_with(|_| None), None);
+    }
+
+    #[test]
+    fn xdg_config_dir_with_trims_and_falls_back() {
+        let padded_xdg = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("  /custom/xdg  ".to_string()),
+            "HOME" => Some("/home/alice".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_dir_with(padded_xdg),
+            Some(PathBuf::from("/custom/xdg"))
+        );
+
+        let blank_xdg_with_home = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("  \t\n ".to_string()),
+            "HOME" => Some("  /home/alice ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_dir_with(blank_xdg_with_home),
+            Some(PathBuf::from("/home/alice").join(".config"))
+        );
+
+        let blank_xdg_and_home_with_userprofile = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("   ".to_string()),
+            "HOME" => Some("".to_string()),
+            "USERPROFILE" => Some(" C:\\Users\\Alice ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_config_dir_with(blank_xdg_and_home_with_userprofile),
+            Some(PathBuf::from("C:\\Users\\Alice").join(".config"))
+        );
+
+        let all_blank = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some("   ".to_string()),
+            "HOME" => Some("   ".to_string()),
+            "USERPROFILE" => Some("\t".to_string()),
+            _ => None,
+        };
+        assert_eq!(xdg_config_dir_with(all_blank), None);
+        assert_eq!(xdg_config_dir_with(|_| None), None);
+    }
+
+    #[test]
     fn max_cost_usd_rejects_non_positive_and_non_finite() {
         for raw in [
             "max_cost_usd = 0",
@@ -2667,7 +2928,7 @@ fallback = []
                 .unready_status(&cfg.providers["needs_key"]),
             Some((
                 "missing_key",
-                "set $MERCURY_TEST_SURELY_UNSET_READINESS_KEY".to_string()
+                "set $MERCURY_TEST_SURELY_UNSET_READINESS_KEY or run `mercury keys set MERCURY_TEST_SURELY_UNSET_READINESS_KEY`".to_string()
             ))
         );
 
