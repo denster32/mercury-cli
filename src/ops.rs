@@ -236,7 +236,7 @@ impl VerifyOptions {
 /// `SIGINT`, `143` for `SIGTERM`) once a termination signal is received.
 pub type ShutdownRx = watch::Receiver<Option<u8>>;
 
-pub(crate) fn signal_label(code: u8) -> &'static str {
+pub fn signal_label(code: u8) -> &'static str {
     match code {
         130 => "SIGINT",
         143 => "SIGTERM",
@@ -248,7 +248,7 @@ pub(crate) fn shutdown_signal(rx: Option<&ShutdownRx>) -> Option<u8> {
     rx.and_then(|r| *r.borrow())
 }
 
-pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
+pub async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
     match rx.as_mut() {
         Some(rx) => {
             if let Some(code) = *rx.borrow() {
@@ -270,6 +270,7 @@ pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub write: bool,
+    pub check_duplicates: bool,
     pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
@@ -363,7 +364,7 @@ pub struct FileReport {
     #[serde(skip)]
     pub new_content: Option<String>,
     #[serde(skip)]
-    original: Option<String>,
+    pub(crate) original: Option<String>,
 }
 
 impl FileReport {
@@ -1250,14 +1251,17 @@ where
     F: FnMut(I::Item) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    run_unordered_in_order_with_progress(items, concurrency, f, None::<fn(usize, &T)>).await
+    run_unordered_in_order_with_progress(items, concurrency, None, f, None::<fn(usize, &T)>).await
 }
 
 /// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
 /// each future resolves in completion order before restoring input order.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
     items: I,
     concurrency: usize,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_complete: Option<P>,
 ) -> Vec<T>
@@ -1274,12 +1278,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1305,6 +1318,7 @@ where
         items,
         concurrency,
         stop,
+        None,
         f,
         on_skip,
         None::<fn(usize, &T)>,
@@ -1314,10 +1328,13 @@ where
 
 /// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
 /// as each item resolves in completion order, including skipped items.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_skip: S,
     mut on_complete: Option<P>,
@@ -1340,12 +1357,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1618,7 +1644,23 @@ pub(crate) async fn commit_staged_writes(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
 ) -> Option<VerifyReport> {
-    commit_staged_writes_with(entries, opts, |path, content| {
+    commit_staged_writes_with(entries, opts, None, |path, content| {
+        Box::pin(write_atomic(path, content))
+    })
+    .await
+}
+
+/// Write only the selected staged file changes atomically, run post-write
+/// verification if enabled and at least one file was written, roll back every
+/// written file on verification failure, and update each `FileReport`.
+pub async fn commit_selected_writes(
+    entries: &mut [(&Path, &mut FileReport)],
+    selected: &[bool],
+    opts: &RunOptions,
+) -> Option<VerifyReport> {
+    let mut commit_opts = opts.clone();
+    commit_opts.write = true;
+    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
         Box::pin(write_atomic(path, content))
     })
     .await
@@ -1627,6 +1669,7 @@ pub(crate) async fn commit_staged_writes(
 async fn commit_staged_writes_with<F>(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
+    selected: Option<&[bool]>,
     writer: F,
 ) -> Option<VerifyReport>
 where
@@ -1639,7 +1682,11 @@ where
     let to_write: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, (_, report))| report.ok && report.changed)
+        .filter(|(i, (_, report))| {
+            report.ok
+                && report.changed
+                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
+        })
         .map(|(i, _)| i)
         .collect();
     if to_write.is_empty() {
@@ -1949,7 +1996,7 @@ where
 {
     let started = Instant::now();
     // Writing one file from two jobs would race; refuse the later duplicates.
-    let dups = if opts.write {
+    let dups = if opts.write || opts.check_duplicates {
         match normalized_paths {
             Some(normalized) if normalized.len() == jobs.len() => {
                 let paths: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
@@ -1968,6 +2015,7 @@ where
     let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
         0..jobs.len(),
         concurrency,
+        opts.shutdown.clone(),
         |i| {
             let dup = dups[i].clone();
             let sem = Arc::clone(&sem);
@@ -2014,10 +2062,12 @@ where
             .map(|j| j.path.as_path())
             .zip(files.iter_mut())
             .collect();
-        commit_staged_writes_with(&mut entries, opts, writer).await
+        commit_staged_writes_with(&mut entries, opts, None, writer).await
     };
 
-    let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
+        && files.iter().all(|f| f.ok)
+        && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
         dry_run: opts.dry_run,
@@ -2029,6 +2079,8 @@ where
 }
 
 const MAX_CONTEXT_FILES: usize = 64;
+/// Maximum number of files expanded from target directories or globs by default.
+pub const MAX_TARGET_FILES: usize = MAX_CONTEXT_FILES;
 const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
@@ -2036,7 +2088,7 @@ fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
-fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| matches!(s, ".git" | ".hg" | ".svn" | "target" | "node_modules"))
 }
@@ -2185,6 +2237,32 @@ pub struct ContextOptions {
     pub include_ignored: bool,
 }
 
+/// Options controlling how [`expand_targets`] expands target directories and globs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetOptions {
+    /// When true, include `.gitignore`-ignored and hidden files when expanding
+    /// directories and globs (VCS/build noise directories in `is_skipped_dir`
+    /// and `max_expanded_files` still apply).
+    pub include_ignored: bool,
+    /// When `Some(marker)`, directory and glob expansion skips files that do
+    /// not contain `marker` (and errors if zero expanded files contain it).
+    /// Explicitly named literal files are kept even without the marker.
+    pub fill_marker: Option<String>,
+    /// Maximum number of files pulled in by directory/glob expansion
+    /// (explicit literal files are not counted).
+    pub max_expanded_files: usize,
+}
+
+impl Default for TargetOptions {
+    fn default() -> Self {
+        Self {
+            include_ignored: false,
+            fill_marker: None,
+            max_expanded_files: MAX_TARGET_FILES,
+        }
+    }
+}
+
 /// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
 /// When `allow_dot_wildcards` is false, wildcard segments do not match leading `.`
 /// unless the glob segment explicitly starts with `.`.
@@ -2192,6 +2270,7 @@ fn glob_to_regex(
     rel_glob: &str,
     raw_pattern: &Path,
     allow_dot_wildcards: bool,
+    scope: &str,
 ) -> Result<regex_lite::Regex> {
     let segments: Vec<&str> = rel_glob.split('/').collect();
     let mut re = String::with_capacity(rel_glob.len() * 2 + 2);
@@ -2225,7 +2304,7 @@ fn glob_to_regex(
     re.push('$');
     regex_lite::Regex::new(&re).map_err(|e| {
         UsageError::new(format!(
-            "invalid context glob pattern `{}`: {e}",
+            "invalid {scope} glob pattern `{}`: {e}",
             raw_pattern.display()
         ))
         .into()
@@ -2240,6 +2319,7 @@ fn compile_segment_regex(
     seg: &str,
     raw_pattern: &Path,
     allow_dot_wildcards: bool,
+    scope: &str,
 ) -> Result<regex_lite::Regex> {
     let mut re = String::with_capacity(seg.len() * 2 + 2);
     re.push('^');
@@ -2252,7 +2332,7 @@ fn compile_segment_regex(
     re.push('$');
     regex_lite::Regex::new(&re).map_err(|e| {
         UsageError::new(format!(
-            "invalid context glob pattern `{}`: {e}",
+            "invalid {scope} glob pattern `{}`: {e}",
             raw_pattern.display()
         ))
         .into()
@@ -2272,15 +2352,16 @@ struct GlobPlan {
 impl GlobPlan {
     #[cfg(test)]
     fn compile(rel_glob: &str, raw_pattern: &Path) -> Result<Self> {
-        Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false)
+        Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false, "context")
     }
 
     fn compile_with_dot_wildcards(
         rel_glob: &str,
         raw_pattern: &Path,
         allow_dot_wildcards: bool,
+        scope: &str,
     ) -> Result<Self> {
-        let regex = glob_to_regex(rel_glob, raw_pattern, allow_dot_wildcards)?;
+        let regex = glob_to_regex(rel_glob, raw_pattern, allow_dot_wildcards, scope)?;
         let segments: Vec<&str> = rel_glob.split('/').collect();
         let first_double_star = segments.iter().position(|&seg| seg == "**");
         let max_depth = first_double_star.is_none().then_some(segments.len());
@@ -2298,6 +2379,7 @@ impl GlobPlan {
                 seg,
                 raw_pattern,
                 allow_dot_wildcards,
+                scope,
             )?);
         }
 
@@ -2307,7 +2389,12 @@ impl GlobPlan {
                 let last_dir_end = segments.len().saturating_sub(1);
                 for &seg in segments[..last_dir_end].iter().skip(ds_idx + 1) {
                     if is_dot_segment(seg) {
-                        hidden_dir_matchers.push(compile_segment_regex(seg, raw_pattern, false)?);
+                        hidden_dir_matchers.push(compile_segment_regex(
+                            seg,
+                            raw_pattern,
+                            false,
+                            scope,
+                        )?);
                     }
                 }
             }
@@ -2329,12 +2416,14 @@ enum ExpandedOutcome {
     Matched,
     SkippedNonText,
     SkippedUnreadable,
+    SkippedUnmarked,
 }
 
 #[derive(Default)]
 struct WalkStats {
     matched: usize,
     skipped_non_text: usize,
+    skipped_unmarked: usize,
 }
 
 enum ZeroMatchReason {
@@ -2404,13 +2493,13 @@ fn build_context_walker(
     builder
 }
 
-enum TextPrefixOutcome {
+pub(crate) enum TextPrefixOutcome {
     Text { file: std::fs::File, buf: Vec<u8> },
     NonText,
     Unreadable,
 }
 
-fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
+pub(crate) fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     let Ok(mut file) = std::fs::File::open(path) else {
         return TextPrefixOutcome::Unreadable;
     };
@@ -2512,13 +2601,14 @@ fn diagnose_zero_match(
 }
 
 fn format_zero_match_error(
+    scope: &str,
     kind: &str,
     verb: &str,
     target: &Path,
     reason: ZeroMatchReason,
 ) -> String {
     let base = format!(
-        "context {kind} `{}` {verb} no readable text files",
+        "{scope} {kind} `{}` {verb} no readable text files",
         target.display()
     );
     match reason {
@@ -2534,6 +2624,161 @@ fn format_zero_match_error(
             format!("{base} (files were excluded as hidden dotfiles; pass --include-ignored to include them)")
         }
     }
+}
+
+trait PathExpansionCollector {
+    fn scope(&self) -> &'static str;
+
+    fn fill_marker(&self) -> Option<&str> {
+        None
+    }
+
+    fn len(&self) -> usize;
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()>;
+
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome>;
+
+    fn sort_group(&mut self, start: usize);
+
+    #[cfg(test)]
+    fn record_visited(&mut self, _path: &Path) {}
+}
+
+fn walk_dir<C: PathExpansionCollector>(
+    collector: &mut C,
+    root: &Path,
+    strip_dot_prefix: bool,
+    plan: Option<&GlobPlan>,
+    include_ignored: bool,
+) -> Result<WalkStats> {
+    let mut stats = WalkStats::default();
+    let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || include_ignored;
+    let builder = build_context_walker(root, plan, allow_hidden, include_ignored);
+    for entry in builder.build().filter_map(Result::ok) {
+        if entry.depth() == 0 {
+            continue;
+        }
+        #[cfg(test)]
+        collector.record_visited(entry.path());
+        let Some(rel) = match_walk_entry(&entry, root, plan) else {
+            continue;
+        };
+        match collector.push_expanded(entry.path(), rel, strip_dot_prefix)? {
+            ExpandedOutcome::Matched => stats.matched += 1,
+            ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
+            ExpandedOutcome::SkippedUnmarked => stats.skipped_unmarked += 1,
+            ExpandedOutcome::SkippedUnreadable => {}
+        }
+    }
+    Ok(stats)
+}
+
+fn check_zero_match<C: PathExpansionCollector>(
+    collector: &C,
+    target: &Path,
+    root: &Path,
+    plan: Option<&GlobPlan>,
+    dot_plan: Option<&GlobPlan>,
+    include_ignored: bool,
+    stats: &WalkStats,
+) -> Result<()> {
+    if stats.matched > 0 {
+        return Ok(());
+    }
+    let scope = collector.scope();
+    let (kind, verb) = if plan.is_some() {
+        ("glob", "matched")
+    } else {
+        ("directory", "contained")
+    };
+    if let Some(marker) = collector.fill_marker() {
+        if stats.skipped_unmarked > 0 {
+            let noun = if stats.skipped_unmarked == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            bail!(
+                "{scope} {kind} `{}` {verb} no files with marker `{marker}` (checked {} readable text {noun})",
+                target.display(),
+                stats.skipped_unmarked
+            );
+        }
+    }
+    let ctx_opts = ContextOptions { include_ignored };
+    let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
+    bail!(
+        "{}",
+        format_zero_match_error(scope, kind, verb, target, reason)
+    );
+}
+
+fn expand_paths_sync<C: PathExpansionCollector>(
+    collector: &mut C,
+    paths: &[PathBuf],
+    include_ignored: bool,
+) -> Result<()> {
+    for p in paths {
+        let meta = std::fs::metadata(p).ok();
+        let start = collector.len();
+        if meta.as_ref().is_some_and(|m| m.is_file()) {
+            // A path that exists as a file is always literal, even if its name
+            // contains glob characters (e.g. `app/[id]/page.tsx`).
+            collector.push_explicit(p)?;
+        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+            let stats = walk_dir(collector, p, false, None, include_ignored)?;
+            check_zero_match(collector, p, p, None, None, include_ignored, &stats)?;
+        } else if has_glob_meta(&p.to_string_lossy()) {
+            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
+            let plan = GlobPlan::compile_with_dot_wildcards(
+                &rel_glob,
+                p,
+                include_ignored,
+                collector.scope(),
+            )?;
+            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
+                walk_dir(
+                    collector,
+                    &root,
+                    synthesized_dot,
+                    Some(&plan),
+                    include_ignored,
+                )?
+            } else {
+                WalkStats::default()
+            };
+            let dot_plan = if stats.matched == 0 && !include_ignored {
+                Some(GlobPlan::compile_with_dot_wildcards(
+                    &rel_glob,
+                    p,
+                    true,
+                    collector.scope(),
+                )?)
+            } else {
+                None
+            };
+            check_zero_match(
+                collector,
+                p,
+                &root,
+                Some(&plan),
+                dot_plan.as_ref(),
+                include_ignored,
+                &stats,
+            )?;
+        } else {
+            collector.push_explicit(p)?;
+        }
+        // Keep the user's argument order; sort only within each expanded group.
+        collector.sort_group(start);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -2564,6 +2809,27 @@ impl ContextCollector {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn walk_dir(
+        &mut self,
+        root: &Path,
+        strip_dot_prefix: bool,
+        plan: Option<&GlobPlan>,
+        opts: ContextOptions,
+    ) -> Result<WalkStats> {
+        walk_dir(self, root, strip_dot_prefix, plan, opts.include_ignored)
+    }
+}
+
+impl PathExpansionCollector for ContextCollector {
+    fn scope(&self) -> &'static str {
+        "context"
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn push_explicit(&mut self, path: &Path) -> Result<()> {
         let body = std::fs::read_to_string(path)
             .with_context(|| format!("reading context file {}", path.display()))?;
@@ -2577,7 +2843,12 @@ impl ContextCollector {
 
     /// Read a file found via directory/glob walk; returns whether the file
     /// matched (or was already seen), was skipped as binary/non-UTF-8, or was unreadable.
-    fn push_expanded(&mut self, path: &Path, display: String) -> Result<ExpandedOutcome> {
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome> {
         let canon = normalize_target_path(path);
         if self.seen.contains(&canon) {
             return Ok(ExpandedOutcome::Matched);
@@ -2606,6 +2877,11 @@ impl ContextCollector {
         let Ok(body) = String::from_utf8(buf) else {
             return Ok(ExpandedOutcome::SkippedNonText);
         };
+        let display = if strip_dot_prefix {
+            rel
+        } else {
+            path.display().to_string()
+        };
         self.seen.insert(canon);
         self.expanded_files += 1;
         self.total_bytes += body.len();
@@ -2613,83 +2889,19 @@ impl ContextCollector {
         Ok(ExpandedOutcome::Matched)
     }
 
-    fn walk_dir(
-        &mut self,
-        root: &Path,
-        strip_dot_prefix: bool,
-        plan: Option<&GlobPlan>,
-        opts: ContextOptions,
-    ) -> Result<WalkStats> {
-        let mut stats = WalkStats::default();
-        let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
-        let builder = build_context_walker(root, plan, allow_hidden, opts.include_ignored);
-        for entry in builder.build().filter_map(Result::ok) {
-            if entry.depth() == 0 {
-                continue;
-            }
-            #[cfg(test)]
-            self.visited_paths.push(entry.path().to_path_buf());
-            let Some(rel) = match_walk_entry(&entry, root, plan) else {
-                continue;
-            };
-            let path = entry.path();
-            let display = if strip_dot_prefix {
-                rel
-            } else {
-                path.display().to_string()
-            };
-            match self.push_expanded(path, display)? {
-                ExpandedOutcome::Matched => stats.matched += 1,
-                ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
-                ExpandedOutcome::SkippedUnreadable => {}
-            }
-        }
-        Ok(stats)
+    fn sort_group(&mut self, start: usize) {
+        self.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    #[cfg(test)]
+    fn record_visited(&mut self, path: &Path) {
+        self.visited_paths.push(path.to_path_buf());
     }
 }
 
 fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(String, String)>> {
     let mut collector = ContextCollector::default();
-    for p in paths {
-        let meta = std::fs::metadata(p).ok();
-        let start = collector.entries.len();
-        if meta.as_ref().is_some_and(|m| m.is_file()) {
-            // A path that exists as a file is always literal, even if its name
-            // contains glob characters (e.g. `app/[id]/page.tsx`).
-            collector.push_explicit(p)?;
-        } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            let stats = collector.walk_dir(p, false, None, opts)?;
-            if stats.matched == 0 {
-                let reason = diagnose_zero_match(p, None, None, opts, &stats);
-                bail!(
-                    "{}",
-                    format_zero_match_error("directory", "contained", p, reason)
-                );
-            }
-        } else if has_glob_meta(&p.to_string_lossy()) {
-            let (root, synthesized_dot, rel_glob) = split_glob_path(p);
-            let plan = GlobPlan::compile_with_dot_wildcards(&rel_glob, p, opts.include_ignored)?;
-            let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                collector.walk_dir(&root, synthesized_dot, Some(&plan), opts)?
-            } else {
-                WalkStats::default()
-            };
-            if stats.matched == 0 {
-                let dot_plan = if !opts.include_ignored {
-                    Some(GlobPlan::compile_with_dot_wildcards(&rel_glob, p, true)?)
-                } else {
-                    None
-                };
-                let reason =
-                    diagnose_zero_match(&root, Some(&plan), dot_plan.as_ref(), opts, &stats);
-                bail!("{}", format_zero_match_error("glob", "matched", p, reason));
-            }
-        } else {
-            collector.push_explicit(p)?;
-        }
-        // Keep the user's argument order; sort only within each expanded group.
-        collector.entries[start..].sort_by(|a, b| a.0.cmp(&b.0));
-    }
+    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
     Ok(collector.entries)
 }
 
@@ -2710,6 +2922,123 @@ pub async fn read_context_with_options(
     tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
         .await
         .context("context reader task panicked")?
+}
+
+struct TargetCollector<'a> {
+    seen_all: HashSet<PathBuf>,
+    seen_expanded: HashSet<PathBuf>,
+    paths: Vec<PathBuf>,
+    expanded_files: usize,
+    max_expanded_files: usize,
+    fill_marker: Option<&'a str>,
+}
+
+impl<'a> TargetCollector<'a> {
+    fn new(max_expanded_files: usize, fill_marker: Option<&'a str>) -> Self {
+        Self {
+            seen_all: HashSet::new(),
+            seen_expanded: HashSet::new(),
+            paths: Vec::new(),
+            expanded_files: 0,
+            max_expanded_files,
+            fill_marker,
+        }
+    }
+}
+
+impl PathExpansionCollector for TargetCollector<'_> {
+    fn scope(&self) -> &'static str {
+        "target"
+    }
+
+    fn fill_marker(&self) -> Option<&str> {
+        self.fill_marker
+    }
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn push_explicit(&mut self, path: &Path) -> Result<()> {
+        let canon = normalize_target_path(path);
+        // Preserve duplicate explicit literal arguments (e.g. `a.rs ./a.rs`) so
+        // `duplicate_targets` still rejects them, while deduplicating overlaps
+        // with already-expanded directories or globs.
+        if self.seen_expanded.contains(&canon) {
+            return Ok(());
+        }
+        self.seen_all.insert(canon);
+        self.paths.push(path.to_path_buf());
+        Ok(())
+    }
+
+    fn push_expanded(
+        &mut self,
+        path: &Path,
+        rel: String,
+        strip_dot_prefix: bool,
+    ) -> Result<ExpandedOutcome> {
+        let canon = normalize_target_path(path);
+        if self.seen_all.contains(&canon) {
+            return Ok(ExpandedOutcome::Matched);
+        }
+        let (mut file, mut buf) = match open_and_sniff_text_prefix(path) {
+            TextPrefixOutcome::Text { file, buf } => (file, buf),
+            TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
+            TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
+        };
+        if let Some(marker) = self.fill_marker {
+            if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
+                return Ok(ExpandedOutcome::SkippedUnreadable);
+            }
+            if buf.contains(&0) {
+                return Ok(ExpandedOutcome::SkippedNonText);
+            }
+            let Ok(body) = String::from_utf8(buf) else {
+                return Ok(ExpandedOutcome::SkippedNonText);
+            };
+            if !body.contains(marker) {
+                return Ok(ExpandedOutcome::SkippedUnmarked);
+            }
+        }
+        if self.expanded_files >= self.max_expanded_files {
+            bail!(
+                "target expansion exceeds maximum of {} files; narrow the directory or glob pattern",
+                self.max_expanded_files
+            );
+        }
+        let pushed_path = if strip_dot_prefix {
+            PathBuf::from(rel)
+        } else {
+            path.to_path_buf()
+        };
+        self.seen_all.insert(canon.clone());
+        self.seen_expanded.insert(canon);
+        self.expanded_files += 1;
+        self.paths.push(pushed_path);
+        Ok(ExpandedOutcome::Matched)
+    }
+
+    fn sort_group(&mut self, start: usize) {
+        self.paths[start..].sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    }
+}
+
+fn expand_targets_sync(paths: &[PathBuf], opts: &TargetOptions) -> Result<Vec<PathBuf>> {
+    let mut collector = TargetCollector::new(opts.max_expanded_files, opts.fill_marker.as_deref());
+    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
+    Ok(collector.paths)
+}
+
+/// Expand target file, directory, and glob arguments into concrete file paths.
+pub async fn expand_targets(paths: &[PathBuf], opts: TargetOptions) -> Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || expand_targets_sync(&paths, &opts))
+        .await
+        .context("target expander task panicked")?
 }
 
 #[cfg(test)]
@@ -2842,7 +3171,7 @@ mod tests {
 
     #[test]
     fn glob_to_regex_invalid_character_range_returns_usage_error() {
-        let err = glob_to_regex("[z-a]", Path::new("[z-a]"), false).unwrap_err();
+        let err = glob_to_regex("[z-a]", Path::new("[z-a]"), false, "context").unwrap_err();
         assert!(
             err.chain().any(|c| c.is::<UsageError>()),
             "expected UsageError for invalid glob, got: {err:#}"
@@ -3350,7 +3679,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            commit_staged_writes_with(&mut guard_entries, &no_write, |_, _| {
+            commit_staged_writes_with(&mut guard_entries, &no_write, None, |_, _| {
                 let called_c = called_c.clone();
                 Box::pin(async move {
                     called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3368,7 +3697,7 @@ mod tests {
         };
         let called_c = called.clone();
         assert!(
-            commit_staged_writes_with(&mut guard_entries, &dry_run, |_, _| {
+            commit_staged_writes_with(&mut guard_entries, &dry_run, None, |_, _| {
                 let called_c = called_c.clone();
                 Box::pin(async move {
                     called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3404,7 +3733,7 @@ mod tests {
                 (unchanged_path.as_path(), &mut unchanged),
                 (failed_path.as_path(), &mut failed_rep),
             ];
-            commit_staged_writes_with(&mut entries, &opts, move |path, content| {
+            commit_staged_writes_with(&mut entries, &opts, None, move |path, content| {
                 let written_paths_c = written_paths_c.clone();
                 let owned = path.to_path_buf();
                 Box::pin(async move {
@@ -4843,6 +5172,7 @@ mod order_tests {
         let out = run_unordered_in_order_with_progress(
             delays.iter().enumerate(),
             3,
+            None,
             |(i, &ms)| async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 i
@@ -4862,6 +5192,7 @@ mod order_tests {
             0..4usize,
             2,
             &stop,
+            None,
             |i| {
                 let stop = &stop;
                 async move {
@@ -4886,6 +5217,107 @@ mod order_tests {
         let pos_fail = seen.iter().position(|(idx, _)| *idx == 1).unwrap();
         let pos_done = seen.iter().position(|(idx, _)| *idx == 0).unwrap();
         assert!(pos_fail < pos_done);
+    }
+
+    #[tokio::test]
+    async fn unordered_job_loops_cancel_active_futures_and_skip_queued_on_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. run_unordered_in_order_with_progress
+        let (tx, rx) = watch::channel(None);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (active_tx, active_rx) = tokio::sync::oneshot::channel();
+        let active_tx = Arc::new(std::sync::Mutex::new(Some(active_tx)));
+
+        let started_c = started.clone();
+        let dropped_c = dropped.clone();
+        let active_tx_c = active_tx.clone();
+        let fut = run_unordered_in_order_with_progress(
+            0..5usize,
+            2,
+            Some(rx),
+            move |i| {
+                let started = started_c.clone();
+                let dropped = dropped_c.clone();
+                let active_tx = active_tx_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut);
+        let out = tokio::select! {
+            res = &mut fut => res,
+            _ = active_rx => {
+                let _ = tx.send(Some(143));
+                fut.await
+            }
+        };
+        assert!(out.is_empty());
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+        // 2. run_unordered_in_order_with_stop_and_progress
+        let stop = AtomicBool::new(false);
+        let (tx2, rx2) = watch::channel(None);
+        let started2 = Arc::new(AtomicUsize::new(0));
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (active_tx2, active_rx2) = tokio::sync::oneshot::channel();
+        let active_tx2 = Arc::new(std::sync::Mutex::new(Some(active_tx2)));
+
+        let started2_c = started2.clone();
+        let dropped2_c = dropped2.clone();
+        let active_tx2_c = active_tx2.clone();
+        let fut2 = run_unordered_in_order_with_stop_and_progress(
+            0..5usize,
+            2,
+            &stop,
+            Some(rx2),
+            move |i| {
+                let started = started2_c.clone();
+                let dropped = dropped2_c.clone();
+                let active_tx = active_tx2_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            |i| i,
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut2);
+        let out2 = tokio::select! {
+            res = &mut fut2 => res,
+            _ = active_rx2 => {
+                let _ = tx2.send(Some(130));
+                fut2.await
+            }
+        };
+        assert!(out2.is_empty());
+        assert_eq!(started2.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped2.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -5258,6 +5690,384 @@ mod order_tests {
         assert_eq!(
             std::fs::read_to_string(&stale_path).unwrap(),
             "external-edit\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_selected_writes_writes_only_approved_and_rolls_back_on_verify_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        let c = dir.path().join("c.rs");
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&b, "orig-b\n").unwrap();
+        std::fs::write(&c, "orig-c\n").unwrap();
+
+        let make = |p: &Path, orig: &str, new: &str| FileReport {
+            path: p.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            error: None,
+            error_info: None,
+            meta: None,
+            dry_run: None,
+            new_content: Some(new.to_string()),
+            original: Some(orig.to_string()),
+        };
+
+        // 1. Declining all files skips --verify and leaves disk untouched.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut entries = vec![(a.as_path(), &mut ra), (b.as_path(), &mut rb)];
+        let opts_fail_verify = RunOptions {
+            concurrency: 2,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify).await;
+        assert!(verify.is_none(), "verify must not run when nothing written");
+        assert!(!ra.written && !ra.reverted);
+        assert!(!rb.written && !rb.reverted);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+
+        // 2. Approving a and c (skipping b) without verify writes only a and c.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut rc = make(&c, "orig-c\n", "new-c\n");
+        let mut entries = vec![
+            (a.as_path(), &mut ra),
+            (b.as_path(), &mut rb),
+            (c.as_path(), &mut rc),
+        ];
+        let opts_no_verify = RunOptions {
+            concurrency: 2,
+            ..Default::default()
+        };
+        assert!(
+            commit_selected_writes(&mut entries, &[true, false, true], &opts_no_verify)
+                .await
+                .is_none()
+        );
+        assert!(ra.written && !rb.written && rc.written);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "new-c\n");
+
+        // Reset disk for rollback test.
+        std::fs::write(&a, "orig-a\n").unwrap();
+        std::fs::write(&c, "orig-c\n").unwrap();
+
+        // 3. Approving a and c with failing verify rolls back only a and c.
+        let mut ra = make(&a, "orig-a\n", "new-a\n");
+        let mut rb = make(&b, "orig-b\n", "new-b\n");
+        let mut rc = make(&c, "orig-c\n", "new-c\n");
+        let mut entries = vec![
+            (a.as_path(), &mut ra),
+            (b.as_path(), &mut rb),
+            (c.as_path(), &mut rc),
+        ];
+        let verify = commit_selected_writes(&mut entries, &[true, false, true], &opts_fail_verify)
+            .await
+            .expect("verify report");
+        assert!(!verify.passed);
+        assert!(!ra.written && ra.reverted);
+        assert!(!rb.written && !rb.reverted);
+        assert!(!rc.written && rc.reverted);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "orig-c\n");
+    }
+
+    #[tokio::test]
+    async fn run_jobs_check_duplicates_rejects_duplicate_target_without_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let alias = dir.path().join(".").join("dup.rs");
+
+        let server = crate::test_support::MockServer::start(|_| {
+            (
+                200,
+                crate::test_support::ok_completion_body(
+                    "```rust\nfn main() { println!(\"hi\"); }\n```",
+                ),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let make_job = |p: PathBuf| FileJob {
+            path: p,
+            task: FileTask::Edit {
+                instruction: "print hi".into(),
+                lines: None,
+                regex: None,
+                symbol: None,
+                system: None,
+                no_instructions: false,
+                skip_safety_guards: false,
+            },
+        };
+        let opts = RunOptions {
+            write: false,
+            check_duplicates: true,
+            concurrency: 2,
+            ..Default::default()
+        };
+        let report = run_jobs(&client, &[make_job(path.clone()), make_job(alias)], &opts).await;
+        assert_eq!(
+            server.count(),
+            1,
+            "duplicate target must fail before model call"
+        );
+        assert!(report.files[0].ok && !report.files[0].written && report.files[0].changed);
+        assert!(!report.files[1].ok);
+        assert!(report.files[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("duplicate target"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fn main() {}\n");
+    }
+
+    #[tokio::test]
+    async fn expand_targets_directory_glob_gitignore_binary_and_include_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "ignored.rs\nignored_dir/\n").unwrap();
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src/ignored_dir")).unwrap();
+        std::fs::create_dir_all(root.join("src/.hidden")).unwrap();
+        std::fs::create_dir_all(root.join("src/target")).unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/sub/c.rs"), "fn c() {}\n").unwrap();
+        std::fs::write(root.join("src/ignored.rs"), "fn ignored() {}\n").unwrap();
+        std::fs::write(root.join("src/ignored_dir/d.rs"), "fn d() {}\n").unwrap();
+        std::fs::write(root.join("src/.hidden/h.rs"), "fn h() {}\n").unwrap();
+        std::fs::write(root.join("src/target/t.rs"), "fn t() {}\n").unwrap();
+        std::fs::write(root.join("src/bin.rs"), [0u8, 1, 2, 3]).unwrap();
+
+        // Directory expansion skips .gitignore, hidden, target/, and binary files.
+        let expanded = expand_targets(&[root.join("src")], TargetOptions::default())
+            .await
+            .unwrap();
+        let rels: Vec<String> = expanded
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(rels, vec!["src/a.rs", "src/b.rs", "src/sub/c.rs"]);
+
+        // Recursive glob expansion produces the same filtered set.
+        let glob_pat = root.join("src/**/*.rs");
+        let globbed = expand_targets(&[glob_pat], TargetOptions::default())
+            .await
+            .unwrap();
+        let glob_rels: Vec<String> = globbed
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(glob_rels, vec!["src/a.rs", "src/b.rs", "src/sub/c.rs"]);
+
+        // include_ignored includes .gitignore'd and hidden files, but still skips target/ and binary.
+        let all = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                include_ignored: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let all_rels: Vec<String> = all
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            all_rels,
+            vec![
+                "src/.hidden/h.rs",
+                "src/a.rs",
+                "src/b.rs",
+                "src/ignored.rs",
+                "src/ignored_dir/d.rs",
+                "src/sub/c.rs",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn expand_targets_preserves_order_deduplicates_and_handles_bracket_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let bracket_file = root.join("app/[id]/page.tsx");
+        std::fs::write(&bracket_file, "export default function Page() {}\n").unwrap();
+        let z_file = root.join("src/z.rs");
+        let a_file = root.join("src/a.rs");
+        let m_file = root.join("src/m.rs");
+        std::fs::write(&z_file, "fn z() {}\n").unwrap();
+        std::fs::write(&a_file, "fn a() {}\n").unwrap();
+        std::fs::write(&m_file, "fn m() {}\n").unwrap();
+
+        // Argument order preserved, expanded group sorted, overlaps deduplicated,
+        // and existing literal path with brackets treated as literal.
+        let expanded = expand_targets(
+            &[
+                z_file.clone(),
+                root.join("src"),
+                bracket_file.clone(),
+                root.join("src/*.rs"),
+            ],
+            TargetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded, vec![z_file, a_file, m_file, bracket_file]);
+
+        // Duplicate explicit literal arguments remain intact for duplicate_targets rejection.
+        let explicit_dups = expand_targets(
+            &[root.join("src/a.rs"), root.join("src/./a.rs")],
+            TargetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit_dups.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expand_targets_fill_marker_skips_unmarked_and_keeps_explicit_strict() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let marked = root.join("src/marked.rs");
+        let unmarked = root.join("src/unmarked.rs");
+        let custom = root.join("src/custom.rs");
+        std::fs::write(&marked, "fn a() {\n    // MERCURY:FILL body\n}\n").unwrap();
+        std::fs::write(&unmarked, "fn b() {}\n").unwrap();
+        std::fs::write(&custom, "fn c() {\n    // CUSTOM:HOLE\n}\n").unwrap();
+
+        let opts = TargetOptions {
+            fill_marker: Some("MERCURY:FILL".into()),
+            ..Default::default()
+        };
+        let expanded = expand_targets(&[root.join("src")], opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(expanded, vec![marked]);
+
+        // Explicit literal file without marker is preserved so prepare_fill reports it strictly.
+        let explicit = expand_targets(std::slice::from_ref(&unmarked), opts)
+            .await
+            .unwrap();
+        assert_eq!(explicit, vec![unmarked]);
+
+        // Directory with zero files matching the requested marker fails with diagnostic.
+        let err = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                fill_marker: Some("MISSING:MARKER".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("MISSING:MARKER"), "got: {msg}");
+        assert!(msg.contains("checked 3 readable text files"), "got: {msg}");
+
+        // Custom marker works on glob expansion.
+        let custom_expanded = expand_targets(
+            &[root.join("src/*.rs")],
+            TargetOptions {
+                fill_marker: Some("CUSTOM:HOLE".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom_expanded, vec![custom]);
+    }
+
+    #[tokio::test]
+    async fn expand_targets_enforces_cap_and_diagnoses_zero_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("many")).unwrap();
+        for i in 0..4 {
+            std::fs::write(
+                root.join(format!("many/f{i}.rs")),
+                format!("fn f{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let err = expand_targets(
+            &[root.join("many")],
+            TargetOptions {
+                max_expanded_files: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum of 3 files"),
+            "got: {err}"
+        );
+
+        // Gitignored-only directory names .gitignore and --include-ignored.
+        std::fs::write(root.join(".gitignore"), "ignored_only/*.rs\n").unwrap();
+        std::fs::create_dir_all(root.join("ignored_only")).unwrap();
+        std::fs::write(root.join("ignored_only/x.rs"), "fn x() {}\n").unwrap();
+        let err = expand_targets(&[root.join("ignored_only")], TargetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(".gitignore"), "got: {err}");
+        assert!(err.to_string().contains("--include-ignored"), "got: {err}");
+
+        // Binary-only directory names binary skipping.
+        std::fs::create_dir_all(root.join("bin_only")).unwrap();
+        std::fs::write(root.join("bin_only/data.bin"), [0u8, 0, 1, 2]).unwrap();
+        let err = expand_targets(&[root.join("bin_only")], TargetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("binary or non-UTF-8"),
+            "got: {err}"
+        );
+
+        // Invalid glob returns UsageError.
+        let err = expand_targets(&[root.join("[z-a].rs")], TargetOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError, got: {err:#}"
         );
     }
 
