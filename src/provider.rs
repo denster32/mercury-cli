@@ -615,6 +615,7 @@ pub struct Client {
     pub capability_ttl: Duration,
     cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     logger: Option<Arc<crate::logs::RequestLogger>>,
+    cache: Option<Arc<crate::cache::ResponseCache>>,
     pub verbose: bool,
     structured_cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
     capabilities: Arc<Mutex<HashMap<CapabilityKey, CachedCapabilities>>>,
@@ -939,6 +940,7 @@ impl Client {
             capability_ttl: DEFAULT_CAPABILITY_TTL,
             cooldowns,
             logger: None,
+            cache: None,
             verbose: false,
             structured_cooldowns,
             capabilities,
@@ -948,6 +950,12 @@ impl Client {
     /// Attach an append-only JSONL request logger to this client.
     pub fn with_logger(mut self, logger: Option<Arc<crate::logs::RequestLogger>>) -> Self {
         self.logger = logger;
+        self
+    }
+
+    /// Attach an opt-in disk response cache to this client.
+    pub fn with_cache(mut self, cache: Option<Arc<crate::cache::ResponseCache>>) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -1136,6 +1144,7 @@ impl Client {
             capability_ttl: self.capability_ttl,
             cooldowns: self.cooldowns.clone(),
             logger: self.logger.clone(),
+            cache: self.cache.clone(),
             verbose: self.verbose,
             structured_cooldowns: self.structured_cooldowns.clone(),
             capabilities: self.capabilities.clone(),
@@ -1451,6 +1460,50 @@ impl Client {
                 continue;
             }
             last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
+            let cache_key = self.cache.as_ref().map(|cache| {
+                cache.key_for(
+                    name,
+                    provider,
+                    messages,
+                    opts,
+                    self.profile.as_deref(),
+                    &self.extra,
+                )
+            });
+            if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                if let Some(entry) = cache.get(key).await {
+                    if let Some(outer) = sink.as_deref_mut() {
+                        if !entry.text.is_empty() {
+                            outer.push(&entry.text);
+                        }
+                    }
+                    self.trace(format_args!(
+                        "cache hit for provider `{name}` model={} key={}",
+                        entry.model,
+                        &key[..12.min(key.len())]
+                    ));
+                    self.clear_cooldown(idx);
+                    if structured {
+                        self.clear_structured_cooldown(idx);
+                    }
+                    let completion = Completion {
+                        text: entry.text,
+                        finish_reason: entry.finish_reason,
+                        provider: name.clone(),
+                        model: entry.model,
+                        diffusion: provider.diffusion,
+                        usage: Usage {
+                            prompt_tokens: entry.prompt_tokens,
+                            completion_tokens: entry.completion_tokens,
+                            cost_usd: Some(0.0),
+                        },
+                        latency_ms: 0,
+                        fell_back_from: passed_over,
+                    };
+                    self.log_completion(messages, &completion);
+                    return Ok(completion);
+                }
+            }
             let preflight = if self.ledger.limit_usd.is_some() {
                 if let Some(estimated) = Self::estimate_request_cost(provider, messages, opts) {
                     self.ledger.reserve(estimated).map(Some)
@@ -1516,6 +1569,15 @@ impl Client {
                     self.clear_cooldown(idx);
                     if structured {
                         self.clear_structured_cooldown(idx);
+                    }
+                    if let (Some(cache), Some(key)) = (self.cache.as_ref(), cache_key.as_deref()) {
+                        if !c.text.is_empty() && !c.truncated() {
+                            if let Err(err) = cache.put(key, &c).await {
+                                self.trace(format_args!(
+                                    "cache write failed for provider `{name}`: {err}"
+                                ));
+                            }
+                        }
                     }
                     c.fell_back_from = passed_over;
                     self.log_completion(messages, &c);
