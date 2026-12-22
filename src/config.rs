@@ -51,6 +51,16 @@ pub struct Provider {
     /// Ask the server to include cost in the usage block (OpenRouter-style `usage: {include: true}`).
     #[serde(default)]
     pub request_usage_cost: bool,
+    /// Custom HTTP headers sent on every request to this provider.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// HTTP header name used to send the API key (default: `Authorization`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    /// Prefix prepended to the API key in `auth_header`
+    /// (default: `"Bearer "` for `Authorization`, `""` for a custom `auth_header`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
 }
 
 impl Provider {
@@ -69,6 +79,58 @@ impl Provider {
 
     pub fn api_key_source(&self) -> Option<KeySource> {
         self.api_key_with_source().map(|(_, src)| src)
+    }
+
+    /// HTTP header name used to transmit the API key.
+    pub fn effective_auth_header(&self) -> &str {
+        self.auth_header.as_deref().unwrap_or("Authorization")
+    }
+
+    /// Prefix prepended to the API key in `effective_auth_header()`.
+    /// Defaults to `"Bearer "` when using `Authorization`, and `""` for custom auth headers.
+    pub fn effective_auth_prefix(&self) -> &str {
+        if let Some(prefix) = self.auth_prefix.as_deref() {
+            return prefix;
+        }
+        match self.auth_header.as_deref() {
+            None => "Bearer ",
+            Some(h) if h.eq_ignore_ascii_case("authorization") => "Bearer ",
+            Some(_) => "",
+        }
+    }
+
+    /// Collect all secret values configured on this provider (API key plus
+    /// values of custom headers whose names match `is_secret_key`).
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        if let Some(key) = self.api_key() {
+            secrets.push(key);
+        }
+        secrets.extend(self.header_secret_values());
+        secrets
+    }
+
+    /// Values of secret-named custom headers (and their bare token after a
+    /// `Bearer`/`Basic`/`Token`/`ApiKey` scheme), for redaction.
+    pub fn header_secret_values(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for (k, v) in &self.headers {
+            if is_secret_key(k) && !v.trim().is_empty() {
+                secrets.push(v.clone());
+                if let Some((scheme, rest)) = v.split_once(char::is_whitespace) {
+                    let rest = rest.trim();
+                    if rest.len() >= 4
+                        && (scheme.eq_ignore_ascii_case("bearer")
+                            || scheme.eq_ignore_ascii_case("basic")
+                            || scheme.eq_ignore_ascii_case("token")
+                            || scheme.eq_ignore_ascii_case("apikey"))
+                    {
+                        secrets.push(rest.to_string());
+                    }
+                }
+            }
+        }
+        secrets
     }
 
     /// A provider is usable when it needs no key, or its key is present.
@@ -161,6 +223,21 @@ pub struct ProviderOverride {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_usage_cost: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+}
+
+fn merge_headers(base: &mut BTreeMap<String, String>, over: BTreeMap<String, String>) {
+    if over.is_empty() {
+        return;
+    }
+    let over_keys: Vec<String> = over.keys().cloned().collect();
+    base.retain(|existing, _| !over_keys.iter().any(|k| existing.eq_ignore_ascii_case(k)));
+    base.extend(over);
 }
 
 fn resolve_api_key_env(override_val: Option<String>, inherited: Option<String>) -> Option<String> {
@@ -197,6 +274,13 @@ impl ProviderOverride {
         if over.request_usage_cost.is_some() {
             self.request_usage_cost = over.request_usage_cost;
         }
+        if over.auth_header.is_some() {
+            self.auth_header = over.auth_header;
+        }
+        if over.auth_prefix.is_some() {
+            self.auth_prefix = over.auth_prefix;
+        }
+        merge_headers(&mut self.headers, over.headers);
         self.extra.extend(over.extra);
         for (profile, fields) in over.profiles {
             self.profiles.entry(profile).or_default().extend(fields);
@@ -236,6 +320,13 @@ impl ProviderOverride {
         if let Some(request_usage_cost) = self.request_usage_cost {
             base.request_usage_cost = request_usage_cost;
         }
+        merge_headers(&mut base.headers, self.headers);
+        if self.auth_header.is_some() {
+            base.auth_header = self.auth_header;
+        }
+        if self.auth_prefix.is_some() {
+            base.auth_prefix = self.auth_prefix;
+        }
         base
     }
 
@@ -257,6 +348,9 @@ impl ProviderOverride {
             profiles: self.profiles,
             timeout_secs: self.timeout_secs,
             request_usage_cost: self.request_usage_cost.unwrap_or(false),
+            headers: self.headers,
+            auth_header: self.auth_header,
+            auth_prefix: self.auth_prefix,
         })
     }
 }
@@ -420,6 +514,10 @@ pub struct ConfigFile {
     /// Save pre-write undo snapshots on `--write` runs (default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<bool>,
+    /// Keep `mercury gen` conversation history on disk for `--continue` /
+    /// `--cid` (default: false; nothing is saved unless this is turned on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<bool>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -462,6 +560,8 @@ pub struct Config {
     pub instructions_file: Option<String>,
     pub require_clean_git: bool,
     pub undo: bool,
+    /// Whether `mercury gen` keeps conversation history on disk (default: false).
+    pub history: bool,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -554,6 +654,25 @@ fn validate_non_negative_price(name: &str, field: &str, value: Option<f64>) -> R
     Ok(())
 }
 
+fn validate_header_name(
+    provider_name: &str,
+    field: &str,
+    raw: &str,
+) -> Result<reqwest::header::HeaderName> {
+    if raw.trim().is_empty() {
+        bail!("provider `{provider_name}` has empty header name in `{field}`");
+    }
+    let parsed = reqwest::header::HeaderName::from_bytes(raw.as_bytes()).with_context(|| {
+        format!("provider `{provider_name}` has invalid header name `{raw}` in `{field}`")
+    })?;
+    if parsed == reqwest::header::HOST || parsed == reqwest::header::CONTENT_LENGTH {
+        bail!(
+            "provider `{provider_name}` cannot set reserved transport header `{raw}` in `{field}`"
+        );
+    }
+    Ok(parsed)
+}
+
 fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     let base_url = provider.base_url.trim();
     if base_url.is_empty() {
@@ -572,6 +691,25 @@ fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     }
     validate_non_negative_price(name, "price_in_per_mtok", provider.price_in_per_mtok)?;
     validate_non_negative_price(name, "price_out_per_mtok", provider.price_out_per_mtok)?;
+    let mut seen_headers = std::collections::HashSet::new();
+    for (header_name, header_val) in &provider.headers {
+        let parsed = validate_header_name(name, "headers", header_name)?;
+        if !seen_headers.insert(parsed.as_str().to_string()) {
+            bail!(
+                "provider `{name}` defines duplicate HTTP header `{header_name}` (header names are case-insensitive)"
+            );
+        }
+        reqwest::header::HeaderValue::from_str(header_val).with_context(|| {
+            format!("provider `{name}` has invalid HTTP header value for `{header_name}`")
+        })?;
+    }
+    if let Some(ref auth_header) = provider.auth_header {
+        validate_header_name(name, "auth_header", auth_header)?;
+    }
+    if let Some(ref auth_prefix) = provider.auth_prefix {
+        reqwest::header::HeaderValue::from_str(auth_prefix)
+            .with_context(|| format!("provider `{name}` has invalid `auth_prefix`"))?;
+    }
     Ok(())
 }
 
@@ -611,6 +749,9 @@ fn presets_with_env(
             profiles: BTreeMap::new(),
             timeout_secs: Some(300),
             request_usage_cost: false,
+            headers: BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         },
     );
     // Hosted diffusion LLM (LLaDA 2.1 flash) through ZenMux's OpenAI-compatible API.
@@ -627,6 +768,9 @@ fn presets_with_env(
             profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: false,
+            headers: BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         },
     );
     // Cheap, fast autoregressive fallback. OpenRouter reports the real cost per call.
@@ -643,6 +787,9 @@ fn presets_with_env(
             profiles: BTreeMap::new(),
             timeout_secs: None,
             request_usage_cost: true,
+            headers: BTreeMap::new(),
+            auth_header: None,
+            auth_prefix: None,
         },
     );
     map
@@ -691,6 +838,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
     if over.undo.is_some() {
         base.undo = over.undo;
+    }
+    if over.history.is_some() {
+        base.history = over.history;
     }
     for (name, override_cfg) in over.providers {
         match base.providers.entry(name) {
@@ -761,6 +911,35 @@ pub fn default_log_path() -> Option<PathBuf> {
         }
     }
     default_state_dir().map(|dir| dir.join("logs.jsonl"))
+}
+
+/// Default JSONL conversation store path following `MERCURY_CONVERSATIONS_FILE`,
+/// `XDG_STATE_HOME`, or `$HOME/.local/state/mercury/conversations.jsonl`
+/// (`%USERPROFILE%` on Windows).
+pub fn default_conversations_path() -> Option<PathBuf> {
+    if let Ok(p) = env::var("MERCURY_CONVERSATIONS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    default_state_dir().map(|dir| dir.join("conversations.jsonl"))
+}
+
+/// Resolve the effective JSONL conversation store path, expanding leading `~/`
+/// on `MERCURY_CONVERSATIONS_FILE`.
+pub fn resolve_conversations_path() -> Result<Option<PathBuf>> {
+    if let Ok(p) = env::var("MERCURY_CONVERSATIONS_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(resolve_config_path(
+                trimmed,
+                None,
+                "MERCURY_CONVERSATIONS_FILE",
+            )?));
+        }
+    }
+    Ok(default_state_dir().map(|dir| dir.join("conversations.jsonl")))
 }
 
 /// Default response cache directory following `MERCURY_CACHE_DIR`,
@@ -962,6 +1141,9 @@ fn record_layer_sources(
     if file.undo.is_some() {
         setting_sources.insert("undo".to_string(), source);
     }
+    if file.history.is_some() {
+        setting_sources.insert("history".to_string(), source);
+    }
     for (name, p) in &file.providers {
         setting_sources.insert(format!("providers.{name}"), source);
         let fields = [
@@ -973,6 +1155,9 @@ fn record_layer_sources(
             ("price_out_per_mtok", p.price_out_per_mtok.is_some()),
             ("timeout_secs", p.timeout_secs.is_some()),
             ("request_usage_cost", p.request_usage_cost.is_some()),
+            ("headers", !p.headers.is_empty()),
+            ("auth_header", p.auth_header.is_some()),
+            ("auth_prefix", p.auth_prefix.is_some()),
             ("extra", !p.extra.is_empty()),
             ("profiles", !p.profiles.is_empty()),
         ];
@@ -1071,6 +1256,7 @@ impl Config {
             "max_cost_usd",
             "require_clean_git",
             "undo",
+            "history",
             "logging.enabled",
             "logging.path",
             "logging.content",
@@ -1232,6 +1418,7 @@ impl Config {
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             require_clean_git: merged.require_clean_git.unwrap_or(false),
             undo: merged.undo.unwrap_or(true),
+            history: merged.history.unwrap_or(false),
             providers,
             sources,
             local_configured,
@@ -1396,6 +1583,7 @@ impl Config {
             "max_cost_usd",
             "require_clean_git",
             "undo",
+            "history",
         ];
         let setting_sources = top_keys
             .iter()
@@ -1430,6 +1618,9 @@ impl Config {
                     price_out_per_mtok: p.price_out_per_mtok,
                     timeout_secs: p.timeout_secs,
                     request_usage_cost: p.request_usage_cost,
+                    auth_header: p.auth_header.clone(),
+                    auth_prefix: p.auth_prefix.clone(),
+                    headers: redact_headers_map(&p.headers),
                     extra: redact_toml_map(&p.extra),
                     profiles: p
                         .profiles
@@ -1506,6 +1697,7 @@ impl Config {
             max_cost_usd: self.max_cost_usd,
             require_clean_git: self.require_clean_git,
             undo: self.undo,
+            history: self.history,
             local_configured: self.is_local_configured(),
             logging,
             instructions,
@@ -1562,6 +1754,11 @@ pub struct ProviderReport {
     pub price_out_per_mtok: Option<f64>,
     pub timeout_secs: Option<u64>,
     pub request_usage_cost: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_prefix: Option<String>,
+    pub headers: BTreeMap<String, String>,
     pub extra: BTreeMap<String, serde_json::Value>,
     pub profiles: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     pub field_sources: BTreeMap<String, ConfigSource>,
@@ -1594,6 +1791,7 @@ pub struct ConfigReport {
     pub max_cost_usd: Option<f64>,
     pub require_clean_git: bool,
     pub undo: bool,
+    pub history: bool,
     pub local_configured: bool,
     pub logging: LoggingReport,
     pub instructions: InstructionsReport,
@@ -1783,6 +1981,19 @@ pub fn redact_toml_map(map: &BTreeMap<String, toml::Value>) -> BTreeMap<String, 
                 serde_json::Value::String(REDACTED.to_string())
             } else {
                 redact_toml_value(v)
+            };
+            (k.clone(), rv)
+        })
+        .collect()
+}
+
+pub fn redact_headers_map(map: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.iter()
+        .map(|(k, v)| {
+            let rv = if is_secret_key(k) {
+                REDACTED.to_string()
+            } else {
+                v.clone()
             };
             (k.clone(), rv)
         })
@@ -3437,5 +3648,226 @@ instructions = "Global inline rule"
                 "got: {err_out}"
             );
         }
+    }
+
+    #[test]
+    fn provider_headers_and_auth_header_parse_merge_and_attribute_sources() {
+        let global: ConfigFile = toml::from_str(
+            r#"
+[providers.openrouter]
+headers = { "HTTP-Referer" = "https://global.example", "X-Title" = "GlobalApp" }
+
+[providers.azure]
+base_url = "https://azure.example/openai/deployments/gpt/v1"
+model = "gpt-4o"
+api_key_env = "AZURE_OPENAI_API_KEY"
+auth_header = "api-key"
+headers = { "X-Tenant" = "global-tenant", "X-API-Key" = "hdr-secret-global" }
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[providers.openrouter]
+headers = { "x-title" = "ProjectApp" }
+
+[providers.azure]
+auth_prefix = "ApiKey "
+headers = { "x-tenant" = "project-tenant" }
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (ConfigSource::Global, None, global),
+                (ConfigSource::Project, None, project),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let openrouter = &cfg.providers["openrouter"];
+        assert_eq!(openrouter.headers.len(), 2);
+        assert_eq!(
+            openrouter.headers.get("HTTP-Referer").map(String::as_str),
+            Some("https://global.example")
+        );
+        assert!(
+            !openrouter.headers.contains_key("X-Title"),
+            "project `x-title` should replace global `X-Title` case-insensitively"
+        );
+        assert_eq!(
+            openrouter.headers.get("x-title").map(String::as_str),
+            Some("ProjectApp")
+        );
+        assert_eq!(openrouter.effective_auth_header(), "Authorization");
+        assert_eq!(openrouter.effective_auth_prefix(), "Bearer ");
+
+        let azure = &cfg.providers["azure"];
+        assert_eq!(azure.effective_auth_header(), "api-key");
+        assert_eq!(azure.effective_auth_prefix(), "ApiKey ");
+        assert_eq!(
+            azure.headers.get("x-tenant").map(String::as_str),
+            Some("project-tenant")
+        );
+        assert!(!azure.headers.contains_key("X-Tenant"));
+
+        // Custom auth_header without explicit auth_prefix defaults to empty prefix.
+        let mut custom_no_prefix = azure.clone();
+        custom_no_prefix.auth_prefix = None;
+        assert_eq!(custom_no_prefix.effective_auth_prefix(), "");
+
+        // Explicit Authorization header still defaults to "Bearer ", unless auth_prefix = "".
+        let mut explicit_auth = openrouter.clone();
+        explicit_auth.auth_header = Some("Authorization".into());
+        assert_eq!(explicit_auth.effective_auth_prefix(), "Bearer ");
+        explicit_auth.auth_prefix = Some(String::new());
+        assert_eq!(explicit_auth.effective_auth_prefix(), "");
+
+        let report = cfg.inspect(None, None);
+        let azure_report = &report.providers["azure"];
+        assert_eq!(azure_report.auth_header.as_deref(), Some("api-key"));
+        assert_eq!(azure_report.auth_prefix.as_deref(), Some("ApiKey "));
+        assert_eq!(
+            azure_report.headers.get("x-tenant").map(String::as_str),
+            Some("project-tenant")
+        );
+        assert_eq!(
+            azure_report.headers.get("X-API-Key").map(String::as_str),
+            Some(REDACTED)
+        );
+        assert_eq!(
+            azure_report.field_sources.get("auth_header"),
+            Some(&ConfigSource::Global)
+        );
+        assert_eq!(
+            azure_report.field_sources.get("auth_prefix"),
+            Some(&ConfigSource::Project)
+        );
+        assert_eq!(
+            azure_report.field_sources.get("headers"),
+            Some(&ConfigSource::Project)
+        );
+    }
+
+    #[test]
+    fn validate_provider_rejects_invalid_reserved_and_duplicate_headers() {
+        let load = |toml_str: &str| -> Result<Config> {
+            let file: ConfigFile = toml::from_str(toml_str)?;
+            Config::from_file(file, vec![])
+        };
+
+        // Empty header name
+        let err = load(
+            r#"
+[providers.openrouter]
+headers = { "" = "val" }
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("empty header name"), "got: {err}");
+
+        // Invalid header name characters
+        let err = load(
+            r#"
+[providers.openrouter]
+headers = { "Bad Header" = "val" }
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid header name"), "got: {err}");
+
+        // Control character in header value
+        let err = load(
+            r#"
+[providers.openrouter]
+headers = { "X-Title" = "bad\r\nInjected: 1" }
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid HTTP header value"), "got: {err}");
+
+        // Reserved transport headers in `headers`
+        for reserved in ["Host", "host", "Content-Length", "content-length"] {
+            let err = load(&format!(
+                "[providers.openrouter]\nheaders = {{ \"{reserved}\" = \"123\" }}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("reserved transport header"), "got: {err}");
+        }
+
+        // Duplicate case-insensitive header names in the same table
+        let err = load(
+            r#"
+[providers.openrouter]
+headers = { "X-Title" = "A", "x-title" = "B" }
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("duplicate HTTP header"), "got: {err}");
+
+        // Invalid / empty / reserved auth_header
+        for bad_auth in ["", "Bad Header", "Host", "Content-Length"] {
+            let err = load(&format!(
+                "[providers.openrouter]\nauth_header = \"{bad_auth}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("auth_header"), "got: {err}");
+        }
+
+        // Control character in auth_prefix
+        let err = load(
+            r#"
+[providers.openrouter]
+auth_prefix = "Bearer \n"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("auth_prefix"), "got: {err}");
+    }
+
+    #[test]
+    fn redact_headers_map_and_secret_values_mask_sensitive_headers() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "HTTP-Referer".to_string(),
+            "https://mercury.dev".to_string(),
+        );
+        headers.insert("X-Title".to_string(), "Mercury".to_string());
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer top-secret-token-999".to_string(),
+        );
+        headers.insert("X-API-Key".to_string(), "gw-key-secret-123".to_string());
+        headers.insert("X-Gateway-Token".to_string(), "tok-secret-456".to_string());
+
+        let redacted = redact_headers_map(&headers);
+        assert_eq!(redacted["HTTP-Referer"], "https://mercury.dev");
+        assert_eq!(redacted["X-Title"], "Mercury");
+        assert_eq!(redacted["Authorization"], REDACTED);
+        assert_eq!(redacted["X-API-Key"], REDACTED);
+        assert_eq!(redacted["X-Gateway-Token"], REDACTED);
+
+        let mut p = presets_with_env(None, None).remove("local").unwrap();
+        p.headers = headers;
+        let secrets = p.secret_values();
+        assert!(secrets.contains(&"Bearer top-secret-token-999".to_string()));
+        assert!(secrets.contains(&"top-secret-token-999".to_string()));
+        assert!(secrets.contains(&"gw-key-secret-123".to_string()));
+        assert!(secrets.contains(&"tok-secret-456".to_string()));
+        assert!(!secrets.contains(&"https://mercury.dev".to_string()));
+        assert!(!secrets.contains(&"Mercury".to_string()));
     }
 }

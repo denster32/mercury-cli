@@ -6,12 +6,14 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::config::{self, Config, ConfigFile, Provider};
+use crate::ops::{self, ShutdownRx};
 
 /// Result of a completed interactive `mercury init` session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,18 +58,24 @@ impl PresetChoice {
 }
 
 /// Run the interactive init wizard against real process environment variables.
-pub fn run_wizard(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<WizardResult> {
+pub async fn run_wizard(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    writer: &mut impl Write,
+    shutdown: Option<ShutdownRx>,
+) -> Result<WizardResult> {
     let presets = config::presets();
-    run_wizard_with_env(reader, writer, &presets, |name| {
+    run_wizard_with_env(reader, writer, &presets, shutdown, |name| {
         env::var(name).ok().filter(|v| !v.trim().is_empty())
     })
+    .await
 }
 
 /// Run the interactive init wizard with injected presets and environment lookup.
-pub fn run_wizard_with_env<F>(
-    reader: &mut impl BufRead,
+pub async fn run_wizard_with_env<F>(
+    reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
     presets: &BTreeMap<String, Provider>,
+    mut shutdown: Option<ShutdownRx>,
     env_var: F,
 ) -> Result<WizardResult>
 where
@@ -103,6 +111,7 @@ where
     let choice = prompt_loop(
         reader,
         writer,
+        &mut shutdown,
         &format!("Provider [{}]: ", default_choice.as_str()),
         |input| {
             if input.is_empty() {
@@ -115,20 +124,28 @@ where
                 })
             }
         },
-    )?;
+    )
+    .await?;
 
     let preset = presets.get(choice.as_str());
     let provider_name = match choice {
-        PresetChoice::Custom => prompt_loop(reader, writer, "Provider name [custom]: ", |input| {
-            let name = if input.is_empty() { "custom" } else { input };
-            if is_valid_provider_name(name) {
-                Ok(name.to_string())
-            } else {
-                Err(format!(
-                    "Invalid provider name `{name}`. Use letters, digits, `_`, or `-` (and not `auto`)."
-                ))
-            }
-        })?,
+        PresetChoice::Custom => prompt_loop(
+            reader,
+            writer,
+            &mut shutdown,
+            "Provider name [custom]: ",
+            |input| {
+                let name = if input.is_empty() { "custom" } else { input };
+                if is_valid_provider_name(name) {
+                    Ok(name.to_string())
+                } else {
+                    Err(format!(
+                        "Invalid provider name `{name}`. Use letters, digits, `_`, or `-` (and not `auto`)."
+                    ))
+                }
+            },
+        )
+        .await?,
         _ => choice.as_str().to_string(),
     };
 
@@ -137,7 +154,7 @@ where
         Some(d) => format!("Base URL [{d}]: "),
         None => "Base URL (e.g. https://api.example.com/v1): ".to_string(),
     };
-    let base_url = prompt_loop(reader, writer, &url_label, |input| {
+    let base_url = prompt_loop(reader, writer, &mut shutdown, &url_label, |input| {
         let val = if input.is_empty() {
             default_url.unwrap_or("")
         } else {
@@ -150,14 +167,15 @@ where
                 "Invalid base_url `{val}`: must start with `http://` or `https://`."
             ))
         }
-    })?;
+    })
+    .await?;
 
     let default_model = preset.map(|p| p.model.as_str());
     let model_label = match default_model {
         Some(d) => format!("Model [{d}]: "),
         None => "Model: ".to_string(),
     };
-    let model = prompt_loop(reader, writer, &model_label, |input| {
+    let model = prompt_loop(reader, writer, &mut shutdown, &model_label, |input| {
         let val = if input.is_empty() {
             default_model.unwrap_or("")
         } else {
@@ -168,14 +186,15 @@ where
         } else {
             Err("Model cannot be empty.".to_string())
         }
-    })?;
+    })
+    .await?;
 
     let default_key_env = preset.and_then(|p| p.api_key_env.as_deref());
     let key_label = match default_key_env {
         Some(d) => format!("API key env var [{d}] (type `none` for no auth): "),
         None => "API key env var [none]: ".to_string(),
     };
-    let api_key_env = prompt_loop(reader, writer, &key_label, |input| {
+    let api_key_env = prompt_loop(reader, writer, &mut shutdown, &key_label, |input| {
         if input.is_empty() {
             Ok(default_key_env.map(str::to_string))
         } else if matches!(input.to_ascii_lowercase().as_str(), "none" | "-") {
@@ -187,15 +206,20 @@ where
                 "Invalid env var name `{input}`. Enter an environment variable name (e.g. ZENMUX_API_KEY), not a raw API key."
             ))
         }
-    })?;
+    })
+    .await?;
 
     let diffusion = match choice {
-        PresetChoice::Local | PresetChoice::Custom => prompt_bool(
-            reader,
-            writer,
-            "Is this a diffusion model?",
-            config::looks_like_diffusion(&model),
-        )?,
+        PresetChoice::Local | PresetChoice::Custom => {
+            prompt_bool(
+                reader,
+                writer,
+                &mut shutdown,
+                "Is this a diffusion model?",
+                config::looks_like_diffusion(&model),
+            )
+            .await?
+        }
         PresetChoice::Zenmux | PresetChoice::OpenRouter => {
             preset.map(|p| p.diffusion).unwrap_or(false)
         }
@@ -204,9 +228,11 @@ where
     let set_as_default = prompt_bool(
         reader,
         writer,
+        &mut shutdown,
         &format!("Set `{provider_name}` as default provider? (n keeps \"auto\" fallback)"),
         true,
-    )?;
+    )
+    .await?;
 
     let clear_preset_key = default_key_env.is_some() && api_key_env.is_none();
     let toml = render_config(
@@ -250,17 +276,28 @@ pub fn format_next_steps(path: &Path, result: &WizardResult) -> String {
     out
 }
 
-fn prompt_loop<T>(
-    reader: &mut impl BufRead,
+async fn prompt_loop<T>(
+    reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
+    shutdown: &mut Option<ShutdownRx>,
     label: &str,
     mut parse: impl FnMut(&str) -> std::result::Result<T, String>,
 ) -> Result<T> {
     loop {
+        if let Some(sig) = ops::shutdown_signal(shutdown.as_ref()) {
+            bail!("interrupted by {}", ops::signal_label(sig));
+        }
         write!(writer, "{label}")?;
         writer.flush()?;
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let n = tokio::select! {
+            biased;
+            sig = ops::wait_for_shutdown(shutdown) => {
+                bail!("interrupted by {}", ops::signal_label(sig));
+            }
+            res = reader.read_line(&mut line) => res?,
+        };
+        if n == 0 {
             bail!("init cancelled");
         }
         match parse(line.trim()) {
@@ -270,9 +307,10 @@ fn prompt_loop<T>(
     }
 }
 
-fn prompt_bool(
-    reader: &mut impl BufRead,
+async fn prompt_bool(
+    reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
+    shutdown: &mut Option<ShutdownRx>,
     question: &str,
     default: bool,
 ) -> Result<bool> {
@@ -280,6 +318,7 @@ fn prompt_bool(
     prompt_loop(
         reader,
         writer,
+        shutdown,
         &format!("{question} [{hint}]: "),
         |input| match input.to_ascii_lowercase().as_str() {
             "" => Ok(default),
@@ -288,6 +327,7 @@ fn prompt_bool(
             _ => Err("Please answer `y` or `n`.".to_string()),
         },
     )
+    .await
 }
 
 fn is_valid_provider_name(name: &str) -> bool {
@@ -373,6 +413,9 @@ mod tests {
                 profiles: BTreeMap::new(),
                 timeout_secs: Some(300),
                 request_usage_cost: false,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         map.insert(
@@ -388,6 +431,9 @@ mod tests {
                 profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: false,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         map.insert(
@@ -403,17 +449,22 @@ mod tests {
                 profiles: BTreeMap::new(),
                 timeout_secs: None,
                 request_usage_cost: true,
+                headers: BTreeMap::new(),
+                auth_header: None,
+                auth_prefix: None,
             },
         );
         map
     }
 
-    #[test]
-    fn enter_accepts_default_zenmux_preset_when_no_env_set() {
+    #[tokio::test]
+    async fn enter_accepts_default_zenmux_preset_when_no_env_set() {
         let input = "\n\n\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
-        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), |_| None).unwrap();
+        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |_| None)
+            .await
+            .unwrap();
 
         assert_eq!(res.provider_name, "zenmux");
         assert_eq!(res.api_key_env.as_deref(), Some("ZENMUX_API_KEY"));
@@ -434,14 +485,15 @@ mod tests {
         assert!(steps.contains("mercury doctor"));
     }
 
-    #[test]
-    fn env_detection_selects_ready_preset_and_omits_export_reminder() {
+    #[tokio::test]
+    async fn env_detection_selects_ready_preset_and_omits_export_reminder() {
         let input = "\n\n\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
-        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), |k| {
+        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |k| {
             (k == "OPENROUTER_API_KEY").then(|| "sk-test".to_string())
         })
+        .await
         .unwrap();
 
         let prompt_output = String::from_utf8(writer).unwrap();
@@ -455,12 +507,14 @@ mod tests {
         assert!(steps.contains("mercury doctor"));
     }
 
-    #[test]
-    fn local_preset_prompts_for_diffusion_and_accepts_auto_fallback() {
+    #[tokio::test]
+    async fn local_preset_prompts_for_diffusion_and_accepts_auto_fallback() {
         let input = "1\n\nqwen3-coder\n\n\nn\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
-        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), |_| None).unwrap();
+        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |_| None)
+            .await
+            .unwrap();
 
         assert_eq!(res.provider_name, "local");
         assert_eq!(res.api_key_env, None);
@@ -475,8 +529,8 @@ mod tests {
         assert!(steps.contains("mercury doctor"));
     }
 
-    #[test]
-    fn custom_provider_reprompts_on_invalid_inputs_and_rejects_raw_api_key() {
+    #[tokio::test]
+    async fn custom_provider_reprompts_on_invalid_inputs_and_rejects_raw_api_key() {
         let input = concat!(
             "bogus\n",
             "4\n",
@@ -493,7 +547,9 @@ mod tests {
         );
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
-        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), |_| None).unwrap();
+        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |_| None)
+            .await
+            .unwrap();
 
         let prompt_output = String::from_utf8(writer).unwrap();
         assert!(prompt_output.contains("Invalid choice `bogus`"));
@@ -522,27 +578,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn eof_cancels_wizard_cleanly() {
+    #[tokio::test]
+    async fn eof_cancels_wizard_cleanly() {
         let input = "2\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
-        let err =
-            run_wizard_with_env(&mut reader, &mut writer, &test_presets(), |_| None).unwrap_err();
+        let err = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |_| None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("init cancelled"));
     }
 
-    #[test]
-    fn clearing_preset_api_key_env_writes_empty_override() {
+    #[tokio::test]
+    async fn clearing_preset_api_key_env_writes_empty_override() {
         let input = "2\n\n\nnone\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
-        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), |_| None).unwrap();
+        let res = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), None, |_| None)
+            .await
+            .unwrap();
 
         assert_eq!(res.api_key_env, None);
         assert!(res.toml.contains("api_key_env = \"\""));
         let parsed: ConfigFile = toml::from_str(&res.toml).unwrap();
         let cfg = Config::from_file(parsed, vec![]).unwrap();
         assert_eq!(cfg.providers["zenmux"].api_key_env, None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_wizard_prompt() {
+        let (_writer_end, reader_end) = tokio::io::duplex(64);
+        let mut reader = tokio::io::BufReader::new(reader_end);
+        let mut writer = Vec::new();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = tx.send(Some(130));
+        });
+        let err = run_wizard_with_env(&mut reader, &mut writer, &test_presets(), Some(rx), |_| {
+            None
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("interrupted by SIGINT"));
     }
 }
