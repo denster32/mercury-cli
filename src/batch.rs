@@ -387,6 +387,7 @@ async fn parse_job_value(
                     )
                     .await
                     .with_context(|| label.to_string())?,
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,
@@ -494,9 +495,7 @@ where
             let readonly: Vec<(&Path, &FileReport)> = outcomes
                 .iter()
                 .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } => {
-                        Some((path.as_path(), report.as_ref()))
-                    }
+                    JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
                     JobOutcome::Json(_) => None,
                 })
                 .collect();
@@ -505,7 +504,7 @@ where
         let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
                 JobOutcome::Json(_) => None,
             })
             .collect();
@@ -554,19 +553,24 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
+struct FileOutcome {
+    id: Value,
+    path: PathBuf,
+    task: FileTask,
+    client: Client,
+    opts: RunOptions,
+    report: FileReport,
+}
+
 enum JobOutcome {
-    File {
-        id: Value,
-        path: PathBuf,
-        report: Box<FileReport>,
-    },
+    File(Box<FileOutcome>),
     Json(Value),
 }
 
 impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::File(file) => file.report.ok,
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
@@ -576,9 +580,9 @@ fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
     outcomes
         .into_iter()
         .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
+            JobOutcome::File(file) => {
+                let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                v["id"] = file.id;
                 v
             }
             JobOutcome::Json(v) => v,
@@ -620,26 +624,42 @@ where
 {
     let has_verify = opts.write && !opts.dry_run && opts.verify.is_some();
     let mcp_total = jobs.len() as u64 + u64::from(has_verify);
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut outcomes = execute_outcomes(
         client,
         jobs,
         opts,
         normalized_file_paths,
         fail_fast_reason,
-        permits,
+        Some(Arc::clone(&sem)),
         on_progress,
     )
     .await;
 
     let verify = {
-        let mut entries: Vec<_> = outcomes
+        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some(ops::RepairTarget {
+                    path: file.path.as_path(),
+                    report: &mut file.report,
+                    task: &file.task,
+                    client: &file.client,
+                    opts: &file.opts,
+                }),
                 JobOutcome::Json(_) => None,
             })
             .collect();
-        ops::commit_staged_writes_with_progress(&mut entries, opts, Some(mcp_total)).await
+        ops::commit_and_verify_with_retries(
+            &mut targets,
+            opts,
+            &sem,
+            None,
+            Some(mcp_total),
+            |path, content| Box::pin(ops::write_atomic(path, content)),
+        )
+        .await
     };
 
     BatchReport {
@@ -665,6 +685,7 @@ where
         write: false,
         check_duplicates: false,
         verify: None,
+        verify_retries: 0,
         concurrency: opts.concurrency,
         progress: None,
         ..opts.clone()
@@ -740,6 +761,7 @@ where
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
+        opts.shutdown.clone(),
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
             let stop = &stop;
@@ -801,7 +823,8 @@ where
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs_with_normalized(
+                        let task = job.task.clone();
+                        let report = ops::run_jobs_with_normalized(
                             &job_client,
                             &[job],
                             &per_job,
@@ -809,19 +832,24 @@ where
                             Some(Arc::clone(&sem)),
                         )
                         .await;
-                        if report.files.is_empty() {
-                            JobOutcome::Json(job_error_json(
-                                &id,
-                                "cancelled",
-                                &crate::ErrorInfo::cancelled(),
-                            ))
-                        } else {
-                            let file = report.files.remove(0);
-                            JobOutcome::File {
+                        match report.files.into_iter().next() {
+                            Some(file) => JobOutcome::File(Box::new(FileOutcome {
                                 id,
                                 path,
-                                report: Box::new(file),
-                            }
+                                task,
+                                client: job_client,
+                                opts: per_job,
+                                report: file,
+                            })),
+                            None => JobOutcome::Json(job_error_json(
+                                &id,
+                                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                                    "cancelled"
+                                } else {
+                                    "interrupted"
+                                },
+                                &crate::ErrorInfo::cancelled(),
+                            )),
                         }
                     }
                     Job::Gen {
