@@ -392,6 +392,7 @@ async fn parse_job_value(
                     system,
                     instructions: None,
                     context: Vec::new(),
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,

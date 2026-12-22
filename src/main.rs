@@ -14,9 +14,10 @@ use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::cache::ResponseCache;
 use mercury::config::{self, Config};
+use mercury::conversations::{self, ConversationTurn, MAX_CONVERSATIONS};
 use mercury::init_wizard;
 use mercury::keys::{self, KeySource};
-use mercury::logs::{self, LogFilter, LogSource, RequestLogger};
+use mercury::logs::{self, LogFilter, LogSource, LogStatus, RequestLogger};
 use mercury::mcp;
 use mercury::mcp_setup::{self, McpHost};
 use mercury::ops::{
@@ -160,6 +161,12 @@ enum Command {
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
+        /// Continue the most recent `mercury gen` conversation (needs `history = true` in config).
+        #[arg(long = "continue", conflicts_with = "cid")]
+        continue_last: bool,
+        /// Resume a saved `mercury gen` conversation by ID (needs `history = true` in config).
+        #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
+        cid: Option<String>,
     },
     /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
@@ -317,6 +324,21 @@ enum Command {
         /// Only include entries since a relative duration (e.g. 30m, 24h, 7d) or ISO-8601 UTC timestamp.
         #[arg(long)]
         since: Option<String>,
+        /// Only include entries with this status (ok or error).
+        #[arg(long, value_enum)]
+        status: Option<LogStatus>,
+        /// Only include entries from this source (cli or mcp).
+        #[arg(long, value_enum)]
+        source: Option<LogSource>,
+        /// Case-insensitive substring search across prompt, response, error, and error_code.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+        /// Print the raw response text of the most recent matching entry.
+        #[arg(short = 'r', long)]
+        response: bool,
+        /// Extract the first fenced code block from the most recent matching entry's response.
+        #[arg(short = 'x', long)]
+        extract: bool,
         /// Show aggregated call counts, tokens, spend, and fallbacks grouped by provider.
         #[arg(long)]
         stats: bool,
@@ -569,6 +591,8 @@ struct GenJsonOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     written: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(flatten)]
     error_info: Option<ErrorInfo>,
@@ -579,6 +603,7 @@ impl<'a> GenJsonOutput<'a> {
         result: &'a tasks::GenResult,
         output_path: Option<String>,
         written: Option<bool>,
+        conversation_id: Option<String>,
     ) -> Self {
         let (error, error_info) = if result.truncated {
             (
@@ -593,6 +618,7 @@ impl<'a> GenJsonOutput<'a> {
             result,
             output_path,
             written,
+            conversation_id,
             error,
             error_info,
         }
@@ -1413,6 +1439,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             max_tokens,
             stream,
             output,
+            continue_last,
+            cid,
         } => {
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin(&ctx.shutdown).await?,
@@ -1456,18 +1484,57 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             if let Some(output_path) = &output {
                 ops::validate_output_path(output_path)?;
             }
+            // Conversation history is opt-in (`history = true` in config) and
+            // never written when request logging is turned off with --no-log.
+            let history_on = ctx.cfg.history;
+            let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
+            if (continue_last || cid.is_some()) && !history_on {
+                return Err(UsageError::new(
+                    "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
+                )
+                .into());
+            }
+            let conversations_path = if history_on {
+                config::resolve_conversations_path()?
+            } else {
+                None
+            };
+            let resolved_conv = if continue_last || cid.is_some() {
+                let Some(conv_path) = conversations_path.as_deref() else {
+                    return Err(UsageError::new(
+                        "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
+                    )
+                    .into());
+                };
+                conversations::resolve_history(conv_path, continue_last, cid.as_deref())?
+            } else {
+                None
+            };
+            let (resume_cid, history, prior_system) = match resolved_conv {
+                Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
+                None => (None, Vec::new(), None),
+            };
+            let instructions = (!no_instructions)
+                .then(|| ctx.cfg.instructions.clone())
+                .flatten();
+            let effective_system_arg = system.or_else(|| {
+                if !no_instructions && instructions.is_none() {
+                    prior_system
+                } else {
+                    None
+                }
+            });
             let client = ctx.client()?;
             let req = GenRequest {
                 prompt,
-                system,
-                instructions: (!no_instructions)
-                    .then(|| ctx.cfg.instructions.clone())
-                    .flatten(),
+                system: effective_system_arg,
+                instructions,
                 context: ops::read_context_with_options(
                     &context,
                     ops::ContextOptions { include_ignored },
                 )
                 .await?,
+                history,
                 code_only: code,
                 schema,
                 max_tokens,
@@ -1483,6 +1550,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 }
                 return Ok(exit::OK);
             }
+            let (prepared_messages, _) = tasks::prepare_gen(&req);
+            let sent_system = prepared_messages
+                .first()
+                .filter(|m| m.role == "system")
+                .map(|m| m.content.clone());
+            let sent_user = prepared_messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_else(|| req.prompt.clone());
             let r = if stream {
                 let mut ends_with_newline = true;
                 let mut print = |delta: &str| {
@@ -1513,6 +1589,38 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 }
                 output_meta = Some((display, written));
             }
+            let saved_cid = if save_history && !r.truncated && !r.output.trim().is_empty() {
+                if let Some(conv_path) = conversations_path.as_deref() {
+                    let secrets: Vec<String> = ctx
+                        .cfg
+                        .providers
+                        .values()
+                        .filter_map(|p| p.api_key())
+                        .collect();
+                    let turn = ConversationTurn {
+                        conversation_id: resume_cid.unwrap_or_default(),
+                        timestamp: logs::now_utc_iso(),
+                        provider: r.meta.provider.clone(),
+                        model: r.meta.model.clone(),
+                        system: sent_system,
+                        user: sent_user,
+                        assistant: r.output.clone(),
+                    };
+                    match conversations::save_turn(conv_path, turn, &secrets, MAX_CONVERSATIONS)
+                        .await
+                    {
+                        Ok(saved) => Some(saved.conversation_id),
+                        Err(e) => {
+                            ctx.warn(&format!("warning: failed to save conversation: {e:#}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if ctx.g.json {
                 let (output_path, written) = match &output_meta {
                     Some((path, written)) => (Some(path.clone()), Some(*written)),
@@ -1520,7 +1628,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&GenJsonOutput::new(&r, output_path, written))?
+                    serde_json::to_string_pretty(&GenJsonOutput::new(
+                        &r,
+                        output_path,
+                        written,
+                        saved_cid.clone(),
+                    ))?
                 );
             } else if let Some((path, written)) = &output_meta {
                 if *written {
@@ -1530,7 +1643,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 println!("{}", r.output);
             }
             ctx.stats(&format!(
-                "{}/{}{} · {} out tok · {:.1}s{} · {}",
+                "{}/{}{} · {} out tok · {:.1}s{} · {}{}",
                 r.meta.provider,
                 r.meta.model,
                 if r.meta.diffusion { " (diffusion)" } else { "" },
@@ -1541,6 +1654,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     .map(|t| format!(" · {t:.0} tok/s"))
                     .unwrap_or_default(),
                 fmt_cost(r.meta.usage.cost_usd),
+                saved_cid
+                    .as_deref()
+                    .map(|id| format!(" · cid {id}"))
+                    .unwrap_or_default(),
             ));
             if r.truncated {
                 if let Some((path, _)) = &output_meta {
@@ -1868,8 +1985,26 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             action,
             limit,
             since,
+            status,
+            source,
+            query,
+            response,
+            extract,
             stats,
-        } => run_logs(&ctx, action, limit, since.as_deref(), stats),
+        } => run_logs(
+            &ctx,
+            LogsRunArgs {
+                action,
+                limit,
+                since: since.as_deref(),
+                status,
+                source,
+                query: query.as_deref(),
+                response,
+                extract,
+                stats,
+            },
+        ),
         Command::Keys { action } => run_keys(&ctx, action).await,
         Command::Cache { action } => run_cache(&ctx, action),
         Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
@@ -2921,13 +3056,30 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
     })
 }
 
-fn run_logs(
-    ctx: &Ctx,
+struct LogsRunArgs<'a> {
     action: Option<LogsAction>,
     limit: Option<usize>,
-    since: Option<&str>,
+    since: Option<&'a str>,
+    status: Option<LogStatus>,
+    source: Option<LogSource>,
+    query: Option<&'a str>,
+    response: bool,
+    extract: bool,
     stats: bool,
-) -> Result<u8> {
+}
+
+fn run_logs(ctx: &Ctx, args: LogsRunArgs<'_>) -> Result<u8> {
+    let LogsRunArgs {
+        action,
+        limit,
+        since,
+        status,
+        source,
+        query,
+        response,
+        extract,
+        stats,
+    } = args;
     let path = ctx
         .cfg
         .resolve_log_path()?
@@ -2988,6 +3140,9 @@ fn run_logs(
     let filter = LogFilter {
         provider: ctx.g.provider.as_deref(),
         model: ctx.g.model.as_deref(),
+        status,
+        source,
+        query,
         since_ms,
         limit: effective_limit,
     };
@@ -3044,6 +3199,28 @@ fn run_logs(
                 diag.skipped_lines,
                 path.display()
             );
+        }
+        if response || extract {
+            let Some(raw) = filtered
+                .iter()
+                .rev()
+                .find_map(|e| e.response.as_deref().filter(|r| !r.trim().is_empty()))
+            else {
+                let msg = if ctx.cfg.logging.content == config::LogContentMode::None {
+                    "no matching log entry contains a non-empty response (hint: set `[logging] content = \"full\"` or `\"preview\"` to persist responses)"
+                } else {
+                    "no matching log entry contains a non-empty response"
+                };
+                return Err(UsageError::new(msg).into());
+            };
+            if extract {
+                println!("{}", tasks::extract_code(raw));
+            } else if raw.ends_with('\n') {
+                print!("{raw}");
+            } else {
+                println!("{raw}");
+            }
+            return Ok(exit::OK);
         }
         if ctx.g.json {
             let mut obj = serde_json::Map::new();
@@ -3581,10 +3758,48 @@ fn check_usage(
             limit,
             since,
             stats,
+            ..
         } if limit.is_some() || since.is_some() || *stats => match action {
             LogsAction::Path => "logs path cannot be combined with --limit, --since, or --stats",
             LogsAction::Clear => "logs clear cannot be combined with --limit, --since, or --stats",
         },
+        Command::Logs {
+            action: Some(action),
+            status,
+            source,
+            query,
+            response,
+            extract,
+            ..
+        } if status.is_some() || source.is_some() || query.is_some() || *response || *extract => {
+            match action {
+                LogsAction::Path => {
+                    "logs path cannot be combined with --status, --source, --query, --response, or --extract"
+                }
+                LogsAction::Clear => {
+                    "logs clear cannot be combined with --status, --source, --query, --response, or --extract"
+                }
+            }
+        }
+        Command::Logs {
+            response: true,
+            extract: true,
+            ..
+        } => "--response and --extract cannot be combined",
+        Command::Logs {
+            response: true,
+            stats: true,
+            ..
+        } => "--response cannot be combined with --stats",
+        Command::Logs {
+            extract: true,
+            stats: true,
+            ..
+        } => "--extract cannot be combined with --stats",
+        Command::Logs { response: true, .. } if json => {
+            "--response cannot be combined with --json"
+        }
+        Command::Logs { extract: true, .. } if json => "--extract cannot be combined with --json",
         Command::Keys {
             action: KeysAction::Set { .. },
         } if json && stdin_is_terminal => {
@@ -3789,6 +4004,8 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                continue_last: false,
+                cid: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -3815,6 +4032,8 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                continue_last: false,
+                cid: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
@@ -3841,6 +4060,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            continue_last: false,
+            cid: None,
         };
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
@@ -3853,6 +4074,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            continue_last: false,
+            cid: None,
         };
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
@@ -3865,6 +4088,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            continue_last: false,
+            cid: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3908,6 +4133,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            continue_last: false,
+            cid: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -4381,12 +4608,22 @@ mod tests {
                 action: None,
                 limit: None,
                 since: None,
+                status: None,
+                source: None,
+                query: None,
+                response: false,
+                extract: false,
                 stats: false,
             },
             Command::Logs {
                 action: Some(LogsAction::Clear),
                 limit: None,
                 since: None,
+                status: None,
+                source: None,
+                query: None,
+                response: false,
+                extract: false,
                 stats: false,
             },
         ];
@@ -4433,6 +4670,8 @@ mod tests {
             stream: true,
             output: None,
             schema: None,
+            continue_last: false,
+            cid: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -4455,6 +4694,8 @@ mod tests {
             stream: false,
             output: None,
             schema: None,
+            continue_last: false,
+            cid: None,
         };
         assert_eq!(
             check_dry_run(&normal_gen, true, true, &mut stdout, &mut stderr),
@@ -4601,6 +4842,11 @@ mod tests {
                 action: Some(action.clone()),
                 limit: None,
                 since: None,
+                status: None,
+                source: None,
+                query: None,
+                response: false,
+                extract: false,
                 stats: false,
             };
             let mut stdout = Vec::new();
@@ -4615,18 +4861,33 @@ mod tests {
                     action: Some(action.clone()),
                     limit: Some(5),
                     since: None,
+                    status: None,
+                    source: None,
+                    query: None,
+                    response: false,
+                    extract: false,
                     stats: false,
                 },
                 Command::Logs {
                     action: Some(action.clone()),
                     limit: None,
                     since: Some("24h".into()),
+                    status: None,
+                    source: None,
+                    query: None,
+                    response: false,
+                    extract: false,
                     stats: false,
                 },
                 Command::Logs {
                     action: Some(action.clone()),
                     limit: None,
                     since: None,
+                    status: None,
+                    source: None,
+                    query: None,
+                    response: false,
+                    extract: false,
                     stats: true,
                 },
             ];
@@ -4655,6 +4916,114 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("cannot be combined with --limit, --since, or --stats"));
+            }
+        }
+    }
+
+    #[test]
+    fn logs_validates_new_flag_conflicts() {
+        let mk =
+            |action, status, source, query: Option<&str>, response, extract, stats| Command::Logs {
+                action,
+                limit: None,
+                since: None,
+                status,
+                source,
+                query: query.map(str::to_string),
+                response,
+                extract,
+                stats,
+            };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        // New flags rejected with `logs path` and `logs clear`.
+        for action in [LogsAction::Path, LogsAction::Clear] {
+            let cases = [
+                mk(
+                    Some(action.clone()),
+                    Some(LogStatus::Error),
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                ),
+                mk(
+                    Some(action.clone()),
+                    None,
+                    Some(LogSource::Mcp),
+                    None,
+                    false,
+                    false,
+                    false,
+                ),
+                mk(
+                    Some(action.clone()),
+                    None,
+                    None,
+                    Some("boom"),
+                    false,
+                    false,
+                    false,
+                ),
+                mk(Some(action.clone()), None, None, None, true, false, false),
+                mk(Some(action.clone()), None, None, None, false, true, false),
+            ];
+            for cmd in &cases {
+                stdout.clear();
+                stderr.clear();
+                assert_eq!(
+                    check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                    Some(exit::USAGE)
+                );
+                assert!(std::str::from_utf8(&stderr).unwrap().contains(
+                    "cannot be combined with --status, --source, --query, --response, or --extract"
+                ));
+            }
+        }
+
+        // `-r/--response` and `-x/--extract` conflict with each other, `--stats`, and `--json`.
+        let conflicts = [
+            (
+                mk(None, None, None, None, true, true, false),
+                false,
+                "--response and --extract cannot be combined",
+            ),
+            (
+                mk(None, None, None, None, true, false, true),
+                false,
+                "--response cannot be combined with --stats",
+            ),
+            (
+                mk(None, None, None, None, false, true, true),
+                false,
+                "--extract cannot be combined with --stats",
+            ),
+            (
+                mk(None, None, None, None, true, false, false),
+                true,
+                "--response cannot be combined with --json",
+            ),
+            (
+                mk(None, None, None, None, false, true, false),
+                true,
+                "--extract cannot be combined with --json",
+            ),
+        ];
+        for (cmd, json, expected) in conflicts {
+            stdout.clear();
+            stderr.clear();
+            assert_eq!(
+                check_usage(&cmd, false, json, false, &mut stdout, &mut stderr),
+                Some(exit::USAGE)
+            );
+            if json {
+                let v: Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(v["ok"], false);
+                assert!(v["error"].as_str().unwrap().contains(expected));
+            } else {
+                assert!(std::str::from_utf8(&stderr).unwrap().contains(expected));
             }
         }
     }
@@ -4919,6 +5288,7 @@ mod tests {
             &complete,
             Some("out.txt".into()),
             Some(true),
+            Some("a1b2c3d4".into()),
         ))
         .unwrap();
         assert_eq!(v["ok"], true);
@@ -4926,6 +5296,7 @@ mod tests {
         assert_eq!(v["truncated"], false);
         assert_eq!(v["output_path"], "out.txt");
         assert_eq!(v["written"], true);
+        assert_eq!(v["conversation_id"], "a1b2c3d4");
         assert_eq!(v["meta"]["provider"], "stub");
         assert!(v.get("error").is_none());
         assert!(v.get("error_code").is_none());
@@ -4936,7 +5307,7 @@ mod tests {
             truncated: true,
             meta,
         };
-        let v = serde_json::to_value(GenJsonOutput::new(&truncated, None, None)).unwrap();
+        let v = serde_json::to_value(GenJsonOutput::new(&truncated, None, None, None)).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["truncated"], true);
         assert_eq!(v["error"], mercury::OUTPUT_TRUNCATED_MSG);
@@ -4944,6 +5315,7 @@ mod tests {
         assert_eq!(v["retryable"], false);
         assert!(v.get("output_path").is_none());
         assert!(v.get("written").is_none());
+        assert!(v.get("conversation_id").is_none());
     }
 
     #[test]

@@ -82,6 +82,7 @@ mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JS
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
+mercury gen --continue "Add pagination"                            # continue the most recent `mercury gen` conversation (or `--cid <ID>` / `--conversation <ID>`); opt-in with `history = true` in config
 
 # Batch: many independent jobs from JSONL, run concurrently, one JSON result per line
 # (with --json: one object with ok, results, usage, wall_ms, and optional verify).
@@ -98,7 +99,7 @@ mercury models -p local -q llama                                   # filter mode
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
-mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
+mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
 mercury cache stats                                                # inspect or clear the opt-in disk response cache (stats, path, clear; supports --json)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
@@ -243,7 +244,7 @@ auth_header = "api-key"                   # default: "Authorization"
 # auth_prefix = ""                        # default: "Bearer " for Authorization, "" for custom auth_header
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`, `MERCURY_CACHE`, `MERCURY_CACHE_DIR`. Process environment variables always take precedence over keys stored via `mercury keys set`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`, `MERCURY_CONVERSATIONS_FILE`, `MERCURY_CACHE`, `MERCURY_CACHE_DIR`. Process environment variables always take precedence over keys stored via `mercury keys set`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
