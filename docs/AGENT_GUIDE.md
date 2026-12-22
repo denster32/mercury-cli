@@ -23,7 +23,7 @@ mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruct
 cat path/a.rs | mercury edit - --filename path/a.rs -i "<precise instruction>"   # stdin filter mode: writes edited code to stdout
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails (supports files, directories, and quoted globs)
-mercury edit "path/**/*.rs" -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
+mercury edit "path/**/*.rs" -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120 --verify-retries 2
 
 # 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across files, directories, or globs (directories/globs skip unmarked files)
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
@@ -38,6 +38,7 @@ mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl
 mercury gen --code "..." -c path/for/context.rs -c "src/types/*.rs"
 mercury gen --schema schema.json -o fixtures.json "20 realistic user fixtures"  # structured JSON written atomically
 mercury gen --stream "explain this stack trace" < trace.txt   # SSE plain text; cannot combine with --code, --schema, --json, --output, or --dry-run
+mercury gen --continue "Add pagination"                       # replay the latest `mercury gen` thread (or `--cid <ID>` / `--conversation <ID>`)
 
 # 5. Benchmark configured providers before a batch (table or --json)
 mercury bench --json
@@ -82,6 +83,7 @@ Useful flags:
 - `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed. `PATH` is validated pre-flight (including under `--dry-run`, exiting with code `2` on invalid targets without modifying disk; writes are skipped in `--dry-run`). If writing `PATH` fails after batch execution, all batch results and verification status are still emitted while exiting with code `1` (under `--json`, the single report sets `ok: false` and includes an additive top-level `error` field).
 - `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
+- `--verify-retries N`: opt-in bounded repair retries (`0`-`5`, default `0`; requires `--verify`; CLI `edit`, `fill`, and `batch`). When `--verify` fails, feeds the failed candidate and verification `output_tail` back to the model, writes atomically, and re-runs `--verify`, enforcing `--max-cost` and shutdown signals before every attempt; saves one undo snapshot on pass or rolls back every touched file to its pre-run content on final failure.
 - `--confirm` (on `edit`, `fill`, and `batch`): interactively review each changed file's diff and prompt `[y/N/a/q]` on stderr before writing approved files atomically (requires a TTY on stdin; conflicts with `--write`, `--json`, `edit -`, `fill -`, `edit -i -`, and stdin `batch`; combinable with `--verify`).
 - `--require-clean-git` (on `edit`, `fill`, and `batch`; or `require_clean_git = true` in `.mercury.toml`): before writing, run `git status --porcelain -- <targets>` and abort if any target has uncommitted or untracked changes.
 - `--no-undo` (on `edit`, `fill`, and `batch`; or `undo = false` in `.mercury.toml`): skip saving a pre-write undo snapshot for this run (enabled by default on `--write` runs).
@@ -89,12 +91,13 @@ Useful flags:
 - `gen --schema SCHEMA_OR_FILE`: enforce structured JSON output matching a JSON Schema (file path or inline JSON object; conflicts with `--code` and `--stream`).
 - `gen -o` / `--output PATH`: write complete, non-empty generated output atomically to a file (conflicts with `--stream`).
 - `gen --stream`: stream tokens as plain text (SSE). Cannot be combined with `--code`, `--schema`, `--json`, `--output`, or `--dry-run`.
+- `gen --continue` / `gen --cid ID` (alias `--conversation ID`): continue the latest or a specific `mercury gen` conversation thread stored privately (`0o600` on Unix, secret-redacted) in `$XDG_STATE_HOME/mercury/conversations.jsonl` (`MERCURY_CONVERSATIONS_FILE`). History is opt-in: nothing is saved unless config sets `history = true` (otherwise `--continue` / `--cid` exit `2`), and `--no-log` / `MERCURY_NO_LOG=1` skip saving even when it is on. Surfaces `conversation_id` in stderr stats and `--json` output; `--dry-run` previews replayed turns without writing.
 - `--json`: emit a structured report on stdout—per-file `ok`, `changed`, `written`, `reverted`, `diff`, `error`, plus `usage` (tokens, `cost_usd`) and `verify` (command, `passed`, `output_tail`). Supported on all commands except `completions`, `gen --stream`, and `mcp`.
 - `providers [-v|--verbose] [--models]`: list configured providers with pricing (`$in/$out` or `unpriced`), `usage-cost` billing mode, `timeout <N>s`, missing key env var names (`no $VAR`), and profile names; pass `--verbose` to also print `extra` fields and per-profile parameter values. Under `--json`, each provider object includes `name`, `base_url`, `model`, `diffusion`, `api_key_env`, `profiles`, `ready`, `price_in_per_mtok`, `price_out_per_mtok`, `request_usage_cost`, `timeout_secs`, `extra`, and `profile_params`. Default `providers` is offline; pass `--models` to probe ready providers' `/models` endpoints and append live model summaries (adding `models_status`, `live_models`, `configured_model_available`, and optional `models_latency_ms`/`models_detail`/`models_error` under `--json`).
 - `models [-p PROVIDER] [-q TERM]... [--json]`: query `GET {base_url}/models` concurrently across all configured providers (or one named with `-p`/`--provider`), skipping unready providers (`not_configured` / `missing_key`) without network calls. Repeatable `-q`/`--query` applies case-insensitive substring matching (all terms must match). Marks the configured `provider.model` in human output and emits `ok`, `queries`, and per-provider `name`, `base_url`, `configured_model`, `configured_model_available`, `status`, `models`, and optional `latency_ms`/`detail`/`error` under `--json` (exits `0` on success, `4` on partial failure, `1` when all targeted providers fail or are unready, `2` on unknown `-p`).
 - `config [show|path]`: inspect merged settings, effective `[logging]` settings (including `MERCURY_NO_LOG` / `MERCURY_LOG_FILE` `env` overrides), active `instructions`/`instructions_file` (truncated preview by default, full text with `-v`/`--verbose`), per-setting source attribution (`preset`, `global`, `project`, `explicit`, `env`), redacted provider config (`show`, default), or resolved global/project/explicit config paths (`path`) completely offline (supports `--json` with structured `logging` and `instructions` objects, and `--config`).
 - `bench [--runs N]`: probe every ready configured provider concurrently (bounded by `-j` / `--concurrency` or config `concurrency`, or one named with `--provider`) using a built-in code-edit micro-probe, honoring `--profile`, `--extra`, `--model`, `--temperature`, `--max-cost`, and `--quiet`. Under `--json`, emits `ok`, `runs`, `spent_usd`, and per-provider `name`, `model`, `diffusion`, `profile`, `status`, `completed_runs`, `latency_ms`, `tokens_per_sec`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `quality_ok`, and `truncated` (plus `detail` on errors or unready providers).
-- `logs [-n N] [--provider P] [--model M] [--since DURATION_OR_ISO] [--stats] [--json] [path|clear]`: inspect, filter, or summarize persisted JSONL request logs (path precedence: `$MERCURY_LOG_FILE`, `[logging].path`, `$XDG_STATE_HOME/mercury/logs.jsonl`, or `~/.local/state/mercury/logs.jsonl`; leading `~`/`~/` expands via `HOME`/`USERPROFILE` for `MERCURY_LOG_FILE`, `[logging].path`, and `instructions_file`, and relative `[logging].path` resolves against its declaring config file). Human output distinguishes disabled logging, missing files, empty files, filter misses, and malformed JSONL lines (warning on stderr when malformed lines are skipped alongside valid entries unless `--quiet` or `--json` is set). Under `--json`, both list and `--stats` reports include `logging_enabled`, `exists`, `total_entries`, `skipped_lines`, and optional `empty_reason` (`"logging_disabled"`, `"file_missing"`, `"empty_file"`, `"no_matches"`, or `"all_corrupt"` when empty).
+- `logs [-n N] [--provider P] [--model M] [--since DURATION_OR_ISO] [--status ok|error] [--source cli|mcp] [--query TEXT] [-r|--response] [-x|--extract] [--stats] [--json] [path|clear]`: inspect, filter, search, extract responses from, or summarize persisted JSONL request logs (path precedence: `$MERCURY_LOG_FILE`, `[logging].path`, `$XDG_STATE_HOME/mercury/logs.jsonl`, or `~/.local/state/mercury/logs.jsonl`; leading `~`/`~/` expands via `HOME`/`USERPROFILE` for `MERCURY_LOG_FILE`, `[logging].path`, and `instructions_file`, and relative `[logging].path` resolves against its declaring config file). `--query TEXT` performs case-insensitive substring search across `prompt`, `response`, `error`, and `error_code` (compatible with `--stats`). `-r`/`--response` prints the raw response text of the most recent matching entry, and `-x`/`--extract` prints its first fenced code block (or trimmed response when unfenced); both exit with code `2` if no matching entry has a non-empty response (hinting to enable `[logging] content = "full"` or `"preview"` when `content = "none"`), and cannot be combined with each other, `--stats`, or `--json`. Human output distinguishes disabled logging, missing files, empty files, filter misses, and malformed JSONL lines (warning on stderr when malformed lines are skipped alongside valid entries unless `--quiet` or `--json` is set). Under `--json`, both list and `--stats` reports include `logging_enabled`, `exists`, `total_entries`, `skipped_lines`, and optional `empty_reason` (`"logging_disabled"`, `"file_missing"`, `"empty_file"`, `"no_matches"`, or `"all_corrupt"` when empty).
 - `keys <set NAME|list|remove NAME|path> [--json]`: save, list (with masked previews and active source status), remove, or locate user-scoped API keys in a `0o600` `keys.json` file (`$MERCURY_KEYS_FILE`, `$XDG_CONFIG_HOME/mercury/keys.json`, or `~/.config/mercury/keys.json`). `set` reads secrets from a hidden TTY prompt or piped stdin (never positional arguments), and process environment variables always take precedence over stored keys.
 - `cache <stats|clear|path> [--json]`: inspect entry counts and disk usage, clear cached response files, or print the resolved disk response cache directory (`$MERCURY_CACHE_DIR`, `[cache].dir`, `$XDG_CACHE_HOME/mercury/responses`, or `~/.cache/mercury/responses`).
 - `completions <SHELL>`: print a shell completion script (`bash`, `zsh`, `fish`, `powershell`, or `elvish`).
@@ -190,6 +193,8 @@ Apply one instruction to one or more files in parallel.
 | `system` | `string` | no | — | Optional extra instructions appended to the edit system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
+| `require_clean_git` | `boolean` | no | `false` | Refuse to write if any target file has uncommitted or untracked git changes; also active when `require_clean_git = true` in `.mercury.toml` (CLI: `--require-clean-git`). |
+| `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this call; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_fill`
@@ -214,6 +219,8 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `dry_run` | `boolean` | no | `false` | Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 | `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
+| `require_clean_git` | `boolean` | no | `false` | Refuse to write if any target file has uncommitted or untracked git changes; also active when `require_clean_git = true` in `.mercury.toml` (CLI: `--require-clean-git`). |
+| `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this call; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 
 #### `mercury_generate`
 
@@ -255,7 +262,18 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for all jobs in this batch (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: `--no-edit-guards`). |
 | `fail_fast` | `boolean` | no | `false` | Stop launching new queued jobs after the first failure or truncation; in-flight jobs finish and unstarted jobs report `skipped due to fail_fast` (CLI: `--fail-fast`). |
+| `require_clean_git` | `boolean` | no | `false` | Refuse to write if any target file in this batch has uncommitted or untracked git changes; also active when `require_clean_git = true` in `.mercury.toml` (CLI: `--require-clean-git`). |
+| `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this batch; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
+
+#### `mercury_undo`
+
+Restore files modified by the most recent unconsumed `mercury` write run (`edit`, `fill`, or `batch`) in this workspace from the local undo snapshot. Acquires the exclusive workspace lock when `dry_run` is `false` so rollback cannot race with concurrent MCP writes. Refuses to overwrite files modified on disk after `mercury` wrote them unless `force` is `true`.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `force` | `boolean` | no | `false` | Overwrite files even if they changed on disk after `mercury` wrote them (CLI: `--force`). |
+| `dry_run` | `boolean` | no | `false` | Validate drift and preview restored paths without modifying files or consuming the snapshot (CLI: `--dry-run`). |
 
 ## Writing good instructions
 

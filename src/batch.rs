@@ -402,6 +402,7 @@ async fn parse_job_value(
                     )
                     .await
                     .with_context(|| label.to_string())?,
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,
@@ -523,9 +524,7 @@ where
             let readonly: Vec<(&Path, &FileReport)> = outcomes
                 .iter()
                 .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } => {
-                        Some((path.as_path(), report.as_ref()))
-                    }
+                    JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
                     JobOutcome::Gen(_) | JobOutcome::Json(_) => None,
                 })
                 .collect();
@@ -534,7 +533,7 @@ where
         let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
                 JobOutcome::Gen(_) | JobOutcome::Json(_) => None,
             })
             .collect();
@@ -583,12 +582,17 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
+struct FileOutcome {
+    id: Value,
+    path: PathBuf,
+    task: FileTask,
+    client: Client,
+    opts: RunOptions,
+    report: FileReport,
+}
+
 enum JobOutcome {
-    File {
-        id: Value,
-        path: PathBuf,
-        report: Box<FileReport>,
-    },
+    File(Box<FileOutcome>),
     Gen(Box<GenWriteOutcome>),
     Json(Value),
 }
@@ -596,7 +600,7 @@ enum JobOutcome {
 impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::File(file) => file.report.ok,
             JobOutcome::Gen(g) => g.ok,
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
@@ -607,9 +611,9 @@ fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
     outcomes
         .into_iter()
         .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
+            JobOutcome::File(file) => {
+                let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                v["id"] = file.id;
                 v
             }
             JobOutcome::Gen(g) => {
@@ -669,221 +673,254 @@ async fn run_with_report_and_normalized_with_progress<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut outcomes = execute_outcomes(
         client,
         jobs,
         opts,
         normalized_file_paths,
         fail_fast_reason,
-        permits,
+        Some(Arc::clone(&sem)),
         on_progress,
     )
     .await;
 
-    let mut verify = None;
-    if opts.write && !opts.dry_run {
-        if opts.verify.is_some() || opts.undo_command.is_some() {
-            for outcome in &mut outcomes {
-                if let JobOutcome::Gen(g) = outcome {
-                    if g.ok {
-                        match ops::snapshot_prior_content(&g.output_path).await {
-                            Ok(prior) => g.prior_content = prior,
+    let has_gen_writes = outcomes
+        .iter()
+        .any(|outcome| matches!(outcome, JobOutcome::Gen(_)));
+    let verify = if !has_gen_writes {
+        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
+            .iter_mut()
+            .filter_map(|outcome| match outcome {
+                JobOutcome::File(file) => Some(ops::RepairTarget {
+                    path: file.path.as_path(),
+                    report: &mut file.report,
+                    task: &file.task,
+                    client: &file.client,
+                    opts: &file.opts,
+                }),
+                JobOutcome::Gen(_) | JobOutcome::Json(_) => None,
+            })
+            .collect();
+        ops::commit_and_verify_with_retries(&mut targets, opts, &sem, None, |path, content| {
+            Box::pin(ops::write_atomic(path, content))
+        })
+        .await
+    } else {
+        let mut verify = None;
+        if opts.write && !opts.dry_run {
+            if opts.verify.is_some() || opts.undo_command.is_some() {
+                for outcome in &mut outcomes {
+                    if let JobOutcome::Gen(g) = outcome {
+                        if g.ok {
+                            match ops::snapshot_prior_content(&g.output_path).await {
+                                Ok(prior) => g.prior_content = prior,
+                                Err(e) => {
+                                    g.ok = false;
+                                    g.error = Some(format!("{e:#}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let to_write: Vec<usize> = outcomes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, outcome)| match outcome {
+                    JobOutcome::File(file) if file.report.ok && file.report.changed => Some(i),
+                    JobOutcome::Gen(g) if g.ok => Some(i),
+                    _ => None,
+                })
+                .collect();
+            if let Some(sig) = ops::shutdown_signal(opts.shutdown.as_ref()) {
+                let msg = format!("interrupted by {}", ops::signal_label(sig));
+                for i in to_write {
+                    match &mut outcomes[i] {
+                        JobOutcome::File(file) => {
+                            file.report.ok = false;
+                            file.report.error = Some(msg.clone());
+                        }
+                        JobOutcome::Gen(g) => {
+                            g.ok = false;
+                            g.error = Some(msg.clone());
+                        }
+                        JobOutcome::Json(_) => {}
+                    }
+                }
+            } else {
+                let write_results = {
+                    let items: Vec<(&Path, &str)> = to_write
+                        .iter()
+                        .map(|&i| match &outcomes[i] {
+                            JobOutcome::File(file) => (
+                                file.path.as_path(),
+                                file.report.new_content.as_deref().unwrap_or_default(),
+                            ),
+                            JobOutcome::Gen(g) => (g.output_path.as_path(), g.output.as_str()),
+                            JobOutcome::Json(_) => {
+                                unreachable!("to_write only indexes writable outcomes")
+                            }
+                        })
+                        .collect();
+                    ops::write_atomic_many(&items, opts.concurrency).await
+                };
+                for (i, res) in to_write.into_iter().zip(write_results) {
+                    match &mut outcomes[i] {
+                        JobOutcome::File(file) => match res {
+                            Ok(()) => file.report.written = true,
+                            Err(e) => {
+                                file.report.ok = false;
+                                file.report.error = Some(format!("{e:#}"));
+                                file.report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+                            }
+                        },
+                        JobOutcome::Gen(g) => match res {
+                            Ok(()) => g.written = true,
                             Err(e) => {
                                 g.ok = false;
                                 g.error = Some(format!("{e:#}"));
                             }
-                        }
+                        },
+                        JobOutcome::Json(_) => {}
                     }
                 }
-            }
-        }
-        let to_write: Vec<usize> = outcomes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, outcome)| match outcome {
-                JobOutcome::File { report, .. } if report.ok && report.changed => Some(i),
-                JobOutcome::Gen(g) if g.ok => Some(i),
-                _ => None,
-            })
-            .collect();
-        if let Some(sig) = ops::shutdown_signal(opts.shutdown.as_ref()) {
-            let msg = format!("interrupted by {}", ops::signal_label(sig));
-            for i in to_write {
-                match &mut outcomes[i] {
-                    JobOutcome::File { report, .. } => {
-                        report.ok = false;
-                        report.error = Some(msg.clone());
-                    }
-                    JobOutcome::Gen(g) => {
-                        g.ok = false;
-                        g.error = Some(msg.clone());
-                    }
-                    JobOutcome::Json(_) => {}
-                }
-            }
-        } else {
-            let write_results = {
-                let items: Vec<(&Path, &str)> = to_write
-                    .iter()
-                    .map(|&i| match &outcomes[i] {
-                        JobOutcome::File { path, report, .. } => (
-                            path.as_path(),
-                            report.new_content.as_deref().unwrap_or_default(),
-                        ),
-                        JobOutcome::Gen(g) => (g.output_path.as_path(), g.output.as_str()),
-                        JobOutcome::Json(_) => {
-                            unreachable!("to_write only indexes writable outcomes")
-                        }
-                    })
-                    .collect();
-                ops::write_atomic_many(&items, opts.concurrency).await
-            };
-            for (i, res) in to_write.into_iter().zip(write_results) {
-                match &mut outcomes[i] {
-                    JobOutcome::File { report, .. } => match res {
-                        Ok(()) => report.written = true,
-                        Err(e) => {
-                            report.ok = false;
-                            report.error = Some(format!("{e:#}"));
-                            report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
-                        }
-                    },
-                    JobOutcome::Gen(g) => match res {
-                        Ok(()) => g.written = true,
-                        Err(e) => {
-                            g.ok = false;
-                            g.error = Some(format!("{e:#}"));
-                        }
-                    },
-                    JobOutcome::Json(_) => {}
-                }
-            }
 
-            let verify_outcome = {
-                let mut seen_paths: HashSet<&Path> = HashSet::new();
-                let written: Vec<RollbackEntry<'_>> = outcomes
-                    .iter()
-                    .filter_map(|outcome| match outcome {
-                        JobOutcome::File { path, report, .. } if report.written => {
-                            let orig = report.original()?;
-                            if seen_paths.insert(path.as_path()) {
-                                Some(RollbackEntry::Restore(path.as_path(), orig.as_bytes()))
-                            } else {
-                                None
-                            }
-                        }
-                        JobOutcome::Gen(g) if g.written => {
-                            if seen_paths.insert(g.output_path.as_path()) {
-                                Some(match g.prior_content.as_deref() {
-                                    Some(prior) => {
-                                        RollbackEntry::Restore(g.output_path.as_path(), prior)
-                                    }
-                                    None => RollbackEntry::Delete(g.output_path.as_path()),
-                                })
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                ops::verify_and_rollback(opts, &written).await
-            };
-            if let Some(verify_outcome) = verify_outcome {
-                for outcome in &mut outcomes {
-                    match outcome {
-                        JobOutcome::File { path, report, .. } if report.written => {
-                            if verify_outcome.reverted.contains(path) {
-                                report.written = false;
-                                report.reverted = true;
-                            } else if let Some(err) = verify_outcome.failed.get(path) {
-                                report.ok = false;
-                                report.error = Some(format!("rollback failed: {err}"));
-                                report.error_info = Some(crate::ErrorInfo::io());
-                            }
-                        }
-                        JobOutcome::Gen(g) if g.written => {
-                            if verify_outcome.reverted.contains(&g.output_path) {
-                                g.written = false;
-                                g.reverted = true;
-                            } else if let Some(err) = verify_outcome.failed.get(&g.output_path) {
-                                g.ok = false;
-                                g.error = Some(format!("rollback failed: {err}"));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                verify = Some(verify_outcome.report);
-            }
-
-            if let Some(command) = opts.undo_command.as_deref() {
-                let verify_passed = verify.as_ref().is_none_or(|v| v.passed);
-                if verify_passed {
-                    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-                    let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
-                    for outcome in &outcomes {
-                        match outcome {
-                            JobOutcome::File { path, report, .. } if report.written => {
-                                let Some(original) = report.original() else {
-                                    continue;
-                                };
-                                let canonical = ops::normalize_target_path(path);
-                                if !seen_paths.insert(canonical.clone()) {
-                                    continue;
+                let verify_outcome = {
+                    let mut seen_paths: HashSet<&Path> = HashSet::new();
+                    let written: Vec<RollbackEntry<'_>> = outcomes
+                        .iter()
+                        .filter_map(|outcome| match outcome {
+                            JobOutcome::File(file) if file.report.written => {
+                                let orig = file.report.original()?;
+                                if seen_paths.insert(file.path.as_path()) {
+                                    Some(RollbackEntry::Restore(
+                                        file.path.as_path(),
+                                        orig.as_bytes(),
+                                    ))
+                                } else {
+                                    None
                                 }
-                                let new_content = report.new_content.as_deref().unwrap_or_default();
-                                snapshot_entries.push(crate::undo::UndoFileEntry {
-                                    path: canonical,
-                                    original: original.to_string(),
-                                    post_write_hash: crate::undo::content_hash(
-                                        new_content.as_bytes(),
-                                    ),
-                                });
                             }
                             JobOutcome::Gen(g) if g.written => {
-                                let Some(prior) = g.prior_content.as_deref() else {
-                                    continue;
-                                };
-                                let Ok(original) = std::str::from_utf8(prior) else {
-                                    continue;
-                                };
-                                let canonical = ops::normalize_target_path(&g.output_path);
-                                if !seen_paths.insert(canonical.clone()) {
-                                    continue;
+                                if seen_paths.insert(g.output_path.as_path()) {
+                                    Some(match g.prior_content.as_deref() {
+                                        Some(prior) => {
+                                            RollbackEntry::Restore(g.output_path.as_path(), prior)
+                                        }
+                                        None => RollbackEntry::Delete(g.output_path.as_path()),
+                                    })
+                                } else {
+                                    None
                                 }
-                                snapshot_entries.push(crate::undo::UndoFileEntry {
-                                    path: canonical,
-                                    original: original.to_string(),
-                                    post_write_hash: crate::undo::content_hash(g.output.as_bytes()),
-                                });
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    ops::verify_and_rollback(opts, &written).await
+                };
+                if let Some(verify_outcome) = verify_outcome {
+                    for outcome in &mut outcomes {
+                        match outcome {
+                            JobOutcome::File(file) if file.report.written => {
+                                if verify_outcome.reverted.contains(&file.path) {
+                                    file.report.written = false;
+                                    file.report.reverted = true;
+                                } else if let Some(err) = verify_outcome.failed.get(&file.path) {
+                                    file.report.ok = false;
+                                    file.report.error = Some(format!("rollback failed: {err}"));
+                                    file.report.error_info = Some(crate::ErrorInfo::io());
+                                }
+                            }
+                            JobOutcome::Gen(g) if g.written => {
+                                if verify_outcome.reverted.contains(&g.output_path) {
+                                    g.written = false;
+                                    g.reverted = true;
+                                } else if let Some(err) = verify_outcome.failed.get(&g.output_path)
+                                {
+                                    g.ok = false;
+                                    g.error = Some(format!("rollback failed: {err}"));
+                                }
                             }
                             _ => {}
                         }
                     }
-                    if !snapshot_entries.is_empty() {
-                        if let (Some(undo_dir), Ok(cwd)) =
-                            (crate::config::default_undo_dir(), std::env::current_dir())
-                        {
-                            let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-                            if let Err(err) = crate::undo::save_snapshot(
-                                &undo_dir,
-                                &workspace_root,
-                                command,
-                                snapshot_entries,
-                            )
-                            .await
+                    verify = Some(verify_outcome.report);
+                }
+
+                if let Some(command) = opts.undo_command.as_deref() {
+                    let verify_passed = verify.as_ref().is_none_or(|v| v.passed);
+                    if verify_passed {
+                        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+                        let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
+                        for outcome in &outcomes {
+                            match outcome {
+                                JobOutcome::File(file) if file.report.written => {
+                                    let Some(original) = file.report.original() else {
+                                        continue;
+                                    };
+                                    let canonical = ops::normalize_target_path(&file.path);
+                                    if !seen_paths.insert(canonical.clone()) {
+                                        continue;
+                                    }
+                                    let new_content =
+                                        file.report.new_content.as_deref().unwrap_or_default();
+                                    snapshot_entries.push(crate::undo::UndoFileEntry {
+                                        path: canonical,
+                                        original: original.to_string(),
+                                        post_write_hash: crate::undo::content_hash(
+                                            new_content.as_bytes(),
+                                        ),
+                                    });
+                                }
+                                JobOutcome::Gen(g) if g.written => {
+                                    let Some(prior) = g.prior_content.as_deref() else {
+                                        continue;
+                                    };
+                                    let Ok(original) = std::str::from_utf8(prior) else {
+                                        continue;
+                                    };
+                                    let canonical = ops::normalize_target_path(&g.output_path);
+                                    if !seen_paths.insert(canonical.clone()) {
+                                        continue;
+                                    }
+                                    snapshot_entries.push(crate::undo::UndoFileEntry {
+                                        path: canonical,
+                                        original: original.to_string(),
+                                        post_write_hash: crate::undo::content_hash(
+                                            g.output.as_bytes(),
+                                        ),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !snapshot_entries.is_empty() {
+                            if let (Some(undo_dir), Ok(cwd)) =
+                                (crate::config::default_undo_dir(), std::env::current_dir())
                             {
-                                eprintln!(
-                                    "mercury: warning: failed to save undo snapshot: {err:#}"
-                                );
+                                let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+                                if let Err(err) = crate::undo::save_snapshot(
+                                    &undo_dir,
+                                    &workspace_root,
+                                    command,
+                                    snapshot_entries,
+                                )
+                                .await
+                                {
+                                    eprintln!(
+                                        "mercury: warning: failed to save undo snapshot: {err:#}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
+        verify
+    };
 
     BatchReport {
         results: serialize_outcomes(outcomes),
@@ -907,6 +944,7 @@ where
         write: false,
         check_duplicates: false,
         verify: None,
+        verify_retries: 0,
         concurrency: opts.concurrency,
         ..opts.clone()
     };
@@ -1012,6 +1050,7 @@ where
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
+                        let task = job.task.clone();
                         let report = ops::run_jobs_with_normalized(
                             &job_client,
                             &[job],
@@ -1021,11 +1060,14 @@ where
                         )
                         .await;
                         match report.files.into_iter().next() {
-                            Some(file) => JobOutcome::File {
+                            Some(file) => JobOutcome::File(Box::new(FileOutcome {
                                 id,
                                 path,
-                                report: Box::new(file),
-                            },
+                                task,
+                                client: job_client,
+                                opts: per_job,
+                                report: file,
+                            })),
                             None => JobOutcome::Json(job_error_json(
                                 &id,
                                 "interrupted",
