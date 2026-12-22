@@ -703,6 +703,7 @@ where
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
+        opts.shutdown.clone(),
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
             let stop = &stop;
@@ -764,7 +765,7 @@ where
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
-                        let mut report = ops::run_jobs_with_normalized(
+                        let report = ops::run_jobs_with_normalized(
                             &job_client,
                             &[job],
                             &per_job,
@@ -772,11 +773,17 @@ where
                             Some(Arc::clone(&sem)),
                         )
                         .await;
-                        let file = report.files.remove(0);
-                        JobOutcome::File {
-                            id,
-                            path,
-                            report: Box::new(file),
+                        match report.files.into_iter().next() {
+                            Some(file) => JobOutcome::File {
+                                id,
+                                path,
+                                report: Box::new(file),
+                            },
+                            None => JobOutcome::Json(job_error_json(
+                                &id,
+                                "interrupted",
+                                &crate::ErrorInfo::cancelled(),
+                            )),
                         }
                     }
                     Job::Gen {

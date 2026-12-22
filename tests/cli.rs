@@ -16820,6 +16820,334 @@ mod signal_shutdown_tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
         assert_no_mercury_tmp_files(dir.path());
     }
+
+    fn open_pty_pair() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: POSIX PTY setup using standard libc functions.
+        unsafe {
+            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master >= 0, "posix_openpt failed");
+            assert_eq!(libc::grantpt(master), 0, "grantpt failed");
+            assert_eq!(libc::unlockpt(master), 0, "unlockpt failed");
+            let name_ptr = libc::ptsname(master);
+            assert!(!name_ptr.is_null(), "ptsname failed");
+            let name = CStr::from_ptr(name_ptr);
+            let slave = libc::open(name.as_ptr(), libc::O_RDWR);
+            assert!(slave >= 0, "open slave pty failed");
+            (
+                std::os::fd::OwnedFd::from_raw_fd(master),
+                std::os::fd::OwnedFd::from_raw_fd(slave),
+            )
+        }
+    }
+
+    fn pty_echo_enabled(fd: std::os::fd::RawFd) -> bool {
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `termios` is a valid mutable pointer and `fd` is an open PTY fd.
+        assert_eq!(unsafe { libc::tcgetattr(fd, &mut termios) }, 0);
+        (termios.c_lflag & libc::ECHO) != 0
+    }
+
+    fn wait_for_pty_output(master_fd: std::os::fd::RawFd, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut collected = String::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid pointer to a single `pollfd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                // SAFETY: reading into stack buffer from open master PTY fd.
+                let n = unsafe { libc::read(master_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    collected.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                    if collected.contains(needle) {
+                        return;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for `{needle}` on PTY; got: {collected:?}"
+            );
+        }
+    }
+
+    fn wait_for_pty_echo(slave_fd: std::os::fd::RawFd, expected: bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty_echo_enabled(slave_fd) != expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PTY ECHO={expected}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn sigterm_during_gen_and_edit_aborts_slow_http_under_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        let stub = Stub::start_concurrent(move |_, _| {
+            let _ = hit_tx.lock().unwrap().send(());
+            thread::sleep(Duration::from_secs(30));
+            (200, reply("```\nmodified\n```"))
+        });
+        let cfg = stub_config(dir.path(), &stub.url);
+
+        // 1. mercury gen
+        let mut gen_child = mercury_std(dir.path(), &cfg)
+            .args(["gen", "write a hello function"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        hit_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let t0 = Instant::now();
+        // SAFETY: sending SIGTERM to the spawned mercury gen child process.
+        assert_eq!(
+            unsafe { libc::kill(gen_child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = gen_child.wait().unwrap();
+        assert_eq!(status.code(), Some(143));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "gen took {:?} to exit after SIGTERM",
+            t0.elapsed()
+        );
+
+        // 2. mercury edit --write
+        let mut edit_child = mercury_std(dir.path(), &cfg)
+            .args(["edit", "target.txt", "-i", "update", "--write"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        hit_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let t1 = Instant::now();
+        // SAFETY: sending SIGTERM to the spawned mercury edit child process.
+        assert_eq!(
+            unsafe { libc::kill(edit_child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = edit_child.wait().unwrap();
+        assert_eq!(status.code(), Some(143));
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "edit took {:?} to exit after SIGTERM",
+            t1.elapsed()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigterm_during_batch_cancels_inflight_skips_unstarted_and_writes_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        let f3 = dir.path().join("c.txt");
+        std::fs::write(&f1, "orig-a\n").unwrap();
+        std::fs::write(&f2, "orig-b\n").unwrap();
+        std::fs::write(&f3, "orig-c\n").unwrap();
+
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        let stub = Stub::start_concurrent(move |_, n| {
+            let _ = hit_tx.lock().unwrap().send(n);
+            if n == 1 {
+                return (200, reply("```\nchanged-a\n```"));
+            }
+            thread::sleep(Duration::from_secs(30));
+            (200, reply("```\nchanged-later\n```"))
+        });
+        let cfg = stub_config(dir.path(), &stub.url);
+        let batch_file = dir.path().join("jobs.jsonl");
+        std::fs::write(
+            &batch_file,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"id": "j1", "op": "edit", "file": "a.txt", "instruction": "update"}),
+                json!({"id": "j2", "op": "edit", "file": "b.txt", "instruction": "update"}),
+                json!({"id": "j3", "op": "edit", "file": "c.txt", "instruction": "update"}),
+            ),
+        )
+        .unwrap();
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["-j", "1", "batch", batch_file.to_str().unwrap(), "--write"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Wait for j1 to complete and j2 to start (blocking in stub).
+        assert_eq!(hit_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+        assert_eq!(hit_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 2);
+
+        let t0 = Instant::now();
+        // SAFETY: sending SIGTERM to the spawned mercury batch child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(143));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "batch took {:?} to exit after SIGTERM",
+            t0.elapsed()
+        );
+
+        // j3 must never have been dispatched, and staged write for j1 must not be committed.
+        assert_eq!(stub.requests.lock().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "orig-b\n");
+        assert_eq!(std::fs::read_to_string(&f3).unwrap(), "orig-c\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigterm_and_sigint_during_gen_stdin_pipe_exit_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = Stub::start(|_, _| (200, reply("ok")));
+        let cfg = stub_config(dir.path(), &stub.url);
+
+        for (sig, expected_code) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
+            let mut child = mercury_std(dir.path(), &cfg)
+                .args(["gen", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _stdin = child.stdin.take().unwrap();
+            thread::sleep(Duration::from_millis(150));
+
+            let t0 = Instant::now();
+            // SAFETY: sending signal to the spawned mercury child process.
+            assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(expected_code));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "gen - took {:?} to exit after signal {sig}",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn single_and_double_sigint_during_keys_set_in_pty_restore_echo_and_write_no_keys() {
+        use std::os::fd::AsRawFd;
+
+        for send_twice in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let keys_file = dir.path().join("keys.json");
+            let stub = Stub::start(|_, _| (200, reply("ok")));
+            let cfg = stub_config(dir.path(), &stub.url);
+            let (master, slave) = open_pty_pair();
+            assert!(pty_echo_enabled(slave.as_raw_fd()));
+
+            let mut child = mercury_std(dir.path(), &cfg)
+                .env("MERCURY_KEYS_FILE", &keys_file)
+                .args(["keys", "set", "ZENMUX_API_KEY"])
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave.try_clone().unwrap()))
+                .spawn()
+                .unwrap();
+
+            wait_for_pty_output(master.as_raw_fd(), "Enter API key for ZENMUX_API_KEY:");
+            wait_for_pty_echo(slave.as_raw_fd(), false);
+
+            let t0 = Instant::now();
+            // SAFETY: sending SIGINT to the spawned mercury keys set child process.
+            assert_eq!(
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+                0
+            );
+            if send_twice {
+                thread::sleep(Duration::from_millis(10));
+                // Ignore ESRCH if the process already exited cleanly on the first signal.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                }
+            }
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(130));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "keys set (double={send_twice}) took {:?} to exit",
+                t0.elapsed()
+            );
+            assert!(
+                pty_echo_enabled(slave.as_raw_fd()),
+                "PTY ECHO was left disabled after keys set (double={send_twice})"
+            );
+            assert!(
+                !keys_file.exists(),
+                "keys file should not be written when interrupted"
+            );
+        }
+    }
+
+    #[test]
+    fn sigint_during_interactive_init_in_pty_exits_130_without_writing_config() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_out = dir.path().join(".mercury.toml");
+        let (master, slave) = open_pty_pair();
+
+        let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+            .current_dir(dir.path())
+            .arg("init")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_LOCAL_URL")
+            .env_remove("ZENMUX_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+
+        wait_for_pty_output(master.as_raw_fd(), "Provider [");
+
+        let t0 = Instant::now();
+        // SAFETY: sending SIGINT to the spawned mercury init child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "interactive init took {:?} to exit after SIGINT",
+            t0.elapsed()
+        );
+        assert!(
+            !cfg_out.exists(),
+            "config file should not be written when init is interrupted"
+        );
+    }
 }
 
 #[cfg(unix)]
