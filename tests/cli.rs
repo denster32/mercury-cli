@@ -1761,6 +1761,14 @@ finally:
             &["--json", "gen", "-"][..],
             "gen needs a PROMPT argument or text on stdin",
         ),
+        (
+            &["--json", "keys", "set", "zenmux"][..],
+            "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin",
+        ),
+        (
+            &["keys", "set", "zenmux", "--json"][..],
+            "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin",
+        ),
     ] {
         let (code, stdout, stderr) = run_with_pty(args);
         assert_eq!(code, 2, "args: {args:?}");
@@ -1771,6 +1779,7 @@ finally:
         );
         let v: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(v["ok"], false);
+        assert_eq!(v["error_code"], "usage_error");
         assert_eq!(v["error"], expected_err);
     }
 }

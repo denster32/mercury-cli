@@ -2711,6 +2711,11 @@ fn check_usage(
             LogsAction::Path => "logs path cannot be combined with --limit, --since, or --stats",
             LogsAction::Clear => "logs clear cannot be combined with --limit, --since, or --stats",
         },
+        Command::Keys {
+            action: KeysAction::Set { .. },
+        } if json && stdin_is_terminal => {
+            "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin"
+        }
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
@@ -3101,6 +3106,68 @@ mod tests {
         );
         assert!(stdout.is_empty());
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn keys_set_tty_json_returns_usage_and_allows_interactive_or_piped() {
+        let cmd = Command::Keys {
+            action: KeysAction::Set {
+                name: "zenmux".into(),
+            },
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            Some(exit::USAGE)
+        );
+        assert!(stderr.is_empty());
+        let v: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error_code"], "usage_error");
+        assert_eq!(
+            v["error"],
+            "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin"
+        );
+
+        // Piped stdin with --json is allowed
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        // Interactive terminal prompt without --json is allowed
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+
+        // Other KeysAction variants remain allowed on a TTY with --json
+        for action in [
+            KeysAction::List,
+            KeysAction::Remove {
+                name: "zenmux".into(),
+            },
+            KeysAction::Path,
+        ] {
+            let other = Command::Keys { action };
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(&other, true, true, false, &mut stdout, &mut stderr),
+                None
+            );
+            assert!(stdout.is_empty());
+            assert!(stderr.is_empty());
+        }
     }
 
     #[test]
