@@ -8743,6 +8743,7 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--confirm",
         "--verify",
         "--verify-timeout",
+        "--verify-retries",
         "--code",
         "--schema",
         "--stream",
@@ -21281,4 +21282,453 @@ headers = {{ "X-Title" = "Mercury", "X-API-Key" = "{secret_hdr}" }}
         logs_raw.contains("[REDACTED]"),
         "expected redaction in logs: {logs_raw}"
     );
+}
+
+fn verify_contains_cmd(needle: &str, file: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("findstr /C:\"{needle}\" {file} >nul || (echo missing {needle} in {file} 1>&2 & exit /b 1)")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("grep -q '{needle}' '{file}' || (echo 'missing {needle} in {file}' >&2; exit 1)")
+    }
+}
+
+#[test]
+fn verify_retries_usage_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "");
+    std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+
+    // --verify-retries > 0 without --verify -> exit 2 across edit, fill, batch
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs", "-i", "noop", "--verify-retries", "1"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--verify-retries requires --verify",
+        ));
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "a.rs",
+            "-i",
+            "noop",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error_code"], "usage_error");
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("--verify-retries requires --verify"));
+
+    mercury(dir.path(), &cfg)
+        .args(["fill", "a.rs", "--verify-retries", "1"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--verify-retries requires --verify",
+        ));
+
+    mercury(dir.path(), &cfg)
+        .args(["batch", "--verify-retries", "1"])
+        .write_stdin("{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"x\"}\n")
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--verify-retries requires --verify",
+        ));
+
+    // Above hard upper bound (5) -> exit 2
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "noop",
+            "--verify",
+            "exit 0",
+            "--verify-retries",
+            "6",
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn verify_retries_edit_recovers_and_saves_single_pre_run_undo_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let prompts_cap = Arc::clone(&prompts);
+
+    let stub = Stub::start(move |req, n| {
+        prompts_cap.lock().unwrap().push(user_prompt(req));
+        if n == 1 {
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "```rust\nfn v() -> &'static str { \"BROKEN_CANDIDATE\" }\n```" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                }),
+            )
+        } else {
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "```rust\nfn v() -> &'static str { \"GOOD_FIXED\" }\n```" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+                }),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let file = dir.path().join("a.rs");
+    let orig = "fn v() -> &'static str { \"ORIGINAL\" }\n";
+    std::fs::write(&file, orig).unwrap();
+
+    let verify_cmd = verify_contains_cmd("GOOD_FIXED", "a.rs");
+    let out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "edit",
+            "a.rs",
+            "-i",
+            "return GOOD_FIXED",
+            "--verify",
+            &verify_cmd,
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["verify"]["passed"], true);
+    assert_eq!(body["files"][0]["ok"], true);
+    assert_eq!(body["files"][0]["written"], true);
+    assert_eq!(body["files"][0]["changed"], true);
+    // Diff must be computed against original pre-run content, not attempt 1's failed candidate.
+    let diff = body["files"][0]["diff"].as_str().unwrap_or("");
+    assert!(
+        diff.contains("-fn v() -> &'static str { \"ORIGINAL\" }"),
+        "diff: {diff}"
+    );
+    assert!(
+        diff.contains("+fn v() -> &'static str { \"GOOD_FIXED\" }"),
+        "diff: {diff}"
+    );
+    // Usage must accumulate across attempt 1 and attempt 2.
+    assert_eq!(body["usage"]["prompt_tokens"], 22);
+    assert_eq!(body["usage"]["completion_tokens"], 11);
+
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn v() -> &'static str { \"GOOD_FIXED\" }\n"
+    );
+
+    // Repair prompt must include both the failed candidate and verify output_tail.
+    let seen = prompts.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[1].contains("BROKEN_CANDIDATE"),
+        "repair prompt missing failed candidate: {}",
+        seen[1]
+    );
+    assert!(
+        seen[1].contains("missing GOOD_FIXED in a.rs"),
+        "repair prompt missing verify error tail: {}",
+        seen[1]
+    );
+
+    // Undo restores the original pre-run content from the single saved snapshot.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+}
+
+#[test]
+fn verify_retries_fill_and_batch_recover_from_initial_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    // 1. `mercury fill` with --verify-retries 2
+    let fill_stub = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\n    \"BROKEN_FILL\"\n```"))
+        } else {
+            (
+                200,
+                reply("```rust\nfn answer() -> &'static str {\n    \"GOOD_FILL\"\n}\n```"),
+            )
+        }
+    });
+    let fill_cfg = stub_config(dir.path(), &fill_stub.url);
+    let fill_file = dir.path().join("fill.rs");
+    let fill_orig = "fn answer() -> &'static str {\n    // MERCURY:FILL return GOOD_FILL\n}\n";
+    std::fs::write(&fill_file, fill_orig).unwrap();
+
+    let fill_verify = verify_contains_cmd("GOOD_FILL", "fill.rs");
+    mercury(dir.path(), &fill_cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "fill",
+            "fill.rs",
+            "--verify",
+            &fill_verify,
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&fill_file).unwrap(),
+        "fn answer() -> &'static str {\n    \"GOOD_FILL\"\n}\n"
+    );
+
+    // Undo restores original marker file.
+    mercury(dir.path(), &fill_cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&fill_file).unwrap(), fill_orig);
+
+    // 2. `mercury batch` with --verify-retries 2
+    let batch_stub = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nfn b() -> i32 { 0 }\n```"))
+        } else {
+            (200, reply("```rust\nfn b() -> i32 { 42 }\n```"))
+        }
+    });
+    let batch_cfg = stub_config(dir.path(), &batch_stub.url);
+    let batch_file = dir.path().join("b.rs");
+    std::fs::write(&batch_file, "fn b() -> i32 { 1 }\n").unwrap();
+
+    let batch_verify = verify_contains_cmd("42", "b.rs");
+    let out = mercury(dir.path(), &batch_cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "batch",
+            "--verify",
+            &batch_verify,
+            "--verify-retries",
+            "2",
+        ])
+        .write_stdin(
+            "{\"id\":\"j1\",\"op\":\"edit\",\"file\":\"b.rs\",\"instruction\":\"return 42\"}\n",
+        )
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["verify"]["passed"], true);
+    assert_eq!(body["results"][0]["written"], true);
+    assert_eq!(
+        std::fs::read_to_string(&batch_file).unwrap(),
+        "fn b() -> i32 { 42 }\n"
+    );
+}
+
+#[test]
+fn verify_retries_exhausted_rolls_back_all_files_without_undo_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cap = Arc::clone(&calls);
+
+    let stub = Stub::start(move |_req, n| {
+        calls_cap.fetch_add(1, Ordering::SeqCst);
+        (
+            200,
+            reply(&format!("```rust\nfn v() -> i32 {{ {} }}\n```", n + 10)),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let orig_a = "fn v() -> i32 { 1 }\n";
+    let orig_b = "fn v() -> i32 { 2 }\n";
+    std::fs::write(&a, orig_a).unwrap();
+    std::fs::write(&b, orig_b).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "a.rs",
+            "b.rs",
+            "-i",
+            "update",
+            "--verify",
+            "echo verify_boom && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("verify_boom"));
+
+    // 2 files * (1 initial + 2 retries) = 6 provider calls.
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    // Both files restored to exact pre-run contents.
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), orig_a);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), orig_b);
+    // No undo snapshot saved on failed verify.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1);
+}
+
+#[test]
+fn verify_retries_max_cost_stops_retries_and_rolls_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cap = Arc::clone(&calls);
+
+    let stub = Stub::start(move |_req, _n| {
+        calls_cap.fetch_add(1, Ordering::SeqCst);
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\nfn v() -> i32 { 99 }\n```" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 1000 }
+            }),
+        )
+    });
+    // Price at $1000/Mtok in + $1000/Mtok out -> 1000 in + 1000 out = $2.00 actual cost.
+    // With --max-tokens 64, pre-flight estimate is small enough for call 1 under --max-cost 1.50,
+    // after which actual spend ($2.00) exceeds $1.50 and blocks any retry call.
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+
+[providers.stub]
+base_url = "{}"
+model = "stub-model"
+price_in_per_mtok = 1000.0
+price_out_per_mtok = 1000.0
+"#,
+            stub.url
+        ),
+    );
+    let file = dir.path().join("a.rs");
+    let orig = "fn v() -> i32 { 1 }\n";
+    std::fs::write(&file, orig).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--max-cost",
+            "1.50",
+            "edit",
+            "a.rs",
+            "-i",
+            "change to 99",
+            "--max-tokens",
+            "64",
+            "--verify",
+            "echo budget_verify_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("budget_verify_fail"));
+
+    // Spend cap stopped retries immediately after attempt 1.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo"])
+        .assert()
+        .code(1);
+}
+
+#[test]
+fn verify_retries_truncated_repair_never_applied_and_rolls_back() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cap = Arc::clone(&calls);
+
+    let stub = Stub::start(move |_req, n| {
+        calls_cap.fetch_add(1, Ordering::SeqCst);
+        if n == 1 {
+            (200, reply("```rust\nfn v() -> i32 { 2 }\n```"))
+        } else {
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "```rust\nfn v() -> i32 { " },
+                        "finish_reason": "length"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                }),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let file = dir.path().join("a.rs");
+    let orig = "fn v() -> i32 { 1 }\n";
+    std::fs::write(&file, orig).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "echo trunc_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3);
+
+    // Stopped immediately on truncated repair attempt without retrying again.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Original pre-run content restored; truncated output never applied.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
 }
