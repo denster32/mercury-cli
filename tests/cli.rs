@@ -14774,6 +14774,7 @@ fn cli_completions_and_runtime_parity_with_help() {
         ("__fish_mercury_using_subcommand mcp\"", true, false),
         ("__fish_mercury_using_subcommand init\"", true, true),
         ("__fish_mercury_using_subcommand providers\"", false, true),
+        ("__fish_mercury_using_subcommand models\"", false, true),
         ("__fish_mercury_using_subcommand doctor\"", false, true),
         ("__fish_mercury_using_subcommand bench\"", false, true),
         ("__fish_mercury_using_subcommand config;", false, true),
@@ -20342,4 +20343,337 @@ fn disk_cache_subcommands_path_stats_and_clear_human_and_json() {
         .args(["cache", "stats", "--dry-run"])
         .assert()
         .code(2);
+}
+
+type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+struct ModelsStub {
+    url: String,
+    seen: RecordedModelRequests,
+}
+
+impl ModelsStub {
+    fn start(status: u16, body: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let text = body.to_string();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        auth = Some(line["authorization:".len()..].trim().to_string());
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                seen_bg
+                    .lock()
+                    .unwrap()
+                    .push((req_line.trim().to_string(), auth));
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        Self { url, seen }
+    }
+
+    fn hits(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+#[test]
+fn models_lists_live_models_marks_configured_and_filters_with_repeatable_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = ModelsStub::start(
+        200,
+        json!({
+            "object": "list",
+            "data": [
+                { "id": "alpha-foo-bar" },
+                { "id": "beta-foo" },
+                { "id": "inclusionAI/LLaDA2.1-mini" }
+            ]
+        }),
+    );
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "local"
+fallback = ["local"]
+[providers.local]
+base_url = "{}"
+model = "inclusionAI/LLaDA2.1-mini"
+diffusion = true
+"#,
+            stub.url
+        ),
+    );
+
+    // Human output lists advertised models and marks the configured default.
+    let out = mercury(dir.path(), &cfg)
+        .args(["models", "-p", "local"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("alpha-foo-bar"), "stdout: {stdout}");
+    assert!(stdout.contains("beta-foo"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("inclusionAI/LLaDA2.1-mini  (configured)"),
+        "expected configured marker, got: {stdout}"
+    );
+    {
+        let seen = stub.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.starts_with("GET /v1/models "));
+        assert_eq!(seen[0].1, None);
+    }
+
+    // Repeatable -q filters case-insensitively across all terms.
+    let filtered_out = mercury(dir.path(), &cfg)
+        .args(["models", "-p", "local", "-q", "FOO", "-q", "bar"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let filtered_stdout = String::from_utf8(filtered_out.stdout).unwrap();
+    assert!(
+        filtered_stdout.contains("alpha-foo-bar"),
+        "stdout: {filtered_stdout}"
+    );
+    assert!(
+        !filtered_stdout.contains("beta-foo"),
+        "stdout: {filtered_stdout}"
+    );
+    assert!(
+        !filtered_stdout.contains("LLaDA2.1-mini"),
+        "stdout: {filtered_stdout}"
+    );
+
+    // JSON output preserves configured_model_available against the unfiltered live list.
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["models", "-p", "local", "-q", "foo", "-q", "BAR", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["queries"], json!(["foo", "BAR"]));
+    let prov = &parsed["providers"][0];
+    assert_eq!(prov["name"], "local");
+    assert_eq!(prov["status"], "ok");
+    assert_eq!(prov["configured_model"], "inclusionAI/LLaDA2.1-mini");
+    assert_eq!(prov["configured_model_available"], true);
+    assert_eq!(prov["models"], json!(["alpha-foo-bar"]));
+}
+
+#[test]
+fn models_json_partial_and_total_failure_auth_headers_and_unready_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = ModelsStub::start(
+        200,
+        json!({ "data": [{ "id": "good-model-1" }, { "id": "good-model-2" }] }),
+    );
+    let err500 = ModelsStub::start(500, json!({ "error": { "message": "upstream boom" } }));
+    let err404 = ModelsStub::start(404, json!({ "error": { "message": "no models endpoint" } }));
+    let unready_stub = ModelsStub::start(200, json!({ "data": [{ "id": "should-not-call" }] }));
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["good", "failing", "missing_auth"]
+
+[providers.good]
+base_url = "{}"
+model = "good-model-1"
+api_key_env = "MERCURY_CLI_TEST_GOOD_KEY"
+
+[providers.failing]
+base_url = "{}"
+model = "bad-model"
+
+[providers.missing_auth]
+base_url = "{}"
+model = "unready-model"
+api_key_env = "MERCURY_CLI_TEST_UNSET_KEY"
+
+[providers.notfound_ep]
+base_url = "{}"
+model = "ep-model"
+"#,
+            good.url, err500.url, unready_stub.url, err404.url
+        ),
+    );
+
+    // Partial failure across all providers: good succeeds, failing/notfound_ep fail, unready skipped -> exit 4.
+    let partial = mercury(dir.path(), &cfg)
+        .env("MERCURY_CLI_TEST_GOOD_KEY", "sk-live-auth-check")
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["models", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&partial.stdout).unwrap();
+    assert_eq!(parsed["ok"], false);
+    let providers = parsed["providers"].as_array().unwrap();
+    let find_p = |name: &str| {
+        providers
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name} in {parsed}"))
+    };
+    assert_eq!(find_p("good")["status"], "ok");
+    assert_eq!(
+        find_p("good")["models"],
+        json!(["good-model-1", "good-model-2"])
+    );
+    assert_eq!(find_p("good")["configured_model_available"], true);
+    assert_eq!(find_p("failing")["status"], "error");
+    assert_eq!(find_p("failing")["models"], json!([]));
+    assert!(find_p("failing")["error"].as_str().unwrap().contains("500"));
+    assert_eq!(find_p("notfound_ep")["status"], "error");
+    assert!(find_p("notfound_ep")["error"]
+        .as_str()
+        .unwrap()
+        .contains("404"));
+    assert_eq!(find_p("missing_auth")["status"], "missing_key");
+    assert_eq!(find_p("missing_auth")["models"], json!([]));
+    assert_eq!(find_p("local")["status"], "not_configured");
+    assert_eq!(
+        unready_stub.hits(),
+        0,
+        "unready provider must not be queried"
+    );
+    {
+        let seen = good.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer sk-live-auth-check"));
+    }
+
+    // All targeted providers fail -> exit 1.
+    let fail_404 = mercury(dir.path(), &cfg)
+        .args(["models", "-p", "notfound_ep", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let parsed_404: Value = serde_json::from_slice(&fail_404.stdout).unwrap();
+    assert_eq!(parsed_404["ok"], false);
+    assert_eq!(parsed_404["providers"][0]["status"], "error");
+
+    // Targeting an unready provider alone -> exit 1 without network request.
+    mercury(dir.path(), &cfg)
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .args(["models", "-p", "missing_auth", "--json"])
+        .assert()
+        .code(1);
+    assert_eq!(unready_stub.hits(), 0);
+
+    // Unknown provider or --dry-run -> exit 2.
+    mercury(dir.path(), &cfg)
+        .args(["models", "-p", "does-not-exist"])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args(["models", "--dry-run"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn providers_default_is_offline_and_models_flag_fetches_live_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = ModelsStub::start(
+        200,
+        json!({ "data": [{ "id": "stub-dllm" }, { "id": "alt-model" }] }),
+    );
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Default `mercury providers --json` must remain offline with the exact existing contract.
+    let offline_out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["providers", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        stub.hits(),
+        0,
+        "default `mercury providers` must not issue network requests"
+    );
+    let offline_json: Value = serde_json::from_slice(&offline_out.stdout).unwrap();
+    assert_eq!(offline_json["ok"], true);
+    let stub_row = offline_json["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "stub")
+        .unwrap();
+    assert!(stub_row.get("live_models").is_none());
+    assert!(stub_row.get("models_status").is_none());
+    assert!(stub_row.get("configured_model_available").is_none());
+
+    // Opt-in `mercury providers --models --json` queries live models.
+    let live_json_out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["providers", "--models", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.hits(), 1);
+    let live_json: Value = serde_json::from_slice(&live_json_out.stdout).unwrap();
+    let live_stub_row = live_json["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "stub")
+        .unwrap();
+    assert_eq!(live_stub_row["models_status"], "ok");
+    assert_eq!(live_stub_row["configured_model_available"], true);
+    assert_eq!(
+        live_stub_row["live_models"],
+        json!(["alt-model", "stub-dllm"])
+    );
+
+    // Human `mercury providers --models` appends live model summary line.
+    let live_human_out = mercury(dir.path(), &cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["providers", "--models"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let human_stdout = String::from_utf8(live_human_out.stdout).unwrap();
+    assert!(
+        human_stdout.contains("models: alt-model, stub-dllm*"),
+        "expected live models summary in stdout, got: {human_stdout}"
+    );
 }
