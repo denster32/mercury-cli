@@ -82,50 +82,40 @@ impl McpHost {
         F: Fn(&str) -> Option<String>,
     {
         match self {
-            Self::Codex => Ok(home_dir_with(&get_var)?.join(".codex").join("config.toml")),
-            Self::Cursor if global => Ok(home_dir_with(&get_var)?.join(".cursor").join("mcp.json")),
+            Self::Codex => Ok(crate::config::home_dir_with(&get_var)
+                .context("cannot locate a home directory")?
+                .join(".codex")
+                .join("config.toml")),
+            Self::Cursor if global => Ok(crate::config::home_dir_with(&get_var)
+                .context("cannot locate a home directory")?
+                .join(".cursor")
+                .join("mcp.json")),
             Self::Cursor => Ok(PathBuf::from(".cursor").join("mcp.json")),
-            Self::Claude if global => Ok(home_dir_with(&get_var)?.join(".claude.json")),
+            Self::Claude if global => Ok(crate::config::home_dir_with(&get_var)
+                .context("cannot locate a home directory")?
+                .join(".claude.json")),
             Self::Claude => Ok(PathBuf::from(".mcp.json")),
             Self::Vscode if global => bail!(
                 "init --mcp vscode does not support --global (VS Code user MCP paths vary by OS; use project-scoped .vscode/mcp.json)"
             ),
             Self::Vscode => Ok(PathBuf::from(".vscode").join("mcp.json")),
-            Self::Windsurf => Ok(home_dir_with(&get_var)?
+            Self::Windsurf => Ok(crate::config::home_dir_with(&get_var)
+                .context("cannot locate a home directory")?
                 .join(".codeium")
                 .join("windsurf")
                 .join("mcp_config.json")),
-            Self::Gemini if global => Ok(home_dir_with(&get_var)?
+            Self::Gemini if global => Ok(crate::config::home_dir_with(&get_var)
+                .context("cannot locate a home directory")?
                 .join(".gemini")
                 .join("settings.json")),
             Self::Gemini => Ok(PathBuf::from(".gemini").join("settings.json")),
-            Self::Zed if global => Ok(xdg_config_dir_with(&get_var)?
+            Self::Zed if global => Ok(crate::config::xdg_config_dir_with(&get_var)
+                .context("cannot locate a home directory")?
                 .join("zed")
                 .join("settings.json")),
             Self::Zed => Ok(PathBuf::from(".zed").join("settings.json")),
         }
     }
-}
-
-fn home_dir_with<F>(get_var: &F) -> Result<PathBuf>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    get_var("HOME")
-        .filter(|s| !s.is_empty())
-        .or_else(|| get_var("USERPROFILE").filter(|s| !s.is_empty()))
-        .map(PathBuf::from)
-        .context("cannot locate a home directory")
-}
-
-fn xdg_config_dir_with<F>(get_var: &F) -> Result<PathBuf>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if let Some(xdg) = get_var("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(xdg));
-    }
-    Ok(home_dir_with(get_var)?.join(".config"))
 }
 
 /// Return the set of configured provider API key environment variable names.
@@ -1085,6 +1075,27 @@ BETA_TOKEN = "neighbor-table-secret"
                 .config_path_with(true, env_without_xdg)
                 .unwrap(),
             PathBuf::from("/home/tester/.config/zed/settings.json")
+        );
+
+        let env_with_blank_xdg = |name: &str| match name {
+            "HOME" => Some("  /home/tester  ".to_string()),
+            "XDG_CONFIG_HOME" => Some("   \t\n ".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            McpHost::Zed
+                .config_path_with(true, env_with_blank_xdg)
+                .unwrap(),
+            PathBuf::from("/home/tester/.config/zed/settings.json")
+        );
+
+        let missing_home_err = McpHost::Zed
+            .config_path_with(true, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing_home_err.contains("cannot locate a home directory"),
+            "unexpected error: {missing_home_err}"
         );
     }
 
