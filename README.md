@@ -16,7 +16,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
 - **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` tools.
-- **Safe by default.** Shows diffs unless you pass `--write`. `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
+- **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` runs save pre-write undo snapshots (`mercury undo`, opt out with `--no-undo`), and `--require-clean-git` protects uncommitted git work. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
 ## Install
@@ -60,6 +60,7 @@ mercury doctor
 # Edit: one instruction, any number of files, directories, or globs, run in parallel. Prints a diff by default.
 mercury edit src/api.rs -i "add a `timeout_secs: u64` field to Config with default 30"
 mercury edit a.ts b.ts c.ts -i "convert callbacks to async/await" --write
+mercury edit src/*.rs -i "switch to tracing" --confirm --verify "cargo check"  # review each diff and prompt [y/N/a/q] before writing (TTY only; conflicts with --write and --json)
 mercury edit "src/**/*.rs" -i "replace log::info! with tracing::info!" --write   # native .gitignore-aware glob & directory expansion (add --include-ignored for ignored/hidden files)
 mercury edit big.py --lines 120:180 -i "add type hints"            # rewrite only a line range
 mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a symbol block across files
@@ -73,6 +74,7 @@ cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # st
 mercury fill src/parse.rs src/format.rs --write
 mercury fill src/ --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument or stdin).
@@ -90,13 +92,17 @@ mercury batch jobs.jsonl --write --checkpoint run.ckpt.jsonl            # persis
 mercury batch jobs.jsonl --write --checkpoint run.ckpt.jsonl --resume   # skip already-completed jobs and finish the rest (also works with --verify)
 
 # Inspect, benchmark, request logs, and shell completions.
-mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --json includes full metadata)
+mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-v/--verbose shows extra & profile params; --models queries live /models; --json includes full metadata)
 mercury providers --verbose
+mercury providers --models                                         # append live model summaries for ready providers (default `providers` stays offline)
+mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json)
+mercury models -p local -q llama                                   # filter models on one provider by case-insensitive substring
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --stats, --json, path, clear)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
+mercury cache stats                                                # inspect or clear the opt-in disk response cache (stats, path, clear; supports --json)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
 
 # Agents: run as an MCP tool server (add --dry-run for read-only preview mode).
@@ -104,7 +110,7 @@ mercury mcp
 mercury mcp --dry-run                                              # force dry-run previews for every MCP tool call
 ```
 
-Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, `undo`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), `--no-progress` (disable live ANSI stderr progress updates on TTY `edit`/`fill`/`batch` runs; also suppressed automatically under non-TTY, `--quiet`, `--json`, and `--verbose`), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
+Global flags can be passed before or after a subcommand: `--provider`, `--model`, `--profile` (`MERCURY_PROFILE`), `--config`, `--json` (all commands except `completions`, `gen --stream`, and `mcp`), `-q/--quiet`, `-v/--verbose` (`MERCURY_VERBOSE`, redacted HTTP diagnostics on stderr; conflicts with `--quiet`), `-j/--concurrency`, `-t/--temperature`, `--max-cost`, `--color` (`auto|always|never`, respects `NO_COLOR`), `--dry-run` (pre-flight preview on `gen`, `edit`, `fill`, `batch`, `mcp`, `undo`, and `init --mcp` without calling a model or modifying files), `--no-log` (`MERCURY_NO_LOG=1`, skip writing to the JSONL request log for this invocation), `--no-progress` (disable live ANSI stderr progress updates on TTY `edit`/`fill`/`batch` runs; also suppressed automatically under non-TTY, `--quiet`, `--json`, and `--verbose`), `--cache` (`MERCURY_CACHE=1`, reuse cached completions on disk for identical requests with zero billed cost), `--no-cache` (bypass the disk response cache for this invocation, overriding `MERCURY_CACHE` and config), and `--extra KEY=VALUE` (adds a field to the request body, e.g. diffusion sampler knobs like `--extra steps=32`). `--verify` (on `edit`, `fill`, and `batch`) also accepts `--verify-timeout` (default `600` seconds).
 
 ### Batch file format
 
@@ -129,7 +135,7 @@ Global flags can be passed before or after a subcommand: `--provider`, `--model`
 | 130 | Interrupted by `SIGINT` (active verify stopped and changes rolled back) |
 | 143 | Terminated by `SIGTERM` (active verify stopped and changes rolled back) |
 
-Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
+Failed `--json` envelopes, `FileReport` entries, `batch` job results, MCP `ToolExecution` `structuredContent`, and failed `mercury logs --json` entries also include machine-readable error metadata: `error_code` (e.g. `rate_limited`, `auth_failed`, `budget_exceeded`, `connection_refused`, `server_error`, `output_truncated`, `no_undo_snapshot`, `undo_drift`, `dirty_git`, `usage_error`, `cancelled`), `retryable` (`true`/`false`), and optional `retry_after_ms`, `http_status`, and `provider`.
 
 ## Use it from an agent
 
@@ -208,6 +214,11 @@ enabled = true                            # append-only JSONL log inspected via 
 content = "none"                          # default: metadata only; "preview" | "full" also store text
 max_chars = 512                           # preview cap when content = "preview"
 
+[cache]
+enabled = false                           # opt-in content-addressed disk response cache (`--cache` / `MERCURY_CACHE=1`)
+# dir = "~/.cache/mercury/responses"      # overrides $XDG_CACHE_HOME/mercury/responses (or set MERCURY_CACHE_DIR)
+ttl_secs = 1209600                        # 14 days (0 disables expiration)
+
 [providers.local]
 base_url = "http://127.0.0.1:30000/v1"
 model = "inclusionAI/LLaDA2.1-mini"
@@ -226,7 +237,7 @@ api_key_env = "OPENROUTER_API_KEY"
 request_usage_cost = true                 # report real cost and enforce spend caps post-response
 ```
 
-Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`. Process environment variables always take precedence over keys stored via `mercury keys set`.
+Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`, `MERCURY_CACHE`, `MERCURY_CACHE_DIR`. Process environment variables always take precedence over keys stored via `mercury keys set`.
 
 Profiles let you trade speed for quality on diffusion models without retyping sampler knobs. A profile's fields override that provider's `extra`, and `--extra` overrides both. Providers in the fallback chain that don't define the profile run with their defaults. Field names depend on your server.
 
