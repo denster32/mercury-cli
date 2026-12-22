@@ -197,6 +197,8 @@ pub struct FileJob {
 
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
+/// Hard upper bound for CLI `--verify-retries`.
+pub const MAX_VERIFY_RETRIES: u32 = 5;
 
 /// Per-call sampling, token, and profile overrides shared across batch and MCP.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -222,6 +224,8 @@ pub struct VerifyOptions {
     pub verify: Option<String>,
     #[serde(default)]
     pub verify_timeout: Option<u64>,
+    #[serde(skip)]
+    pub verify_retries: u32,
 }
 
 impl VerifyOptions {
@@ -236,7 +240,7 @@ impl VerifyOptions {
 /// `SIGINT`, `143` for `SIGTERM`) once a termination signal is received.
 pub type ShutdownRx = watch::Receiver<Option<u8>>;
 
-pub(crate) fn signal_label(code: u8) -> &'static str {
+pub fn signal_label(code: u8) -> &'static str {
     match code {
         130 => "SIGINT",
         143 => "SIGTERM",
@@ -248,7 +252,7 @@ pub(crate) fn shutdown_signal(rx: Option<&ShutdownRx>) -> Option<u8> {
     rx.and_then(|r| *r.borrow())
 }
 
-pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
+pub async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
     match rx.as_mut() {
         Some(rx) => {
             if let Some(code) = *rx.borrow() {
@@ -274,6 +278,7 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
+    pub verify_retries: u32,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
     pub instructions: Option<String>,
@@ -281,6 +286,8 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub undo_command: Option<String>,
     pub shutdown: Option<ShutdownRx>,
 }
@@ -305,6 +312,7 @@ impl RunOptions {
             if let Some(timeout) = v.verify_timeout {
                 out.verify_timeout = Duration::from_secs(timeout);
             }
+            out.verify_retries = v.verify_retries;
         }
         out
     }
@@ -1251,14 +1259,17 @@ where
     F: FnMut(I::Item) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    run_unordered_in_order_with_progress(items, concurrency, f, None::<fn(usize, &T)>).await
+    run_unordered_in_order_with_progress(items, concurrency, None, f, None::<fn(usize, &T)>).await
 }
 
 /// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
 /// each future resolves in completion order before restoring input order.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
     items: I,
     concurrency: usize,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_complete: Option<P>,
 ) -> Vec<T>
@@ -1275,12 +1286,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1306,6 +1326,7 @@ where
         items,
         concurrency,
         stop,
+        None,
         f,
         on_skip,
         None::<fn(usize, &T)>,
@@ -1315,10 +1336,13 @@ where
 
 /// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
 /// as each item resolves in completion order, including skipped items.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_skip: S,
     mut on_complete: Option<P>,
@@ -1341,12 +1365,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1422,9 +1455,8 @@ async fn verify_and_rollback(
     })
 }
 
-/// Write staged file changes atomically, run post-write verification if enabled,
-/// roll back written files on verification failure, and update each `FileReport`.
-pub(crate) async fn commit_staged_writes(
+#[cfg(test)]
+async fn commit_staged_writes(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
 ) -> Option<VerifyReport> {
@@ -1448,6 +1480,380 @@ pub async fn commit_selected_writes(
         Box::pin(write_atomic(path, content))
     })
     .await
+}
+
+async fn save_undo_snapshot_if_enabled(
+    entries: &[(&Path, &FileReport)],
+    opts: &RunOptions,
+    verify_report: Option<&VerifyReport>,
+) {
+    let Some(command) = opts.undo_command.as_deref() else {
+        return;
+    };
+    let verify_passed = verify_report.is_none_or(|v| v.passed);
+    if !verify_passed {
+        return;
+    }
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
+    for (path, report) in entries {
+        if !report.written {
+            continue;
+        }
+        let Some(original) = report.original() else {
+            continue;
+        };
+        let canonical = normalize_target_path(path);
+        if !seen_paths.insert(canonical.clone()) {
+            continue;
+        }
+        let new_content = report.new_content.as_deref().unwrap_or_default();
+        snapshot_entries.push(crate::undo::UndoFileEntry {
+            path: canonical,
+            original: original.to_string(),
+            post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+        });
+    }
+    if !snapshot_entries.is_empty() {
+        if let (Some(undo_dir), Ok(cwd)) =
+            (crate::config::default_undo_dir(), std::env::current_dir())
+        {
+            let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+            if let Err(err) =
+                crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
+                    .await
+            {
+                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            }
+        }
+    }
+}
+
+/// Target file and task metadata needed to re-run a repair pass after a failed `--verify`.
+pub(crate) struct RepairTarget<'a> {
+    pub path: &'a Path,
+    pub report: &'a mut FileReport,
+    pub task: &'a FileTask,
+    pub client: &'a Client,
+    pub opts: &'a RunOptions,
+}
+
+fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
+    let original_goal = match task {
+        FileTask::Edit { instruction, .. } => format!("Original instruction:\n{instruction}"),
+        FileTask::Fill { hint, .. } => {
+            match hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => format!("Original fill goal:\n{h}"),
+                None => "Original task: fill in the missing code hole.".to_string(),
+            }
+        }
+    };
+    let status = match verify.exit_code {
+        Some(code) => format!("exit code {code}"),
+        None => "failed".to_string(),
+    };
+    let tail = verify.output_tail.trim();
+    if tail.is_empty() {
+        format!(
+            "The previous edit failed verification command `{}` ({status}).\n\n\
+             {original_goal}\n\n\
+             Fix the file so the verification command passes while preserving the original goal and untouched code.",
+            verify.command
+        )
+    } else {
+        format!(
+            "The previous edit failed verification command `{}` ({status}).\n\n\
+             Verification output:\n```\n{tail}\n```\n\n\
+             {original_goal}\n\n\
+             Fix the error above so the verification command passes while preserving the original goal and untouched code.",
+            verify.command
+        )
+    }
+}
+
+fn merge_meta(existing: &mut Option<Meta>, next: Meta) {
+    match existing {
+        Some(acc) => {
+            acc.usage.add(&next.usage);
+            acc.latency_ms = acc.latency_ms.saturating_add(next.latency_ms);
+            acc.provider = next.provider;
+            acc.model = next.model;
+            acc.diffusion = next.diffusion;
+            for p in next.fell_back_from {
+                if !acc.fell_back_from.contains(&p) {
+                    acc.fell_back_from.push(p);
+                }
+            }
+            acc.tokens_per_sec = if acc.usage.completion_tokens > 0 && acc.latency_ms > 0 {
+                let tps = acc.usage.completion_tokens as f64 / (acc.latency_ms as f64 / 1000.0);
+                Some((tps * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+        }
+        None => *existing = Some(next),
+    }
+}
+
+/// Write staged file changes atomically, run post-write verification, and when
+/// `opts.verify_retries > 0`, perform bounded model repair attempts before
+/// final rollback or undo snapshot saving.
+pub(crate) async fn commit_and_verify_with_retries<F>(
+    targets: &mut [RepairTarget<'_>],
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+    mut total_usage: Option<&mut Usage>,
+    mut writer: F,
+) -> Option<VerifyReport>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if !opts.write || opts.dry_run {
+        return None;
+    }
+
+    if opts.verify_retries == 0 || opts.verify.is_none() {
+        let mut entries: Vec<(&Path, &mut FileReport)> = targets
+            .iter_mut()
+            .map(|t| (t.path, &mut *t.report))
+            .collect();
+        return commit_staged_writes_with(&mut entries, opts, None, writer).await;
+    }
+
+    let cmd = opts.verify.as_deref()?;
+
+    let to_write: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.report.ok && t.report.changed)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+        let msg = format!("interrupted by {}", signal_label(sig));
+        for i in to_write {
+            targets[i].report.ok = false;
+            targets[i].report.error = Some(msg.clone());
+        }
+        return None;
+    }
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                (
+                    targets[i].path,
+                    targets[i].report.new_content.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, &mut writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        match res {
+            Ok(()) => targets[i].report.written = true,
+            Err(e) => {
+                targets[i].report.ok = false;
+                targets[i].report.error = Some(format!("{e:#}"));
+                targets[i].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+            }
+        }
+    }
+
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let touched: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            if !t.report.written || t.report.original().is_none() {
+                return None;
+            }
+            if seen_paths.insert(t.path.to_path_buf()) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if touched.is_empty() {
+        return None;
+    }
+
+    let mut verify_report =
+        run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+
+    for _attempt in 1..=opts.verify_retries {
+        if verify_report.passed {
+            break;
+        }
+        if shutdown_signal(opts.shutdown.as_ref()).is_some() {
+            break;
+        }
+        if targets[touched[0]].client.ledger.check().is_err() {
+            break;
+        }
+
+        let repair_results: Vec<Result<tasks::EditOutcome>> =
+            run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
+                let idx = touched[pos];
+                let target = &targets[idx];
+                let instruction = build_repair_instruction(target.task, &verify_report);
+                let candidate = target.report.new_content.as_deref().unwrap_or_default();
+                let (system, no_instructions, task_skip_guards) = match target.task {
+                    FileTask::Edit {
+                        system,
+                        no_instructions,
+                        skip_safety_guards,
+                        ..
+                    } => (system.as_deref(), *no_instructions, *skip_safety_guards),
+                    FileTask::Fill {
+                        system,
+                        no_instructions,
+                        ..
+                    } => (system.as_deref(), *no_instructions, false),
+                };
+                let instructions = (!no_instructions)
+                    .then_some(target.opts.instructions.as_deref())
+                    .flatten();
+                let sem = Arc::clone(permits);
+                let shutdown = opts.shutdown.clone();
+                async move {
+                    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+                        anyhow::bail!("interrupted by {}", signal_label(sig));
+                    }
+                    let req = EditRequest {
+                        path: target.path,
+                        original: candidate,
+                        instruction: &instruction,
+                        range: None,
+                        context: &target.opts.context,
+                        instructions,
+                        system,
+                        temperature: target.opts.temperature,
+                        max_tokens: target.opts.max_tokens,
+                        skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
+                    };
+                    let _permit = sem.acquire().await.expect("semaphore open");
+                    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+                        anyhow::bail!("interrupted by {}", signal_label(sig));
+                    }
+                    tasks::edit(target.client, &req).await
+                }
+            })
+            .await;
+
+        let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
+        let mut any_repair_failed = false;
+        for (&idx, res) in touched.iter().zip(repair_results) {
+            match res {
+                Ok(outcome) => {
+                    if let Some(usage) = total_usage.as_deref_mut() {
+                        usage.add(&outcome.meta.usage);
+                    }
+                    merge_meta(&mut targets[idx].report.meta, outcome.meta);
+                    repaired.push((idx, outcome.new_content));
+                }
+                Err(e) => {
+                    if let Some(meta) = tasks::error_meta(&e) {
+                        if let Some(usage) = total_usage.as_deref_mut() {
+                            usage.add(&meta.usage);
+                        }
+                        merge_meta(&mut targets[idx].report.meta, meta.clone());
+                    }
+                    any_repair_failed = true;
+                }
+            }
+        }
+
+        if any_repair_failed || shutdown_signal(opts.shutdown.as_ref()).is_some() {
+            break;
+        }
+
+        let to_rewrite: Vec<(usize, String)> = repaired
+            .into_iter()
+            .filter(|(idx, new_content)| {
+                targets[*idx].report.new_content.as_deref() != Some(new_content.as_str())
+            })
+            .collect();
+
+        if !to_rewrite.is_empty() {
+            let rewrite_results = {
+                let items: Vec<(&Path, &str)> = to_rewrite
+                    .iter()
+                    .map(|(idx, content)| (targets[*idx].path, content.as_str()))
+                    .collect();
+                write_atomic_many_with(&items, opts.concurrency, &mut writer).await
+            };
+            let mut write_failed = false;
+            for ((idx, new_content), res) in to_rewrite.into_iter().zip(rewrite_results) {
+                match res {
+                    Ok(()) => {
+                        let report = &mut targets[idx].report;
+                        let display = report.path.clone();
+                        let (changed, diff) = {
+                            let pre_run = report.original().unwrap_or_default();
+                            let changed = new_content != pre_run;
+                            let diff = if changed {
+                                tasks::unified_diff(&display, pre_run, &new_content)
+                            } else {
+                                String::new()
+                            };
+                            (changed, diff)
+                        };
+                        report.changed = changed;
+                        report.diff = diff;
+                        report.new_content = Some(new_content);
+                    }
+                    Err(e) => {
+                        targets[idx].report.ok = false;
+                        targets[idx].report.error = Some(format!("{e:#}"));
+                        targets[idx].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+                        write_failed = true;
+                    }
+                }
+            }
+            if write_failed {
+                break;
+            }
+        }
+
+        verify_report =
+            run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+    }
+
+    if !verify_report.passed {
+        let rollback_items: Vec<(&Path, &str)> = touched
+            .iter()
+            .filter_map(|&idx| {
+                let orig = targets[idx].report.original()?;
+                Some((targets[idx].path, orig))
+            })
+            .collect();
+        let results = write_atomic_many(&rollback_items, opts.concurrency).await;
+        for (&idx, res) in touched.iter().zip(results) {
+            match res {
+                Ok(()) => {
+                    targets[idx].report.written = false;
+                    targets[idx].report.reverted = true;
+                }
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    verify_report.revert_errors.push(RevertError {
+                        path: targets[idx].path.display().to_string(),
+                        error: err.clone(),
+                    });
+                    targets[idx].report.ok = false;
+                    targets[idx].report.error = Some(format!("rollback failed: {err}"));
+                    targets[idx].report.error_info = Some(crate::ErrorInfo::io());
+                }
+            }
+        }
+    } else {
+        let snapshot_entries: Vec<(&Path, &FileReport)> =
+            targets.iter().map(|t| (t.path, &*t.report)).collect();
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+    }
+
+    Some(verify_report)
 }
 
 async fn commit_staged_writes_with<F>(
@@ -1541,48 +1947,9 @@ where
         None
     };
 
-    if let Some(command) = opts.undo_command.as_deref() {
-        let verify_passed = verify_report.as_ref().is_none_or(|v| v.passed);
-        if verify_passed {
-            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-            let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
-            for (path, report) in entries.iter() {
-                if !report.written {
-                    continue;
-                }
-                let Some(original) = report.original() else {
-                    continue;
-                };
-                let canonical = normalize_target_path(path);
-                if !seen_paths.insert(canonical.clone()) {
-                    continue;
-                }
-                let new_content = report.new_content.as_deref().unwrap_or_default();
-                snapshot_entries.push(crate::undo::UndoFileEntry {
-                    path: canonical,
-                    original: original.to_string(),
-                    post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
-                });
-            }
-            if !snapshot_entries.is_empty() {
-                if let (Some(undo_dir), Ok(cwd)) =
-                    (crate::config::default_undo_dir(), std::env::current_dir())
-                {
-                    let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-                    if let Err(err) = crate::undo::save_snapshot(
-                        &undo_dir,
-                        &workspace_root,
-                        command,
-                        snapshot_entries,
-                    )
-                    .await
-                    {
-                        eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
-                    }
-                }
-            }
-        }
-    }
+    let snapshot_entries: Vec<(&Path, &FileReport)> =
+        entries.iter().map(|(p, r)| (*p, &**r)).collect();
+    save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
 
     verify_report
 }
@@ -1729,6 +2096,7 @@ where
     let mut files: Vec<FileReport> = run_unordered_in_order_with_progress(
         0..jobs.len(),
         concurrency,
+        opts.shutdown.clone(),
         |i| {
             let dup = dups[i].clone();
             let sem = Arc::clone(&sem);
@@ -1770,15 +2138,23 @@ where
     }
 
     let verify = {
-        let mut entries: Vec<(&Path, &mut FileReport)> = jobs
+        let mut targets: Vec<RepairTarget<'_>> = jobs
             .iter()
-            .map(|j| j.path.as_path())
             .zip(files.iter_mut())
+            .map(|(job, report)| RepairTarget {
+                path: job.path.as_path(),
+                report,
+                task: &job.task,
+                client,
+                opts,
+            })
             .collect();
-        commit_staged_writes_with(&mut entries, opts, None, writer).await
+        commit_and_verify_with_retries(&mut targets, opts, &sem, Some(&mut usage), writer).await
     };
 
-    let ok = files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
+        && files.iter().all(|f| f.ok)
+        && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
         dry_run: opts.dry_run,
@@ -4882,6 +5258,7 @@ mod order_tests {
         let out = run_unordered_in_order_with_progress(
             delays.iter().enumerate(),
             3,
+            None,
             |(i, &ms)| async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 i
@@ -4901,6 +5278,7 @@ mod order_tests {
             0..4usize,
             2,
             &stop,
+            None,
             |i| {
                 let stop = &stop;
                 async move {
@@ -4925,6 +5303,107 @@ mod order_tests {
         let pos_fail = seen.iter().position(|(idx, _)| *idx == 1).unwrap();
         let pos_done = seen.iter().position(|(idx, _)| *idx == 0).unwrap();
         assert!(pos_fail < pos_done);
+    }
+
+    #[tokio::test]
+    async fn unordered_job_loops_cancel_active_futures_and_skip_queued_on_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. run_unordered_in_order_with_progress
+        let (tx, rx) = watch::channel(None);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (active_tx, active_rx) = tokio::sync::oneshot::channel();
+        let active_tx = Arc::new(std::sync::Mutex::new(Some(active_tx)));
+
+        let started_c = started.clone();
+        let dropped_c = dropped.clone();
+        let active_tx_c = active_tx.clone();
+        let fut = run_unordered_in_order_with_progress(
+            0..5usize,
+            2,
+            Some(rx),
+            move |i| {
+                let started = started_c.clone();
+                let dropped = dropped_c.clone();
+                let active_tx = active_tx_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut);
+        let out = tokio::select! {
+            res = &mut fut => res,
+            _ = active_rx => {
+                let _ = tx.send(Some(143));
+                fut.await
+            }
+        };
+        assert!(out.is_empty());
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+        // 2. run_unordered_in_order_with_stop_and_progress
+        let stop = AtomicBool::new(false);
+        let (tx2, rx2) = watch::channel(None);
+        let started2 = Arc::new(AtomicUsize::new(0));
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (active_tx2, active_rx2) = tokio::sync::oneshot::channel();
+        let active_tx2 = Arc::new(std::sync::Mutex::new(Some(active_tx2)));
+
+        let started2_c = started2.clone();
+        let dropped2_c = dropped2.clone();
+        let active_tx2_c = active_tx2.clone();
+        let fut2 = run_unordered_in_order_with_stop_and_progress(
+            0..5usize,
+            2,
+            &stop,
+            Some(rx2),
+            move |i| {
+                let started = started2_c.clone();
+                let dropped = dropped2_c.clone();
+                let active_tx = active_tx2_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            |i| i,
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut2);
+        let out2 = tokio::select! {
+            res = &mut fut2 => res,
+            _ = active_rx2 => {
+                let _ = tx2.send(Some(130));
+                fut2.await
+            }
+        };
+        assert!(out2.is_empty());
+        assert_eq!(started2.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped2.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -4959,6 +5438,7 @@ mod order_tests {
             write: false,
             verify: Some("cargo check".into()),
             verify_timeout: None,
+            verify_retries: 0,
         };
         assert!(verify_default_timeout.effective_write());
         let merged = base.with_overrides(&overrides, Some(&verify_default_timeout));
@@ -4968,18 +5448,21 @@ mod order_tests {
             merged.verify_timeout,
             Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS)
         );
+        assert_eq!(merged.verify_retries, 0);
         assert_eq!(merged.max_tokens, Some(128));
         assert_eq!(merged.temperature, Some(0.8));
 
-        // Explicit verify_timeout overrides base timeout.
+        // Explicit verify_timeout and verify_retries override base values.
         let verify_custom_timeout = VerifyOptions {
             write: false,
             verify: Some("cargo test".into()),
             verify_timeout: Some(45),
+            verify_retries: 2,
         };
         let merged_timeout =
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
+        assert_eq!(merged_timeout.verify_retries, 2);
         assert_eq!(merged_timeout.temperature, Some(0.2));
     }
 

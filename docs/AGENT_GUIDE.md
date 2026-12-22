@@ -23,7 +23,7 @@ mercury edit path/*.rs --regex "struct Config\s*\{[^}]*\}" -i "<precise instruct
 cat path/a.rs | mercury edit - --filename path/a.rs -i "<precise instruction>"   # stdin filter mode: writes edited code to stdout
 
 # 2. Apply with a safety net: writes, runs the check, rolls back ALL files if it fails (supports files, directories, and quoted globs)
-mercury edit "path/**/*.rs" -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120
+mercury edit "path/**/*.rs" -i "<precise instruction>" --verify "cargo check -q" --verify-timeout 120 --verify-retries 2
 
 # 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across files, directories, or globs (directories/globs skip unmarked files)
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
@@ -82,6 +82,7 @@ Useful flags:
 - `batch --failed-out PATH`: atomically write the original trimmed JSONL lines for failed, skipped, or `--verify`-reverted jobs in input order for direct replay (`mercury batch failed.jsonl`), or write an empty file when all jobs succeed. `PATH` is validated pre-flight (including under `--dry-run`, exiting with code `2` on invalid targets without modifying disk; writes are skipped in `--dry-run`). If writing `PATH` fails after batch execution, all batch results and verification status are still emitted while exiting with code `1` (under `--json`, the single report sets `ok: false` and includes an additive top-level `error` field).
 - `batch --fail-fast`: stop dispatching new queued jobs after the first failure or truncation (already in-flight jobs finish cleanly; unstarted jobs emit `{"id": ..., "ok": false, "error": "skipped due to --fail-fast"}`).
 - `--verify-timeout SECS`: seconds before `--verify` is killed (default `600`; applies to `edit`, `fill`, `batch`, and `mcp`).
+- `--verify-retries N`: opt-in bounded repair retries (`0`-`5`, default `0`; requires `--verify`; CLI `edit`, `fill`, and `batch`). When `--verify` fails, feeds the failed candidate and verification `output_tail` back to the model, writes atomically, and re-runs `--verify`, enforcing `--max-cost` and shutdown signals before every attempt; saves one undo snapshot on pass or rolls back every touched file to its pre-run content on final failure.
 - `--confirm` (on `edit`, `fill`, and `batch`): interactively review each changed file's diff and prompt `[y/N/a/q]` on stderr before writing approved files atomically (requires a TTY on stdin; conflicts with `--write`, `--json`, `edit -`, `fill -`, `edit -i -`, and stdin `batch`; combinable with `--verify`).
 - `--require-clean-git` (on `edit`, `fill`, and `batch`; or `require_clean_git = true` in `.mercury.toml`): before writing, run `git status --porcelain -- <targets>` and abort if any target has uncommitted or untracked changes.
 - `--no-undo` (on `edit`, `fill`, and `batch`; or `undo = false` in `.mercury.toml`): skip saving a pre-write undo snapshot for this run (enabled by default on `--write` runs).
@@ -190,6 +191,8 @@ Apply one instruction to one or more files in parallel.
 | `system` | `string` | no | — | Optional extra instructions appended to the edit system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
+| `require_clean_git` | `boolean` | no | `false` | Refuse to write if any target file has uncommitted or untracked git changes; also active when `require_clean_git = true` in `.mercury.toml` (CLI: `--require-clean-git`). |
+| `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this call; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 
 #### `mercury_fill`
@@ -214,6 +217,8 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `dry_run` | `boolean` | no | `false` | Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 | `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
+| `require_clean_git` | `boolean` | no | `false` | Refuse to write if any target file has uncommitted or untracked git changes; also active when `require_clean_git = true` in `.mercury.toml` (CLI: `--require-clean-git`). |
+| `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this call; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 
 #### `mercury_generate`
 
@@ -254,7 +259,18 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for all jobs in this batch (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: `--no-edit-guards`). |
 | `fail_fast` | `boolean` | no | `false` | Stop launching new queued jobs after the first failure or truncation; in-flight jobs finish and unstarted jobs report `skipped due to fail_fast` (CLI: `--fail-fast`). |
+| `require_clean_git` | `boolean` | no | `false` | Refuse to write if any target file in this batch has uncommitted or untracked git changes; also active when `require_clean_git = true` in `.mercury.toml` (CLI: `--require-clean-git`). |
+| `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this batch; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
+
+#### `mercury_undo`
+
+Restore files modified by the most recent unconsumed `mercury` write run (`edit`, `fill`, or `batch`) in this workspace from the local undo snapshot. Acquires the exclusive workspace lock when `dry_run` is `false` so rollback cannot race with concurrent MCP writes. Refuses to overwrite files modified on disk after `mercury` wrote them unless `force` is `true`.
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `force` | `boolean` | no | `false` | Overwrite files even if they changed on disk after `mercury` wrote them (CLI: `--force`). |
+| `dry_run` | `boolean` | no | `false` | Validate drift and preview restored paths without modifying files or consuming the snapshot (CLI: `--dry-run`). |
 
 ## Writing good instructions
 
