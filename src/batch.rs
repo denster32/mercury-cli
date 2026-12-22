@@ -478,19 +478,24 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
+struct FileOutcome {
+    id: Value,
+    path: PathBuf,
+    task: FileTask,
+    client: Client,
+    opts: RunOptions,
+    report: FileReport,
+}
+
 enum JobOutcome {
-    File {
-        id: Value,
-        path: PathBuf,
-        report: Box<FileReport>,
-    },
+    File(Box<FileOutcome>),
     Json(Value),
 }
 
 impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::File(file) => file.report.ok,
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
@@ -531,6 +536,7 @@ where
     let base_per_job = RunOptions {
         write: false,
         verify: None,
+        verify_retries: 0,
         concurrency: opts.concurrency,
         ..opts.clone()
     };
@@ -633,6 +639,7 @@ where
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
+                        let task = job.task.clone();
                         let mut report = ops::run_jobs_with_normalized(
                             &job_client,
                             &[job],
@@ -642,11 +649,14 @@ where
                         )
                         .await;
                         let file = report.files.remove(0);
-                        JobOutcome::File {
+                        JobOutcome::File(Box::new(FileOutcome {
                             id,
                             path,
-                            report: Box::new(file),
-                        }
+                            task,
+                            client: job_client,
+                            opts: per_job,
+                            report: file,
+                        }))
                     }
                     Job::Gen {
                         id,
@@ -747,22 +757,31 @@ where
     .await;
 
     let verify = {
-        let mut entries: Vec<_> = outcomes
+        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some(ops::RepairTarget {
+                    path: file.path.as_path(),
+                    report: &mut file.report,
+                    task: &file.task,
+                    client: &file.client,
+                    opts: &file.opts,
+                }),
                 JobOutcome::Json(_) => None,
             })
             .collect();
-        ops::commit_staged_writes(&mut entries, opts).await
+        ops::commit_and_verify_with_retries(&mut targets, opts, &sem, None, |path, content| {
+            Box::pin(ops::write_atomic(path, content))
+        })
+        .await
     };
 
     let results = outcomes
         .into_iter()
         .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
+            JobOutcome::File(file) => {
+                let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                v["id"] = file.id;
                 v
             }
             JobOutcome::Json(v) => v,

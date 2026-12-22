@@ -359,6 +359,14 @@ struct ApplyArgs {
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write.
     #[arg(long)]
     verify: Option<String>,
+    /// Re-prompt the model with failing --verify output up to N times before rolling back (0-5; requires --verify).
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(0..=ops::MAX_VERIFY_RETRIES as i64)
+    )]
+    verify_retries: u32,
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
@@ -375,6 +383,7 @@ impl ApplyArgs {
             write: self.write,
             verify: self.verify,
             verify_timeout: Some(self.timeout.verify_timeout),
+            verify_retries: self.verify_retries,
         }
     }
 }
@@ -2696,6 +2705,13 @@ fn check_usage(
         Command::Fill {
             filename: Some(p), ..
         } if p.as_os_str().is_empty() => "--filename must not be empty",
+        Command::Edit { apply, .. }
+        | Command::Fill { apply, .. }
+        | Command::Batch { apply, .. }
+            if apply.verify_retries > 0 && apply.verify.is_none() =>
+        {
+            "--verify-retries requires --verify"
+        }
         Command::Batch { file, .. }
             if file.as_ref().is_none_or(|p| p.as_os_str() == "-") && stdin_is_terminal =>
         {
@@ -2880,6 +2896,7 @@ mod tests {
         ApplyArgs {
             write: false,
             verify: None,
+            verify_retries: 0,
             require_clean_git: false,
             no_undo: false,
             timeout: VerifyTimeoutArgs {
@@ -4204,6 +4221,7 @@ mod tests {
             apply: ApplyArgs {
                 write,
                 verify: verify.map(str::to_string),
+                verify_retries: 0,
                 require_clean_git: false,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
@@ -4227,6 +4245,7 @@ mod tests {
             apply: ApplyArgs {
                 write,
                 verify: verify.map(str::to_string),
+                verify_retries: 0,
                 require_clean_git: false,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {

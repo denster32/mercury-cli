@@ -2307,6 +2307,7 @@ mod tests {
             write: true,
             verify: Some("cargo check".into()),
             verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
+            verify_retries: 0,
         };
 
         assert_tool_contract(
