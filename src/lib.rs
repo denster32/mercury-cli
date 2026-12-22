@@ -12,6 +12,7 @@ pub mod batch;
 pub mod bench;
 pub mod cache;
 pub mod config;
+pub mod conversations;
 pub mod init_wizard;
 pub mod keys;
 pub mod logs;
