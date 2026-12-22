@@ -279,6 +279,11 @@ fn tool_list() -> Value {
             "written": {"type": "boolean"},
             "reverted": {"type": "boolean"},
             "truncated": {"type": "boolean"},
+            "error": {"type": "string"},
+            "error_code": {"type": "string"},
+            "retryable": {"type": "boolean"},
+            "retry_after_ms": {"type": "integer"},
+            "http_status": {"type": "integer"},
             "meta": meta_schema,
             "verify": verify_schema,
             "provider": {"type": "string"},
@@ -1248,6 +1253,10 @@ async fn call_tool(
                         obj.insert("ok".into(), json!(ok));
                         obj.insert("output_path".into(), json!(display));
                         obj.insert("written".into(), json!(false));
+                        if r.truncated {
+                            obj.insert("error".into(), json!(crate::OUTPUT_TRUNCATED_MSG));
+                            crate::ErrorInfo::output_truncated().insert_into(obj);
+                        }
                     }
                     return Ok((val, ok));
                 }
@@ -1258,6 +1267,8 @@ async fn call_tool(
                         obj.insert("ok".into(), json!(false));
                         obj.insert("output_path".into(), json!(display));
                         obj.insert("written".into(), json!(false));
+                        obj.insert("error".into(), json!(crate::OUTPUT_TRUNCATED_MSG));
+                        crate::ErrorInfo::output_truncated().insert_into(obj);
                     }
                     return Ok((val, false));
                 }
@@ -1317,6 +1328,10 @@ async fn call_tool(
                 serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".into(), json!(ok));
+                if r.truncated {
+                    obj.insert("error".into(), json!(crate::OUTPUT_TRUNCATED_MSG));
+                    crate::ErrorInfo::output_truncated().insert_into(obj);
+                }
             }
             Ok((val, ok))
         }
