@@ -74,6 +74,7 @@ cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # st
 mercury fill src/parse.rs src/format.rs --write
 mercury fill src/ --write
 mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument or stdin).

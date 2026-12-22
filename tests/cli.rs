@@ -17092,6 +17092,364 @@ api_key_env = "AMBIENT_TOKEN"
     );
 }
 
+#[cfg(unix)]
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    cond()
+}
+
+fn spawn_watch(dir: &Path, cfg: &Path, extra_args: &[&str]) -> std::process::Child {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_mercury"));
+    cmd.current_dir(dir)
+        .env("MERCURY_NO_LOG", "1")
+        .env_remove("NO_COLOR")
+        .args(["--config", cfg.to_str().unwrap()])
+        .args(extra_args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.spawn().expect("spawn mercury fill --watch")
+}
+
+#[cfg(unix)]
+fn send_sigint(child: &std::process::Child) {
+    // SAFETY: sending SIGINT to our own spawned child process.
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(rc, 0, "failed to send SIGINT to child");
+}
+
+#[test]
+fn fill_watch_interval_validation_and_one_shot_regression() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg.toml");
+    std::fs::write(&cfg, "default = \"local\"\n").unwrap();
+
+    // One-shot `mercury fill` still requires at least one file (exit code 2).
+    mercury(dir.path(), &cfg).args(["fill"]).assert().code(2);
+
+    // --interval-ms < 100 is rejected with exit code 2.
+    mercury(dir.path(), &cfg)
+        .args(["fill", "--watch", "--interval-ms", "99", "."])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--interval-ms must be at least 100",
+        ));
+
+    // Same validation under --json emits structured JSON usage error with exit code 2.
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "--watch", "--interval-ms", "50", "."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid json usage error");
+    assert_eq!(parsed["ok"], false);
+    assert!(parsed["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("--interval-ms must be at least 100"));
+}
+
+#[test]
+fn fill_watch_max_cost_exits_cleanly_with_ndjson() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| {
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\nlet x = 42;\n```" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 500 }
+            }),
+        )
+    });
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "default = \"stub\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"stub-model\"\nprice_in_per_mtok = 1000.0\nprice_out_per_mtok = 1000.0\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--json",
+            "--max-cost",
+            "0.50",
+            "fill",
+            "--watch",
+            "--write",
+            "--max-tokens",
+            "256",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    // Wait briefly for initial baseline scan, then save a file with MERCURY:FILL.
+    thread::sleep(Duration::from_millis(200));
+    let target = watch_dir.join("main.rs");
+    std::fs::write(&target, "fn main() {\n    // MERCURY:FILL set x\n}\n").unwrap();
+
+    let output = child
+        .wait_with_output()
+        .expect("watch process exits on max-cost");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected clean exit 0 on --max-cost, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = std::fs::read_to_string(&target).unwrap();
+    assert!(content.contains("let x = 42;"), "got: {content}");
+    assert_eq!(stub.count(), 1);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected 1 NDJSON line, got: {stdout}");
+    let report: Value = serde_json::from_str(lines[0]).expect("compact JSON RunReport");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["files"][0]["written"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn fill_watch_write_no_self_trigger_and_sigint_clean_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet filled = 1;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "fill",
+            "--watch",
+            "--write",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let target = watch_dir.join("lib.rs");
+    std::fs::write(&target, "fn f() {\n    // MERCURY:FILL return 1\n}\n").unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&target)
+                .map(|s| s.contains("let filled = 1;"))
+                .unwrap_or(false)
+        }),
+        "watch did not fill target file in time"
+    );
+
+    // Wait several poll intervals to confirm self-write does not re-trigger.
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(
+        stub.count(),
+        1,
+        "self-write must not trigger a second request"
+    );
+
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0 on SIGINT, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let leftover_tmp: Vec<_> = std::fs::read_dir(&watch_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".mercury-tmp."))
+        .collect();
+    assert!(leftover_tmp.is_empty(), "leftover temp files found");
+}
+
+#[cfg(unix)]
+#[test]
+fn fill_watch_preview_prints_diff_without_modifying_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet preview = 7;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "fill",
+            "--watch",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let original = "fn f() {\n    // MERCURY:FILL set preview\n}\n";
+    let target = watch_dir.join("preview.rs");
+    std::fs::write(&target, original).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || stub.count() >= 1),
+        "watch preview did not trigger"
+    );
+    thread::sleep(Duration::from_millis(250));
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("+    let preview = 7;"),
+        "expected unified diff on stdout, got: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        original,
+        "preview mode must leave file untouched on disk"
+    );
+    assert_eq!(stub.count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn fill_watch_verify_rollback_and_ready_for_next_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet v = 99;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "fill",
+            "--watch",
+            "--verify",
+            "exit 7",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let v1 = "fn f() {\n    // MERCURY:FILL first\n}\n";
+    let target = watch_dir.join("checked.rs");
+    std::fs::write(&target, v1).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || stub.count() >= 1),
+        "first verify cycle did not trigger"
+    );
+    // Allow verify + rollback + several quiet poll cycles; must not loop infinitely.
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        v1,
+        "failed verify must roll back file"
+    );
+    assert_eq!(stub.count(), 1, "rollback must not re-trigger watch loop");
+
+    // A subsequent user save must trigger a new cycle.
+    let v2 = "fn f() {\n    // MERCURY:FILL second attempt\n}\n";
+    std::fs::write(&target, v2).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || stub.count() >= 2),
+        "watch did not remain ready for next save after verify rollback"
+    );
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), v2);
+
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn fill_watch_json_emits_ndjson_for_multiple_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, n| (200, reply(&format!("```rust\nlet cycle = {n};\n```"))));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--json",
+            "fill",
+            "--watch",
+            "--write",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let a = watch_dir.join("a.rs");
+    std::fs::write(&a, "fn a() {\n    // MERCURY:FILL a\n}\n").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&a)
+            .map(|s| s.contains("let cycle = 1;"))
+            .unwrap_or(false)
+    }));
+
+    let b = watch_dir.join("b.rs");
+    std::fs::write(&b, "fn b() {\n    // MERCURY:FILL b\n}\n").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        std::fs::read_to_string(&b)
+            .map(|s| s.contains("let cycle = 2;"))
+            .unwrap_or(false)
+    }));
+
+    thread::sleep(Duration::from_millis(200));
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "expected 2 NDJSON lines, got: {stdout}");
+    for line in lines {
+        let rep: Value = serde_json::from_str(line).expect("each line must be valid JSON");
+        assert_eq!(rep["ok"], true);
+        assert_eq!(rep["files"][0]["written"], true);
+    }
+}
+
 #[test]
 fn cli_edit_expands_globs_directories_respects_gitignore_and_validates_lines() {
     let dir = tempfile::tempdir().unwrap();

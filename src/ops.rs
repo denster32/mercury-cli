@@ -364,7 +364,7 @@ pub struct FileReport {
     #[serde(skip)]
     pub new_content: Option<String>,
     #[serde(skip)]
-    original: Option<String>,
+    pub(crate) original: Option<String>,
 }
 
 impl FileReport {
@@ -1799,7 +1799,7 @@ fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
-fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_skipped_dir(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|s| matches!(s, ".git" | ".hg" | ".svn" | "target" | "node_modules"))
 }
@@ -2204,13 +2204,13 @@ fn build_context_walker(
     builder
 }
 
-enum TextPrefixOutcome {
+pub(crate) enum TextPrefixOutcome {
     Text { file: std::fs::File, buf: Vec<u8> },
     NonText,
     Unreadable,
 }
 
-fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
+pub(crate) fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     let Ok(mut file) = std::fs::File::open(path) else {
         return TextPrefixOutcome::Unreadable;
     };

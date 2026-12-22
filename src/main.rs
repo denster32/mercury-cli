@@ -25,6 +25,7 @@ use mercury::ops::{
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
 use mercury::undo;
+use mercury::watch::{self, WatchState};
 use mercury::{ErrorInfo, UsageError};
 
 /// Exit codes are part of the agent-facing contract.
@@ -196,8 +197,8 @@ enum Command {
     },
     /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout).
-        #[arg(required = true)]
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files/directories to watch when --watch is set, defaulting to `.`).
+        #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
         #[arg(long, value_name = "PATH")]
@@ -210,7 +211,7 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
+        /// Include .gitignore-ignored and hidden files when expanding target, --context, or --watch directories or globs.
         #[arg(long)]
         include_ignored: bool,
         /// Additional instructions appended to the fill system prompt.
@@ -221,6 +222,12 @@ enum Command {
         no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
+        /// Poll files/directories for saves containing the fill marker and run fills automatically.
+        #[arg(long)]
+        watch: bool,
+        /// Polling interval in milliseconds for --watch (default: 400, minimum: 100).
+        #[arg(long, default_value_t = watch::DEFAULT_INTERVAL_MS)]
+        interval_ms: u64,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -844,12 +851,24 @@ enum OutputMode {
 }
 
 fn print_report(ctx: &Ctx, report: &RunReport, mode: OutputMode) -> u8 {
+    print_report_with_json_mode(ctx, report, mode, false)
+}
+
+fn print_report_with_json_mode(
+    ctx: &Ctx,
+    report: &RunReport,
+    mode: OutputMode,
+    compact_json: bool,
+) -> u8 {
     let color = should_color(ctx.g.color, std::io::stdout().is_terminal(), no_color_env());
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(report).unwrap_or_default()
-        );
+        let encoded = if compact_json {
+            serde_json::to_string(report)
+        } else {
+            serde_json::to_string_pretty(report)
+        };
+        println!("{}", encoded.unwrap_or_default());
+        let _ = std::io::stdout().flush();
     } else {
         for f in &report.files {
             if let Some(e) = &f.error {
@@ -1501,6 +1520,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             system,
             no_instructions,
             max_tokens,
+            watch,
+            interval_ms,
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
@@ -1513,6 +1534,23 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             let ctx_files =
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
                     .await?;
+            if watch {
+                let roots = if files.is_empty() {
+                    vec![PathBuf::from(".")]
+                } else {
+                    files
+                };
+                return run_fill_watch(
+                    &ctx,
+                    WatchState::new(roots, include_ignored, marker)?,
+                    Duration::from_millis(interval_ms),
+                    task,
+                    apply,
+                    ctx_files,
+                    max_tokens,
+                )
+                .await;
+            }
             if stdin_target {
                 let original = read_stdin()?;
                 let job = FileJob {
@@ -1880,6 +1918,29 @@ async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize
     Ok(exit::OK)
 }
 
+fn file_run_options(
+    ctx: &Ctx,
+    command_kind: &str,
+    record_undo: bool,
+    verify: &VerifyOptions,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> RunOptions {
+    RunOptions {
+        dry_run: ctx.g.dry_run,
+        concurrency: ctx.concurrency(),
+        context,
+        instructions: ctx.cfg.instructions.clone(),
+        temperature: ctx.g.temperature,
+        max_tokens,
+        skip_safety_guards: false,
+        undo_command: record_undo.then(|| command_kind.to_string()),
+        shutdown: Some(ctx.shutdown.clone()),
+        ..Default::default()
+    }
+    .with_overrides(&ExecOverrides::default(), Some(verify))
+}
+
 async fn run_file_jobs(
     ctx: &Ctx,
     command_kind: &str,
@@ -1962,6 +2023,84 @@ async fn run_file_jobs(
         OutputMode::Diff
     };
     Ok(print_report(ctx, &report, mode))
+}
+
+fn is_budget_error(err: Option<&str>) -> bool {
+    err.is_some_and(|e| e.contains("spend limit exceeded") || e.contains("spend limit reached"))
+}
+
+async fn run_fill_watch(
+    ctx: &Ctx,
+    mut state: WatchState,
+    interval: Duration,
+    task: FileTask,
+    apply: ApplyArgs,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    let record_undo = !apply.no_undo && ctx.cfg.undo;
+    let verify = apply.into_verify_options();
+    let write = verify.effective_write();
+    let mode = if write {
+        OutputMode::Write
+    } else {
+        OutputMode::Diff
+    };
+    let client = ctx.client()?;
+    let opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let mut stop_rx = ctx.shutdown.clone();
+    ctx.stats(&format!(
+        "watching {} file(s) every {}ms (Ctrl+C to stop)",
+        state.tracked_count(),
+        interval.as_millis()
+    ));
+    let (mut cycles, mut budget_stopped) = (0usize, false);
+    while stop_rx.borrow().is_none() {
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stop_rx.changed() => continue,
+        }
+        let triggered = state.poll();
+        if triggered.is_empty() {
+            continue;
+        }
+        if client.ledger.check().is_err() {
+            budget_stopped = true;
+            break;
+        }
+        let jobs: Vec<FileJob> = triggered
+            .iter()
+            .map(|t| FileJob {
+                path: t.path.clone(),
+                task: task.clone(),
+            })
+            .collect();
+        let report = ops::run_jobs(&client, &jobs, &opts).await;
+        state.record_report(&triggered, &report);
+        cycles += 1;
+        print_report_with_json_mode(ctx, &report, mode, true);
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        if client.ledger.check().is_err()
+            || report
+                .files
+                .iter()
+                .any(|f| is_budget_error(f.error.as_deref()))
+        {
+            budget_stopped = true;
+            break;
+        }
+    }
+    let reason = if budget_stopped {
+        "spend limit reached"
+    } else {
+        "stopped"
+    };
+    ctx.stats(&format!(
+        "watch {reason}: {cycles} cycle(s) · spent ${:.4}",
+        client.ledger.spent()
+    ));
+    Ok(exit::OK)
 }
 
 async fn run_stdin_file_job(
@@ -2901,6 +3040,12 @@ fn check_usage(
         {
             tasks::MULTI_FILE_LINES_ERR
         }
+        Command::Fill { interval_ms, .. } if *interval_ms < watch::MIN_INTERVAL_MS => {
+            "--interval-ms must be at least 100"
+        }
+        Command::Fill {
+            files, watch: true, ..
+        } if has_stdin_target(files) => "fill --watch cannot be combined with stdin (`-`)",
         Command::Fill { files, .. } if has_stdin_target(files) && files.len() > 1 => {
             "fill cannot combine stdin (`-`) with other file paths"
         }
@@ -3073,6 +3218,7 @@ async fn main() -> ExitCode {
             &mut std::io::stderr(),
         ));
     }
+    let is_fill_watch = matches!(cli.command, Command::Fill { watch: true, .. });
     let shutdown = spawn_shutdown_listener();
     let json = cli.global.json;
     let code = match run(cli, shutdown.clone()).await {
@@ -3082,6 +3228,9 @@ async fn main() -> ExitCode {
     if let Some(sig) = *shutdown.borrow() {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
+        if is_fill_watch {
+            return ExitCode::from(code);
+        }
         // `tokio::io::stdin()` reads on a blocking thread that cannot be
         // cancelled while stdin remains open; all cleanup and rollback have
         // already completed above, so exit directly with the signal code.
@@ -4484,6 +4633,8 @@ mod tests {
             system: None,
             no_instructions: false,
             max_tokens: None,
+            watch: false,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
             apply: confirm_apply.clone(),
         };
         let batch_file_cmd = Command::Batch {
@@ -4589,6 +4740,8 @@ mod tests {
             system: None,
             no_instructions: false,
             max_tokens: None,
+            watch: false,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
             apply: confirm_apply.clone(),
         };
         for cmd in [&edit_stdin_target, &fill_stdin_target] {
@@ -4786,6 +4939,8 @@ mod tests {
             system: None,
             no_instructions: false,
             max_tokens: None,
+            watch: false,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
             apply: ApplyArgs {
                 write,
                 confirm: false,
