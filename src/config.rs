@@ -338,6 +338,54 @@ impl Default for LoggingConfig {
     }
 }
 
+/// Partial `[cache]` table from a config file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfigOverride {
+    /// Enable or disable the opt-in disk response cache (default: false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Override cache directory path (default: `$XDG_CACHE_HOME/mercury/responses` or `$HOME/.cache/mercury/responses`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Cache entry TTL in seconds (default: 1_209_600 = 14 days; 0 disables expiration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+impl CacheConfigOverride {
+    fn merge(&mut self, over: Self) {
+        if over.enabled.is_some() {
+            self.enabled = over.enabled;
+        }
+        if over.dir.is_some() {
+            self.dir = over.dir;
+        }
+        if over.ttl_secs.is_some() {
+            self.ttl_secs = over.ttl_secs;
+        }
+    }
+}
+
+/// Resolved disk response cache configuration.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    pub ttl_secs: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: None,
+            ttl_secs: crate::cache::DEFAULT_CACHE_TTL_SECS,
+        }
+    }
+}
+
 /// On-disk config file shape. Every field is optional so files can be partial.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,6 +405,9 @@ pub struct ConfigFile {
     /// Append-only JSONL request log settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<LoggingConfigOverride>,
+    /// Opt-in disk response cache settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheConfigOverride>,
     /// Persistent project or user instructions appended to system prompts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -404,6 +455,7 @@ pub struct Config {
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
     pub logging: LoggingConfig,
+    pub cache: CacheConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,6 +513,21 @@ pub fn no_log_env() -> bool {
 
 fn log_file_env() -> Option<String> {
     non_empty_env("MERCURY_LOG_FILE")
+}
+
+/// Parses `MERCURY_CACHE` as an optional boolean (`1`/`true`/`yes`/`on` => `Some(true)`,
+/// `0`/`false`/`no`/`off` => `Some(false)`, unset or empty => `None`).
+pub fn cache_env() -> Option<bool> {
+    let val = non_empty_env("MERCURY_CACHE")?;
+    match val.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn cache_dir_env() -> Option<String> {
+    non_empty_env("MERCURY_CACHE_DIR")
 }
 
 /// Returns true when a USD budget limit is a finite number strictly greater than 0.
@@ -609,6 +676,12 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
             None => base.logging = Some(over_logging),
         }
     }
+    if let Some(over_cache) = over.cache {
+        match &mut base.cache {
+            Some(base_cache) => base_cache.merge(over_cache),
+            None => base.cache = Some(over_cache),
+        }
+    }
     if over.instructions.is_some() || over.instructions_file.is_some() {
         base.instructions = over.instructions;
         base.instructions_file = over.instructions_file;
@@ -681,6 +754,26 @@ pub fn default_log_path() -> Option<PathBuf> {
         }
     }
     default_state_dir().map(|dir| dir.join("logs.jsonl"))
+}
+
+/// Default response cache directory following `MERCURY_CACHE_DIR`,
+/// `XDG_CACHE_HOME`, or `$HOME/.cache/mercury/responses`
+/// (`%USERPROFILE%\.cache\mercury\responses` on Windows).
+pub fn default_cache_dir() -> Option<PathBuf> {
+    if let Ok(p) = env::var("MERCURY_CACHE_DIR") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("mercury").join("responses"));
+        }
+    }
+    let home = home_dir()?;
+    Some(home.join(".cache").join("mercury").join("responses"))
 }
 
 pub fn find_project_config(start: &Path) -> Option<PathBuf> {
@@ -771,6 +864,17 @@ fn resolve_layer_paths(cfg: &mut ConfigFile, base_dir: Option<&Path>) -> Result<
             }
         }
     }
+    if let Some(cache) = cfg.cache.as_mut() {
+        if let Some(raw_dir) = cache.dir.as_ref() {
+            let raw = raw_dir.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                cache.dir = None;
+            } else {
+                cache.dir = Some(resolve_config_path(trimmed, base_dir, "[cache].dir")?);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -816,6 +920,21 @@ fn record_layer_sources(
         }
         if logging.max_chars.is_some() {
             setting_sources.insert("logging.max_chars".to_string(), source);
+        }
+    }
+    if let Some(cache) = &file.cache {
+        if cache.enabled.is_some() {
+            setting_sources.insert("cache.enabled".to_string(), source);
+        }
+        if let Some(d) = &cache.dir {
+            if d.as_os_str().is_empty() {
+                setting_sources.insert("cache.dir".to_string(), ConfigSource::Preset);
+            } else {
+                setting_sources.insert("cache.dir".to_string(), source);
+            }
+        }
+        if cache.ttl_secs.is_some() {
+            setting_sources.insert("cache.ttl_secs".to_string(), source);
         }
     }
     if file.instructions.is_some() || file.instructions_file.is_some() {
@@ -949,6 +1068,9 @@ impl Config {
             "logging.path",
             "logging.content",
             "logging.max_chars",
+            "cache.enabled",
+            "cache.dir",
+            "cache.ttl_secs",
         ] {
             setting_sources.insert(key.to_string(), ConfigSource::Preset);
         }
@@ -1039,6 +1161,21 @@ impl Config {
             logging.path = Some(resolve_config_path(p, None, "MERCURY_LOG_FILE")?);
             setting_sources.insert("logging.path".to_string(), ConfigSource::Env);
         }
+        let cache_over = merged.cache.unwrap_or_default();
+        let cache_defaults = CacheConfig::default();
+        let mut cache = CacheConfig {
+            enabled: cache_over.enabled.unwrap_or(cache_defaults.enabled),
+            dir: cache_over.dir.filter(|p| !p.as_os_str().is_empty()),
+            ttl_secs: cache_over.ttl_secs.unwrap_or(cache_defaults.ttl_secs),
+        };
+        if let Some(enabled) = cache_env() {
+            cache.enabled = enabled;
+            setting_sources.insert("cache.enabled".to_string(), ConfigSource::Env);
+        }
+        if let Some(d) = cache_dir_env() {
+            cache.dir = Some(resolve_config_path(&d, None, "MERCURY_CACHE_DIR")?);
+            setting_sources.insert("cache.dir".to_string(), ConfigSource::Env);
+        }
         let instructions_file = match merged
             .instructions_file
             .as_deref()
@@ -1083,6 +1220,7 @@ impl Config {
             concurrency: merged.concurrency.unwrap_or(8).max(1),
             max_cost_usd: merged.max_cost_usd,
             logging,
+            cache,
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             require_clean_git: merged.require_clean_git.unwrap_or(false),
@@ -1114,6 +1252,29 @@ impl Config {
             }
         }
         Ok(default_log_path())
+    }
+
+    /// Resolve the effective response cache directory:
+    /// `MERCURY_CACHE_DIR` > `[cache].dir` > `$XDG_CACHE_HOME/mercury/responses` > `$HOME/.cache/mercury/responses`.
+    pub fn resolve_cache_dir(&self) -> Result<Option<PathBuf>> {
+        if let Ok(p) = env::var("MERCURY_CACHE_DIR") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(resolve_config_path(
+                    trimmed,
+                    None,
+                    "MERCURY_CACHE_DIR",
+                )?));
+            }
+        }
+        if let Some(p) = &self.cache.dir {
+            let raw = p.to_string_lossy();
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(resolve_config_path(trimmed, None, "[cache].dir")?));
+            }
+        }
+        Ok(default_cache_dir())
     }
 
     pub fn is_local_configured(&self) -> bool {

@@ -10,6 +10,7 @@ use std::fmt;
 
 pub mod batch;
 pub mod bench;
+pub mod cache;
 pub mod config;
 pub mod init_wizard;
 pub mod keys;

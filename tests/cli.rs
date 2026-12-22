@@ -197,7 +197,9 @@ fn mercury(dir: &Path, config: &Path) -> Command {
         .env("MERCURY_LOG_FILE", dir.join(".mercury-test-logs.jsonl"))
         .env("MERCURY_KEYS_FILE", dir.join(".mercury-test-keys.json"))
         .env_remove("MERCURY_NO_LOG")
-        .env_remove("MERCURY_VERBOSE");
+        .env_remove("MERCURY_VERBOSE")
+        .env_remove("MERCURY_CACHE")
+        .env_remove("MERCURY_CACHE_DIR");
     cmd
 }
 
@@ -18909,4 +18911,487 @@ fn keys_usage_errors_and_loose_permission_warning() {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["keys"][0]["masked"], "sk-...9876");
     }
+}
+
+#[test]
+fn disk_cache_reuses_completions_across_gen_edit_fill_and_batch_with_zero_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("resp-cache");
+    let stub = Stub::start(|req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("GEN_CACHE_PROMPT") {
+            (200, reply("generated-value"))
+        } else if prompt.contains("rename alpha to beta") {
+            (200, reply("```rust\nfn beta() {}\n```"))
+        } else if prompt.contains("MERCURY:FILL") {
+            (200, reply("42"))
+        } else {
+            (200, reply("batch-generated"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. gen --cache (twice) + gen --cache --stream (reuses same entry)
+    let g1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["--cache", "--json", "gen", "GEN_CACHE_PROMPT"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(g1["output"], "generated-value");
+    assert!(g1["meta"]["usage"]["cost_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    let g2_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["--cache", "--verbose", "--json", "gen", "GEN_CACHE_PROMPT"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let g2: Value = serde_json::from_slice(&g2_out.stdout).unwrap();
+    assert_eq!(g2["output"], "generated-value");
+    assert_eq!(g2["meta"]["usage"]["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(g2["meta"]["latency_ms"], 0);
+    assert!(
+        String::from_utf8_lossy(&g2_out.stderr).contains("cache hit"),
+        "expected verbose cache hit trace"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    let stream_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["--cache", "gen", "--stream", "GEN_CACHE_PROMPT"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8_lossy(&stream_out.stdout).trim(),
+        "generated-value"
+    );
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        1,
+        "streaming gen should reuse non-streaming cache entry"
+    );
+
+    // 2. edit --cache (twice)
+    std::fs::write(dir.path().join("edit_target.rs"), "fn alpha() {}\n").unwrap();
+    let e1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args([
+                "--cache",
+                "--json",
+                "edit",
+                "edit_target.rs",
+                "-i",
+                "rename alpha to beta",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(e1["ok"], true);
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    let e2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args([
+                "--cache",
+                "--json",
+                "edit",
+                "edit_target.rs",
+                "-i",
+                "rename alpha to beta",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(e2["ok"], true);
+    assert_eq!(e2["usage"]["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    // 3. fill --cache (twice)
+    std::fs::write(
+        dir.path().join("fill_target.rs"),
+        "fn answer() -> i32 {\n    // MERCURY:FILL return 42\n}\n",
+    )
+    .unwrap();
+    let f1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["--cache", "--json", "fill", "fill_target.rs"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(f1["ok"], true);
+    assert_eq!(stub.requests.lock().unwrap().len(), 3);
+
+    let f2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["--cache", "--json", "fill", "fill_target.rs"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(f2["ok"], true);
+    assert_eq!(f2["usage"]["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(stub.requests.lock().unwrap().len(), 3);
+
+    // 4. batch --cache (twice)
+    let jobs = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &jobs,
+        "{\"id\":\"j1\",\"op\":\"gen\",\"prompt\":\"BATCH_PROMPT\"}\n",
+    )
+    .unwrap();
+    let b1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["--cache", "--json", "batch", jobs.to_str().unwrap()])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(b1["ok"], true);
+    assert_eq!(stub.requests.lock().unwrap().len(), 4);
+
+    let b2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["--cache", "--json", "batch", jobs.to_str().unwrap()])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(b2["ok"], true);
+    assert_eq!(
+        b2["results"][0]["meta"]["usage"]["cost_usd"].as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn disk_cache_no_cache_bypasses_env_and_config_and_bench_always_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("cache");
+    let stub = Stub::start(|_, n| (200, reply(&format!("resp-{n}"))));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[cache]
+enabled = true
+dir = "{}"
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            cache_dir.display().to_string().replace('\\', "\\\\"),
+            stub.url
+        ),
+    );
+
+    // Config enables cache: first call populates, second call hits cache.
+    let r1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .args(["--json", "gen", "hello"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r1["output"], "resp-1");
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    let r2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .args(["--json", "gen", "hello"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r2["output"], "resp-1");
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    // --no-cache overrides both config and MERCURY_CACHE=1.
+    let r3: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE", "1")
+            .args(["--no-cache", "--json", "gen", "hello"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r3["output"], "resp-2");
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    // --cache conflicts with --no-cache (exit 2).
+    mercury(dir.path(), &cfg)
+        .args(["--cache", "--no-cache", "gen", "hello"])
+        .assert()
+        .code(2);
+
+    // mercury bench always issues live requests even when MERCURY_CACHE=1 and [cache] enabled = true.
+    let before_bench = stub.requests.lock().unwrap().len();
+    let bench_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE", "1")
+        .args(["--provider", "stub", "bench", "--runs", "2", "--json"])
+        .output()
+        .unwrap();
+    let bench_json: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
+    assert_eq!(bench_json["providers"][0]["completed_runs"], 2);
+    assert!(
+        bench_json["spent_usd"].as_f64().unwrap() > 0.0,
+        "bench must incur live spend, not cached $0"
+    );
+    assert_eq!(
+        stub.requests.lock().unwrap().len(),
+        before_bench + 2,
+        "bench must bypass disk cache on every probe run"
+    );
+}
+
+#[test]
+fn disk_cache_expired_malformed_permissions_and_secret_exclusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("private-cache");
+    let stub = Stub::start(|_, n| (200, reply(&format!("fresh-{n}"))));
+    let secret = "sk-super-secret-cache-test-9999";
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[cache]
+enabled = true
+ttl_secs = 60
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "STUB_CACHE_KEY"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+"#,
+            stub.url
+        ),
+    );
+
+    // Populate cache entry.
+    let r1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("STUB_CACHE_KEY", secret)
+            .args(["--json", "gen", "secret-check"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r1["output"], "fresh-1");
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    let files: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(files.len(), 1);
+    let cache_file = &files[0];
+
+    // No API key in cached file.
+    let raw = std::fs::read_to_string(cache_file).unwrap();
+    assert!(
+        !raw.contains(secret),
+        "cache file must never contain API keys"
+    );
+
+    // Unix permissions: 0o700 dir, 0o600 file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "expected 0700 cache dir");
+        let file_mode = std::fs::metadata(cache_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "expected 0600 cache file");
+    }
+
+    // Backdate created_at_secs to expire the entry -> falls back to live request.
+    let mut entry: Value = serde_json::from_str(&raw).unwrap();
+    entry["created_at_secs"] = json!(1);
+    std::fs::write(cache_file, serde_json::to_string(&entry).unwrap()).unwrap();
+
+    let r2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("STUB_CACHE_KEY", secret)
+            .args(["--json", "gen", "secret-check"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r2["output"], "fresh-2");
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    // Corrupt the cache file -> falls back to live request without error.
+    std::fs::write(cache_file, "{corrupt json").unwrap();
+    let r3: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("STUB_CACHE_KEY", secret)
+            .args(["--json", "gen", "secret-check"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r3["output"], "fresh-3");
+    assert_eq!(stub.requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn disk_cache_subcommands_path_stats_and_clear_human_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("subcmd-cache");
+    let stub = Stub::start(|_, _| (200, reply("cached-body")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // `mercury cache path` (human and JSON)
+    let path_human = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["cache", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        String::from_utf8(path_human).unwrap().trim(),
+        cache_dir.display().to_string()
+    );
+
+    let path_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "path", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(path_json["ok"], true);
+    assert_eq!(path_json["path"], cache_dir.display().to_string());
+    assert_eq!(path_json["exists"], false);
+    assert_eq!(path_json["enabled"], false);
+    assert_eq!(path_json["ttl_secs"], 1_209_600);
+
+    // Populate one entry.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["--cache", "gen", "stats-prompt"])
+        .assert()
+        .success();
+
+    // `mercury cache stats` (human and JSON)
+    let stats_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(stats_human.contains("entries: 1 (1 valid, 0 expired, 0 invalid)"));
+
+    let stats_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "stats", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(stats_json["ok"], true);
+    assert_eq!(stats_json["exists"], true);
+    assert_eq!(stats_json["entries"], 1);
+    assert_eq!(stats_json["valid_entries"], 1);
+    assert!(stats_json["bytes"].as_u64().unwrap() > 0);
+
+    // `mercury cache clear --json`
+    let clear_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "clear", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(clear_json["ok"], true);
+    assert_eq!(clear_json["cleared"], true);
+    assert_eq!(clear_json["removed_entries"], 1);
+
+    // Clearing again reports empty cache in human mode.
+    let clear_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "clear"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(clear_human.contains("already empty"));
+
+    // `--dry-run` is rejected on `mercury cache` with exit code 2.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["cache", "stats", "--dry-run"])
+        .assert()
+        .code(2);
 }

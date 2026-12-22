@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
+use mercury::cache::ResponseCache;
 use mercury::config::{self, Config};
 use mercury::init_wizard;
 use mercury::keys::{self, KeySource};
@@ -119,6 +120,12 @@ struct Global {
     /// Disable live progress updates on stderr.
     #[arg(long, global = true)]
     no_progress: bool,
+    /// Reuse cached completions on disk for identical requests. Respects MERCURY_CACHE.
+    #[arg(long, global = true, conflicts_with = "no_cache")]
+    cache: bool,
+    /// Bypass the disk response cache for this invocation (overrides MERCURY_CACHE and config).
+    #[arg(long, global = true, conflicts_with = "cache")]
+    no_cache: bool,
 }
 
 #[derive(Subcommand)]
@@ -296,6 +303,11 @@ enum Command {
         #[command(subcommand)]
         action: KeysAction,
     },
+    /// Inspect or clear the disk response cache.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// Restore files modified by the most recent write run in this workspace.
     Undo {
         /// Overwrite files even if they changed on disk after mercury wrote them.
@@ -334,6 +346,16 @@ enum LogsAction {
     Path,
     /// Remove the request log file.
     Clear,
+}
+
+#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheAction {
+    /// Show cache entry counts, disk usage, and TTL settings.
+    Stats,
+    /// Remove all cached response files.
+    Clear,
+    /// Print the resolved cache directory path.
+    Path,
 }
 
 #[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +437,31 @@ impl Ctx {
         !self.g.no_log && !config::no_log_env() && self.cfg.logging.enabled
     }
 
+    fn cache_enabled(&self) -> bool {
+        if self.g.no_cache {
+            false
+        } else if self.g.cache {
+            true
+        } else if let Some(env_val) = config::cache_env() {
+            env_val
+        } else {
+            self.cfg.cache.enabled
+        }
+    }
+
+    fn response_cache(&self) -> Result<Option<Arc<ResponseCache>>> {
+        if !self.cache_enabled() || self.g.dry_run {
+            return Ok(None);
+        }
+        let Some(dir) = self.cfg.resolve_cache_dir()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(ResponseCache::new(
+            dir,
+            self.cfg.cache.ttl_secs,
+        ))))
+    }
+
     fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
         if !self.logging_enabled() {
             return Ok(None);
@@ -442,7 +489,9 @@ impl Ctx {
             p.apply_model_override(self.g.model.as_deref());
         }
         let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger).with_logger(self.logger(source)?);
+        let mut client = Client::new(candidates, ledger)
+            .with_logger(self.logger(source)?)
+            .with_cache(self.response_cache()?);
         client.extra = extra;
         client.verbose = self.g.verbose;
         client.with_optional_profile(self.g.profile.as_deref())
@@ -861,6 +910,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         json: true,
     },
     CommandCapabilities {
+        name: "cache",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
         name: "undo",
         dry_run: true,
         json: true,
@@ -891,6 +945,7 @@ impl Command {
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
             Command::Keys { .. } => "keys",
+            Command::Cache { .. } => "cache",
             Command::Undo { .. } => "undo",
             Command::Completions { .. } => "completions",
         }
@@ -1661,6 +1716,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             stats,
         } => run_logs(&ctx, action, limit, since.as_deref(), stats),
         Command::Keys { action } => run_keys(&ctx, action).await,
+        Command::Cache { action } => run_cache(&ctx, action),
         Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
@@ -2311,6 +2367,94 @@ fn run_logs(
                 "{}",
                 logs::format_entries_with_diagnostics(&filtered, &diag)
             );
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn run_cache(ctx: &Ctx, action: CacheAction) -> Result<u8> {
+    let dir = ctx.cfg.resolve_cache_dir()?.context(
+        "cannot resolve cache directory (set MERCURY_CACHE_DIR, XDG_CACHE_HOME, or HOME)",
+    )?;
+    let cache = ResponseCache::new(dir.clone(), ctx.cfg.cache.ttl_secs);
+    let enabled = ctx.cache_enabled();
+    match action {
+        CacheAction::Path => {
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": dir.display().to_string(),
+                        "exists": dir.is_dir(),
+                        "enabled": enabled,
+                        "ttl_secs": cache.ttl_secs(),
+                    }))?
+                );
+            } else {
+                println!("{}", dir.display());
+            }
+        }
+        CacheAction::Stats => {
+            let stats = cache.stats(enabled)?;
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": stats.path,
+                        "exists": stats.exists,
+                        "enabled": stats.enabled,
+                        "ttl_secs": stats.ttl_secs,
+                        "entries": stats.entries,
+                        "valid_entries": stats.valid_entries,
+                        "expired_entries": stats.expired_entries,
+                        "invalid_entries": stats.invalid_entries,
+                        "bytes": stats.bytes,
+                    }))?
+                );
+            } else {
+                let ttl_label = if stats.ttl_secs == 0 {
+                    "disabled".to_string()
+                } else if stats.ttl_secs % 86_400 == 0 {
+                    format!("{}s ({}d)", stats.ttl_secs, stats.ttl_secs / 86_400)
+                } else {
+                    format!("{}s", stats.ttl_secs)
+                };
+                println!("path:    {}", stats.path);
+                println!("enabled: {}", stats.enabled);
+                println!("ttl:     {ttl_label}");
+                println!(
+                    "entries: {} ({} valid, {} expired, {} invalid)",
+                    stats.entries,
+                    stats.valid_entries,
+                    stats.expired_entries,
+                    stats.invalid_entries
+                );
+                println!("size:    {} B", stats.bytes);
+            }
+        }
+        CacheAction::Clear => {
+            let report = cache.clear()?;
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": report.path,
+                        "cleared": report.cleared,
+                        "removed_entries": report.removed_entries,
+                        "freed_bytes": report.freed_bytes,
+                    }))?
+                );
+            } else if report.cleared {
+                println!(
+                    "cleared {} cached response(s) ({} B) from {}",
+                    report.removed_entries, report.freed_bytes, report.path
+                );
+            } else {
+                println!("cache is already empty ({})", report.path);
+            }
         }
     }
     Ok(exit::OK)
