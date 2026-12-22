@@ -161,15 +161,14 @@ pub fn load_keys(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-/// Look up a single key by name from the default user key store.
-/// Returns `None` when the store is missing, unreadable, or lacks a non-empty entry.
-pub fn lookup_key(name: &str) -> Option<String> {
-    let path = default_keys_path()?;
+/// Load all stored keys from the default user key store, warning at most once
+/// per path on read/parse failure and returning an empty map on error or absence.
+pub(crate) fn load_default_keys() -> BTreeMap<String, String> {
+    let Some(path) = default_keys_path() else {
+        return BTreeMap::new();
+    };
     match load_keys(&path) {
-        Ok(map) => map
-            .get(name)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty()),
+        Ok(map) => map,
         Err(err) => {
             static WARNED_ERR: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
             let set = WARNED_ERR.get_or_init(|| Mutex::new(HashSet::new()));
@@ -177,9 +176,18 @@ pub fn lookup_key(name: &str) -> Option<String> {
             if guard.insert(path) {
                 eprintln!("mercury: warning: {err:#}");
             }
-            None
+            BTreeMap::new()
         }
     }
+}
+
+/// Look up a single key by name from the default user key store.
+/// Returns `None` when the store is missing, unreadable, or lacks a non-empty entry.
+pub fn lookup_key(name: &str) -> Option<String> {
+    load_default_keys()
+        .get(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Create missing parent directories with `0o700` permissions on Unix.
