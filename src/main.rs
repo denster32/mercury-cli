@@ -255,8 +255,18 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         runs: u32,
     },
-    /// List configured providers (with -v, also extra request fields and profile values).
-    Providers,
+    /// List configured providers (with -v, also extra request fields and profile values; with --models, also query live models).
+    Providers {
+        /// Query each ready provider's `/models` endpoint and include live model summaries.
+        #[arg(long)]
+        models: bool,
+    },
+    /// List live models advertised by configured providers (`GET {base_url}/models`).
+    Models {
+        /// Filter model IDs by case-insensitive substring (repeatable; all terms must match).
+        #[arg(long = "query", value_name = "TERM")]
+        query: Vec<String>,
+    },
     /// Inspect resolved config paths, merged settings, and effective sources offline.
     Config {
         #[command(subcommand)]
@@ -841,6 +851,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         json: true,
     },
     CommandCapabilities {
+        name: "models",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
         name: "config",
         dry_run: false,
         json: true,
@@ -886,7 +901,8 @@ impl Command {
             Command::Mcp { .. } => "mcp",
             Command::Doctor => "doctor",
             Command::Bench { .. } => "bench",
-            Command::Providers => "providers",
+            Command::Providers { .. } => "providers",
+            Command::Models { .. } => "models",
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
@@ -914,8 +930,22 @@ fn add_arg_recursive(mut cmd: clap::Command, arg: &clap::Arg) -> clap::Command {
     cmd
 }
 
+/// Give `models` the `-q` short flag for `--query` while keeping `--quiet` available
+/// on `models` (and `-q`/`--quiet` available before the subcommand and on all other commands).
+fn configure_models_short_query(cmd: clap::Command) -> clap::Command {
+    let quiet_long_only = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "quiet")
+        .expect("global --quiet arg must exist")
+        .clone()
+        .short(None);
+    cmd.mut_subcommand("models", |sub| {
+        sub.arg(quiet_long_only).mut_arg("query", |a| a.short('q'))
+    })
+}
+
 fn cli_command() -> clap::Command {
-    let mut cmd = Cli::command();
+    let mut cmd = configure_models_short_query(Cli::command());
     let hidden_dry_run = cmd
         .get_arguments()
         .find(|a| a.get_id() == "dry_run")
@@ -942,9 +972,11 @@ fn cli_command() -> clap::Command {
 /// Build a command tree for `clap_complete` where `--dry-run` and `--json` are only attached to
 /// subcommands whose `COMMAND_CAPABILITIES` entry allows them (`clap_complete` ignores `hide(true)`).
 fn completions_command() -> clap::Command {
-    let mut cmd = Cli::command()
-        .mut_arg("dry_run", |a| a.global(false))
-        .mut_arg("json", |a| a.global(false));
+    let mut cmd = configure_models_short_query(
+        Cli::command()
+            .mut_arg("dry_run", |a| a.global(false))
+            .mut_arg("json", |a| a.global(false)),
+    );
     let sub_dry_run = cmd
         .get_arguments()
         .find(|a| a.get_id() == "dry_run")
@@ -1534,120 +1566,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             mcp::serve(client, base).await?;
             Ok(exit::OK)
         }
-        Command::Providers => {
-            let verbose = ctx.g.verbose;
-            let rows: Vec<Value> = ctx
-                .cfg
-                .providers
-                .iter()
-                .map(|(name, p)| {
-                    let profile_params: std::collections::BTreeMap<_, _> = p
-                        .profiles
-                        .iter()
-                        .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
-                        .collect();
-                    json!({
-                        "name": name,
-                        "base_url": config::redact_url(&p.base_url),
-                        "model": p.model,
-                        "diffusion": p.diffusion,
-                        "api_key_env": p.api_key_env,
-                        "api_key_source": p.api_key_source(),
-                        "profiles": p.profiles.keys().collect::<Vec<_>>(),
-                        "ready": ctx.cfg.is_provider_ready(name),
-                        "price_in_per_mtok": p.price_in_per_mtok,
-                        "price_out_per_mtok": p.price_out_per_mtok,
-                        "request_usage_cost": p.request_usage_cost,
-                        "timeout_secs": p.timeout_secs,
-                        "extra": config::redact_toml_map(&p.extra),
-                        "profile_params": profile_params,
-                    })
-                })
-                .collect();
-            if ctx.g.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "default": ctx.cfg.default,
-                        "fallback": ctx.cfg.fallback,
-                        "providers": rows
-                    }))?
-                );
-            } else {
-                println!(
-                    "default: {}   fallback: {}",
-                    ctx.cfg.default,
-                    ctx.cfg.fallback.join(" → ")
-                );
-                let entries: Vec<(&String, &config::Provider, String)> = ctx
-                    .cfg
-                    .providers
-                    .iter()
-                    .map(|(name, p)| {
-                        let status = if ctx.cfg.is_provider_ready(name) {
-                            match p.api_key_source() {
-                                Some(KeySource::Store) => "ready (keys)".to_string(),
-                                _ => "ready".to_string(),
-                            }
-                        } else if name == "local" && !ctx.cfg.is_local_configured() {
-                            "not configured".to_string()
-                        } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty())
-                        {
-                            format!("no ${var}")
-                        } else {
-                            "no key".to_string()
-                        };
-                        (name, p, status)
-                    })
-                    .collect();
-                let status_width = entries
-                    .iter()
-                    .map(|(_, _, status)| status.len())
-                    .max()
-                    .unwrap_or(14)
-                    .max(14);
-                for (name, p, status) in entries {
-                    let mut meta = vec![format_provider_pricing(p)];
-                    if p.request_usage_cost {
-                        meta.push("usage-cost".to_string());
-                    }
-                    if let Some(secs) = p.timeout_secs {
-                        meta.push(format!("timeout {secs}s"));
-                    }
-                    println!(
-                        "{:<12} {:<status_width$} {:<10} {}  ({})  {}",
-                        name,
-                        status,
-                        if p.diffusion { "diffusion" } else { "autoreg" },
-                        p.model,
-                        config::redact_url(&p.base_url),
-                        meta.join("  "),
-                    );
-                    if !p.profiles.is_empty() {
-                        let profiles: Vec<&str> = p.profiles.keys().map(String::as_str).collect();
-                        println!("{:<12} profiles: {}", "", profiles.join(", "));
-                    }
-                    if verbose {
-                        if !p.extra.is_empty() {
-                            let redacted_extra = config::redact_toml_map(&p.extra);
-                            println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
-                        }
-                        for (prof_name, fields) in &p.profiles {
-                            if !fields.is_empty() {
-                                let redacted_fields = config::redact_toml_map(fields);
-                                println!(
-                                    "{:<12} profile {prof_name}: {}",
-                                    "",
-                                    format_toml_map(&redacted_fields)
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(exit::OK)
-        }
+        Command::Providers { models } => run_providers(&ctx, models).await,
+        Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
             ConfigCommand::Path => unreachable!("handled before config load"),
@@ -1665,6 +1585,368 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             unreachable!("handled before config load")
         }
     }
+}
+
+enum ProviderModelsStatus {
+    Ok {
+        models: Vec<String>,
+        latency_ms: u64,
+    },
+    Unready {
+        status: &'static str,
+        detail: String,
+    },
+    Error {
+        detail: String,
+    },
+}
+
+fn matches_model_queries(model_id: &str, queries: &[String]) -> bool {
+    if queries.is_empty() {
+        return true;
+    }
+    let lower = model_id.to_lowercase();
+    queries.iter().all(|q| lower.contains(&q.to_lowercase()))
+}
+
+async fn probe_provider_models(
+    ctx: &Ctx,
+    targets: Vec<(String, config::Provider)>,
+    explicit_target: bool,
+) -> Vec<(String, config::Provider, ProviderModelsStatus)> {
+    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    client.verbose = ctx.g.verbose;
+    let probes = targets.into_iter().map(|(name, provider)| {
+        let client = &client;
+        async move {
+            let status = if let Some((code, detail)) = ctx
+                .cfg
+                .provider_readiness_for(&name, explicit_target)
+                .unready_status(&provider)
+            {
+                ProviderModelsStatus::Unready {
+                    status: code,
+                    detail,
+                }
+            } else {
+                match client.list_models(&name, &provider).await {
+                    Ok(list) => ProviderModelsStatus::Ok {
+                        models: list.models,
+                        latency_ms: list.latency_ms,
+                    },
+                    Err(e) => ProviderModelsStatus::Error {
+                        detail: e.to_string(),
+                    },
+                }
+            };
+            (name, provider, status)
+        }
+    });
+    futures::future::join_all(probes).await
+}
+
+fn format_live_models_summary(models: &[String], configured_model: &str) -> String {
+    if models.is_empty() {
+        return "(none)".to_string();
+    }
+    const MAX_PREVIEW: usize = 5;
+    let preview: Vec<String> = models
+        .iter()
+        .take(MAX_PREVIEW)
+        .map(|id| {
+            if id == configured_model {
+                format!("{id}*")
+            } else {
+                id.clone()
+            }
+        })
+        .collect();
+    if models.len() > MAX_PREVIEW {
+        format!(
+            "{} (+{} more; {} total)",
+            preview.join(", "),
+            models.len() - MAX_PREVIEW,
+            models.len()
+        )
+    } else {
+        preview.join(", ")
+    }
+}
+
+async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
+    let verbose = ctx.g.verbose;
+    let live_results: std::collections::BTreeMap<String, ProviderModelsStatus> = if with_models {
+        let targets: Vec<(String, config::Provider)> = ctx
+            .cfg
+            .providers
+            .iter()
+            .map(|(name, p)| (name.clone(), p.clone()))
+            .collect();
+        probe_provider_models(ctx, targets, false)
+            .await
+            .into_iter()
+            .map(|(name, _, status)| (name, status))
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
+    let rows: Vec<Value> = ctx
+        .cfg
+        .providers
+        .iter()
+        .map(|(name, p)| {
+            let profile_params: std::collections::BTreeMap<_, _> = p
+                .profiles
+                .iter()
+                .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                .collect();
+            let mut row = json!({
+                "name": name,
+                "base_url": config::redact_url(&p.base_url),
+                "model": p.model,
+                "diffusion": p.diffusion,
+                "api_key_env": p.api_key_env,
+                "api_key_source": p.api_key_source(),
+                "profiles": p.profiles.keys().collect::<Vec<_>>(),
+                "ready": ctx.cfg.is_provider_ready(name),
+                "price_in_per_mtok": p.price_in_per_mtok,
+                "price_out_per_mtok": p.price_out_per_mtok,
+                "request_usage_cost": p.request_usage_cost,
+                "timeout_secs": p.timeout_secs,
+                "extra": config::redact_toml_map(&p.extra),
+                "profile_params": profile_params,
+            });
+            if let Some(live) = live_results.get(name) {
+                match live {
+                    ProviderModelsStatus::Ok { models, latency_ms } => {
+                        let available = models.iter().any(|id| id == &p.model);
+                        row["models_status"] = json!("ok");
+                        row["models_latency_ms"] = json!(latency_ms);
+                        row["configured_model_available"] = json!(available);
+                        row["live_models"] = json!(models);
+                    }
+                    ProviderModelsStatus::Unready { status, detail } => {
+                        row["models_status"] = json!(status);
+                        row["configured_model_available"] = json!(false);
+                        row["live_models"] = json!([]);
+                        row["models_detail"] = json!(detail);
+                    }
+                    ProviderModelsStatus::Error { detail } => {
+                        row["models_status"] = json!("error");
+                        row["configured_model_available"] = json!(false);
+                        row["live_models"] = json!([]);
+                        row["models_error"] = json!(detail);
+                        row["models_detail"] = json!(detail);
+                    }
+                }
+            }
+            row
+        })
+        .collect();
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "default": ctx.cfg.default,
+                "fallback": ctx.cfg.fallback,
+                "providers": rows
+            }))?
+        );
+    } else {
+        println!(
+            "default: {}   fallback: {}",
+            ctx.cfg.default,
+            ctx.cfg.fallback.join(" → ")
+        );
+        let entries: Vec<(&String, &config::Provider, String)> = ctx
+            .cfg
+            .providers
+            .iter()
+            .map(|(name, p)| {
+                let status = if ctx.cfg.is_provider_ready(name) {
+                    match p.api_key_source() {
+                        Some(KeySource::Store) => "ready (keys)".to_string(),
+                        _ => "ready".to_string(),
+                    }
+                } else if name == "local" && !ctx.cfg.is_local_configured() {
+                    "not configured".to_string()
+                } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty()) {
+                    format!("no ${var}")
+                } else {
+                    "no key".to_string()
+                };
+                (name, p, status)
+            })
+            .collect();
+        let status_width = entries
+            .iter()
+            .map(|(_, _, status)| status.len())
+            .max()
+            .unwrap_or(14)
+            .max(14);
+        for (name, p, status) in entries {
+            let mut meta = vec![format_provider_pricing(p)];
+            if p.request_usage_cost {
+                meta.push("usage-cost".to_string());
+            }
+            if let Some(secs) = p.timeout_secs {
+                meta.push(format!("timeout {secs}s"));
+            }
+            println!(
+                "{:<12} {:<status_width$} {:<10} {}  ({})  {}",
+                name,
+                status,
+                if p.diffusion { "diffusion" } else { "autoreg" },
+                p.model,
+                config::redact_url(&p.base_url),
+                meta.join("  "),
+            );
+            if !p.profiles.is_empty() {
+                let profiles: Vec<&str> = p.profiles.keys().map(String::as_str).collect();
+                println!("{:<12} profiles: {}", "", profiles.join(", "));
+            }
+            if verbose {
+                if !p.extra.is_empty() {
+                    let redacted_extra = config::redact_toml_map(&p.extra);
+                    println!("{:<12} extra: {}", "", format_toml_map(&redacted_extra));
+                }
+                for (prof_name, fields) in &p.profiles {
+                    if !fields.is_empty() {
+                        let redacted_fields = config::redact_toml_map(fields);
+                        println!(
+                            "{:<12} profile {prof_name}: {}",
+                            "",
+                            format_toml_map(&redacted_fields)
+                        );
+                    }
+                }
+            }
+            if let Some(live) = live_results.get(name) {
+                match live {
+                    ProviderModelsStatus::Ok { models, .. } => {
+                        println!(
+                            "{:<12} models: {}",
+                            "",
+                            format_live_models_summary(models, &p.model)
+                        );
+                    }
+                    ProviderModelsStatus::Error { detail } => {
+                        println!("{:<12} models: error ({detail})", "");
+                    }
+                    ProviderModelsStatus::Unready { .. } => {}
+                }
+            }
+        }
+    }
+    Ok(exit::OK)
+}
+
+async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
+    let mut targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
+    for (_, p) in &mut targets {
+        p.apply_model_override(ctx.g.model.as_deref());
+    }
+
+    let results = probe_provider_models(ctx, targets, explicit_target).await;
+    let mut rows = Vec::with_capacity(results.len());
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+
+    for (name, provider, status) in results {
+        let redacted_url = config::redact_url(&provider.base_url);
+        let mut row = json!({
+            "name": name,
+            "base_url": redacted_url,
+            "configured_model": provider.model,
+        });
+        match status {
+            ProviderModelsStatus::Ok { models, latency_ms } => {
+                ok_count += 1;
+                let configured_available = models.iter().any(|id| id == &provider.model);
+                let filtered: Vec<String> = models
+                    .into_iter()
+                    .filter(|id| matches_model_queries(id, queries))
+                    .collect();
+                row["status"] = json!("ok");
+                row["latency_ms"] = json!(latency_ms);
+                row["configured_model_available"] = json!(configured_available);
+                row["models"] = json!(filtered);
+
+                if !ctx.g.json {
+                    let cfg_note = if configured_available {
+                        String::new()
+                    } else {
+                        format!("  [configured `{}` not listed]", provider.model)
+                    };
+                    println!(
+                        "{name} ({redacted_url})  {} model(s)  {latency_ms}ms{cfg_note}",
+                        filtered.len()
+                    );
+                    if filtered.is_empty() {
+                        if queries.is_empty() {
+                            println!("  (no models returned)");
+                        } else {
+                            println!("  (no models matched query)");
+                        }
+                    } else {
+                        for id in &filtered {
+                            if id == &provider.model {
+                                println!("  {id}  (configured)");
+                            } else {
+                                println!("  {id}");
+                            }
+                        }
+                    }
+                }
+            }
+            ProviderModelsStatus::Unready { status, detail } => {
+                row["status"] = json!(status);
+                row["configured_model_available"] = json!(false);
+                row["models"] = json!([]);
+                row["detail"] = json!(detail);
+                if !ctx.g.json {
+                    println!("{name} ({status}): {detail}");
+                }
+            }
+            ProviderModelsStatus::Error { detail } => {
+                error_count += 1;
+                row["status"] = json!("error");
+                row["configured_model_available"] = json!(false);
+                row["models"] = json!([]);
+                row["error"] = json!(detail);
+                row["detail"] = json!(detail);
+                if !ctx.g.json {
+                    println!("{name} (error): {detail}");
+                }
+            }
+        }
+        rows.push(row);
+    }
+
+    let overall_ok = ok_count > 0 && error_count == 0;
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": overall_ok,
+                "queries": queries,
+                "providers": rows,
+            }))?
+        );
+    } else if ok_count == 0 && error_count == 0 {
+        print_no_provider_hints();
+    }
+
+    Ok(if overall_ok {
+        exit::OK
+    } else if ok_count > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
 }
 
 fn format_provider_pricing(p: &config::Provider) -> String {
@@ -2995,7 +3277,7 @@ mod tests {
         );
         assert_eq!(
             check_usage(
-                &Command::Providers,
+                &Command::Providers { models: false },
                 true,
                 true,
                 false,
@@ -3413,7 +3695,8 @@ mod tests {
                 mcp: None,
                 non_interactive: false,
             },
-            Command::Providers,
+            Command::Providers { models: false },
+            Command::Models { query: Vec::new() },
             Command::Config { action: None },
             Command::Config {
                 action: Some(ConfigCommand::Path),
@@ -4354,5 +4637,56 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn models_and_providers_cli_flags_parse_cleanly() {
+        let m = cli_command()
+            .try_get_matches_from(["mercury", "models", "-q", "llama", "--query", "8b"])
+            .unwrap();
+        let parsed = Cli::from_arg_matches(&m).unwrap();
+        assert!(!parsed.global.quiet);
+        assert!(matches!(
+            parsed.command,
+            Command::Models { ref query } if query == &vec!["llama".to_string(), "8b".to_string()]
+        ));
+
+        let m_quiet_before = cli_command()
+            .try_get_matches_from(["mercury", "-q", "models", "-q", "foo"])
+            .unwrap();
+        let parsed_qb = Cli::from_arg_matches(&m_quiet_before).unwrap();
+        assert!(parsed_qb.global.quiet);
+        assert!(matches!(
+            parsed_qb.command,
+            Command::Models { ref query } if query == &vec!["foo".to_string()]
+        ));
+
+        let m_quiet_after = cli_command()
+            .try_get_matches_from(["mercury", "models", "--quiet"])
+            .unwrap();
+        let parsed_qa = Cli::from_arg_matches(&m_quiet_after).unwrap();
+        assert!(parsed_qa.global.quiet);
+
+        let m_prov = cli_command()
+            .try_get_matches_from(["mercury", "providers", "--models"])
+            .unwrap();
+        let parsed_prov = Cli::from_arg_matches(&m_prov).unwrap();
+        assert!(matches!(
+            parsed_prov.command,
+            Command::Providers { models: true }
+        ));
+    }
+
+    #[test]
+    fn matches_model_queries_is_case_insensitive_and_requires_all_terms() {
+        assert!(matches_model_queries("meta-llama/Llama-3.1-8B", &[]));
+        assert!(matches_model_queries(
+            "meta-llama/Llama-3.1-8B",
+            &["LLAMA".into(), "8b".into()]
+        ));
+        assert!(!matches_model_queries(
+            "meta-llama/Llama-3.1-8B",
+            &["llama".into(), "70b".into()]
+        ));
     }
 }
