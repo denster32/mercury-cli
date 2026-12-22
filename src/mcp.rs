@@ -27,6 +27,7 @@ use crate::batch;
 use crate::ops::{self, ExecOverrides, FileJob, FileTask, RunOptions, VerifyOptions};
 use crate::provider::Client;
 use crate::tasks::{self, GenRequest, SchemaInput};
+use crate::undo;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION];
@@ -101,10 +102,14 @@ impl WorkspaceLocks {
         ops::normalize_target_paths(paths).await
     }
 
+    async fn acquire_exclusive(&self) -> LockGuard {
+        let guard = Arc::clone(&self.workspace).write_owned().await;
+        LockGuard::Verify(guard)
+    }
+
     async fn acquire(&self, verify: bool, paths: &[PathBuf]) -> Option<LockGuard> {
         if verify {
-            let guard = Arc::clone(&self.workspace).write_owned().await;
-            return Some(LockGuard::Verify(guard));
+            return Some(self.acquire_exclusive().await);
         }
         if paths.is_empty() {
             return None;
@@ -319,7 +324,19 @@ fn tool_list() -> Value {
         },
         "required": ["ok", "results"]
     });
-    // Edits, fills and batches may write files; generation only reads context.
+    let undo_schema = json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "dry_run": {"type": "boolean"},
+            "snapshot_id": {"type": "string"},
+            "command": {"type": "string"},
+            "timestamp": {"type": "string"},
+            "restored": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
+    });
+    // Edits, fills and batches may write files; generation only reads context; undo restores local files.
     let write_annotations = json!({
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -331,6 +348,12 @@ fn tool_list() -> Value {
         "destructiveHint": false,
         "idempotentHint": false,
         "openWorldHint": true
+    });
+    let undo_annotations = json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
     });
     let batch_jobs_items_schema = {
         let id = json!({"description": "Optional caller-defined job identifier echoed in the result (defaults to the 0-based job index)."});
@@ -444,6 +467,8 @@ fn tool_list() -> Value {
                     "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
+                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
                 "required": ["files", "instruction"]
@@ -478,6 +503,8 @@ fn tool_list() -> Value {
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
+                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
                 "required": []
@@ -531,11 +558,31 @@ fn tool_list() -> Value {
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
                     "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
+                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
                 },
                 "required": ["jobs"]
             },
             "outputSchema": batch_schema
+        },
+        {
+            "name": "mercury_undo",
+            "description": "Restore files modified by the most recent unconsumed mercury write run \
+    (edit, fill, or batch) in this workspace from the local undo snapshot. Fails safely if any \
+    file changed on disk since mercury wrote it unless force=true. Set dry_run=true to preview \
+    restored paths and validate drift without modifying disk or consuming the snapshot.",
+            "annotations": undo_annotations,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "force": {"type": "boolean", "default": false, "description": "Overwrite files even if they changed on disk after mercury wrote them (CLI: --force)."},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Validate drift and preview restored paths without modifying files or consuming the snapshot (CLI: --dry-run)."}
+                },
+                "required": []
+            },
+            "outputSchema": undo_schema
         }
     ])
 }
@@ -564,6 +611,10 @@ struct EditArgs {
     #[serde(default)]
     skip_safety_guards: bool,
     #[serde(default)]
+    require_clean_git: bool,
+    #[serde(default)]
+    no_undo: bool,
+    #[serde(default)]
     dry_run: bool,
 }
 
@@ -588,6 +639,10 @@ struct FillArgs {
     overrides: ExecOverrides,
     #[serde(flatten)]
     verify: VerifyOptions,
+    #[serde(default)]
+    require_clean_git: bool,
+    #[serde(default)]
+    no_undo: bool,
     #[serde(default)]
     dry_run: bool,
 }
@@ -627,17 +682,30 @@ struct BatchArgs {
     #[serde(default)]
     fail_fast: bool,
     #[serde(default)]
+    require_clean_git: bool,
+    #[serde(default)]
+    no_undo: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct UndoArgs {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
     dry_run: bool,
 }
 
 trait ToolArgs: DeserializeOwned {
     const OWN_KEYS: &'static [&'static str];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[];
+    const HAS_OVERRIDES: bool = true;
     const HAS_VERIFY: bool;
 
     fn is_allowed_key(key: &str) -> bool {
         Self::OWN_KEYS.contains(&key)
-            || ExecOverrides::KEYS.contains(&key)
+            || (Self::HAS_OVERRIDES && ExecOverrides::KEYS.contains(&key))
             || (Self::HAS_VERIFY && VerifyOptions::KEYS.contains(&key))
     }
 }
@@ -655,6 +723,8 @@ impl ToolArgs for EditArgs {
         "system",
         "no_instructions",
         "skip_safety_guards",
+        "require_clean_git",
+        "no_undo",
         "dry_run",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
@@ -673,6 +743,8 @@ impl ToolArgs for FillArgs {
         "include_ignored",
         "system",
         "no_instructions",
+        "require_clean_git",
+        "no_undo",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
     const HAS_VERIFY: bool = true;
@@ -702,9 +774,17 @@ impl ToolArgs for BatchArgs {
         "no_instructions",
         "skip_safety_guards",
         "fail_fast",
+        "require_clean_git",
+        "no_undo",
         "dry_run",
     ];
     const HAS_VERIFY: bool = true;
+}
+
+impl ToolArgs for UndoArgs {
+    const OWN_KEYS: &'static [&'static str] = &["force", "dry_run"];
+    const HAS_OVERRIDES: bool = false;
+    const HAS_VERIFY: bool = false;
 }
 
 fn parse_args<T: ToolArgs>(tool: &str, args: &Value) -> Result<T> {
@@ -965,6 +1045,8 @@ struct FileToolExec<'a> {
     include_ignored: bool,
     overrides: &'a ExecOverrides,
     verify: &'a VerifyOptions,
+    require_clean_git: bool,
+    no_undo: bool,
     dry_run: bool,
 }
 
@@ -982,6 +1064,8 @@ async fn run_file_tool(
         .map_err(classify_mcp_error)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
+    let require_clean_git = exec.require_clean_git || base.require_clean_git;
+    let record_undo = !exec.no_undo && base.undo;
     let context = ops::read_context_with_options(
         exec.context_files,
         ops::ContextOptions {
@@ -990,6 +1074,15 @@ async fn run_file_tool(
     )
     .await
     .map_err(classify_mcp_error)?;
+    if write && !dry_run && require_clean_git {
+        undo::check_clean_git(&files)
+            .await
+            .map_err(McpError::ToolExecution)?;
+    }
+    let command_kind = match &task {
+        FileTask::Edit { .. } => "edit",
+        FileTask::Fill { .. } => "fill",
+    };
     let jobs: Vec<FileJob> = files
         .into_iter()
         .map(|path| FileJob {
@@ -1000,10 +1093,16 @@ async fn run_file_tool(
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
     opts.dry_run = dry_run;
     opts.context = context;
+    opts.undo_command = (write && !dry_run && record_undo).then(|| command_kind.to_string());
     let prepared = ops::prepare_jobs(&client, &jobs, &opts, llm_permits.cloned()).await;
     let report = if write && !dry_run && prepared.has_changes() {
         let changed_paths = prepared.changed_paths();
         let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
+        if require_clean_git {
+            undo::check_clean_git(&changed_paths)
+                .await
+                .map_err(McpError::ToolExecution)?;
+        }
         ops::commit_jobs(prepared, &opts, true).await
     } else {
         prepared.into_report()
@@ -1058,6 +1157,8 @@ async fn call_tool(
                 include_ignored: parsed.include_ignored,
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
+                require_clean_git: parsed.require_clean_git,
+                no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
             let task = FileTask::Edit {
@@ -1116,6 +1217,8 @@ async fn call_tool(
                 include_ignored: parsed.include_ignored,
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
+                require_clean_git: parsed.require_clean_git,
+                no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
             let task = FileTask::Fill {
@@ -1164,6 +1267,7 @@ async fn call_tool(
                 )
                 .await
                 .map_err(classify_mcp_error)?,
+                history: Vec::new(),
                 code_only: parsed.code_only,
                 schema,
                 max_tokens: opts.max_tokens,
@@ -1211,9 +1315,23 @@ async fn call_tool(
                 .map_err(classify_mcp_error)?;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
+            let require_clean_git = parsed.require_clean_git || base.require_clean_git;
+            let record_undo = !parsed.no_undo && base.undo;
             let jobs = batch::parse_values(parsed.jobs)
                 .await
                 .map_err(classify_mcp_error)?;
+            if write && !dry_run && require_clean_git {
+                let target_paths: Vec<PathBuf> = jobs
+                    .iter()
+                    .filter_map(|j| match j {
+                        batch::Job::File { job, .. } => Some(job.path.clone()),
+                        batch::Job::Gen { .. } => None,
+                    })
+                    .collect();
+                undo::check_clean_git(&target_paths)
+                    .await
+                    .map_err(McpError::ToolExecution)?;
+            }
             let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             opts.dry_run = dry_run;
             if parsed.no_instructions {
@@ -1221,6 +1339,7 @@ async fn call_tool(
             }
             opts.skip_safety_guards = parsed.skip_safety_guards;
             opts.fail_fast = base.fail_fast || parsed.fail_fast;
+            opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
             let prepared = batch::prepare(
                 &client,
                 jobs,
@@ -1232,6 +1351,11 @@ async fn call_tool(
             let report = if write && !dry_run && prepared.has_changes() {
                 let changed_paths = prepared.changed_paths();
                 let _guard = locks.acquire(opts.verify.is_some(), &changed_paths).await;
+                if require_clean_git {
+                    undo::check_clean_git(&changed_paths)
+                        .await
+                        .map_err(McpError::ToolExecution)?;
+                }
                 batch::commit(prepared, &opts, true).await
             } else {
                 prepared.into_report()
@@ -1239,6 +1363,34 @@ async fn call_tool(
             report
                 .to_json_envelope(dry_run)
                 .map_err(McpError::ToolExecution)
+        }
+        "mercury_undo" => {
+            let parsed: UndoArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let dry_run = base.dry_run || parsed.dry_run;
+            let _guard = if !dry_run {
+                Some(locks.acquire_exclusive().await)
+            } else {
+                None
+            };
+            let undo_dir = crate::config::default_undo_dir()
+                .context("cannot resolve undo state directory (set XDG_STATE_HOME or HOME)")
+                .map_err(McpError::ToolExecution)?;
+            let cwd = std::env::current_dir()
+                .context("cannot determine current working directory")
+                .map_err(McpError::ToolExecution)?;
+            let workspace_root = undo::resolve_workspace_root(&cwd);
+            let report = undo::restore_latest(
+                &undo_dir,
+                &workspace_root,
+                parsed.force,
+                dry_run,
+                base.concurrency,
+            )
+            .await
+            .map_err(McpError::ToolExecution)?;
+            let value =
+                serde_json::to_value(&report).map_err(|e| McpError::ToolExecution(e.into()))?;
+            Ok((value, report.ok))
         }
         other => Err(McpError::InvalidParams(anyhow::anyhow!(
             "unknown tool `{other}`"
@@ -1441,6 +1593,7 @@ pub fn default_options(concurrency: usize) -> RunOptions {
     RunOptions {
         concurrency,
         verify_timeout: Duration::from_secs(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
+        undo: true,
         ..Default::default()
     }
 }
@@ -2244,11 +2397,10 @@ mod tests {
 
         let schema_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
         let struct_keys: BTreeSet<&str> = serialized.keys().map(String::as_str).collect();
-        let mut accepted_keys: BTreeSet<&str> = T::OWN_KEYS
-            .iter()
-            .chain(ExecOverrides::KEYS.iter())
-            .copied()
-            .collect();
+        let mut accepted_keys: BTreeSet<&str> = T::OWN_KEYS.iter().copied().collect();
+        if T::HAS_OVERRIDES {
+            accepted_keys.extend(ExecOverrides::KEYS.iter().copied());
+        }
         if T::HAS_VERIFY {
             accepted_keys.extend(VerifyOptions::KEYS.iter().copied());
         }
@@ -2359,7 +2511,7 @@ mod tests {
     fn mcp_tool_schemas_match_argument_structs() {
         let tools_val = tool_list();
         let tools = tools_val.as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
 
         let overrides = ExecOverrides {
             max_tokens: Some(128),
@@ -2370,6 +2522,7 @@ mod tests {
             write: true,
             verify: Some("cargo check".into()),
             verify_timeout: Some(ops::DEFAULT_VERIFY_TIMEOUT_SECS),
+            verify_retries: 0,
         };
 
         assert_tool_contract(
@@ -2388,6 +2541,8 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 skip_safety_guards: true,
+                require_clean_git: true,
+                no_undo: true,
                 dry_run: true,
             },
         );
@@ -2406,6 +2561,8 @@ mod tests {
                 no_instructions: false,
                 overrides: overrides.clone(),
                 verify: verify.clone(),
+                require_clean_git: true,
+                no_undo: true,
                 dry_run: true,
             },
         );
@@ -2452,6 +2609,17 @@ mod tests {
                 no_instructions: true,
                 skip_safety_guards: true,
                 fail_fast: true,
+                require_clean_git: true,
+                no_undo: true,
+                dry_run: true,
+            },
+        );
+
+        assert_tool_contract(
+            tools,
+            "mercury_undo",
+            &UndoArgs {
+                force: true,
                 dry_run: true,
             },
         );
@@ -3093,6 +3261,7 @@ mod tests {
             instructions: None,
             system: None,
             context: Vec::new(),
+            history: Vec::new(),
             code_only: false,
             schema: Some(compiled),
             max_tokens: None,
@@ -3671,6 +3840,9 @@ mod tests {
                     profiles: Default::default(),
                     timeout_secs: Some(1),
                     request_usage_cost: false,
+                    headers: Default::default(),
+                    auth_header: None,
+                    auth_prefix: None,
                 },
             )],
             Ledger::new(None),
@@ -4092,5 +4264,84 @@ mod tests {
             assert!(reply.get("error").is_none(), "{name}: {reply}");
             assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
         }
+    }
+
+    #[tokio::test]
+    async fn mercury_undo_acquires_exclusive_lock_only_when_not_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = Arc::new(WorkspaceLocks::default());
+
+        // Hold a shared write lock on a file.
+        let write_guard = locks.acquire(false, std::slice::from_ref(&file)).await;
+
+        // `mercury_undo` with `dry_run: true` does NOT wait for the exclusive lock.
+        let dry_reply = tokio::time::timeout(
+            Duration::from_millis(200),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_undo",
+                        "arguments": { "dry_run": true }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("dry_run mercury_undo must not block on workspace lock")
+        .unwrap();
+        assert_eq!(dry_reply["id"], 1);
+
+        // `mercury_undo` with `dry_run: false` MUST wait for the exclusive workspace lock.
+        let c = Arc::clone(&client);
+        let b = base.clone();
+        let l = Arc::clone(&locks);
+        let mut undo_task = tokio::spawn(async move {
+            handle_with_locks(
+                &c,
+                &b,
+                &l,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_undo",
+                        "arguments": { "dry_run": false }
+                    }
+                }),
+            )
+            .await
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut undo_task)
+                .await
+                .is_err(),
+            "mutating mercury_undo must wait for the exclusive workspace lock"
+        );
+
+        // Releasing the write guard unblocks mercury_undo.
+        drop(write_guard);
+        let reply = tokio::time::timeout(Duration::from_secs(2), undo_task)
+            .await
+            .expect("mercury_undo should complete once workspace lock is released")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["id"], 2);
     }
 }

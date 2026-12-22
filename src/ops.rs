@@ -197,6 +197,8 @@ pub struct FileJob {
 
 /// Default timeout in seconds for `--verify` / MCP `verify` commands.
 pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
+/// Hard upper bound for CLI `--verify-retries`.
+pub const MAX_VERIFY_RETRIES: u32 = 5;
 
 /// Per-call sampling, token, and profile overrides shared across batch and MCP.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -222,6 +224,8 @@ pub struct VerifyOptions {
     pub verify: Option<String>,
     #[serde(default)]
     pub verify_timeout: Option<u64>,
+    #[serde(skip)]
+    pub verify_retries: u32,
 }
 
 impl VerifyOptions {
@@ -236,7 +240,7 @@ impl VerifyOptions {
 /// `SIGINT`, `143` for `SIGTERM`) once a termination signal is received.
 pub type ShutdownRx = watch::Receiver<Option<u8>>;
 
-pub(crate) fn signal_label(code: u8) -> &'static str {
+pub fn signal_label(code: u8) -> &'static str {
     match code {
         130 => "SIGINT",
         143 => "SIGTERM",
@@ -248,7 +252,7 @@ pub(crate) fn shutdown_signal(rx: Option<&ShutdownRx>) -> Option<u8> {
     rx.and_then(|r| *r.borrow())
 }
 
-pub(crate) async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
+pub async fn wait_for_shutdown(rx: &mut Option<ShutdownRx>) -> u8 {
     match rx.as_mut() {
         Some(rx) => {
             if let Some(code) = *rx.borrow() {
@@ -274,6 +278,7 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub verify: Option<String>,
     pub verify_timeout: Duration,
+    pub verify_retries: u32,
     pub concurrency: usize,
     pub context: Vec<(String, String)>,
     pub instructions: Option<String>,
@@ -281,6 +286,8 @@ pub struct RunOptions {
     pub max_tokens: Option<u32>,
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
+    pub require_clean_git: bool,
+    pub undo: bool,
     pub undo_command: Option<String>,
     pub shutdown: Option<ShutdownRx>,
 }
@@ -305,6 +312,7 @@ impl RunOptions {
             if let Some(timeout) = v.verify_timeout {
                 out.verify_timeout = Duration::from_secs(timeout);
             }
+            out.verify_retries = v.verify_retries;
         }
         out
     }
@@ -1251,14 +1259,17 @@ where
     F: FnMut(I::Item) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    run_unordered_in_order_with_progress(items, concurrency, f, None::<fn(usize, &T)>).await
+    run_unordered_in_order_with_progress(items, concurrency, None, f, None::<fn(usize, &T)>).await
 }
 
 /// Like [`run_unordered_in_order`], invoking `on_complete(index, &value)` as
 /// each future resolves in completion order before restoring input order.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_progress<I, T, Fut, F, P>(
     items: I,
     concurrency: usize,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_complete: Option<P>,
 ) -> Vec<T>
@@ -1275,12 +1286,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1306,6 +1326,7 @@ where
         items,
         concurrency,
         stop,
+        None,
         f,
         on_skip,
         None::<fn(usize, &T)>,
@@ -1315,10 +1336,13 @@ where
 
 /// Like [`run_unordered_in_order_with_stop`], invoking `on_complete(index, &value)`
 /// as each item resolves in completion order, including skipped items.
+/// When `shutdown` fires, queued items are not dispatched and in-flight
+/// futures are dropped immediately.
 pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, S, P>(
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
+    mut shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_skip: S,
     mut on_complete: Option<P>,
@@ -1341,12 +1365,21 @@ where
         })
         .buffer_unordered(concurrency.max(1));
     let mut indexed: Vec<(usize, T)> = Vec::new();
-    while let Some((idx, value)) = s.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            item = s.next() => item,
+        };
+        let Some((idx, value)) = next else {
+            break;
+        };
         if let Some(cb) = on_complete.as_mut() {
             cb(idx, &value);
         }
         indexed.push((idx, value));
     }
+    drop(s);
     indexed.sort_unstable_by_key(|(idx, _)| *idx);
     indexed.into_iter().map(|(_, value)| value).collect()
 }
@@ -1422,9 +1455,8 @@ async fn verify_and_rollback(
     })
 }
 
-/// Write staged file changes atomically, run post-write verification if enabled,
-/// roll back written files on verification failure, and update each `FileReport`.
-pub(crate) async fn commit_staged_writes(
+#[cfg(test)]
+async fn commit_staged_writes(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
 ) -> Option<VerifyReport> {
@@ -1448,6 +1480,380 @@ pub async fn commit_selected_writes(
         Box::pin(write_atomic(path, content))
     })
     .await
+}
+
+async fn save_undo_snapshot_if_enabled(
+    entries: &[(&Path, &FileReport)],
+    opts: &RunOptions,
+    verify_report: Option<&VerifyReport>,
+) {
+    let Some(command) = opts.undo_command.as_deref() else {
+        return;
+    };
+    let verify_passed = verify_report.is_none_or(|v| v.passed);
+    if !verify_passed {
+        return;
+    }
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
+    for (path, report) in entries {
+        if !report.written {
+            continue;
+        }
+        let Some(original) = report.original() else {
+            continue;
+        };
+        let canonical = normalize_target_path(path);
+        if !seen_paths.insert(canonical.clone()) {
+            continue;
+        }
+        let new_content = report.new_content.as_deref().unwrap_or_default();
+        snapshot_entries.push(crate::undo::UndoFileEntry {
+            path: canonical,
+            original: original.to_string(),
+            post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+        });
+    }
+    if !snapshot_entries.is_empty() {
+        if let (Some(undo_dir), Ok(cwd)) =
+            (crate::config::default_undo_dir(), std::env::current_dir())
+        {
+            let workspace_root = crate::undo::resolve_workspace_root(&cwd);
+            if let Err(err) =
+                crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
+                    .await
+            {
+                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            }
+        }
+    }
+}
+
+/// Target file and task metadata needed to re-run a repair pass after a failed `--verify`.
+pub(crate) struct RepairTarget<'a> {
+    pub path: &'a Path,
+    pub report: &'a mut FileReport,
+    pub task: &'a FileTask,
+    pub client: &'a Client,
+    pub opts: &'a RunOptions,
+}
+
+fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
+    let original_goal = match task {
+        FileTask::Edit { instruction, .. } => format!("Original instruction:\n{instruction}"),
+        FileTask::Fill { hint, .. } => {
+            match hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(h) => format!("Original fill goal:\n{h}"),
+                None => "Original task: fill in the missing code hole.".to_string(),
+            }
+        }
+    };
+    let status = match verify.exit_code {
+        Some(code) => format!("exit code {code}"),
+        None => "failed".to_string(),
+    };
+    let tail = verify.output_tail.trim();
+    if tail.is_empty() {
+        format!(
+            "The previous edit failed verification command `{}` ({status}).\n\n\
+             {original_goal}\n\n\
+             Fix the file so the verification command passes while preserving the original goal and untouched code.",
+            verify.command
+        )
+    } else {
+        format!(
+            "The previous edit failed verification command `{}` ({status}).\n\n\
+             Verification output:\n```\n{tail}\n```\n\n\
+             {original_goal}\n\n\
+             Fix the error above so the verification command passes while preserving the original goal and untouched code.",
+            verify.command
+        )
+    }
+}
+
+fn merge_meta(existing: &mut Option<Meta>, next: Meta) {
+    match existing {
+        Some(acc) => {
+            acc.usage.add(&next.usage);
+            acc.latency_ms = acc.latency_ms.saturating_add(next.latency_ms);
+            acc.provider = next.provider;
+            acc.model = next.model;
+            acc.diffusion = next.diffusion;
+            for p in next.fell_back_from {
+                if !acc.fell_back_from.contains(&p) {
+                    acc.fell_back_from.push(p);
+                }
+            }
+            acc.tokens_per_sec = if acc.usage.completion_tokens > 0 && acc.latency_ms > 0 {
+                let tps = acc.usage.completion_tokens as f64 / (acc.latency_ms as f64 / 1000.0);
+                Some((tps * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+        }
+        None => *existing = Some(next),
+    }
+}
+
+/// Write staged file changes atomically, run post-write verification, and when
+/// `opts.verify_retries > 0`, perform bounded model repair attempts before
+/// final rollback or undo snapshot saving.
+pub(crate) async fn commit_and_verify_with_retries<F>(
+    targets: &mut [RepairTarget<'_>],
+    opts: &RunOptions,
+    permits: &Arc<Semaphore>,
+    mut total_usage: Option<&mut Usage>,
+    mut writer: F,
+) -> Option<VerifyReport>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    if !opts.write || opts.dry_run {
+        return None;
+    }
+
+    if opts.verify_retries == 0 || opts.verify.is_none() {
+        let mut entries: Vec<(&Path, &mut FileReport)> = targets
+            .iter_mut()
+            .map(|t| (t.path, &mut *t.report))
+            .collect();
+        return commit_staged_writes_with(&mut entries, opts, None, writer).await;
+    }
+
+    let cmd = opts.verify.as_deref()?;
+
+    let to_write: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.report.ok && t.report.changed)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+        let msg = format!("interrupted by {}", signal_label(sig));
+        for i in to_write {
+            targets[i].report.ok = false;
+            targets[i].report.error = Some(msg.clone());
+        }
+        return None;
+    }
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                (
+                    targets[i].path,
+                    targets[i].report.new_content.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, &mut writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        match res {
+            Ok(()) => targets[i].report.written = true,
+            Err(e) => {
+                targets[i].report.ok = false;
+                targets[i].report.error = Some(format!("{e:#}"));
+                targets[i].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+            }
+        }
+    }
+
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let touched: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            if !t.report.written || t.report.original().is_none() {
+                return None;
+            }
+            if seen_paths.insert(t.path.to_path_buf()) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if touched.is_empty() {
+        return None;
+    }
+
+    let mut verify_report =
+        run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+
+    for _attempt in 1..=opts.verify_retries {
+        if verify_report.passed {
+            break;
+        }
+        if shutdown_signal(opts.shutdown.as_ref()).is_some() {
+            break;
+        }
+        if targets[touched[0]].client.ledger.check().is_err() {
+            break;
+        }
+
+        let repair_results: Vec<Result<tasks::EditOutcome>> =
+            run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
+                let idx = touched[pos];
+                let target = &targets[idx];
+                let instruction = build_repair_instruction(target.task, &verify_report);
+                let candidate = target.report.new_content.as_deref().unwrap_or_default();
+                let (system, no_instructions, task_skip_guards) = match target.task {
+                    FileTask::Edit {
+                        system,
+                        no_instructions,
+                        skip_safety_guards,
+                        ..
+                    } => (system.as_deref(), *no_instructions, *skip_safety_guards),
+                    FileTask::Fill {
+                        system,
+                        no_instructions,
+                        ..
+                    } => (system.as_deref(), *no_instructions, false),
+                };
+                let instructions = (!no_instructions)
+                    .then_some(target.opts.instructions.as_deref())
+                    .flatten();
+                let sem = Arc::clone(permits);
+                let shutdown = opts.shutdown.clone();
+                async move {
+                    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+                        anyhow::bail!("interrupted by {}", signal_label(sig));
+                    }
+                    let req = EditRequest {
+                        path: target.path,
+                        original: candidate,
+                        instruction: &instruction,
+                        range: None,
+                        context: &target.opts.context,
+                        instructions,
+                        system,
+                        temperature: target.opts.temperature,
+                        max_tokens: target.opts.max_tokens,
+                        skip_safety_guards: task_skip_guards || target.opts.skip_safety_guards,
+                    };
+                    let _permit = sem.acquire().await.expect("semaphore open");
+                    if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
+                        anyhow::bail!("interrupted by {}", signal_label(sig));
+                    }
+                    tasks::edit(target.client, &req).await
+                }
+            })
+            .await;
+
+        let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
+        let mut any_repair_failed = false;
+        for (&idx, res) in touched.iter().zip(repair_results) {
+            match res {
+                Ok(outcome) => {
+                    if let Some(usage) = total_usage.as_deref_mut() {
+                        usage.add(&outcome.meta.usage);
+                    }
+                    merge_meta(&mut targets[idx].report.meta, outcome.meta);
+                    repaired.push((idx, outcome.new_content));
+                }
+                Err(e) => {
+                    if let Some(meta) = tasks::error_meta(&e) {
+                        if let Some(usage) = total_usage.as_deref_mut() {
+                            usage.add(&meta.usage);
+                        }
+                        merge_meta(&mut targets[idx].report.meta, meta.clone());
+                    }
+                    any_repair_failed = true;
+                }
+            }
+        }
+
+        if any_repair_failed || shutdown_signal(opts.shutdown.as_ref()).is_some() {
+            break;
+        }
+
+        let to_rewrite: Vec<(usize, String)> = repaired
+            .into_iter()
+            .filter(|(idx, new_content)| {
+                targets[*idx].report.new_content.as_deref() != Some(new_content.as_str())
+            })
+            .collect();
+
+        if !to_rewrite.is_empty() {
+            let rewrite_results = {
+                let items: Vec<(&Path, &str)> = to_rewrite
+                    .iter()
+                    .map(|(idx, content)| (targets[*idx].path, content.as_str()))
+                    .collect();
+                write_atomic_many_with(&items, opts.concurrency, &mut writer).await
+            };
+            let mut write_failed = false;
+            for ((idx, new_content), res) in to_rewrite.into_iter().zip(rewrite_results) {
+                match res {
+                    Ok(()) => {
+                        let report = &mut targets[idx].report;
+                        let display = report.path.clone();
+                        let (changed, diff) = {
+                            let pre_run = report.original().unwrap_or_default();
+                            let changed = new_content != pre_run;
+                            let diff = if changed {
+                                tasks::unified_diff(&display, pre_run, &new_content)
+                            } else {
+                                String::new()
+                            };
+                            (changed, diff)
+                        };
+                        report.changed = changed;
+                        report.diff = diff;
+                        report.new_content = Some(new_content);
+                    }
+                    Err(e) => {
+                        targets[idx].report.ok = false;
+                        targets[idx].report.error = Some(format!("{e:#}"));
+                        targets[idx].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+                        write_failed = true;
+                    }
+                }
+            }
+            if write_failed {
+                break;
+            }
+        }
+
+        verify_report =
+            run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+    }
+
+    if !verify_report.passed {
+        let rollback_items: Vec<(&Path, &str)> = touched
+            .iter()
+            .filter_map(|&idx| {
+                let orig = targets[idx].report.original()?;
+                Some((targets[idx].path, orig))
+            })
+            .collect();
+        let results = write_atomic_many(&rollback_items, opts.concurrency).await;
+        for (&idx, res) in touched.iter().zip(results) {
+            match res {
+                Ok(()) => {
+                    targets[idx].report.written = false;
+                    targets[idx].report.reverted = true;
+                }
+                Err(e) => {
+                    let err = format!("{e:#}");
+                    verify_report.revert_errors.push(RevertError {
+                        path: targets[idx].path.display().to_string(),
+                        error: err.clone(),
+                    });
+                    targets[idx].report.ok = false;
+                    targets[idx].report.error = Some(format!("rollback failed: {err}"));
+                    targets[idx].report.error_info = Some(crate::ErrorInfo::io());
+                }
+            }
+        }
+    } else {
+        let snapshot_entries: Vec<(&Path, &FileReport)> =
+            targets.iter().map(|t| (t.path, &*t.report)).collect();
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+    }
+
+    Some(verify_report)
 }
 
 async fn commit_staged_writes_with<F>(
@@ -1541,48 +1947,9 @@ where
         None
     };
 
-    if let Some(command) = opts.undo_command.as_deref() {
-        let verify_passed = verify_report.as_ref().is_none_or(|v| v.passed);
-        if verify_passed {
-            let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-            let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
-            for (path, report) in entries.iter() {
-                if !report.written {
-                    continue;
-                }
-                let Some(original) = report.original() else {
-                    continue;
-                };
-                let canonical = normalize_target_path(path);
-                if !seen_paths.insert(canonical.clone()) {
-                    continue;
-                }
-                let new_content = report.new_content.as_deref().unwrap_or_default();
-                snapshot_entries.push(crate::undo::UndoFileEntry {
-                    path: canonical,
-                    original: original.to_string(),
-                    post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
-                });
-            }
-            if !snapshot_entries.is_empty() {
-                if let (Some(undo_dir), Ok(cwd)) =
-                    (crate::config::default_undo_dir(), std::env::current_dir())
-                {
-                    let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-                    if let Err(err) = crate::undo::save_snapshot(
-                        &undo_dir,
-                        &workspace_root,
-                        command,
-                        snapshot_entries,
-                    )
-                    .await
-                    {
-                        eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
-                    }
-                }
-            }
-        }
-    }
+    let snapshot_entries: Vec<(&Path, &FileReport)> =
+        entries.iter().map(|(p, r)| (*p, &**r)).collect();
+    save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
 
     verify_report
 }
@@ -1628,10 +1995,13 @@ pub async fn run_in_memory_job(
 
 /// Output of Phase 1 (`prepare_jobs`): inference completed without touching disk.
 pub(crate) struct PreparedJobs {
-    paths: Vec<PathBuf>,
+    client: Client,
+    jobs: Vec<(PathBuf, FileTask)>,
     pub(crate) files: Vec<FileReport>,
     usage: Usage,
+    sem: Arc<Semaphore>,
     dry_run: bool,
+    shutdown: Option<ShutdownRx>,
     started: Instant,
 }
 
@@ -1649,7 +2019,8 @@ impl PreparedJobs {
     }
 
     pub(crate) fn into_report(self) -> RunReport {
-        let ok = self.files.iter().all(|f| f.ok);
+        let ok =
+            shutdown_signal(self.shutdown.as_ref()).is_none() && self.files.iter().all(|f| f.ok);
         RunReport {
             ok,
             dry_run: self.dry_run,
@@ -1717,6 +2088,7 @@ where
     let files: Vec<FileReport> = run_unordered_in_order_with_progress(
         0..jobs.len(),
         concurrency,
+        opts.shutdown.clone(),
         |i| {
             let dup = dups[i].clone();
             let sem = Arc::clone(&sem);
@@ -1758,10 +2130,16 @@ where
     }
 
     PreparedJobs {
-        paths: jobs.iter().map(|j| j.path.clone()).collect(),
+        client: client.clone(),
+        jobs: jobs
+            .iter()
+            .map(|j| (j.path.clone(), j.task.clone()))
+            .collect(),
         files,
         usage,
+        sem,
         dry_run: opts.dry_run,
+        shutdown: opts.shutdown.clone(),
         started,
     }
 }
@@ -1790,7 +2168,7 @@ where
 {
     if opts.write && !opts.dry_run && check_stale {
         let mut any_stale = false;
-        for (path, f) in prepared.paths.iter().zip(prepared.files.iter_mut()) {
+        for ((path, _), f) in prepared.jobs.iter().zip(prepared.files.iter_mut()) {
             if f.ok && f.changed {
                 if let Some(err) = check_file_stale(path, f.original()).await {
                     f.ok = false;
@@ -1805,16 +2183,31 @@ where
     }
 
     let verify = {
-        let mut entries: Vec<(&Path, &mut FileReport)> = prepared
-            .paths
+        let mut targets: Vec<RepairTarget<'_>> = prepared
+            .jobs
             .iter()
-            .map(PathBuf::as_path)
             .zip(prepared.files.iter_mut())
+            .map(|((path, task), report)| RepairTarget {
+                path: path.as_path(),
+                report,
+                task,
+                client: &prepared.client,
+                opts,
+            })
             .collect();
-        commit_staged_writes_with(&mut entries, opts, None, writer).await
+        commit_and_verify_with_retries(
+            &mut targets,
+            opts,
+            &prepared.sem,
+            Some(&mut prepared.usage),
+            writer,
+        )
+        .await
     };
 
-    let ok = prepared.files.iter().all(|f| f.ok) && verify.as_ref().is_none_or(|v| v.passed);
+    let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
+        && prepared.files.iter().all(|f| f.ok)
+        && verify.as_ref().is_none_or(|v| v.passed);
     RunReport {
         ok,
         dry_run: prepared.dry_run,
@@ -1863,8 +2256,11 @@ where
 const MAX_CONTEXT_FILES: usize = 64;
 /// Maximum number of files expanded from target directories or globs by default.
 pub const MAX_TARGET_FILES: usize = MAX_CONTEXT_FILES;
+/// Maximum file size in bytes scanned for a fill marker during directory or glob expansion (2 MiB).
+pub const MAX_TARGET_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const MARKER_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
 fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
@@ -2033,6 +2429,9 @@ pub struct TargetOptions {
     /// Maximum number of files pulled in by directory/glob expansion
     /// (explicit literal files are not counted).
     pub max_expanded_files: usize,
+    /// Maximum file size in bytes scanned for `fill_marker` during directory
+    /// or glob expansion (explicit literal files are not subject to this cap).
+    pub max_scan_bytes: u64,
 }
 
 impl Default for TargetOptions {
@@ -2041,6 +2440,7 @@ impl Default for TargetOptions {
             include_ignored: false,
             fill_marker: None,
             max_expanded_files: MAX_TARGET_FILES,
+            max_scan_bytes: MAX_TARGET_SCAN_BYTES,
         }
     }
 }
@@ -2199,6 +2599,7 @@ enum ExpandedOutcome {
     SkippedNonText,
     SkippedUnreadable,
     SkippedUnmarked,
+    SkippedOversized,
 }
 
 #[derive(Default)]
@@ -2206,6 +2607,7 @@ struct WalkStats {
     matched: usize,
     skipped_non_text: usize,
     skipped_unmarked: usize,
+    skipped_oversized: usize,
 }
 
 enum ZeroMatchReason {
@@ -2415,6 +2817,10 @@ trait PathExpansionCollector {
         None
     }
 
+    fn max_scan_bytes(&self) -> u64 {
+        MAX_TARGET_SCAN_BYTES
+    }
+
     fn len(&self) -> usize;
 
     fn push_explicit(&mut self, path: &Path) -> Result<()>;
@@ -2455,6 +2861,7 @@ fn walk_dir<C: PathExpansionCollector>(
             ExpandedOutcome::Matched => stats.matched += 1,
             ExpandedOutcome::SkippedNonText => stats.skipped_non_text += 1,
             ExpandedOutcome::SkippedUnmarked => stats.skipped_unmarked += 1,
+            ExpandedOutcome::SkippedOversized => stats.skipped_oversized += 1,
             ExpandedOutcome::SkippedUnreadable => {}
         }
     }
@@ -2480,16 +2887,31 @@ fn check_zero_match<C: PathExpansionCollector>(
         ("directory", "contained")
     };
     if let Some(marker) = collector.fill_marker() {
-        if stats.skipped_unmarked > 0 {
-            let noun = if stats.skipped_unmarked == 1 {
+        if stats.skipped_unmarked > 0 || stats.skipped_oversized > 0 {
+            let unmarked_noun = if stats.skipped_unmarked == 1 {
                 "file"
             } else {
                 "files"
             };
+            let oversized_noun = if stats.skipped_oversized == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            let detail = match (stats.skipped_unmarked, stats.skipped_oversized) {
+                (u, 0) => format!("checked {u} readable text {unmarked_noun}"),
+                (0, o) => format!(
+                    "skipped {o} oversized {oversized_noun} exceeding {} bytes",
+                    collector.max_scan_bytes()
+                ),
+                (u, o) => format!(
+                    "checked {u} readable text {unmarked_noun}, skipped {o} oversized {oversized_noun} exceeding {} bytes",
+                    collector.max_scan_bytes()
+                ),
+            };
             bail!(
-                "{scope} {kind} `{}` {verb} no files with marker `{marker}` (checked {} readable text {noun})",
-                target.display(),
-                stats.skipped_unmarked
+                "{scope} {kind} `{}` {verb} no files with marker `{marker}` ({detail})",
+                target.display()
             );
         }
     }
@@ -2706,24 +3128,186 @@ pub async fn read_context_with_options(
         .context("context reader task panicked")?
 }
 
+/// Incremental UTF-8 validator across chunk boundaries using a 3-byte trailing carry.
+#[derive(Default)]
+struct Utf8StreamValidator {
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl Utf8StreamValidator {
+    fn push(&mut self, mut chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        if self.carry_len > 0 {
+            let take = chunk.len().min(self.carry.len() - self.carry_len);
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&chunk[..take]);
+            let combined_len = self.carry_len + take;
+            match std::str::from_utf8(&self.carry[..combined_len]) {
+                Ok(_) => {
+                    self.carry_len = 0;
+                    chunk = &chunk[take..];
+                }
+                Err(e) => {
+                    if e.error_len().is_some() {
+                        return false;
+                    }
+                    let valid = e.valid_up_to();
+                    if valid == 0 {
+                        self.carry_len = combined_len;
+                        return true;
+                    }
+                    let consumed_from_chunk = valid - self.carry_len;
+                    self.carry_len = 0;
+                    chunk = &chunk[consumed_from_chunk..];
+                }
+            }
+        }
+        match std::str::from_utf8(chunk) {
+            Ok(_) => true,
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return false;
+                }
+                let tail = &chunk[e.valid_up_to()..];
+                self.carry[..tail.len()].copy_from_slice(tail);
+                self.carry_len = tail.len();
+                true
+            }
+        }
+    }
+
+    fn finish(&self) -> bool {
+        self.carry_len == 0
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else {
+        return true;
+    };
+    if rest.is_empty() {
+        return haystack.contains(&first);
+    }
+    let mut i = 0;
+    while i + needle.len() <= haystack.len() {
+        let Some(pos) = haystack[i..=haystack.len() - needle.len()]
+            .iter()
+            .position(|&b| b == first)
+        else {
+            return false;
+        };
+        i += pos;
+        if &haystack[i + 1..i + needle.len()] == rest {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 struct TargetCollector<'a> {
     seen_all: HashSet<PathBuf>,
     seen_expanded: HashSet<PathBuf>,
     paths: Vec<PathBuf>,
     expanded_files: usize,
     max_expanded_files: usize,
+    max_scan_bytes: u64,
+    has_explicit: bool,
+    scan_buf: Vec<u8>,
+    overlap: Vec<u8>,
     fill_marker: Option<&'a str>,
 }
 
 impl<'a> TargetCollector<'a> {
-    fn new(max_expanded_files: usize, fill_marker: Option<&'a str>) -> Self {
+    fn new(max_expanded_files: usize, max_scan_bytes: u64, fill_marker: Option<&'a str>) -> Self {
         Self {
             seen_all: HashSet::new(),
             seen_expanded: HashSet::new(),
             paths: Vec::new(),
             expanded_files: 0,
             max_expanded_files,
+            max_scan_bytes,
+            has_explicit: false,
+            scan_buf: Vec::new(),
+            overlap: Vec::new(),
             fill_marker,
+        }
+    }
+
+    fn scan_file_for_marker(&mut self, path: &Path, marker: &str) -> ExpandedOutcome {
+        let Ok(file) = std::fs::File::open(path) else {
+            return ExpandedOutcome::SkippedUnreadable;
+        };
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.len() > self.max_scan_bytes)
+        {
+            return ExpandedOutcome::SkippedOversized;
+        }
+        if self.scan_buf.len() != MARKER_SCAN_CHUNK_BYTES {
+            self.scan_buf.resize(MARKER_SCAN_CHUNK_BYTES, 0);
+        }
+        self.overlap.clear();
+
+        let marker_bytes = marker.as_bytes();
+        let overlap_max = marker_bytes.len().saturating_sub(1);
+        let mut found_marker = marker_bytes.is_empty();
+        let mut utf8 = Utf8StreamValidator::default();
+        let mut reader = std::io::Read::take(file, self.max_scan_bytes.saturating_add(1));
+        let mut total_read: u64 = 0;
+
+        loop {
+            let n = match std::io::Read::read(&mut reader, &mut self.scan_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return ExpandedOutcome::SkippedUnreadable,
+            };
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > self.max_scan_bytes {
+                return ExpandedOutcome::SkippedOversized;
+            }
+            let chunk = &self.scan_buf[..n];
+            if chunk.contains(&0) || !utf8.push(chunk) {
+                return ExpandedOutcome::SkippedNonText;
+            }
+            if !found_marker {
+                if !self.overlap.is_empty() {
+                    let prefix_len = chunk.len().min(overlap_max);
+                    self.overlap.extend_from_slice(&chunk[..prefix_len]);
+                    if contains_subslice(&self.overlap, marker_bytes) {
+                        found_marker = true;
+                        self.overlap.clear();
+                    }
+                }
+                if !found_marker && contains_subslice(chunk, marker_bytes) {
+                    found_marker = true;
+                    self.overlap.clear();
+                }
+                if !found_marker && overlap_max > 0 {
+                    if chunk.len() >= overlap_max {
+                        self.overlap.clear();
+                        self.overlap
+                            .extend_from_slice(&chunk[chunk.len() - overlap_max..]);
+                    } else if self.overlap.is_empty() {
+                        self.overlap.extend_from_slice(chunk);
+                    } else if self.overlap.len() > overlap_max {
+                        let excess = self.overlap.len() - overlap_max;
+                        self.overlap.drain(..excess);
+                    }
+                }
+            }
+        }
+
+        if !utf8.finish() {
+            return ExpandedOutcome::SkippedNonText;
+        }
+        if found_marker {
+            ExpandedOutcome::Matched
+        } else {
+            ExpandedOutcome::SkippedUnmarked
         }
     }
 }
@@ -2735,6 +3319,10 @@ impl PathExpansionCollector for TargetCollector<'_> {
 
     fn fill_marker(&self) -> Option<&str> {
         self.fill_marker
+    }
+
+    fn max_scan_bytes(&self) -> u64 {
+        self.max_scan_bytes
     }
 
     fn len(&self) -> usize {
@@ -2750,6 +3338,7 @@ impl PathExpansionCollector for TargetCollector<'_> {
             return Ok(());
         }
         self.seen_all.insert(canon);
+        self.has_explicit = true;
         self.paths.push(path.to_path_buf());
         Ok(())
     }
@@ -2760,28 +3349,29 @@ impl PathExpansionCollector for TargetCollector<'_> {
         rel: String,
         strip_dot_prefix: bool,
     ) -> Result<ExpandedOutcome> {
-        let canon = normalize_target_path(path);
+        let mut canon = None;
+        if self.has_explicit {
+            let c = normalize_target_path(path);
+            if self.seen_all.contains(&c) {
+                return Ok(ExpandedOutcome::Matched);
+            }
+            canon = Some(c);
+        }
+        if let Some(marker) = self.fill_marker {
+            match self.scan_file_for_marker(path, marker) {
+                ExpandedOutcome::Matched => {}
+                other => return Ok(other),
+            }
+        } else {
+            match open_and_sniff_text_prefix(path) {
+                TextPrefixOutcome::Text { .. } => {}
+                TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
+                TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
+            }
+        }
+        let canon = canon.unwrap_or_else(|| normalize_target_path(path));
         if self.seen_all.contains(&canon) {
             return Ok(ExpandedOutcome::Matched);
-        }
-        let (mut file, mut buf) = match open_and_sniff_text_prefix(path) {
-            TextPrefixOutcome::Text { file, buf } => (file, buf),
-            TextPrefixOutcome::NonText => return Ok(ExpandedOutcome::SkippedNonText),
-            TextPrefixOutcome::Unreadable => return Ok(ExpandedOutcome::SkippedUnreadable),
-        };
-        if let Some(marker) = self.fill_marker {
-            if std::io::Read::read_to_end(&mut file, &mut buf).is_err() {
-                return Ok(ExpandedOutcome::SkippedUnreadable);
-            }
-            if buf.contains(&0) {
-                return Ok(ExpandedOutcome::SkippedNonText);
-            }
-            let Ok(body) = String::from_utf8(buf) else {
-                return Ok(ExpandedOutcome::SkippedNonText);
-            };
-            if !body.contains(marker) {
-                return Ok(ExpandedOutcome::SkippedUnmarked);
-            }
         }
         if self.expanded_files >= self.max_expanded_files {
             bail!(
@@ -2807,7 +3397,11 @@ impl PathExpansionCollector for TargetCollector<'_> {
 }
 
 fn expand_targets_sync(paths: &[PathBuf], opts: &TargetOptions) -> Result<Vec<PathBuf>> {
-    let mut collector = TargetCollector::new(opts.max_expanded_files, opts.fill_marker.as_deref());
+    let mut collector = TargetCollector::new(
+        opts.max_expanded_files,
+        opts.max_scan_bytes,
+        opts.fill_marker.as_deref(),
+    );
     expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
     Ok(collector.paths)
 }
@@ -5129,6 +5723,7 @@ mod order_tests {
         let out = run_unordered_in_order_with_progress(
             delays.iter().enumerate(),
             3,
+            None,
             |(i, &ms)| async move {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 i
@@ -5148,6 +5743,7 @@ mod order_tests {
             0..4usize,
             2,
             &stop,
+            None,
             |i| {
                 let stop = &stop;
                 async move {
@@ -5172,6 +5768,107 @@ mod order_tests {
         let pos_fail = seen.iter().position(|(idx, _)| *idx == 1).unwrap();
         let pos_done = seen.iter().position(|(idx, _)| *idx == 0).unwrap();
         assert!(pos_fail < pos_done);
+    }
+
+    #[tokio::test]
+    async fn unordered_job_loops_cancel_active_futures_and_skip_queued_on_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. run_unordered_in_order_with_progress
+        let (tx, rx) = watch::channel(None);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (active_tx, active_rx) = tokio::sync::oneshot::channel();
+        let active_tx = Arc::new(std::sync::Mutex::new(Some(active_tx)));
+
+        let started_c = started.clone();
+        let dropped_c = dropped.clone();
+        let active_tx_c = active_tx.clone();
+        let fut = run_unordered_in_order_with_progress(
+            0..5usize,
+            2,
+            Some(rx),
+            move |i| {
+                let started = started_c.clone();
+                let dropped = dropped_c.clone();
+                let active_tx = active_tx_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut);
+        let out = tokio::select! {
+            res = &mut fut => res,
+            _ = active_rx => {
+                let _ = tx.send(Some(143));
+                fut.await
+            }
+        };
+        assert!(out.is_empty());
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+        // 2. run_unordered_in_order_with_stop_and_progress
+        let stop = AtomicBool::new(false);
+        let (tx2, rx2) = watch::channel(None);
+        let started2 = Arc::new(AtomicUsize::new(0));
+        let dropped2 = Arc::new(AtomicUsize::new(0));
+        let (active_tx2, active_rx2) = tokio::sync::oneshot::channel();
+        let active_tx2 = Arc::new(std::sync::Mutex::new(Some(active_tx2)));
+
+        let started2_c = started2.clone();
+        let dropped2_c = dropped2.clone();
+        let active_tx2_c = active_tx2.clone();
+        let fut2 = run_unordered_in_order_with_stop_and_progress(
+            0..5usize,
+            2,
+            &stop,
+            Some(rx2),
+            move |i| {
+                let started = started2_c.clone();
+                let dropped = dropped2_c.clone();
+                let active_tx = active_tx2_c.clone();
+                async move {
+                    let _guard = DropCounter(dropped);
+                    if started.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(t) = active_tx.lock().unwrap().take() {
+                            let _ = t.send(());
+                        }
+                    }
+                    std::future::pending::<usize>().await;
+                    i
+                }
+            },
+            |i| i,
+            None::<fn(usize, &usize)>,
+        );
+        tokio::pin!(fut2);
+        let out2 = tokio::select! {
+            res = &mut fut2 => res,
+            _ = active_rx2 => {
+                let _ = tx2.send(Some(130));
+                fut2.await
+            }
+        };
+        assert!(out2.is_empty());
+        assert_eq!(started2.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped2.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -5206,6 +5903,7 @@ mod order_tests {
             write: false,
             verify: Some("cargo check".into()),
             verify_timeout: None,
+            verify_retries: 0,
         };
         assert!(verify_default_timeout.effective_write());
         let merged = base.with_overrides(&overrides, Some(&verify_default_timeout));
@@ -5215,18 +5913,21 @@ mod order_tests {
             merged.verify_timeout,
             Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS)
         );
+        assert_eq!(merged.verify_retries, 0);
         assert_eq!(merged.max_tokens, Some(128));
         assert_eq!(merged.temperature, Some(0.8));
 
-        // Explicit verify_timeout overrides base timeout.
+        // Explicit verify_timeout and verify_retries override base values.
         let verify_custom_timeout = VerifyOptions {
             write: false,
             verify: Some("cargo test".into()),
             verify_timeout: Some(45),
+            verify_retries: 2,
         };
         let merged_timeout =
             base.with_overrides(&ExecOverrides::default(), Some(&verify_custom_timeout));
         assert_eq!(merged_timeout.verify_timeout, Duration::from_secs(45));
+        assert_eq!(merged_timeout.verify_retries, 2);
         assert_eq!(merged_timeout.temperature, Some(0.2));
     }
 
@@ -5274,6 +5975,7 @@ mod order_tests {
             system: None,
             instructions: None,
             context: vec![],
+            history: vec![],
             code_only: false,
             schema: None,
             max_tokens: Some(64),
@@ -5792,6 +6494,181 @@ mod order_tests {
             err.chain().any(|c| c.is::<UsageError>()),
             "expected UsageError, got: {err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn expand_targets_fill_marker_matches_across_chunk_and_utf8_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        let marker = "MERCURY:FILL";
+        // Split marker right across the 64 KiB chunk boundary.
+        let split_marker = root.join("src/split_marker.rs");
+        let mut content = vec![b'a'; MARKER_SCAN_CHUNK_BYTES - 5];
+        content.extend_from_slice(marker.as_bytes());
+        content.extend_from_slice(b"\nfn end() {}\n");
+        std::fs::write(&split_marker, &content).unwrap();
+
+        // Split 2-, 3-, and 4-byte UTF-8 characters across 64 KiB boundaries before the marker.
+        let split_utf8 = root.join("src/split_utf8.rs");
+        let mut utf8_bytes = vec![b'x'; MARKER_SCAN_CHUNK_BYTES - 1];
+        utf8_bytes.extend_from_slice("é".as_bytes()); // 2-byte char split 1+1
+        let pad_to_second = 2 * MARKER_SCAN_CHUNK_BYTES - 2 - utf8_bytes.len();
+        utf8_bytes.extend(std::iter::repeat_n(b'y', pad_to_second));
+        utf8_bytes.extend_from_slice("€".as_bytes()); // 3-byte char split 2+1
+        let pad_to_third = 3 * MARKER_SCAN_CHUNK_BYTES - 1 - utf8_bytes.len();
+        utf8_bytes.extend(std::iter::repeat_n(b'z', pad_to_third));
+        utf8_bytes.extend_from_slice("😀".as_bytes()); // 4-byte char split 1+3
+        utf8_bytes.extend_from_slice(b"\n// MERCURY:FILL\n");
+        std::fs::write(&split_utf8, &utf8_bytes).unwrap();
+
+        // Incomplete multi-byte UTF-8 sequence at EOF after a valid marker must be rejected.
+        let truncated_utf8 = root.join("src/truncated_utf8.rs");
+        let mut trunc = b"// MERCURY:FILL\n".to_vec();
+        trunc.push(0xF0);
+        trunc.push(0x9F);
+        std::fs::write(&truncated_utf8, &trunc).unwrap();
+
+        let expanded = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                fill_marker: Some(marker.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded, vec![split_marker, split_utf8]);
+    }
+
+    #[tokio::test]
+    async fn expand_targets_fill_marker_rejects_nul_and_invalid_utf8_after_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        // NUL byte appearing in a subsequent chunk after the marker must still be rejected.
+        let nul_after = root.join("src/nul_after.rs");
+        let mut nul_bytes = b"// MERCURY:FILL\n".to_vec();
+        nul_bytes.extend(std::iter::repeat_n(b'a', MARKER_SCAN_CHUNK_BYTES));
+        nul_bytes.push(0);
+        nul_bytes.extend_from_slice(b"tail\n");
+        std::fs::write(&nul_after, &nul_bytes).unwrap();
+
+        // Invalid UTF-8 appearing in a subsequent chunk after the marker must still be rejected.
+        let bad_utf8_after = root.join("src/bad_utf8_after.rs");
+        let mut bad_bytes = b"// MERCURY:FILL\n".to_vec();
+        bad_bytes.extend(std::iter::repeat_n(b'b', MARKER_SCAN_CHUNK_BYTES));
+        bad_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        std::fs::write(&bad_utf8_after, &bad_bytes).unwrap();
+
+        let err = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                include_ignored: true,
+                fill_marker: Some("MERCURY:FILL".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("binary or non-UTF-8"), "got: {msg}");
+        assert!(msg.contains("skipped 2"), "got: {msg}");
+
+        // Alongside a valid marked file, only the valid file is returned.
+        let good = root.join("src/good.rs");
+        std::fs::write(&good, "fn ok() {\n    // MERCURY:FILL\n}\n").unwrap();
+        let expanded = expand_targets(
+            &[root.join("src")],
+            TargetOptions {
+                fill_marker: Some("MERCURY:FILL".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded, vec![good]);
+    }
+
+    #[tokio::test]
+    async fn expand_targets_fill_skips_oversized_reports_diagnostics_and_keeps_explicit_large_file()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("mixed")).unwrap();
+        std::fs::create_dir_all(root.join("oversized_only")).unwrap();
+        std::fs::create_dir_all(root.join("unmarked_and_oversized")).unwrap();
+
+        let cap: u64 = 1024;
+        let opts = TargetOptions {
+            fill_marker: Some("MERCURY:FILL".into()),
+            max_scan_bytes: cap,
+            ..Default::default()
+        };
+
+        // Regression test: directory with oversized file (> max_scan_bytes) alongside a marked file
+        // skips the oversized file and returns only the marked file (including exact-cap boundary).
+        let oversized = root.join("mixed/big.rs");
+        let mut big_body = vec![b'a'; cap as usize + 1];
+        big_body[..15].copy_from_slice(b"// MERCURY:FILL");
+        std::fs::write(&oversized, &big_body).unwrap();
+
+        let exact_cap = root.join("mixed/exact.rs");
+        let mut exact_body = vec![b'b'; cap as usize - 15];
+        exact_body.extend_from_slice(b"// MERCURY:FILL");
+        std::fs::write(&exact_cap, &exact_body).unwrap();
+
+        let expanded = expand_targets(&[root.join("mixed")], opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(expanded, vec![exact_cap.clone()]);
+
+        // Explicit literal file larger than max_scan_bytes is retained uncapped.
+        let explicit = expand_targets(std::slice::from_ref(&oversized), opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(explicit, vec![oversized.clone()]);
+
+        // Explicit oversized file + directory preserves explicit and deduplicates cleanly.
+        let combined = expand_targets(&[oversized.clone(), root.join("mixed")], opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(combined, vec![oversized, exact_cap]);
+
+        // Zero-match diagnostic when directory contains only oversized files.
+        std::fs::write(
+            root.join("oversized_only/huge.txt"),
+            vec![b'x'; cap as usize + 64],
+        )
+        .unwrap();
+        let err = expand_targets(&[root.join("oversized_only")], opts.clone())
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("MERCURY:FILL"), "got: {msg}");
+        assert!(msg.contains("skipped 1 oversized file"), "got: {msg}");
+        assert!(msg.contains("1024 bytes"), "got: {msg}");
+
+        // Zero-match diagnostic when directory contains both unmarked and oversized files.
+        std::fs::write(root.join("unmarked_and_oversized/small.rs"), "fn ok() {}\n").unwrap();
+        std::fs::write(
+            root.join("unmarked_and_oversized/big1.txt"),
+            vec![b'y'; cap as usize + 1],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("unmarked_and_oversized/big2.txt"),
+            vec![b'z'; cap as usize + 2],
+        )
+        .unwrap();
+        let err = expand_targets(&[root.join("unmarked_and_oversized")], opts)
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("checked 1 readable text file"), "got: {msg}");
+        assert!(msg.contains("skipped 2 oversized files"), "got: {msg}");
     }
 
     #[tokio::test]

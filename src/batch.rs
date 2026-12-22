@@ -387,6 +387,7 @@ async fn parse_job_value(
                     )
                     .await
                     .with_context(|| label.to_string())?,
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,
@@ -449,19 +450,24 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
+struct PreparedFile {
+    id: Value,
+    path: PathBuf,
+    task: FileTask,
+    client: Client,
+    opts: RunOptions,
+    report: FileReport,
+}
+
 enum PreparedItem {
-    File {
-        id: Value,
-        path: PathBuf,
-        report: Box<FileReport>,
-    },
+    File(Box<PreparedFile>),
     Done(Value),
 }
 
 impl PreparedItem {
     fn is_ok(&self) -> bool {
         match self {
-            PreparedItem::File { report, .. } => report.ok,
+            PreparedItem::File(file) => file.report.ok,
             PreparedItem::Done(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
@@ -469,6 +475,7 @@ impl PreparedItem {
 
 pub(crate) struct PreparedBatch {
     items: Vec<PreparedItem>,
+    sem: Arc<Semaphore>,
 }
 
 impl PreparedBatch {
@@ -476,7 +483,7 @@ impl PreparedBatch {
         self.items.iter().any(|item| {
             matches!(
                 item,
-                PreparedItem::File { report, .. } if report.ok && report.changed
+                PreparedItem::File(file) if file.report.ok && file.report.changed
             )
         })
     }
@@ -485,8 +492,8 @@ impl PreparedBatch {
         self.items
             .iter()
             .filter_map(|item| match item {
-                PreparedItem::File { path, report, .. } if report.ok && report.changed => {
-                    Some(path.clone())
+                PreparedItem::File(file) if file.report.ok && file.report.changed => {
+                    Some(file.path.clone())
                 }
                 _ => None,
             })
@@ -504,9 +511,9 @@ impl PreparedBatch {
         self.items
             .into_iter()
             .map(|item| match item {
-                PreparedItem::File { id, report, .. } => {
-                    let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                    v["id"] = id;
+                PreparedItem::File(file) => {
+                    let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                    v["id"] = file.id;
                     v
                 }
                 PreparedItem::Done(v) => v,
@@ -549,6 +556,7 @@ where
         write: false,
         check_duplicates: false,
         verify: None,
+        verify_retries: 0,
         concurrency: opts.concurrency,
         ..opts.clone()
     };
@@ -585,6 +593,7 @@ where
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
+        opts.shutdown.clone(),
         |(job, dup)| {
             let mut per_job = base_per_job.clone();
             let stop = &stop;
@@ -646,18 +655,28 @@ where
                         };
                         per_job = per_job.with_overrides(&overrides, None);
                         let path = job.path.clone();
-                        let mut prepared = ops::prepare_jobs(
+                        let task = job.task.clone();
+                        let prepared = ops::prepare_jobs(
                             &job_client,
                             &[job],
                             &per_job,
                             Some(Arc::clone(&sem)),
                         )
                         .await;
-                        let report = prepared.files.remove(0);
-                        PreparedItem::File {
-                            id,
-                            path,
-                            report: Box::new(report),
+                        match prepared.files.into_iter().next() {
+                            Some(file) => PreparedItem::File(Box::new(PreparedFile {
+                                id,
+                                path,
+                                task,
+                                client: job_client,
+                                opts: per_job,
+                                report: file,
+                            })),
+                            None => PreparedItem::Done(job_error_json(
+                                &id,
+                                "interrupted",
+                                &crate::ErrorInfo::cancelled(),
+                            )),
                         }
                     }
                     Job::Gen {
@@ -769,7 +788,7 @@ where
         }),
     )
     .await;
-    PreparedBatch { items }
+    PreparedBatch { items, sem }
 }
 
 /// Phase 2: optionally check file freshness, write changed files atomically,
@@ -782,11 +801,13 @@ pub(crate) async fn commit(
     if opts.write && !opts.dry_run && check_stale {
         let mut any_stale = false;
         for item in &mut prepared.items {
-            if let PreparedItem::File { path, report, .. } = item {
-                if report.ok && report.changed {
-                    if let Some(err) = ops::check_file_stale(path, report.original()).await {
-                        report.ok = false;
-                        report.error = Some(err);
+            if let PreparedItem::File(file) = item {
+                if file.report.ok && file.report.changed {
+                    if let Some(err) =
+                        ops::check_file_stale(&file.path, file.report.original()).await
+                    {
+                        file.report.ok = false;
+                        file.report.error = Some(err);
                         any_stale = true;
                     }
                 }
@@ -798,15 +819,28 @@ pub(crate) async fn commit(
     }
 
     let verify = {
-        let mut entries: Vec<_> = prepared
+        let mut targets: Vec<ops::RepairTarget<'_>> = prepared
             .items
             .iter_mut()
             .filter_map(|item| match item {
-                PreparedItem::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                PreparedItem::File(file) => Some(ops::RepairTarget {
+                    path: file.path.as_path(),
+                    report: &mut file.report,
+                    task: &file.task,
+                    client: &file.client,
+                    opts: &file.opts,
+                }),
                 PreparedItem::Done(_) => None,
             })
             .collect();
-        ops::commit_staged_writes(&mut entries, opts).await
+        ops::commit_and_verify_with_retries(
+            &mut targets,
+            opts,
+            &prepared.sem,
+            None,
+            |path, content| Box::pin(ops::write_atomic(path, content)),
+        )
+        .await
     };
 
     BatchReport {
@@ -896,9 +930,7 @@ where
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    PreparedItem::File { path, report, .. } => {
-                        Some((path.as_path(), report.as_ref()))
-                    }
+                    PreparedItem::File(file) => Some((file.path.as_path(), &file.report)),
                     PreparedItem::Done(_) => None,
                 })
                 .collect();
@@ -908,7 +940,7 @@ where
             .items
             .iter_mut()
             .filter_map(|item| match item {
-                PreparedItem::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                PreparedItem::File(file) => Some((file.path.as_path(), &mut file.report)),
                 PreparedItem::Done(_) => None,
             })
             .collect();
