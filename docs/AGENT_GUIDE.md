@@ -27,6 +27,7 @@ mercury edit "path/**/*.rs" -i "<precise instruction>" --verify "cargo check -q"
 
 # 3. Infill: put one or more `MERCURY:FILL <what goes here>` comment lines across files, directories, or globs (directories/globs skip unmarked files)
 mercury fill path/a.py path/b.py -c path/types.py --verify "pytest -q"
+mercury fill --watch --write --interval-ms 400 src/   # poll for saves containing MERCURY:FILL (defaults to `.`; NDJSON with --json)
 cat path/a.py | mercury fill - --filename path/a.py                              # stdin filter mode: writes filled code to stdout
 
 # 4. Many independent jobs at once (supports --verify with rollback, --fail-fast, and --failed-out replay)
@@ -68,7 +69,8 @@ Useful flags:
 - `--no-progress`: disable live single-line ANSI progress updates on stderr during TTY `edit`, `fill`, and `batch` runs (automatically suppressed when stderr is not a TTY or when `--quiet`, `--json`, or `--verbose` is set).
 - `-v` / `--verbose` (or `MERCURY_VERBOSE`): emit redacted HTTP diagnostics (URL, model, status, retries, `stream_options`/`response_format` downgrades, cooldown skips, fallbacks, and error bodies up to 4096 bytes) on stderr without affecting stdout or `--json` output (conflicts with `-q`/`--quiet`).
 - `-c` / `--context PATH_OR_GLOB` (repeatable on `edit`, `fill`, and `gen`): include read-only reference files, directories, or glob patterns (`*`, `**`, `?`, `[...]`).
-- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding target or `--context` directories or globs (`.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
+- `--include-ignored` (on `edit`, `fill`, and `gen`): include `.gitignore`-ignored and hidden files when expanding target or `--context` directories or globs (and `--watch` directories on `fill`; `.git`, `target`, `node_modules`, and the 64-file / 512 KiB caps still apply).
+- `fill --watch [--interval-ms MS]`: poll watched files/directories (defaults to `.` when no paths are given; default `--interval-ms 400`, minimum `100`) for saves containing `--marker`, debouncing rapid saves and suppressing self-writes; emits one compact JSON `RunReport` line (NDJSON) per cycle under `--json`, honors `--write`, `--verify`, `--dry-run`, and `--max-cost`, and exits cleanly on Ctrl+C.
 - `--system TEXT` (on `edit`, `fill`, and `gen`): pass a per-call system rule (appended after the built-in edit/fill system prompt and any project instructions from `.mercury.toml`).
 - `--no-instructions` (on `edit`, `fill`, `gen`, and `batch`): skip persistent `instructions` / `instructions_file` from `.mercury.toml` and global `config.toml` for this call (still honors an explicit `--system`).
 - `edit --max-tokens N`: cap completion tokens per file (default is sized from the rewritten region).
