@@ -390,6 +390,7 @@ async fn parse_job_value(
                     system,
                     instructions: None,
                     context: Vec::new(),
+                    history: Vec::new(),
                     code_only: code,
                     schema,
                     max_tokens: overrides.max_tokens,
@@ -509,6 +510,20 @@ fn push_cached_context<'a>(
     Ok(())
 }
 
+fn collect_cached_context_arcs(
+    paths: &[PathBuf],
+    include_ignored: bool,
+    cache: &ContextCache,
+) -> Vec<Arc<[(String, String)]>> {
+    paths
+        .iter()
+        .filter_map(|path| match cache.get(&(path.clone(), include_ignored)) {
+            Some(Ok(entries)) => Some(Arc::clone(entries)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
     run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast", None)
@@ -567,9 +582,7 @@ where
             let readonly: Vec<(&Path, &FileReport)> = outcomes
                 .iter()
                 .filter_map(|outcome| match outcome {
-                    JobOutcome::File { path, report, .. } => {
-                        Some((path.as_path(), report.as_ref()))
-                    }
+                    JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
                     JobOutcome::Json(_) => None,
                 })
                 .collect();
@@ -578,7 +591,7 @@ where
         let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
                 JobOutcome::Json(_) => None,
             })
             .collect();
@@ -627,19 +640,26 @@ fn job_progress_label(job: &Job) -> String {
     }
 }
 
+struct FileOutcome {
+    id: Value,
+    path: PathBuf,
+    task: FileTask,
+    client: Client,
+    extra_context: Vec<Arc<[(String, String)]>>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    report: FileReport,
+}
+
 enum JobOutcome {
-    File {
-        id: Value,
-        path: PathBuf,
-        report: Box<FileReport>,
-    },
+    File(Box<FileOutcome>),
     Json(Value),
 }
 
 impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
-            JobOutcome::File { report, .. } => report.ok,
+            JobOutcome::File(file) => file.report.ok,
             JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
         }
     }
@@ -649,9 +669,9 @@ fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
     outcomes
         .into_iter()
         .map(|outcome| match outcome {
-            JobOutcome::File { id, report, .. } => {
-                let mut v = serde_json::to_value(&*report).unwrap_or_default();
-                v["id"] = id;
+            JobOutcome::File(file) => {
+                let mut v = serde_json::to_value(&file.report).unwrap_or_default();
+                v["id"] = file.id;
                 v
             }
             JobOutcome::Json(v) => v,
@@ -691,26 +711,51 @@ async fn run_with_report_and_normalized_with_progress<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
+    let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut outcomes = execute_outcomes(
         client,
         jobs,
         opts,
         normalized_file_paths,
         fail_fast_reason,
-        permits,
+        Some(Arc::clone(&sem)),
         on_progress,
     )
     .await;
 
     let verify = {
-        let mut entries: Vec<_> = outcomes
+        let needs_repair_context =
+            opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
+        let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File { path, report, .. } => Some((path.as_path(), report.as_mut())),
+                JobOutcome::File(file) => {
+                    let mut context = Vec::new();
+                    if needs_repair_context {
+                        context.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        for entries in &file.extra_context {
+                            context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
+                        }
+                    }
+                    Some(ops::RepairTarget {
+                        path: file.path.as_path(),
+                        report: &mut file.report,
+                        task: &file.task,
+                        client: &file.client,
+                        opts,
+                        context,
+                        temperature: file.temperature,
+                        max_tokens: file.max_tokens,
+                    })
+                }
                 JobOutcome::Json(_) => None,
             })
             .collect();
-        ops::commit_staged_writes(&mut entries, opts).await
+        ops::commit_and_verify_with_retries(&mut targets, opts, &sem, None, |path, content| {
+            Box::pin(ops::write_atomic(path, content))
+        })
+        .await
     };
 
     BatchReport {
@@ -731,6 +776,8 @@ async fn execute_outcomes<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let needs_repair_context =
+        opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
     // Two jobs writing the same file would race; refuse the later duplicates.
     let mut dup_iter = if opts.write || opts.check_duplicates {
         let file_paths: Vec<PathBuf> = jobs
@@ -774,6 +821,7 @@ where
         jobs.into_iter().zip(dups),
         concurrency,
         &stop,
+        opts.shutdown.clone(),
         |(job, dup)| {
             let stop = &stop;
             let sem = Arc::clone(&sem);
@@ -813,21 +861,37 @@ where
                                 }
                                 Ok(()) => {
                                     let path = job.path.clone();
+                                    let eff_temperature = temperature.or(opts.temperature);
+                                    let eff_max_tokens = max_tokens.or(opts.max_tokens);
                                     let file = ops::run_one_with_context(
                                         &job_client,
                                         &job,
                                         &ctx,
                                         opts,
-                                        temperature.or(opts.temperature),
-                                        max_tokens.or(opts.max_tokens),
+                                        eff_temperature,
+                                        eff_max_tokens,
                                         &sem,
                                     )
                                     .await;
-                                    JobOutcome::File {
+                                    let extra_context = if needs_repair_context {
+                                        collect_cached_context_arcs(
+                                            &context,
+                                            include_ignored,
+                                            context_cache,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    JobOutcome::File(Box::new(FileOutcome {
                                         id,
                                         path,
-                                        report: Box::new(file),
-                                    }
+                                        task: job.task,
+                                        client: job_client,
+                                        extra_context,
+                                        temperature: eff_temperature,
+                                        max_tokens: eff_max_tokens,
+                                        report: file,
+                                    }))
                                 }
                             }
                         }

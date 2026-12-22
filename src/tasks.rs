@@ -1087,6 +1087,7 @@ pub struct GenRequest {
     pub system: Option<String>,
     pub instructions: Option<String>,
     pub context: Vec<(String, String)>,
+    pub history: Vec<Message>,
     pub code_only: bool,
     pub schema: Option<CompiledSchema>,
     pub max_tokens: Option<u32>,
@@ -1333,10 +1334,11 @@ pub(crate) fn prepare_gen_with_context(
             "\n\nRespond with valid JSON only, matching this JSON Schema, with no surrounding prose or markdown:\n```json\n{schema_json}\n```"
         ));
     }
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(req.history.len() + 2);
     if let Some(s) = compose_system(None, req.instructions.as_deref(), req.system.as_deref()) {
         messages.push(Message::system(s));
     }
+    messages.extend(req.history.iter().cloned());
     messages.push(Message::user(user));
     let response_format = req.schema.as_ref().map(|schema| {
         json!({
@@ -3169,6 +3171,7 @@ export function target() {
             system: None,
             instructions: None,
             context: Vec::new(),
+            history: Vec::new(),
             code_only: false,
             schema: Some(compiled),
             max_tokens: None,
@@ -3287,6 +3290,7 @@ export function target() {
             instructions: None,
             system: Some("sys".into()),
             context: vec![("ctx.txt".into(), "hello".into())],
+            history: Vec::new(),
             code_only: false,
             schema: Some(compiled),
             max_tokens: Some(128),
@@ -3328,6 +3332,7 @@ export function target() {
             instructions: None,
             system: None,
             context: Vec::new(),
+            history: Vec::new(),
             code_only: false,
             schema: Some(compiled),
             max_tokens: None,
@@ -3946,6 +3951,7 @@ export function target() {
             system: Some("   ".into()),
             instructions: Some("".into()),
             context: Vec::new(),
+            history: Vec::new(),
             code_only: false,
             schema: None,
             max_tokens: None,
@@ -3959,6 +3965,7 @@ export function target() {
             system: Some("One-off rule.".into()),
             instructions: Some("Repo rule.".into()),
             context: Vec::new(),
+            history: Vec::new(),
             code_only: false,
             schema: None,
             max_tokens: None,
@@ -3969,6 +3976,30 @@ export function target() {
         assert_eq!(
             both_gen[0].content,
             "Project instructions:\nRepo rule.\n\nAdditional instructions:\nOne-off rule."
+        );
+
+        let (multi_turn, _) = prepare_gen(&GenRequest {
+            prompt: "Add pagination".into(),
+            system: Some("Be concise.".into()),
+            instructions: None,
+            context: Vec::new(),
+            history: vec![
+                Message::user("Write SQL"),
+                Message::assistant("SELECT * FROM users;"),
+            ],
+            code_only: false,
+            schema: None,
+            max_tokens: None,
+            temperature: None,
+        });
+        assert_eq!(
+            multi_turn,
+            vec![
+                Message::system("Be concise."),
+                Message::user("Write SQL"),
+                Message::assistant("SELECT * FROM users;"),
+                Message::user("Add pagination"),
+            ]
         );
     }
 

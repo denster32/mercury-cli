@@ -5,12 +5,13 @@
 //! Process environment variables always take precedence over stored keys.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 use crate::config::Config;
 use crate::ops;
@@ -232,15 +233,27 @@ pub async fn save_keys(path: &Path, keys: &BTreeMap<String, String>) -> Result<(
     Ok(())
 }
 
-/// Read an API key from hidden TTY input or piped stdin.
-pub fn read_secret_from_stdin(key_name: &str) -> Result<String> {
+/// Read an API key from hidden TTY input or piped stdin, aborting promptly if
+/// `shutdown` fires.
+pub async fn read_secret_from_stdin(
+    key_name: &str,
+    shutdown: Option<ops::ShutdownRx>,
+) -> Result<String> {
     let raw = if std::io::stdin().is_terminal() {
-        read_secret_tty(key_name)?
+        read_secret_tty(key_name, shutdown).await?
     } else {
+        let mut rx = shutdown;
         let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .context("reading API key from stdin")?;
+        let mut stdin = tokio::io::stdin();
+        tokio::select! {
+            biased;
+            sig = ops::wait_for_shutdown(&mut rx) => {
+                bail!("interrupted by {}", ops::signal_label(sig));
+            }
+            res = stdin.read_to_string(&mut buf) => {
+                res.context("reading API key from stdin")?;
+            }
+        }
         buf
     };
     validate_secret_input(&raw)
@@ -258,23 +271,41 @@ fn validate_secret_input(raw: &str) -> Result<String> {
 }
 
 #[cfg(unix)]
-struct EchoGuard {
-    fd: libc::c_int,
-    orig: libc::termios,
-}
+static SAVED_TERMIOS: Mutex<Option<(libc::c_int, libc::termios)>> = Mutex::new(None);
 
+/// Restore saved terminal attributes if hidden secret entry is currently active.
+/// Safe to call from both `EchoGuard::drop` and pre-exit signal handlers.
 #[cfg(unix)]
-impl Drop for EchoGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.fd` is STDIN_FILENO and `self.orig` was obtained from `tcgetattr`.
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+pub fn restore_terminal_echo() {
+    if let Ok(mut guard) = SAVED_TERMIOS.lock() {
+        if let Some((fd, orig)) = guard.take() {
+            // SAFETY: `fd` is STDIN_FILENO and `orig` was obtained from `tcgetattr`.
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSANOW, &orig);
+            }
         }
     }
 }
 
+/// Restore saved terminal attributes (no-op on non-Unix platforms).
+#[cfg(not(unix))]
+pub fn restore_terminal_echo() {}
+
 #[cfg(unix)]
-fn read_secret_tty(key_name: &str) -> Result<String> {
+struct EchoGuard;
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        restore_terminal_echo();
+    }
+}
+
+#[cfg(unix)]
+async fn read_secret_tty(key_name: &str, mut shutdown: Option<ops::ShutdownRx>) -> Result<String> {
+    if let Some(sig) = ops::shutdown_signal(shutdown.as_ref()) {
+        bail!("interrupted by {}", ops::signal_label(sig));
+    }
     eprint!("Enter API key for {key_name}: ");
     let _ = std::io::stderr().flush();
 
@@ -286,14 +317,29 @@ fn read_secret_tty(key_name: &str) -> Result<String> {
     }
     let mut no_echo = orig;
     no_echo.c_lflag &= !libc::ECHO;
+    if let Ok(mut guard) = SAVED_TERMIOS.lock() {
+        *guard = Some((fd, orig));
+    }
     // SAFETY: `no_echo` is a modified copy of `orig` from `tcgetattr`.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        if let Ok(mut guard) = SAVED_TERMIOS.lock() {
+            *guard = None;
+        }
         return Err(std::io::Error::last_os_error()).context("disabling terminal echo");
     }
-    let _guard = EchoGuard { fd, orig };
+    let _guard = EchoGuard;
 
     let mut line = String::new();
-    let read_res = std::io::stdin().lock().read_line(&mut line);
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+    let read_res = tokio::select! {
+        biased;
+        sig = ops::wait_for_shutdown(&mut shutdown) => {
+            drop(_guard);
+            eprintln!();
+            bail!("interrupted by {}", ops::signal_label(sig));
+        }
+        res = reader.read_line(&mut line) => res,
+    };
     drop(_guard);
     eprintln!();
     read_res.context("reading API key from terminal")?;
@@ -301,14 +347,24 @@ fn read_secret_tty(key_name: &str) -> Result<String> {
 }
 
 #[cfg(not(unix))]
-fn read_secret_tty(key_name: &str) -> Result<String> {
+async fn read_secret_tty(key_name: &str, mut shutdown: Option<ops::ShutdownRx>) -> Result<String> {
+    if let Some(sig) = ops::shutdown_signal(shutdown.as_ref()) {
+        bail!("interrupted by {}", ops::signal_label(sig));
+    }
     eprint!("Enter API key for {key_name}: ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .context("reading API key from terminal")?;
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+    tokio::select! {
+        biased;
+        sig = ops::wait_for_shutdown(&mut shutdown) => {
+            eprintln!();
+            bail!("interrupted by {}", ops::signal_label(sig));
+        }
+        res = reader.read_line(&mut line) => {
+            res.context("reading API key from terminal")?;
+        }
+    }
     Ok(line)
 }
 
