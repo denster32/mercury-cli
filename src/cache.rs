@@ -17,7 +17,7 @@ use crate::ops;
 use crate::provider::{redact_secret, ChatOptions, Completion, Message};
 
 /// On-disk cache entry format version. Bump when the entry schema or key layout changes.
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 
 /// Default cache entry time-to-live: 14 days (in seconds). `0` disables expiration.
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 1_209_600;
@@ -58,6 +58,18 @@ pub struct ClearReport {
     pub path: String,
     pub cleared: bool,
     pub removed_entries: usize,
+    pub freed_bytes: u64,
+}
+
+/// Result of `mercury cache prune`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PruneReport {
+    pub path: String,
+    pub pruned: bool,
+    pub removed_entries: usize,
+    pub removed_expired: usize,
+    pub removed_invalid: usize,
+    pub kept_entries: usize,
     pub freed_bytes: u64,
 }
 
@@ -245,12 +257,105 @@ impl ResponseCache {
             freed_bytes,
         })
     }
+
+    /// Remove only expired and invalid `.json` response files from the cache directory,
+    /// leaving all valid cached completions intact.
+    pub fn prune(&self) -> Result<PruneReport> {
+        let mut removed_expired = 0usize;
+        let mut removed_invalid = 0usize;
+        let mut kept_entries = 0usize;
+        let mut freed_bytes = 0u64;
+
+        if self.dir.is_dir() {
+            let now = now_secs();
+            let rd = std::fs::read_dir(&self.dir)
+                .with_context(|| format!("reading cache directory {}", self.dir.display()))?;
+            for item in rd {
+                let dir_entry = item
+                    .with_context(|| format!("iterating cache directory {}", self.dir.display()))?;
+                let path = dir_entry.path();
+                if !is_cache_json_file(&path) {
+                    continue;
+                }
+                let Ok(meta) = dir_entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let status = match std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<CacheEntry>(&raw).ok())
+                {
+                    Some(entry) if is_entry_usable(&entry) => {
+                        if is_expired(entry.created_at_secs, self.ttl_secs, now) {
+                            PruneDisposition::Expired
+                        } else {
+                            PruneDisposition::Valid
+                        }
+                    }
+                    _ => PruneDisposition::Invalid,
+                };
+                match status {
+                    PruneDisposition::Valid => {
+                        kept_entries += 1;
+                    }
+                    PruneDisposition::Expired => {
+                        std::fs::remove_file(&path)
+                            .with_context(|| format!("removing cache file {}", path.display()))?;
+                        removed_expired += 1;
+                        freed_bytes = freed_bytes.saturating_add(meta.len());
+                    }
+                    PruneDisposition::Invalid => {
+                        std::fs::remove_file(&path)
+                            .with_context(|| format!("removing cache file {}", path.display()))?;
+                        removed_invalid += 1;
+                        freed_bytes = freed_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+
+        let removed_entries = removed_expired + removed_invalid;
+        Ok(PruneReport {
+            path: self.dir.display().to_string(),
+            pruned: removed_entries > 0,
+            removed_entries,
+            removed_expired,
+            removed_invalid,
+            kept_entries,
+            freed_bytes,
+        })
+    }
+}
+
+enum PruneDisposition {
+    Valid,
+    Expired,
+    Invalid,
+}
+
+/// Format a byte count for human-readable output using binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Compute the canonical SHA-256 hex digest for a chat request.
 ///
 /// Includes cache format version, provider name, redacted `base_url`, resolved
 /// `model`, `messages`, `temperature`, `max_tokens`, `stop`, `response_format`,
+/// normalized custom `headers` (excluding `provider.effective_auth_header()`),
 /// and merged `profile` + `extra` fields. Excludes API keys, `stream`,
 /// `stream_options`, and `usage`.
 pub fn compute_cache_key(
@@ -266,6 +371,15 @@ pub fn compute_cache_key(
         crate::config::redact_url(provider.base_url.trim_end_matches('/')),
         api_key.as_deref(),
     );
+
+    let auth_header = provider.effective_auth_header();
+    let mut custom_headers = BTreeMap::<String, String>::new();
+    for (k, v) in &provider.headers {
+        if k.eq_ignore_ascii_case(auth_header) {
+            continue;
+        }
+        custom_headers.insert(k.to_ascii_lowercase(), v.clone());
+    }
 
     let mut merged_extra = BTreeMap::<String, Value>::new();
     for (k, v) in &provider.extra {
@@ -298,6 +412,7 @@ pub fn compute_cache_key(
         "max_tokens": opts.max_tokens,
         "stop": opts.stop,
         "response_format": opts.response_format,
+        "headers": custom_headers,
         "extra": merged_extra,
     });
     let canonical = canonical_json(&payload);
@@ -586,6 +701,7 @@ mod tests {
             },
             latency_ms: 42,
             fell_back_from: vec![],
+            cached: false,
         };
 
         let key = sha256_hex(b"test-key");
@@ -670,5 +786,160 @@ mod tests {
         assert!(cleared.cleared);
         assert_eq!(cleared.removed_entries, 2);
         assert_eq!(cache.stats(true).unwrap().entries, 0);
+    }
+
+    #[test]
+    fn cache_key_includes_normalized_custom_headers_and_excludes_auth_header() {
+        let msgs = [Message::user("hello")];
+        let opts = ChatOptions::default();
+
+        let mut p1 = stub_provider("https://example.com/v1");
+        p1.headers.insert("X-Tenant-Id".into(), "tenant-a".into());
+        p1.headers.insert("X-Route".into(), "us-east".into());
+
+        // Different header-name casing must normalize to the same key.
+        let mut p1_case = stub_provider("https://example.com/v1");
+        p1_case
+            .headers
+            .insert("x-tenant-id".into(), "tenant-a".into());
+        p1_case.headers.insert("x-route".into(), "us-east".into());
+
+        // Changing a custom header value must change the key.
+        let mut p2 = stub_provider("https://example.com/v1");
+        p2.headers.insert("X-Tenant-Id".into(), "tenant-b".into());
+        p2.headers.insert("X-Route".into(), "us-east".into());
+
+        // Adding the provider's effective auth header must be ignored.
+        let mut p1_with_auth = p1.clone();
+        p1_with_auth
+            .headers
+            .insert("authorization".into(), "Bearer secret-token".into());
+
+        let k1 = compute_cache_key("stub", &p1, &msgs, &opts, None, &Map::new());
+        let k1_case = compute_cache_key("stub", &p1_case, &msgs, &opts, None, &Map::new());
+        let k2 = compute_cache_key("stub", &p2, &msgs, &opts, None, &Map::new());
+        let k1_with_auth =
+            compute_cache_key("stub", &p1_with_auth, &msgs, &opts, None, &Map::new());
+
+        assert_eq!(k1, k1_case, "header-name casing must normalize");
+        assert_ne!(k1, k2, "changing custom header value must alter cache key");
+        assert_eq!(
+            k1, k1_with_auth,
+            "effective_auth_header must be excluded from cache key"
+        );
+
+        // Custom auth_header is also excluded case-insensitively.
+        let mut custom_auth = p1.clone();
+        custom_auth.auth_header = Some("X-Api-Key".into());
+        let k_custom_base =
+            compute_cache_key("stub", &custom_auth, &msgs, &opts, None, &Map::new());
+        custom_auth
+            .headers
+            .insert("x-api-key".into(), "top-secret".into());
+        let k_custom_with_key =
+            compute_cache_key("stub", &custom_auth, &msgs, &opts, None, &Map::new());
+        assert_eq!(
+            k_custom_base, k_custom_with_key,
+            "custom effective_auth_header must be excluded from cache key"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_prune_removes_only_expired_and_invalid_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("prune-cache");
+        let cache = ResponseCache::new(dir.clone(), 60);
+
+        let completion = Completion {
+            text: "valid cached answer".into(),
+            finish_reason: Some("stop".into()),
+            provider: "stub".into(),
+            model: "m1".into(),
+            diffusion: false,
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: Some(0.01),
+            },
+            latency_ms: 42,
+            fell_back_from: vec![],
+            cached: false,
+        };
+        let valid_key = sha256_hex(b"valid-key");
+        cache.put(&valid_key, &completion).await.unwrap();
+
+        // Expired entry.
+        let expired_path = dir.join(format!("{}.json", sha256_hex(b"expired")));
+        let expired_entry = CacheEntry {
+            version: CACHE_VERSION,
+            created_at_secs: 1,
+            provider: "stub".into(),
+            model: "m1".into(),
+            text: "stale".into(),
+            finish_reason: Some("stop".into()),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        };
+        let expired_raw = serde_json::to_string(&expired_entry).unwrap();
+        std::fs::write(&expired_path, &expired_raw).unwrap();
+
+        // Malformed JSON entry.
+        let corrupt_path = dir.join(format!("{}.json", sha256_hex(b"corrupt")));
+        let corrupt_raw = "{not valid json";
+        std::fs::write(&corrupt_path, corrupt_raw).unwrap();
+
+        // Wrong-version entry (v1 -> invalid under v2).
+        let old_ver_path = dir.join(format!("{}.json", sha256_hex(b"old-version")));
+        let old_ver_entry = CacheEntry {
+            version: 1,
+            created_at_secs: now_secs(),
+            provider: "stub".into(),
+            model: "m1".into(),
+            text: "legacy".into(),
+            finish_reason: Some("stop".into()),
+            prompt_tokens: 1,
+            completion_tokens: 1,
+        };
+        let old_ver_raw = serde_json::to_string(&old_ver_entry).unwrap();
+        std::fs::write(&old_ver_path, &old_ver_raw).unwrap();
+
+        // Non-JSON file should be ignored and untouched.
+        let note_path = dir.join("README.txt");
+        std::fs::write(&note_path, "keep me").unwrap();
+
+        let expected_freed =
+            expired_raw.len() as u64 + corrupt_raw.len() as u64 + old_ver_raw.len() as u64;
+        let report = cache.prune().unwrap();
+        assert!(report.pruned);
+        assert_eq!(report.removed_entries, 3);
+        assert_eq!(report.removed_expired, 1);
+        assert_eq!(report.removed_invalid, 2);
+        assert_eq!(report.kept_entries, 1);
+        assert_eq!(report.freed_bytes, expected_freed);
+
+        assert!(!expired_path.exists());
+        assert!(!corrupt_path.exists());
+        assert!(!old_ver_path.exists());
+        assert!(note_path.exists());
+        assert!(cache.get(&valid_key).await.is_some());
+
+        // Second prune is a no-op.
+        let second = cache.prune().unwrap();
+        assert!(!second.pruned);
+        assert_eq!(second.removed_entries, 0);
+        assert_eq!(second.kept_entries, 1);
+        assert_eq!(second.freed_bytes, 0);
+    }
+
+    #[test]
+    fn format_bytes_uses_human_units() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1536), "1.5 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 / 2), "1.5 MiB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GiB");
     }
 }

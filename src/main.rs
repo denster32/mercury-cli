@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
-use mercury::cache::ResponseCache;
+use mercury::cache::{self, ResponseCache};
 use mercury::config::{self, Config};
 use mercury::conversations::{self, ConversationTurn, MAX_CONVERSATIONS};
 use mercury::init_wizard;
@@ -391,6 +391,8 @@ enum LogsAction {
 enum CacheAction {
     /// Show cache entry counts, disk usage, and TTL settings.
     Stats,
+    /// Remove expired and invalid cached response files, keeping valid entries.
+    Prune,
     /// Remove all cached response files.
     Clear,
     /// Print the resolved cache directory path.
@@ -1030,8 +1032,21 @@ fn print_report_with_json_mode(
             let (fa, fr) = tasks::diff_stats(&f.diff);
             (a + fa, r + fr)
         });
+        let total_meta = report.files.iter().filter(|f| f.meta.is_some()).count();
+        let cached_count = report
+            .files
+            .iter()
+            .filter(|f| f.meta.as_ref().is_some_and(|fm| fm.cached))
+            .count();
+        let cached_suffix = if cached_count == 0 {
+            String::new()
+        } else if cached_count == total_meta {
+            " (cached)".to_string()
+        } else {
+            format!(" ({cached_count}/{total_meta} cached)")
+        };
         ctx.stats(&format!(
-            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {} · +{added}/-{removed}",
+            "{} file(s) · {}/{}{} · {} in + {} out tok · {:.1}s · {} · +{added}/-{removed}{cached_suffix}",
             report.files.len(),
             m.provider,
             m.model,
@@ -1637,7 +1652,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 println!("{}", r.output);
             }
             ctx.stats(&format!(
-                "{}/{}{} · {} out tok · {:.1}s{} · {}{}",
+                "{}/{}{} · {} out tok · {:.1}s{} · {}{}{}",
                 r.meta.provider,
                 r.meta.model,
                 if r.meta.diffusion { " (diffusion)" } else { "" },
@@ -1652,6 +1667,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     .as_deref()
                     .map(|id| format!(" · cid {id}"))
                     .unwrap_or_default(),
+                if r.meta.cached { " (cached)" } else { "" },
             ));
             if r.truncated {
                 if let Some((path, _)) = &output_meta {
@@ -3143,7 +3159,7 @@ fn run_logs(ctx: &Ctx, args: LogsRunArgs<'_>) -> Result<u8> {
             logging_enabled: ctx.logging_enabled(),
             exists: res.exists,
             total_entries: res.total_entries,
-            matched_entries: report.total.calls as usize,
+            matched_entries: report.total.calls.saturating_add(report.total.cache_hits) as usize,
             skipped_lines: res.skipped_lines,
         };
         if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
@@ -3292,7 +3308,46 @@ fn run_cache(ctx: &Ctx, action: CacheAction) -> Result<u8> {
                     stats.expired_entries,
                     stats.invalid_entries
                 );
-                println!("size:    {} B", stats.bytes);
+                println!("size:    {}", cache::format_bytes(stats.bytes));
+            }
+        }
+        CacheAction::Prune => {
+            let report = cache.prune()?;
+            if ctx.g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": report.path,
+                        "pruned": report.pruned,
+                        "removed_entries": report.removed_entries,
+                        "removed_expired": report.removed_expired,
+                        "removed_invalid": report.removed_invalid,
+                        "kept_entries": report.kept_entries,
+                        "freed_bytes": report.freed_bytes,
+                    }))?
+                );
+            } else if report.pruned {
+                println!(
+                    "pruned {} cached response(s) ({} expired, {} invalid; {} freed; {} kept) from {}",
+                    report.removed_entries,
+                    report.removed_expired,
+                    report.removed_invalid,
+                    cache::format_bytes(report.freed_bytes),
+                    report.kept_entries,
+                    report.path
+                );
+            } else {
+                println!(
+                    "nothing to prune ({} valid {} kept in {})",
+                    report.kept_entries,
+                    if report.kept_entries == 1 {
+                        "entry"
+                    } else {
+                        "entries"
+                    },
+                    report.path
+                );
             }
         }
         CacheAction::Clear => {
@@ -3310,8 +3365,10 @@ fn run_cache(ctx: &Ctx, action: CacheAction) -> Result<u8> {
                 );
             } else if report.cleared {
                 println!(
-                    "cleared {} cached response(s) ({} B) from {}",
-                    report.removed_entries, report.freed_bytes, report.path
+                    "cleared {} cached response(s) ({}) from {}",
+                    report.removed_entries,
+                    cache::format_bytes(report.freed_bytes),
+                    report.path
                 );
             } else {
                 println!("cache is already empty ({})", report.path);
@@ -5262,6 +5319,7 @@ mod tests {
             tokens_per_sec: None,
             usage: mercury::provider::Usage::default(),
             fell_back_from: Vec::new(),
+            cached: false,
         };
         let complete = tasks::GenResult {
             output: "hello".into(),

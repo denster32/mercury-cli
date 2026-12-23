@@ -20931,6 +20931,330 @@ fn disk_cache_subcommands_path_stats_and_clear_human_and_json() {
         .code(2);
 }
 
+#[test]
+fn disk_cache_propagates_cached_flag_to_cli_stderr_json_meta_and_logs_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("prop-cache");
+    let log_file = dir.path().join("logs.jsonl");
+    let stub = Stub::start(|_, body| {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let txt = body.to_string();
+        if txt.contains("EDIT_CACHE_PROP") {
+            (200, reply("fn main() { println!(\"edited\"); }\n"))
+        } else {
+            (200, reply("generated-answer"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Live `gen` call: omits "cached" in JSON meta and omits "(cached)" on stderr.
+    let g1 = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["--cache", "--json", "gen", "GEN_PROP_PROMPT"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let g1_json: Value = serde_json::from_slice(&g1.stdout).unwrap();
+    assert!(
+        g1_json["meta"].get("cached").is_none(),
+        "live gen JSON meta must omit cached field: {g1_json}"
+    );
+    let g1_stderr = String::from_utf8_lossy(&g1.stderr);
+    assert!(
+        !g1_stderr.contains("(cached)"),
+        "live gen stderr must not show (cached): {g1_stderr}"
+    );
+    let live_latency_ms = g1_json["meta"]["latency_ms"].as_u64().unwrap();
+    let live_prompt_tokens = g1_json["meta"]["usage"]["prompt_tokens"].as_u64().unwrap();
+    let live_completion_tokens = g1_json["meta"]["usage"]["completion_tokens"]
+        .as_u64()
+        .unwrap();
+
+    // 2. Two cached `gen` hits: emit `"cached": true` in JSON meta and `(cached)` on stderr.
+    for _ in 0..2 {
+        let hit = mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["--cache", "--json", "gen", "GEN_PROP_PROMPT"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let hit_json: Value = serde_json::from_slice(&hit.stdout).unwrap();
+        assert_eq!(hit_json["meta"]["cached"], true);
+        let hit_stderr = String::from_utf8_lossy(&hit.stderr);
+        assert!(
+            hit_stderr.contains("(cached)"),
+            "cached gen stderr must include (cached): {hit_stderr}"
+        );
+    }
+
+    // 3. `mercury logs` marks cached rows with `cached`.
+    let logs_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let cached_lines = logs_human
+        .lines()
+        .filter(|line| line.contains("  cached"))
+        .count();
+    assert_eq!(
+        cached_lines, 2,
+        "expected 2 cached rows in logs:\n{logs_human}"
+    );
+
+    // 4. `mercury logs --stats --json` after 1 live call + 2 cached hits.
+    let stats_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--stats", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(stats_json["total"]["calls"], 1);
+    assert_eq!(stats_json["total"]["ok"], 1);
+    assert_eq!(stats_json["total"]["cache_hits"], 2);
+    assert_eq!(stats_json["total"]["prompt_tokens"], live_prompt_tokens);
+    assert_eq!(
+        stats_json["total"]["completion_tokens"],
+        live_completion_tokens
+    );
+    assert_eq!(stats_json["total"]["avg_latency_ms"], live_latency_ms);
+
+    let stats_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        stats_human.contains("cached"),
+        "expected cached column in logs --stats:\n{stats_human}"
+    );
+
+    // 5. `mercury edit` live vs cached: live omits `"cached"` and `(cached)`; cached shows both.
+    let target = dir.path().join("edit_prop.rs");
+    std::fs::write(&target, "fn main() {}\n").unwrap();
+    let e1 = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args([
+            "--cache",
+            "--json",
+            "edit",
+            "edit_prop.rs",
+            "-i",
+            "EDIT_CACHE_PROP",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let e1_json: Value = serde_json::from_slice(&e1.stdout).unwrap();
+    assert!(e1_json["files"][0]["meta"].get("cached").is_none());
+    assert!(!String::from_utf8_lossy(&e1.stderr).contains("(cached)"));
+
+    let e2 = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args([
+            "--cache",
+            "--json",
+            "edit",
+            "edit_prop.rs",
+            "-i",
+            "EDIT_CACHE_PROP",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let e2_json: Value = serde_json::from_slice(&e2.stdout).unwrap();
+    assert_eq!(e2_json["files"][0]["meta"]["cached"], true);
+    assert!(
+        String::from_utf8_lossy(&e2.stderr).contains("(cached)"),
+        "cached edit stderr must include (cached): {}",
+        String::from_utf8_lossy(&e2.stderr)
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn disk_cache_prune_removes_expired_and_malformed_and_formats_human_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("prune-cli-cache");
+    let big_body = "x".repeat(2048);
+    let body_clone = big_body.clone();
+    let stub = Stub::start(move |_, _| (200, reply(&body_clone)));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Populate one valid entry (>2 KiB so stats/clear show KiB).
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["--cache", "gen", "valid-prune-prompt"])
+        .assert()
+        .success();
+
+    // Add one expired entry (>1.5 KiB) and one malformed JSON file.
+    let expired_path = cache_dir.join("0000expired.json");
+    let expired_payload = serde_json::json!({
+        "version": mercury::cache::CACHE_VERSION,
+        "created_at_secs": 1,
+        "provider": "stub",
+        "model": "stub-dllm",
+        "text": "y".repeat(1600),
+        "finish_reason": "stop",
+        "prompt_tokens": 10,
+        "completion_tokens": 5
+    })
+    .to_string();
+    std::fs::write(&expired_path, &expired_payload).unwrap();
+
+    let corrupt_path = cache_dir.join("0000corrupt.json");
+    let corrupt_payload = "{malformed json";
+    std::fs::write(&corrupt_path, corrupt_payload).unwrap();
+    let expected_freed = expired_payload.len() as u64 + corrupt_payload.len() as u64;
+
+    // `mercury cache stats` shows KiB in text mode and exact integer bytes in JSON.
+    let stats_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        stats_human.contains("KiB"),
+        "expected human-readable KiB in cache stats:\n{stats_human}"
+    );
+    assert!(stats_human.contains("entries: 3 (1 valid, 1 expired, 1 invalid)"));
+
+    let stats_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "stats", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(stats_json["bytes"].as_u64().unwrap() > 3500);
+
+    // `mercury cache prune` in human mode removes expired + invalid and prints KiB freed.
+    let prune_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "prune"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        prune_human.contains("pruned 2 cached response(s)"),
+        "unexpected prune output: {prune_human}"
+    );
+    assert!(
+        prune_human.contains("1 expired, 1 invalid"),
+        "unexpected prune breakdown: {prune_human}"
+    );
+    assert!(
+        prune_human.contains("KiB freed"),
+        "expected KiB freed in prune output: {prune_human}"
+    );
+    assert!(prune_human.contains("1 kept"));
+    assert!(!expired_path.exists());
+    assert!(!corrupt_path.exists());
+
+    // Valid entry is still served from cache without calling stub again.
+    let hit = mercury(dir.path(), &cfg)
+        .env("MERCURY_CACHE_DIR", &cache_dir)
+        .args(["--cache", "--json", "gen", "valid-prune-prompt"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let hit_json: Value = serde_json::from_slice(&hit.stdout).unwrap();
+    assert_eq!(hit_json["meta"]["cached"], true);
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    // Re-add expired + corrupt to test `mercury cache prune --json` exact integer `freed_bytes`.
+    std::fs::write(&expired_path, &expired_payload).unwrap();
+    std::fs::write(&corrupt_path, corrupt_payload).unwrap();
+    let prune_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "prune", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(prune_json["ok"], true);
+    assert_eq!(prune_json["pruned"], true);
+    assert_eq!(prune_json["removed_entries"], 2);
+    assert_eq!(prune_json["removed_expired"], 1);
+    assert_eq!(prune_json["removed_invalid"], 1);
+    assert_eq!(prune_json["kept_entries"], 1);
+    assert_eq!(prune_json["freed_bytes"], expected_freed);
+
+    // Pruning when nothing is stale reports no-op.
+    let noop_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "prune"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(noop_human.contains("nothing to prune (1 valid entry kept"));
+
+    // `mercury cache clear` in human mode prints KiB for the >2 KiB entry.
+    let clear_human = String::from_utf8(
+        mercury(dir.path(), &cfg)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .args(["cache", "clear"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        clear_human.contains("KiB"),
+        "expected KiB in clear output: {clear_human}"
+    );
+}
+
 type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 struct ModelsStub {

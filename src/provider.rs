@@ -413,6 +413,9 @@ pub struct Completion {
     /// Providers that failed before this one answered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fell_back_from: Vec<String>,
+    /// True when this completion was served from the disk response cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 impl Completion {
@@ -1356,6 +1359,7 @@ impl Client {
             cost_usd: c.usage.cost_usd,
             finish_reason: c.finish_reason.clone(),
             fell_back_from: c.fell_back_from.clone(),
+            cached: c.cached,
             status: crate::logs::LogStatus::Ok,
             error: None,
             error_code: None,
@@ -1390,6 +1394,7 @@ impl Client {
             cost_usd: None,
             finish_reason: None,
             fell_back_from: ctx.fell_back_from,
+            cached: false,
             status: crate::logs::LogStatus::Error,
             error: Some(summary),
             error_code: Some(info.error_code),
@@ -1607,6 +1612,7 @@ impl Client {
                         },
                         latency_ms: 0,
                         fell_back_from: passed_over,
+                        cached: true,
                     };
                     self.log_completion(messages, &completion);
                     return Ok(completion);
@@ -2214,6 +2220,7 @@ impl Client {
             usage,
             latency_ms,
             fell_back_from: Vec::new(),
+            cached: false,
         })
     }
 
