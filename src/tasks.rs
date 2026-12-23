@@ -974,6 +974,8 @@ pub struct Meta {
     pub usage: Usage,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fell_back_from: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 impl From<&Completion> for Meta {
@@ -986,6 +988,7 @@ impl From<&Completion> for Meta {
             tokens_per_sec: c.tokens_per_sec().map(|t| (t * 10.0).round() / 10.0),
             usage: c.usage.clone(),
             fell_back_from: c.fell_back_from.clone(),
+            cached: c.cached,
         }
     }
 }
@@ -1896,6 +1899,7 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
     } else {
         None
     };
+    let cached = !completions.is_empty() && completions.iter().all(|c| c.cached);
     Meta {
         provider: first.provider.clone(),
         model: first.model.clone(),
@@ -1904,6 +1908,7 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
         tokens_per_sec,
         usage,
         fell_back_from,
+        cached,
     }
 }
 
@@ -4415,5 +4420,37 @@ fn demo() {
             !out_diff.contains("a//") && !out_diff.contains("b//"),
             "out-of-tree diff should not contain double slashes:\n{out_diff}"
         );
+    }
+
+    #[test]
+    fn aggregate_meta_sets_cached_only_when_all_completions_are_cached() {
+        let mk = |cached: bool, latency_ms: u64| Completion {
+            text: "ok".into(),
+            finish_reason: Some("stop".into()),
+            provider: "stub".into(),
+            model: "m1".into(),
+            diffusion: false,
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: Some(0.0),
+            },
+            latency_ms,
+            fell_back_from: vec![],
+            cached,
+        };
+
+        let all_cached = aggregate_meta(&[mk(true, 0), mk(true, 0)]);
+        assert!(all_cached.cached);
+        let all_cached_json = serde_json::to_value(&all_cached).unwrap();
+        assert_eq!(all_cached_json["cached"], serde_json::json!(true));
+
+        let mixed = aggregate_meta(&[mk(true, 0), mk(false, 50)]);
+        assert!(!mixed.cached);
+        let mixed_json = serde_json::to_value(&mixed).unwrap();
+        assert!(mixed_json.get("cached").is_none());
+
+        let none_cached = aggregate_meta(&[mk(false, 25), mk(false, 25)]);
+        assert!(!none_cached.cached);
     }
 }

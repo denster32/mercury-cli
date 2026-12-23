@@ -3143,7 +3143,7 @@ fn run_logs(ctx: &Ctx, args: LogsRunArgs<'_>) -> Result<u8> {
             logging_enabled: ctx.logging_enabled(),
             exists: res.exists,
             total_entries: res.total_entries,
-            matched_entries: report.total.calls as usize,
+            matched_entries: report.total.calls.saturating_add(report.total.cache_hits) as usize,
             skipped_lines: res.skipped_lines,
         };
         if diag.total_entries > 0 && diag.skipped_lines > 0 && !ctx.g.quiet && !ctx.g.json {
@@ -5262,6 +5262,7 @@ mod tests {
             tokens_per_sec: None,
             usage: mercury::provider::Usage::default(),
             fell_back_from: Vec::new(),
+            cached: false,
         };
         let complete = tasks::GenResult {
             output: "hello".into(),

@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::Provider;
 use crate::ops;
-use crate::provider::{redact_secret, ChatOptions, Completion, Message};
+use crate::provider::{redact_secret, redact_secrets, ChatOptions, Completion, Message};
 
 /// On-disk cache entry format version. Bump when the entry schema or key layout changes.
 pub const CACHE_VERSION: u32 = 1;
@@ -251,8 +251,9 @@ impl ResponseCache {
 ///
 /// Includes cache format version, provider name, redacted `base_url`, resolved
 /// `model`, `messages`, `temperature`, `max_tokens`, `stop`, `response_format`,
-/// and merged `profile` + `extra` fields. Excludes API keys, `stream`,
-/// `stream_options`, and `usage`.
+/// merged `profile` + `extra` fields, and normalized non-secret custom
+/// `provider.headers` (when non-empty). Excludes API keys, secret/auth headers,
+/// `stream`, `stream_options`, and `usage`.
 pub fn compute_cache_key(
     provider_name: &str,
     provider: &Provider,
@@ -262,10 +263,21 @@ pub fn compute_cache_key(
     client_extra: &Map<String, Value>,
 ) -> String {
     let api_key = provider.api_key();
+    let secrets = provider.secret_values();
     let base_url = redact_secret(
         crate::config::redact_url(provider.base_url.trim_end_matches('/')),
         api_key.as_deref(),
     );
+
+    let auth_header = provider.effective_auth_header();
+    let mut normalized_headers = BTreeMap::<String, String>::new();
+    for (k, v) in &provider.headers {
+        if crate::config::is_secret_key(k) || k.eq_ignore_ascii_case(auth_header) {
+            continue;
+        }
+        let redacted_value = redact_secrets(v.clone(), &secrets);
+        normalized_headers.insert(k.to_ascii_lowercase(), redacted_value);
+    }
 
     let mut merged_extra = BTreeMap::<String, Value>::new();
     for (k, v) in &provider.extra {
@@ -288,7 +300,7 @@ pub fn compute_cache_key(
 
     let temperature = opts.temperature.map(|t| if t == 0.0 { 0.0 } else { t });
 
-    let payload = json!({
+    let mut payload = json!({
         "version": CACHE_VERSION,
         "provider": provider_name,
         "base_url": base_url,
@@ -300,6 +312,12 @@ pub fn compute_cache_key(
         "response_format": opts.response_format,
         "extra": merged_extra,
     });
+    if !normalized_headers.is_empty() {
+        payload
+            .as_object_mut()
+            .expect("cache key payload is an object")
+            .insert("headers".to_string(), json!(normalized_headers));
+    }
     let canonical = canonical_json(&payload);
     sha256_hex(canonical.as_bytes())
 }
@@ -567,6 +585,107 @@ mod tests {
         assert_ne!(k1, k4, "extra field must alter cache key");
     }
 
+    #[test]
+    fn cache_key_hashes_normalized_non_secret_headers_and_excludes_secrets() {
+        let msgs = [Message::user("hello")];
+        let opts = ChatOptions::default();
+
+        let base_provider = stub_provider("https://example.com/v1");
+        let base_key = compute_cache_key("stub", &base_provider, &msgs, &opts, None, &Map::new());
+
+        // Non-secret custom header changes the cache key.
+        let mut p_tenant_a = base_provider.clone();
+        p_tenant_a
+            .headers
+            .insert("X-Tenant".into(), "tenant-a".into());
+        let key_a = compute_cache_key("stub", &p_tenant_a, &msgs, &opts, None, &Map::new());
+        assert_ne!(
+            base_key, key_a,
+            "adding a non-secret custom header must change the cache key"
+        );
+
+        // Changing header value changes the cache key.
+        let mut p_tenant_b = base_provider.clone();
+        p_tenant_b
+            .headers
+            .insert("X-Tenant".into(), "tenant-b".into());
+        let key_b = compute_cache_key("stub", &p_tenant_b, &msgs, &opts, None, &Map::new());
+        assert_ne!(
+            key_a, key_b,
+            "different non-secret header values must produce distinct cache keys"
+        );
+
+        // Header name casing does not change the cache key.
+        let mut p_tenant_a_lower = base_provider.clone();
+        p_tenant_a_lower
+            .headers
+            .insert("x-tenant".into(), "tenant-a".into());
+        let key_a_lower =
+            compute_cache_key("stub", &p_tenant_a_lower, &msgs, &opts, None, &Map::new());
+        assert_eq!(
+            key_a, key_a_lower,
+            "header name casing must normalize to the same cache key"
+        );
+
+        // Secret headers and effective auth_header are excluded; when no non-secret
+        // headers remain, the cache key matches the no-headers baseline exactly.
+        let mut p_secrets_only = base_provider.clone();
+        p_secrets_only.auth_header = Some("X-Gateway-Key".into());
+        p_secrets_only
+            .headers
+            .insert("Authorization".into(), "Bearer secret-one".into());
+        p_secrets_only
+            .headers
+            .insert("X-Api-Key".into(), "secret-two".into());
+        p_secrets_only
+            .headers
+            .insert("X-Gateway-Key".into(), "custom-auth-secret".into());
+        let key_secrets_only =
+            compute_cache_key("stub", &p_secrets_only, &msgs, &opts, None, &Map::new());
+        assert_eq!(
+            base_key, key_secrets_only,
+            "secret and auth headers must be excluded and preserve baseline cache key"
+        );
+
+        // Secret headers alongside a non-secret header do not alter the key.
+        let mut p_mixed = p_tenant_a.clone();
+        p_mixed
+            .headers
+            .insert("X-Auth-Token".into(), "tok-super-secret".into());
+        let key_mixed = compute_cache_key("stub", &p_mixed, &msgs, &opts, None, &Map::new());
+        assert_eq!(
+            key_a, key_mixed,
+            "secret headers must not perturb cache keys with non-secret headers"
+        );
+
+        // provider.api_key() embedded inside a non-secret header value is redacted
+        // so key rotation does not leak secrets into key inputs or split the cache.
+        let env_var = "MERCURY_TEST_CACHE_HDR_API_KEY";
+        let mut p_with_key_1 = base_provider.clone();
+        p_with_key_1.api_key_env = Some(env_var.into());
+        p_with_key_1
+            .headers
+            .insert("X-Routing".into(), "tenant-a:sk-secret-alpha-1111".into());
+        std::env::set_var(env_var, "sk-secret-alpha-1111");
+        let key_redacted_1 =
+            compute_cache_key("stub", &p_with_key_1, &msgs, &opts, None, &Map::new());
+
+        let mut p_with_key_2 = base_provider.clone();
+        p_with_key_2.api_key_env = Some(env_var.into());
+        p_with_key_2
+            .headers
+            .insert("X-Routing".into(), "tenant-a:sk-secret-beta-2222".into());
+        std::env::set_var(env_var, "sk-secret-beta-2222");
+        let key_redacted_2 =
+            compute_cache_key("stub", &p_with_key_2, &msgs, &opts, None, &Map::new());
+        std::env::remove_var(env_var);
+
+        assert_eq!(
+            key_redacted_1, key_redacted_2,
+            "api_key embedded in a non-secret header value must be redacted before hashing"
+        );
+    }
+
     #[tokio::test]
     async fn cache_put_get_ttl_corruption_and_permissions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -586,6 +705,7 @@ mod tests {
             },
             latency_ms: 42,
             fell_back_from: vec![],
+            cached: false,
         };
 
         let key = sha256_hex(b"test-key");

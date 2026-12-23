@@ -20931,6 +20931,201 @@ fn disk_cache_subcommands_path_stats_and_clear_human_and_json() {
         .code(2);
 }
 
+#[test]
+fn disk_cache_key_separates_non_secret_custom_headers_and_sets_cached_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("tenant-cache");
+    let log_file = dir.path().join("requests.jsonl");
+    let stub = Stub::start(|_, n| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        (200, reply(&format!("tenant-resp-{n}")))
+    });
+
+    let write_tenant_cfg = |name: &str, tenant: &str| {
+        let p = dir.path().join(name);
+        std::fs::write(
+            &p,
+            format!(
+                r#"default = "stub"
+fallback = ["stub"]
+[cache]
+enabled = true
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+price_in_per_mtok = 1.0
+price_out_per_mtok = 2.0
+[providers.stub.headers]
+X-Tenant = "{tenant}"
+"#,
+                stub.url
+            ),
+        )
+        .unwrap();
+        p
+    };
+    let cfg_a = write_tenant_cfg("tenant_a.toml", "tenant-a");
+    let cfg_b = write_tenant_cfg("tenant_b.toml", "tenant-b");
+
+    // 1. Live call for tenant-a: omits `meta.cached`.
+    let r_a1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg_a)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["--json", "gen", "same prompt"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r_a1["output"], "tenant-resp-1");
+    assert!(
+        r_a1["meta"].get("cached").is_none(),
+        "live call must omit meta.cached: {r_a1}"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+
+    // 2. Changing X-Tenant to tenant-b must miss the cache and issue a live request.
+    let r_b1: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg_b)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["--json", "gen", "same prompt"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r_b1["output"], "tenant-resp-2");
+    assert!(
+        r_b1["meta"].get("cached").is_none(),
+        "live tenant-b call must omit meta.cached: {r_b1}"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    {
+        let hdrs = stub.headers.lock().unwrap();
+        assert_eq!(
+            hdrs[0].get("x-tenant").map(String::as_str),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            hdrs[1].get("x-tenant").map(String::as_str),
+            Some("tenant-b")
+        );
+    }
+
+    // 3. Replaying tenant-a hits the disk cache and sets `meta.cached = true`.
+    let r_a2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg_a)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["--json", "gen", "same prompt"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r_a2["output"], "tenant-resp-1");
+    assert_eq!(r_a2["meta"]["cached"], json!(true));
+    assert_eq!(r_a2["meta"]["latency_ms"], json!(0));
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    // 4. Replaying tenant-b hits tenant-b's own cache entry.
+    let r_b2: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg_b)
+            .env("MERCURY_CACHE_DIR", &cache_dir)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["--json", "gen", "same prompt"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(r_b2["output"], "tenant-resp-2");
+    assert_eq!(r_b2["meta"]["cached"], json!(true));
+    assert_eq!(stub.requests.lock().unwrap().len(), 2);
+
+    // 5. Inspect requests.jsonl: live entries omit `cached`; cache hits set `cached: true`.
+    let raw_logs = std::fs::read_to_string(&log_file).unwrap();
+    let entries: Vec<Value> = raw_logs
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 4);
+    assert!(entries[0].get("cached").is_none());
+    assert!(entries[1].get("cached").is_none());
+    assert_eq!(entries[2]["cached"], json!(true));
+    assert_eq!(entries[3]["cached"], json!(true));
+
+    let live_lat_0 = entries[0]["latency_ms"].as_u64().unwrap();
+    let live_lat_1 = entries[1]["latency_ms"].as_u64().unwrap();
+    assert!(live_lat_0 >= 10 && live_lat_1 >= 10);
+    let expected_avg_lat = (live_lat_0 + live_lat_1) / 2;
+
+    // 6. `mercury logs` human output annotates cached rows with `[cached]`.
+    let logs_human = String::from_utf8(
+        mercury(dir.path(), &cfg_a)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        logs_human.matches("[cached]").count(),
+        2,
+        "expected 2 cached rows in human logs:\n{logs_human}"
+    );
+
+    // 7. `mercury --json logs --stats` separates cache_hits from live calls, tokens, and latency.
+    let stats_json: Value = serde_json::from_slice(
+        &mercury(dir.path(), &cfg_a)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["--json", "logs", "--stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(stats_json["ok"], true);
+    assert_eq!(stats_json["total_entries"], 4);
+    assert_eq!(stats_json["total"]["calls"], 2);
+    assert_eq!(stats_json["total"]["ok"], 2);
+    assert_eq!(stats_json["total"]["errors"], 0);
+    assert_eq!(stats_json["total"]["cache_hits"], 2);
+    assert_eq!(stats_json["total"]["prompt_tokens"], 200);
+    assert_eq!(stats_json["total"]["completion_tokens"], 100);
+    assert_eq!(stats_json["total"]["avg_latency_ms"], expected_avg_lat);
+    assert_eq!(stats_json["providers"][0]["cache_hits"], 2);
+    assert_eq!(stats_json["providers"][0]["calls"], 2);
+
+    // 8. `mercury logs --stats` human output shows `cache_hits`.
+    let stats_human = String::from_utf8(
+        mercury(dir.path(), &cfg_a)
+            .env("MERCURY_LOG_FILE", &log_file)
+            .args(["logs", "--stats"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        stats_human.contains("cache_hits"),
+        "expected cache_hits column in stats table:\n{stats_human}"
+    );
+}
+
 type RecordedModelRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
 struct ModelsStub {

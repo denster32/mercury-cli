@@ -1579,6 +1579,7 @@ fn merge_meta(existing: &mut Option<Meta>, next: Meta) {
             acc.provider = next.provider;
             acc.model = next.model;
             acc.diffusion = next.diffusion;
+            acc.cached = acc.cached && next.cached;
             for p in next.fell_back_from {
                 if !acc.fell_back_from.contains(&p) {
                     acc.fell_back_from.push(p);
@@ -6625,5 +6626,33 @@ fn demo() {
             .as_deref()
             .is_some_and(|e| e.contains("SIGTERM")));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn merge_meta_keeps_cached_true_only_when_every_meta_is_cached() {
+        let mk = |cached: bool, latency_ms: u64| Meta {
+            provider: "stub".into(),
+            model: "m1".into(),
+            diffusion: false,
+            latency_ms,
+            tokens_per_sec: None,
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cost_usd: Some(0.0),
+            },
+            fell_back_from: vec![],
+            cached,
+        };
+
+        let mut acc = None;
+        merge_meta(&mut acc, mk(true, 0));
+        assert!(acc.as_ref().unwrap().cached);
+        merge_meta(&mut acc, mk(true, 0));
+        assert!(acc.as_ref().unwrap().cached);
+        merge_meta(&mut acc, mk(false, 30));
+        assert!(!acc.as_ref().unwrap().cached);
+        merge_meta(&mut acc, mk(true, 0));
+        assert!(!acc.as_ref().unwrap().cached);
     }
 }
