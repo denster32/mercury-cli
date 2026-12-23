@@ -17214,6 +17214,173 @@ mod signal_shutdown_tests {
             "config file should not be written when init is interrupted"
         );
     }
+
+    #[test]
+    fn sigterm_during_models_and_providers_models_aborts_slow_http_under_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        let stub = Stub::start_concurrent(move |_, _| {
+            let _ = hit_tx.lock().unwrap().send(());
+            thread::sleep(Duration::from_secs(30));
+            (200, json!({"object": "list", "data": []}))
+        });
+        let cfg = stub_config(dir.path(), &stub.url);
+
+        for args in [
+            vec!["models", "-p", "stub", "--json"],
+            vec!["providers", "--models", "--json"],
+        ] {
+            let mut child = mercury_std(dir.path(), &cfg)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            hit_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            let t0 = Instant::now();
+            // SAFETY: sending SIGTERM to the spawned mercury child process.
+            assert_eq!(
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+                0
+            );
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(143), "unexpected exit for {args:?}");
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "{args:?} took {:?} to exit after SIGTERM",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn sigterm_during_bench_aborts_slow_http_under_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        let stub = Stub::start_concurrent(move |_, n| {
+            let _ = hit_tx.lock().unwrap().send(n);
+            if n == 1 {
+                return (
+                    200,
+                    reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+                );
+            }
+            thread::sleep(Duration::from_secs(30));
+            (
+                200,
+                reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"),
+            )
+        });
+        let cfg = stub_config(dir.path(), &stub.url);
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["bench", "-p", "stub", "--runs", "2", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        assert_eq!(hit_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+        assert_eq!(hit_rx.recv_timeout(Duration::from_secs(10)).unwrap(), 2);
+
+        let t0 = Instant::now();
+        // SAFETY: sending SIGTERM to the spawned mercury bench child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(143));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "bench took {:?} to exit after SIGTERM",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn sigterm_and_sigint_during_edit_and_batch_confirm_in_pty_exit_promptly_without_writing() {
+        use std::os::fd::AsRawFd;
+
+        for (sig, expected_code) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
+            // 1. mercury edit --confirm
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target.txt");
+            std::fs::write(&target, "original\n").unwrap();
+            let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+            let cfg = stub_config(dir.path(), &stub.url);
+            let (master, slave) = open_pty_pair();
+
+            let mut edit_child = mercury_std(dir.path(), &cfg)
+                .args(["edit", "target.txt", "-i", "update", "--confirm"])
+                .stdin(Stdio::from(slave.try_clone().unwrap()))
+                .stdout(Stdio::from(slave.try_clone().unwrap()))
+                .stderr(Stdio::from(slave.try_clone().unwrap()))
+                .spawn()
+                .unwrap();
+
+            wait_for_pty_output(master.as_raw_fd(), "[y/N/a/q] ");
+
+            let t0 = Instant::now();
+            // SAFETY: sending signal to the spawned mercury edit --confirm child process.
+            assert_eq!(
+                unsafe { libc::kill(edit_child.id() as libc::pid_t, sig) },
+                0
+            );
+            let status = edit_child.wait().unwrap();
+            assert_eq!(status.code(), Some(expected_code));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "edit --confirm took {:?} to exit after signal {sig}",
+                t0.elapsed()
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+            assert_no_mercury_tmp_files(dir.path());
+
+            // 2. mercury batch --confirm
+            let batch_file = dir.path().join("jobs.jsonl");
+            std::fs::write(
+                &batch_file,
+                format!(
+                    "{}\n",
+                    json!({"id": "j1", "op": "edit", "file": "target.txt", "instruction": "update"})
+                ),
+            )
+            .unwrap();
+            let (master_b, slave_b) = open_pty_pair();
+
+            let mut batch_child = mercury_std(dir.path(), &cfg)
+                .args(["batch", batch_file.to_str().unwrap(), "--confirm"])
+                .stdin(Stdio::from(slave_b.try_clone().unwrap()))
+                .stdout(Stdio::from(slave_b.try_clone().unwrap()))
+                .stderr(Stdio::from(slave_b.try_clone().unwrap()))
+                .spawn()
+                .unwrap();
+
+            wait_for_pty_output(master_b.as_raw_fd(), "[y/N/a/q] ");
+
+            let t1 = Instant::now();
+            // SAFETY: sending signal to the spawned mercury batch --confirm child process.
+            assert_eq!(
+                unsafe { libc::kill(batch_child.id() as libc::pid_t, sig) },
+                0
+            );
+            let status = batch_child.wait().unwrap();
+            assert_eq!(status.code(), Some(expected_code));
+            assert!(
+                t1.elapsed() < Duration::from_secs(1),
+                "batch --confirm took {:?} to exit after signal {sig}",
+                t1.elapsed()
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+            assert_no_mercury_tmp_files(dir.path());
+        }
+    }
 }
 
 #[cfg(unix)]

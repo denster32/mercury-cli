@@ -2227,6 +2227,7 @@ impl Client {
         name: &str,
         provider: &Provider,
     ) -> Result<ModelList, ProviderError> {
+        self.check_shutdown()?;
         let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(20));
         let started = Instant::now();
@@ -2241,7 +2242,7 @@ impl Client {
             provider,
             api_key.as_deref(),
         );
-        let resp = match req.send().await {
+        let resp = match self.or_shutdown(req.send()).await? {
             Ok(resp) => resp,
             Err(e) => {
                 let err = ProviderError::Connect {
@@ -2263,7 +2264,7 @@ impl Client {
         self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
         if !resp.status().is_success() {
             let wait = retry_after(&resp);
-            let text = resp.text().await.unwrap_or_default();
+            let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
             let redacted_raw = redact_secrets(text, &secrets);
             let error_body = summarize_http_body(&redacted_raw, &secrets);
             if self.verbose {
@@ -2283,14 +2284,17 @@ impl Client {
                 retry_after_ms: wait.map(|d| d.as_millis() as u64),
             });
         }
-        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
-            provider: name.into(),
-            base_url: crate::config::redact_url(&provider.base_url),
-            detail: redact_secret(
-                collapse_whitespace(&e.without_url().to_string()),
-                api_key.as_deref(),
-            ),
-        })?;
+        let bytes =
+            self.or_shutdown(resp.bytes())
+                .await?
+                .map_err(|e| ProviderError::Malformed {
+                    provider: name.into(),
+                    base_url: crate::config::redact_url(&provider.base_url),
+                    detail: redact_secret(
+                        collapse_whitespace(&e.without_url().to_string()),
+                        api_key.as_deref(),
+                    ),
+                })?;
         let parsed: ModelsResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
                 provider: name.into(),
@@ -4740,6 +4744,60 @@ mod tests {
         let pbad = stub_provider(&url_bad);
         let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
         assert!(matches!(err_bad, ProviderError::Malformed { .. }));
+    }
+
+    #[tokio::test]
+    async fn list_models_cancels_on_shutdown_before_and_during_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Pre-signaled shutdown returns Cancelled immediately without sending a request.
+        let (tx_pre, rx_pre) = tokio::sync::watch::channel(Some(143u8));
+        let p_pre = stub_provider("http://127.0.0.1:1/v1");
+        let client_pre = Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(rx_pre));
+        let err_pre = client_pre.list_models("pre", &p_pre).await.unwrap_err();
+        assert!(matches!(err_pre, ProviderError::Cancelled { signal: 143 }));
+        drop(tx_pre);
+
+        // 2. Shutdown firing while GET /models is blocked aborts promptly with Cancelled.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = seen_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let provider = stub_provider(&format!("http://{addr}/v1"));
+        let client = Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(rx));
+
+        let fire = tokio::spawn(async move {
+            seen_rx.await.unwrap();
+            let _ = tx.send(Some(143u8));
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.list_models("slow", &provider),
+        )
+        .await
+        .expect("list_models should cancel promptly on shutdown")
+        .unwrap_err();
+        fire.await.unwrap();
+
+        assert!(matches!(err, ProviderError::Cancelled { signal: 143 }));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "list_models took {:?} to cancel",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

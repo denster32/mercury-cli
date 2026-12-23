@@ -37,6 +37,7 @@ pub struct BenchOptions {
     pub runs: u32,
     pub verbose: bool,
     pub concurrency: usize,
+    pub shutdown: Option<crate::ops::ShutdownRx>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -128,7 +129,8 @@ async fn probe_provider(
         ledger,
         &opts.extra,
         applied_profile.as_deref(),
-    );
+    )
+    .with_shutdown(opts.shutdown.clone());
     client.verbose = opts.verbose;
 
     let messages = [Message::system(BENCH_SYSTEM), Message::user(BENCH_PROMPT)];
@@ -140,6 +142,11 @@ async fn probe_provider(
     let (mut latencies, mut tps_samples) = (Vec::new(), Vec::new());
     let (mut usage, mut any_truncated, mut all_quality) = (Usage::default(), false, true);
     for _ in 0..opts.runs {
+        if let Some(signal) = crate::ops::shutdown_signal(opts.shutdown.as_ref()) {
+            row.status = "error".into();
+            row.detail = Some(crate::provider::ProviderError::Cancelled { signal }.to_string());
+            break;
+        }
         match client.chat(&messages, &chat_opts).await {
             Ok(c) => {
                 let trunc = c.truncated();
@@ -414,5 +421,101 @@ mod tests {
         assert!(lines[3].contains("down-model"));
         assert!(!lines[3].contains("error (0/3)"));
         assert!(lines[3].contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn run_bench_cancels_inflight_and_skips_remaining_runs_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let (second_seen_tx, second_seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut second_tx = Some(second_seen_tx);
+            for attempt in 1..=3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if attempt == 1 {
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": "```rust\npub fn sum_pair(a: i32, b: i32) -> i32 {\n    a + b\n}\n```"
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    if let Some(tx) = second_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let cfg_toml = format!(
+            "default = \"local\"\n\n[providers.local]\nbase_url = \"http://{addr}/v1\"\nmodel = \"test-model\"\ndiffusion = false\ntimeout_secs = 30\n"
+        );
+        let cfg = Config::from_file(toml::from_str(&cfg_toml).unwrap(), Vec::new()).unwrap();
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let opts = BenchOptions {
+            provider: Some("local".into()),
+            model: None,
+            profile: None,
+            extra: serde_json::Map::new(),
+            temperature: Some(0.0),
+            max_cost: None,
+            runs: 3,
+            verbose: false,
+            concurrency: 1,
+            shutdown: Some(rx),
+        };
+
+        let fire = tokio::spawn(async move {
+            second_seen_rx.await.unwrap();
+            let _ = tx.send(Some(143u8));
+        });
+
+        let started = Instant::now();
+        let report = tokio::time::timeout(Duration::from_secs(2), run_bench(&cfg, &opts))
+            .await
+            .expect("run_bench should cancel promptly on shutdown")
+            .unwrap();
+        fire.await.unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "run_bench took {:?} to cancel",
+            started.elapsed()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "third run must be skipped");
+        assert!(!report.ok);
+        assert_eq!(report.providers.len(), 1);
+        assert_eq!(report.providers[0].completed_runs, 1);
+        assert_eq!(report.providers[0].status, "error");
+        assert!(report.providers[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("SIGTERM")));
     }
 }

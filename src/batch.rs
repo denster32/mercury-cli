@@ -471,6 +471,34 @@ where
     F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
     P: FnMut(ProgressEvent),
 {
+    run_with_confirm_async_with_progress(
+        client,
+        jobs,
+        opts,
+        move |entries| {
+            let selected = confirm(entries);
+            Box::pin(std::future::ready(selected))
+        },
+        on_progress,
+    )
+    .await
+}
+
+/// Like [`run_with_confirm_with_progress`], awaiting an async `confirm`
+/// callback so interactive callers can race prompts against shutdown signals.
+pub async fn run_with_confirm_async_with_progress<F, P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    confirm: F,
+    on_progress: Option<P>,
+) -> BatchReport
+where
+    F: for<'a> FnOnce(
+        &'a [(&'a Path, &'a FileReport)],
+    ) -> futures::future::LocalBoxFuture<'a, Vec<bool>>,
+    P: FnMut(ProgressEvent),
+{
     let gen_opts = RunOptions {
         write: false,
         check_duplicates: true,
@@ -499,16 +527,20 @@ where
                     JobOutcome::Json(_) => None,
                 })
                 .collect();
-            confirm(&readonly)
+            confirm(&readonly).await
         };
-        let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
-            .iter_mut()
-            .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
-                JobOutcome::Json(_) => None,
-            })
-            .collect();
-        ops::commit_selected_writes(&mut entries, &selected, opts).await
+        if ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
+            None
+        } else {
+            let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
+                .iter_mut()
+                .filter_map(|outcome| match outcome {
+                    JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
+                    JobOutcome::Json(_) => None,
+                })
+                .collect();
+            ops::commit_selected_writes(&mut entries, &selected, opts).await
+        }
     };
 
     BatchReport {
