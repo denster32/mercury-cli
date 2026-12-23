@@ -20940,11 +20940,19 @@ struct ModelsStub {
 
 impl ModelsStub {
     fn start(status: u16, body: Value) -> Self {
+        Self::start_with_headers(status, &[], body)
+    }
+
+    fn start_with_headers(status: u16, headers: &[(&str, &str)], body: Value) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
         let seen_bg = seen.clone();
         let text = body.to_string();
+        let extra_headers: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -20971,7 +20979,7 @@ impl ModelsStub {
                 let reason = if status == 200 { "OK" } else { "ERR" };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{text}",
                     text.len()
                 );
             }
@@ -21262,6 +21270,322 @@ fn providers_default_is_offline_and_models_flag_fetches_live_models() {
         human_stdout.contains("models: alt-model, stub-dllm*"),
         "expected live models summary in stdout, got: {human_stdout}"
     );
+}
+
+#[test]
+fn models_and_providers_models_preserve_error_info_and_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = ModelsStub::start(200, json!({ "data": [{ "id": "good-model" }] }));
+    let err401 = ModelsStub::start(401, json!({ "error": { "message": "Invalid API key" } }));
+    let err500 = ModelsStub::start_with_headers(
+        500,
+        &[("Retry-After", "5")],
+        json!({ "error": { "message": "upstream overloaded" } }),
+    );
+    let unready_stub = ModelsStub::start(200, json!({ "data": [{ "id": "unused" }] }));
+
+    let mixed_cfg = dir.path().join("mixed.toml");
+    std::fs::write(
+        &mixed_cfg,
+        format!(
+            r#"default = "auto"
+fallback = ["good", "auth_bad", "srv_retry", "missing_auth"]
+
+[providers.good]
+base_url = "{}"
+model = "good-model"
+
+[providers.auth_bad]
+base_url = "{}"
+model = "m-auth"
+
+[providers.srv_retry]
+base_url = "{}"
+model = "m-srv"
+
+[providers.missing_auth]
+base_url = "{}"
+model = "m-unready"
+api_key_env = "MERCURY_CLI_TEST_UNSET_KEY"
+"#,
+            good.url, err401.url, err500.url, unready_stub.url
+        ),
+    )
+    .unwrap();
+
+    // 1. Offline `mercury --json providers` stays network-free, ok: true, exit 0.
+    let offline = mercury(dir.path(), &mixed_cfg)
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "providers"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(good.hits(), 0);
+    assert_eq!(err401.hits(), 0);
+    assert_eq!(err500.hits(), 0);
+    let offline_v: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(offline_v["ok"], true);
+    assert!(offline_v.get("error_code").is_none());
+    assert!(offline_v.get("retryable").is_none());
+
+    // 2. `mercury --json models -p auth_bad` -> HTTP 401 structured ErrorInfo, exit 1.
+    let m401 = mercury(dir.path(), &mixed_cfg)
+        .args(["--json", "models", "-p", "auth_bad"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let m401_v: Value = serde_json::from_slice(&m401.stdout).unwrap();
+    assert_eq!(m401_v["ok"], false);
+    assert_eq!(m401_v["error_code"], "auth_failed");
+    assert_eq!(m401_v["retryable"], false);
+    assert_eq!(m401_v["http_status"], 401);
+    assert_eq!(m401_v["provider"], "auth_bad");
+    assert!(m401_v.get("retry_after_ms").is_none());
+    let row401 = &m401_v["providers"][0];
+    assert_eq!(row401["status"], "error");
+    assert!(row401["error"].as_str().unwrap().contains("401"));
+    assert!(row401["detail"].as_str().unwrap().contains("401"));
+    assert_eq!(row401["error_code"], "auth_failed");
+    assert_eq!(row401["retryable"], false);
+    assert_eq!(row401["http_status"], 401);
+    assert!(row401.get("retry_after_ms").is_none());
+    assert!(
+        row401.get("provider").is_none(),
+        "provider row must not duplicate `provider`: {row401}"
+    );
+
+    // 3. `mercury --json models -p srv_retry` -> HTTP 500 + Retry-After: 5, exit 1.
+    let m500 = mercury(dir.path(), &mixed_cfg)
+        .args(["--json", "models", "-p", "srv_retry"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let m500_v: Value = serde_json::from_slice(&m500.stdout).unwrap();
+    assert_eq!(m500_v["ok"], false);
+    assert_eq!(m500_v["error_code"], "server_error");
+    assert_eq!(m500_v["retryable"], true);
+    assert_eq!(m500_v["http_status"], 500);
+    assert_eq!(m500_v["retry_after_ms"], 5000);
+    assert_eq!(m500_v["provider"], "srv_retry");
+    let row500 = &m500_v["providers"][0];
+    assert_eq!(row500["error_code"], "server_error");
+    assert_eq!(row500["retryable"], true);
+    assert_eq!(row500["http_status"], 500);
+    assert_eq!(row500["retry_after_ms"], 5000);
+    assert!(row500.get("provider").is_none());
+
+    // 4. `mercury --json models` partial failure -> exit 4, aggregated top-level ErrorInfo prefers retryable.
+    let m_partial = mercury(dir.path(), &mixed_cfg)
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "models"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let mp_v: Value = serde_json::from_slice(&m_partial.stdout).unwrap();
+    assert_eq!(mp_v["ok"], false);
+    assert_eq!(mp_v["error_code"], "server_error");
+    assert_eq!(mp_v["retryable"], true);
+    assert_eq!(mp_v["http_status"], 500);
+    assert_eq!(mp_v["retry_after_ms"], 5000);
+    assert_eq!(mp_v["provider"], "srv_retry");
+
+    // 5. `mercury --json models -p missing_auth` (only unready) -> exit 1, provider_not_configured.
+    let m_unready = mercury(dir.path(), &mixed_cfg)
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .args(["--json", "models", "-p", "missing_auth"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let mu_v: Value = serde_json::from_slice(&m_unready.stdout).unwrap();
+    assert_eq!(mu_v["ok"], false);
+    assert_eq!(mu_v["error_code"], "provider_not_configured");
+    assert_eq!(mu_v["retryable"], false);
+    assert!(mu_v.get("http_status").is_none());
+    assert!(mu_v.get("retry_after_ms").is_none());
+    assert!(mu_v.get("provider").is_none());
+    assert_eq!(unready_stub.hits(), 0);
+
+    // 6. `mercury --json providers --models` partial failure -> exit 4, ok: false, structured row + top-level ErrorInfo.
+    let pm_partial = mercury(dir.path(), &mixed_cfg)
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "providers", "--models"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let pmp_v: Value = serde_json::from_slice(&pm_partial.stdout).unwrap();
+    assert_eq!(pmp_v["ok"], false);
+    assert_eq!(pmp_v["error_code"], "server_error");
+    assert_eq!(pmp_v["retryable"], true);
+    assert_eq!(pmp_v["http_status"], 500);
+    assert_eq!(pmp_v["retry_after_ms"], 5000);
+    assert_eq!(pmp_v["provider"], "srv_retry");
+    fn find_prov<'a>(v: &'a Value, name: &str) -> &'a Value {
+        v["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name} in {v}"))
+    }
+    let p_auth = find_prov(&pmp_v, "auth_bad");
+    assert_eq!(p_auth["models_status"], "error");
+    assert!(p_auth["models_error"].as_str().unwrap().contains("401"));
+    assert!(p_auth["models_detail"].as_str().unwrap().contains("401"));
+    assert_eq!(p_auth["error_code"], "auth_failed");
+    assert_eq!(p_auth["retryable"], false);
+    assert_eq!(p_auth["http_status"], 401);
+    assert!(p_auth.get("retry_after_ms").is_none());
+    assert!(p_auth.get("provider").is_none());
+    let p_srv = find_prov(&pmp_v, "srv_retry");
+    assert_eq!(p_srv["models_status"], "error");
+    assert_eq!(p_srv["error_code"], "server_error");
+    assert_eq!(p_srv["retryable"], true);
+    assert_eq!(p_srv["http_status"], 500);
+    assert_eq!(p_srv["retry_after_ms"], 5000);
+    assert!(p_srv.get("provider").is_none());
+
+    // 7. `mercury --json providers --models` when every live probe fails -> exit 1, ok: false.
+    let all_fail_cfg = dir.path().join("all_fail.toml");
+    std::fs::write(
+        &all_fail_cfg,
+        format!(
+            r#"default = "auth_bad"
+fallback = ["auth_bad"]
+
+[providers.auth_bad]
+base_url = "{}"
+model = "m-auth"
+"#,
+            err401.url
+        ),
+    )
+    .unwrap();
+    let pm_fail = mercury(dir.path(), &all_fail_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "providers", "--models"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let pmf_v: Value = serde_json::from_slice(&pm_fail.stdout).unwrap();
+    assert_eq!(pmf_v["ok"], false);
+    assert_eq!(pmf_v["error_code"], "auth_failed");
+    assert_eq!(pmf_v["retryable"], false);
+    assert_eq!(pmf_v["http_status"], 401);
+    assert_eq!(pmf_v["provider"], "auth_bad");
+
+    // 8. `mercury --json providers --models` with zero ready providers -> exit 0, ok: true, no error_code.
+    let unready_only_cfg = dir.path().join("unready_only.toml");
+    std::fs::write(
+        &unready_only_cfg,
+        format!(
+            r#"default = "missing_auth"
+fallback = ["missing_auth"]
+
+[providers.missing_auth]
+base_url = "{}"
+model = "m-unready"
+api_key_env = "MERCURY_CLI_TEST_UNSET_KEY"
+"#,
+            unready_stub.url
+        ),
+    )
+    .unwrap();
+    let pm_unready = mercury(dir.path(), &unready_only_cfg)
+        .env_remove("MERCURY_CLI_TEST_UNSET_KEY")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "providers", "--models"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pmu_v: Value = serde_json::from_slice(&pm_unready.stdout).unwrap();
+    assert_eq!(pmu_v["ok"], true);
+    assert!(pmu_v.get("error_code").is_none());
+    assert!(pmu_v.get("retryable").is_none());
+    assert_eq!(unready_stub.hits(), 0);
+}
+
+#[test]
+fn doctor_json_preserves_structured_error_info_on_failed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_fail = Stub::start(|_, _| (401, json!({"error": {"message": "Bad token"}})));
+    let srv_fail = ModelsStub::start_with_headers(
+        500,
+        &[("Retry-After", "5")],
+        json!({"error": {"message": "server busy"}}),
+    );
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "auto"
+fallback = ["auth_bad", "srv_retry"]
+
+[providers.auth_bad]
+base_url = "{}"
+model = "m-auth"
+api_key_env = "MERCURY_TEST_DOC_KEY"
+
+[providers.srv_retry]
+base_url = "{}"
+model = "m-srv"
+"#,
+            auth_fail.url, srv_fail.url
+        ),
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_DOC_KEY", "sk-doc-test-key")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["--json", "doctor"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    let providers = v["providers"].as_array().unwrap();
+    let find_p = |name: &str| {
+        providers
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name} in {v}"))
+    };
+    let auth_row = find_p("auth_bad");
+    assert_eq!(auth_row["status"], "error");
+    assert!(auth_row["detail"].as_str().unwrap().contains("401"));
+    assert_eq!(auth_row["error_code"], "auth_failed");
+    assert_eq!(auth_row["retryable"], false);
+    assert_eq!(auth_row["http_status"], 401);
+    assert!(auth_row.get("retry_after_ms").is_none());
+    assert!(
+        auth_row.get("provider").is_none(),
+        "doctor row must not duplicate `provider`: {auth_row}"
+    );
+
+    let srv_row = find_p("srv_retry");
+    assert_eq!(srv_row["status"], "error");
+    assert!(srv_row["detail"].as_str().unwrap().contains("500"));
+    assert_eq!(srv_row["error_code"], "server_error");
+    assert_eq!(srv_row["retryable"], true);
+    assert_eq!(srv_row["http_status"], 500);
+    assert_eq!(srv_row["retry_after_ms"], 5000);
+    assert!(srv_row.get("provider").is_none());
 }
 
 #[test]

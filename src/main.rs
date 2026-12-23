@@ -2012,7 +2012,21 @@ enum ProviderModelsStatus {
     },
     Error {
         detail: String,
+        error_info: ErrorInfo,
     },
+}
+
+/// Attach structured `ErrorInfo` fields onto a per-provider JSON row without
+/// duplicating `provider` (rows already carry `"name"`).
+fn insert_provider_row_error_info(row: &mut Value, info: &ErrorInfo) {
+    row["error_code"] = json!(info.error_code);
+    row["retryable"] = json!(info.retryable);
+    if let Some(status) = info.http_status {
+        row["http_status"] = json!(status);
+    }
+    if let Some(retry_after_ms) = info.retry_after_ms {
+        row["retry_after_ms"] = json!(retry_after_ms);
+    }
 }
 
 fn matches_model_queries(model_id: &str, queries: &[String]) -> bool {
@@ -2049,6 +2063,7 @@ async fn probe_provider_models(
                         latency_ms: list.latency_ms,
                     },
                     Err(e) => ProviderModelsStatus::Error {
+                        error_info: ErrorInfo::from_provider(&e),
                         detail: e.to_string(),
                     },
                 }
@@ -2105,6 +2120,8 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
         std::collections::BTreeMap::new()
     };
 
+    let mut ok_count = 0usize;
+    let mut error_infos: Vec<ErrorInfo> = Vec::new();
     let rows: Vec<Value> = ctx
         .cfg
         .providers
@@ -2137,6 +2154,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             if let Some(live) = live_results.get(name) {
                 match live {
                     ProviderModelsStatus::Ok { models, latency_ms } => {
+                        ok_count += 1;
                         let available = models.iter().any(|id| id == &p.model);
                         row["models_status"] = json!("ok");
                         row["models_latency_ms"] = json!(latency_ms);
@@ -2149,28 +2167,32 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                         row["live_models"] = json!([]);
                         row["models_detail"] = json!(detail);
                     }
-                    ProviderModelsStatus::Error { detail } => {
+                    ProviderModelsStatus::Error { detail, error_info } => {
                         row["models_status"] = json!("error");
                         row["configured_model_available"] = json!(false);
                         row["live_models"] = json!([]);
                         row["models_error"] = json!(detail);
                         row["models_detail"] = json!(detail);
+                        insert_provider_row_error_info(&mut row, error_info);
+                        error_infos.push(error_info.clone());
                     }
                 }
             }
             row
         })
         .collect();
+    let has_probe_errors = with_models && !error_infos.is_empty();
+    let overall_ok = !has_probe_errors;
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": true,
-                "default": ctx.cfg.default,
-                "fallback": ctx.cfg.fallback,
-                "providers": rows
-            }))?
-        );
+        let mut out = serde_json::Map::new();
+        out.insert("ok".into(), json!(overall_ok));
+        if has_probe_errors {
+            ErrorInfo::aggregate(&error_infos).insert_into(&mut out);
+        }
+        out.insert("default".into(), json!(ctx.cfg.default));
+        out.insert("fallback".into(), json!(ctx.cfg.fallback));
+        out.insert("providers".into(), json!(rows));
+        println!("{}", serde_json::to_string_pretty(&Value::Object(out))?);
     } else {
         println!(
             "default: {}   fallback: {}",
@@ -2267,7 +2289,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                             format_live_models_summary(models, &p.model)
                         );
                     }
-                    ProviderModelsStatus::Error { detail } => {
+                    ProviderModelsStatus::Error { detail, .. } => {
                         println!("{:<12} models: error ({detail})", "");
                     }
                     ProviderModelsStatus::Unready { .. } => {}
@@ -2275,7 +2297,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             }
         }
     }
-    Ok(exit::OK)
+    Ok(if !has_probe_errors {
+        exit::OK
+    } else if ok_count > 0 {
+        exit::PARTIAL
+    } else {
+        exit::ERROR
+    })
 }
 
 async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
@@ -2289,6 +2317,7 @@ async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
     let mut rows = Vec::with_capacity(results.len());
     let mut ok_count = 0usize;
     let mut error_count = 0usize;
+    let mut error_infos: Vec<ErrorInfo> = Vec::new();
 
     for (name, provider, status) in results {
         let redacted_url = config::redact_url(&provider.base_url);
@@ -2346,13 +2375,15 @@ async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
                     println!("{name} ({status}): {detail}");
                 }
             }
-            ProviderModelsStatus::Error { detail } => {
+            ProviderModelsStatus::Error { detail, error_info } => {
                 error_count += 1;
                 row["status"] = json!("error");
                 row["configured_model_available"] = json!(false);
                 row["models"] = json!([]);
                 row["error"] = json!(detail);
                 row["detail"] = json!(detail);
+                insert_provider_row_error_info(&mut row, &error_info);
+                error_infos.push(error_info);
                 if !ctx.g.json {
                     println!("{name} (error): {detail}");
                 }
@@ -2363,14 +2394,14 @@ async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
 
     let overall_ok = ok_count > 0 && error_count == 0;
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": overall_ok,
-                "queries": queries,
-                "providers": rows,
-            }))?
-        );
+        let mut out = serde_json::Map::new();
+        out.insert("ok".into(), json!(overall_ok));
+        if !overall_ok {
+            ErrorInfo::aggregate(&error_infos).insert_into(&mut out);
+        }
+        out.insert("queries".into(), json!(queries));
+        out.insert("providers".into(), json!(rows));
+        println!("{}", serde_json::to_string_pretty(&Value::Object(out))?);
     } else if ok_count == 0 && error_count == 0 {
         print_no_provider_hints();
     }
@@ -2965,6 +2996,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                     Err(e) => {
                         row["status"] = json!("error");
                         row["detail"] = json!(e.to_string());
+                        insert_provider_row_error_info(&mut row, &ErrorInfo::from_provider(&e));
                     }
                 }
             }

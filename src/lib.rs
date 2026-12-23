@@ -138,31 +138,38 @@ impl ErrorInfo {
             },
             ProviderError::Cancelled { .. } => Self::cancelled(),
             ProviderError::AllFailed { attempts } => {
-                if attempts.is_empty() {
-                    return Self::new("provider_not_configured", false);
-                }
                 let infos: Vec<Self> = attempts
                     .iter()
                     .map(|(_, e)| Self::from_provider(e))
                     .collect();
-                let any_retryable = infos.iter().any(|i| i.retryable);
-                let retry_after_ms = infos
-                    .iter()
-                    .filter(|i| !any_retryable || i.retryable)
-                    .filter_map(|i| i.retry_after_ms)
-                    .min();
-                let chosen = infos
-                    .iter()
-                    .filter(|i| !any_retryable || i.retryable)
-                    .min_by_key(|i| error_code_priority(&i.error_code))
-                    .cloned()
-                    .unwrap_or_else(|| Self::new("internal_error", false));
-                Self {
-                    retryable: any_retryable,
-                    retry_after_ms: retry_after_ms.or(chosen.retry_after_ms),
-                    ..chosen
-                }
+                Self::aggregate(&infos)
             }
+        }
+    }
+
+    /// Aggregate multiple probe or attempt failures into a single top-level
+    /// `ErrorInfo`, preferring retryable failures and prioritizing by
+    /// `error_code_priority`. Returns `provider_not_configured` when empty.
+    pub fn aggregate(infos: &[Self]) -> Self {
+        if infos.is_empty() {
+            return Self::new("provider_not_configured", false);
+        }
+        let any_retryable = infos.iter().any(|i| i.retryable);
+        let retry_after_ms = infos
+            .iter()
+            .filter(|i| !any_retryable || i.retryable)
+            .filter_map(|i| i.retry_after_ms)
+            .min();
+        let chosen = infos
+            .iter()
+            .filter(|i| !any_retryable || i.retryable)
+            .min_by_key(|i| error_code_priority(&i.error_code))
+            .cloned()
+            .unwrap_or_else(|| Self::new("internal_error", false));
+        Self {
+            retryable: any_retryable,
+            retry_after_ms: retry_after_ms.or(chosen.retry_after_ms),
+            ..chosen
         }
     }
 
@@ -412,5 +419,44 @@ mod tests {
         }));
         assert_eq!(dirty.error_code, "dirty_git");
         assert!(!dirty.retryable);
+    }
+
+    #[test]
+    fn error_info_aggregate_handles_empty_single_mixed_and_non_retryable() {
+        // Empty slice -> provider_not_configured, non-retryable.
+        let empty = ErrorInfo::aggregate(&[]);
+        assert_eq!(empty.error_code, "provider_not_configured");
+        assert!(!empty.retryable);
+        assert_eq!(empty.http_status, None);
+        assert_eq!(empty.retry_after_ms, None);
+        assert_eq!(empty.provider, None);
+
+        // Single failure preserves all fields.
+        let auth = ErrorInfo::from_provider(&http_err("local", 401, None));
+        assert_eq!(ErrorInfo::aggregate(std::slice::from_ref(&auth)), auth);
+
+        // Mixed non-retryable and retryable prefers retryable and picks minimum retry_after_ms.
+        let srv_500 = ErrorInfo::from_provider(&http_err("p_srv", 500, Some(5000)));
+        let rate_429 = ErrorInfo::from_provider(&http_err("p_rate", 429, Some(8000)));
+        let mixed = ErrorInfo::aggregate(&[auth.clone(), srv_500.clone(), rate_429]);
+        assert_eq!(mixed.error_code, "rate_limited");
+        assert!(mixed.retryable);
+        assert_eq!(mixed.http_status, Some(429));
+        assert_eq!(mixed.retry_after_ms, Some(5000));
+        assert_eq!(mixed.provider.as_deref(), Some("p_rate"));
+
+        // Non-retryable only prioritizes by error_code_priority (auth_failed < not_found < malformed_response).
+        let not_found = ErrorInfo::from_provider(&http_err("p_nf", 404, None));
+        let malformed = ErrorInfo::from_provider(&ProviderError::Malformed {
+            provider: "p_bad".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            detail: "bad json".into(),
+        });
+        let non_retryable = ErrorInfo::aggregate(&[malformed, not_found, auth]);
+        assert_eq!(non_retryable.error_code, "auth_failed");
+        assert!(!non_retryable.retryable);
+        assert_eq!(non_retryable.http_status, Some(401));
+        assert_eq!(non_retryable.retry_after_ms, None);
+        assert_eq!(non_retryable.provider.as_deref(), Some("local"));
     }
 }
