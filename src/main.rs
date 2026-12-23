@@ -337,6 +337,18 @@ enum Command {
         #[arg(long)]
         stats: bool,
     },
+    /// List, inspect, delete, or clear saved `mercury gen` conversations.
+    #[command(alias = "conv")]
+    Conversations {
+        #[command(subcommand)]
+        action: Option<ConversationsAction>,
+        /// Maximum number of most recent conversations to show (for default list).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Case-insensitive substring search across prompt and response text (for default list).
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+    },
     /// Manage stored provider API keys in a 0o600 user file.
     Keys {
         #[command(subcommand)]
@@ -385,6 +397,42 @@ enum LogsAction {
     Path,
     /// Remove the request log file.
     Clear,
+}
+
+#[derive(Subcommand, Clone, Debug)]
+enum ConversationsAction {
+    /// List saved conversations ordered by most recent activity (default).
+    List {
+        /// Maximum number of most recent conversations to show.
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        /// Case-insensitive substring search across prompt and response text.
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+    },
+    /// Show all turns of a saved conversation in chronological order.
+    Show {
+        /// Conversation ID to inspect (omit when using --last).
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "last",
+            conflicts_with = "last"
+        )]
+        id: Option<String>,
+        /// Show the most recently active conversation.
+        #[arg(long)]
+        last: bool,
+    },
+    /// Delete a single saved conversation by ID.
+    Delete {
+        /// Conversation ID to remove.
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Remove the conversation store file.
+    Clear,
+    /// Print the resolved conversation store file path.
+    Path,
 }
 
 #[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,6 +1169,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         json: true,
     },
     CommandCapabilities {
+        name: "conversations",
+        dry_run: false,
+        json: true,
+    },
+    CommandCapabilities {
         name: "keys",
         dry_run: false,
         json: true,
@@ -1161,6 +1214,7 @@ impl Command {
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
+            Command::Conversations { .. } => "conversations",
             Command::Keys { .. } => "keys",
             Command::Cache { .. } => "cache",
             Command::Undo { .. } => "undo",
@@ -1393,6 +1447,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
+        Command::Conversations {
+            action,
+            limit,
+            query,
+        } => return run_conversations(action, limit, query, cli.global.json).await,
         Command::Undo { force } => {
             return run_undo(
                 force,
@@ -1995,7 +2054,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         ),
         Command::Keys { action } => run_keys(&ctx, action).await,
         Command::Cache { action } => run_cache(&ctx, action),
-        Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
+        Command::Init { .. }
+        | Command::Conversations { .. }
+        | Command::Undo { .. }
+        | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
     }
@@ -3321,6 +3383,162 @@ fn run_cache(ctx: &Ctx, action: CacheAction) -> Result<u8> {
     Ok(exit::OK)
 }
 
+async fn run_conversations(
+    action: Option<ConversationsAction>,
+    top_limit: Option<usize>,
+    top_query: Option<String>,
+    json_out: bool,
+) -> Result<u8> {
+    let path = config::resolve_conversations_path()?.context(
+        "cannot resolve conversations path (set MERCURY_CONVERSATIONS_FILE, XDG_STATE_HOME, or HOME)",
+    )?;
+    let path_str = path.display().to_string();
+
+    match action {
+        None => {
+            print_conversations_list(&path, &path_str, top_query.as_deref(), top_limit, json_out)?;
+        }
+        Some(ConversationsAction::List { limit, query }) => {
+            let eff_limit = top_limit.or(limit);
+            let eff_query = top_query.as_deref().or(query.as_deref());
+            print_conversations_list(&path, &path_str, eff_query, eff_limit, json_out)?;
+        }
+        Some(ConversationsAction::Show { id, last }) => {
+            let (conversation_id, turns) =
+                conversations::get_conversation(&path, id.as_deref(), last)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path_str,
+                        "conversation_id": conversation_id,
+                        "turn_count": turns.len(),
+                        "turns": turns,
+                    }))?
+                );
+            } else {
+                let plural = if turns.len() == 1 { "turn" } else { "turns" };
+                println!("Conversation {conversation_id} ({} {plural})", turns.len());
+                for (i, turn) in turns.iter().enumerate() {
+                    println!(
+                        "\n--- Turn {} · {} · {}/{} ---",
+                        i + 1,
+                        turn.timestamp,
+                        turn.provider,
+                        turn.model
+                    );
+                    if let Some(sys) = turn.system.as_deref().filter(|s| !s.trim().is_empty()) {
+                        println!("System:\n{sys}\n");
+                    }
+                    println!("User:\n{}\n", turn.user);
+                    println!("Assistant:\n{}", turn.assistant);
+                }
+            }
+        }
+        Some(ConversationsAction::Delete { id }) => {
+            let target_id = id.trim().to_string();
+            let removed = conversations::delete_conversation(&path, &target_id).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path_str,
+                        "conversation_id": target_id,
+                        "removed_turns": removed,
+                    }))?
+                );
+            } else {
+                let plural = if removed == 1 { "turn" } else { "turns" };
+                println!("deleted conversation {target_id} ({removed} {plural} removed)");
+            }
+        }
+        Some(ConversationsAction::Clear) => {
+            let cleared = conversations::clear_conversations(&path)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path_str,
+                        "cleared": cleared,
+                    }))?
+                );
+            } else if cleared {
+                println!("cleared {path_str}");
+            } else {
+                println!("no conversations file at {path_str}");
+            }
+        }
+        Some(ConversationsAction::Path) => {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": path_str,
+                        "exists": path.is_file(),
+                    }))?
+                );
+            } else {
+                println!("{path_str}");
+            }
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn print_conversations_list(
+    path: &Path,
+    path_str: &str,
+    query: Option<&str>,
+    limit: Option<usize>,
+    json_out: bool,
+) -> Result<()> {
+    let listed = conversations::list_conversations(path, query, limit)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "path": path_str,
+                "exists": listed.exists,
+                "total_conversations": listed.total_conversations,
+                "conversations": listed.conversations,
+            }))?
+        );
+        return Ok(());
+    }
+    if listed.conversations.is_empty() {
+        if listed.total_conversations == 0 {
+            println!("no saved conversations ({path_str})");
+        } else if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            println!("no conversations matched query \"{q}\"");
+        } else {
+            println!(
+                "no conversations shown ({} saved)",
+                listed.total_conversations
+            );
+        }
+        return Ok(());
+    }
+    for conv in &listed.conversations {
+        let plural = if conv.turns == 1 { "turn" } else { "turns" };
+        println!(
+            "{}  {}  {} {}  {}/{}  {}",
+            conv.conversation_id,
+            conv.updated_at,
+            conv.turns,
+            plural,
+            conv.provider,
+            conv.model,
+            conv.preview
+        );
+    }
+    Ok(())
+}
+
 fn run_keys_path(json_out: bool) -> Result<u8> {
     let path = keys::default_keys_path()
         .context("cannot resolve key store path (set MERCURY_KEYS_FILE or HOME)")?;
@@ -3793,6 +4011,35 @@ fn check_usage(
         } if json && stdin_is_terminal => {
             "keys set --json cannot prompt interactively on a terminal; pipe the API key on stdin"
         }
+        Command::Conversations {
+            action:
+                Some(
+                    ConversationsAction::Show { .. }
+                    | ConversationsAction::Delete { .. }
+                    | ConversationsAction::Clear
+                    | ConversationsAction::Path,
+                ),
+            limit,
+            query,
+        } if limit.is_some() || query.is_some() => {
+            "--limit and --query can only be used with `conversations` or `conversations list`"
+        }
+        Command::Conversations {
+            action:
+                Some(ConversationsAction::List {
+                    limit: sub_limit, ..
+                }),
+            limit: Some(_),
+            ..
+        } if sub_limit.is_some() => "--limit cannot be specified twice",
+        Command::Conversations {
+            action:
+                Some(ConversationsAction::List {
+                    query: sub_query, ..
+                }),
+            query: Some(_),
+            ..
+        } if sub_query.is_some() => "--query cannot be specified twice",
         _ => return None,
     };
     Some(emit_usage_error(msg, json, stdout, stderr))
