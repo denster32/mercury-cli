@@ -1342,10 +1342,10 @@ pub(crate) async fn run_unordered_in_order_with_stop_and_progress<I, T, Fut, F, 
     items: I,
     concurrency: usize,
     stop: &AtomicBool,
-    mut shutdown: Option<ShutdownRx>,
+    shutdown: Option<ShutdownRx>,
     mut f: F,
     mut on_skip: S,
-    mut on_complete: Option<P>,
+    on_complete: Option<P>,
 ) -> Vec<T>
 where
     I: IntoIterator,
@@ -1354,34 +1354,20 @@ where
     S: FnMut(I::Item) -> T,
     P: FnMut(usize, &T),
 {
-    let mut s = stream::iter(items.into_iter().enumerate())
-        .map(move |(idx, item)| {
+    run_unordered_in_order_with_progress(
+        items,
+        concurrency,
+        shutdown,
+        move |item| {
             if stop.load(Ordering::Acquire) {
-                Either::Left(std::future::ready((idx, on_skip(item))))
+                Either::Left(std::future::ready(on_skip(item)))
             } else {
-                let fut = f(item);
-                Either::Right(async move { (idx, fut.await) })
+                Either::Right(f(item))
             }
-        })
-        .buffer_unordered(concurrency.max(1));
-    let mut indexed: Vec<(usize, T)> = Vec::new();
-    loop {
-        let next = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown) => break,
-            item = s.next() => item,
-        };
-        let Some((idx, value)) = next else {
-            break;
-        };
-        if let Some(cb) = on_complete.as_mut() {
-            cb(idx, &value);
-        }
-        indexed.push((idx, value));
-    }
-    drop(s);
-    indexed.sort_unstable_by_key(|(idx, _)| *idx);
-    indexed.into_iter().map(|(_, value)| value).collect()
+        },
+        on_complete,
+    )
+    .await
 }
 
 /// Write multiple `(path, content)` pairs atomically with bounded concurrency,
