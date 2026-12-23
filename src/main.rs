@@ -2579,10 +2579,32 @@ async fn run_fill_watch(
     let (mut cycles, mut budget_stopped) = (0usize, false);
     while stop_rx.borrow().is_none() {
         tokio::select! {
+            biased;
+            _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(interval) => {}
-            _ = stop_rx.changed() => continue,
         }
-        let triggered = state.poll();
+        if stop_rx.borrow().is_some() {
+            break;
+        }
+        let mut poll_task = tokio::task::spawn_blocking(move || {
+            let triggered = state.poll();
+            (state, triggered)
+        });
+        let triggered = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                poll_task.abort();
+                break;
+            }
+            res = &mut poll_task => match res {
+                Ok((next_state, triggered)) => {
+                    state = next_state;
+                    triggered
+                }
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(_) => break,
+            },
+        };
         if triggered.is_empty() {
             continue;
         }
@@ -3939,7 +3961,10 @@ async fn main() -> ExitCode {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         if is_fill_watch {
-            return ExitCode::from(code);
+            // `run_fill_watch` may have detached an in-flight `spawn_blocking`
+            // scan when `stop_rx` fired; exit directly after flushing stdio so
+            // Tokio runtime teardown does not wait for that scan to finish.
+            std::process::exit(i32::from(code));
         }
         // `tokio::io::stdin()` reads on a blocking thread that cannot be
         // cancelled while stdin remains open; all cleanup and rollback have
