@@ -22697,3 +22697,255 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn model_aliases_resolve_across_gen_batch_doctor_models_and_bench() {
+    let dir = tempfile::tempdir().unwrap();
+    let zenmux_stub = Stub::start_concurrent(|req, _| {
+        if req.is_null() {
+            // GET /models
+            return (
+                200,
+                json!({
+                    "data": [
+                        { "id": "inclusionai/llada2.1-flash" },
+                        { "id": "other-model" }
+                    ]
+                }),
+            );
+        }
+        let user_msg = req["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        if user_msg.contains("sum_pair") {
+            return (
+                200,
+                reply("pub fn sum_pair(a: i32, b: i32) -> i32 { a + b }\n"),
+            );
+        }
+        (200, reply("zenmux-ok"))
+    });
+    let openrouter_stub = Stub::start_concurrent(|req, _| {
+        if req.is_null() {
+            return (
+                200,
+                json!({
+                    "data": [
+                        { "id": "inclusionai/llada2.1-flash" },
+                        { "id": "deepseek/deepseek-v4-flash" }
+                    ]
+                }),
+            );
+        }
+        (200, reply("openrouter-ok"))
+    });
+
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "openrouter"
+fallback = ["openrouter", "zenmux"]
+
+[aliases]
+custom = "openrouter:my-org/custom-model"
+
+[providers.zenmux]
+base_url = "{}"
+api_key_env = ""
+
+[providers.openrouter]
+base_url = "{}"
+api_key_env = ""
+"#,
+            zenmux_stub.url, openrouter_stub.url
+        ),
+    );
+
+    // 1. `mercury gen --model flash` resolves to zenmux + inclusionai/llada2.1-flash.
+    let gen_out = mercury(dir.path(), &cfg)
+        .args(["gen", "--model", "flash", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(gen_out.stdout).unwrap().trim(),
+        "zenmux-ok"
+    );
+    assert_eq!(zenmux_stub.last()["model"], "inclusionai/llada2.1-flash");
+
+    // 2. `mercury gen --provider openrouter --model flash` keeps openrouter and expands model.
+    let override_out = mercury(dir.path(), &cfg)
+        .args(["gen", "--provider", "openrouter", "--model", "flash", "hi"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        String::from_utf8(override_out.stdout).unwrap().trim(),
+        "openrouter-ok"
+    );
+    assert_eq!(
+        openrouter_stub.last()["model"],
+        "inclusionai/llada2.1-flash"
+    );
+
+    // 3. `mercury batch` inherits MERCURY_MODEL alias via Ctx::client_with_source.
+    let batch_file = dir.path().join("jobs.jsonl");
+    std::fs::write(&batch_file, "{\"op\":\"gen\",\"prompt\":\"hello\"}\n").unwrap();
+    let batch_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_MODEL", "custom")
+        .args(["--json", "batch", batch_file.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let batch_json: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(batch_json["ok"], true);
+    assert_eq!(openrouter_stub.last()["model"], "my-org/custom-model");
+
+    // 4. `mercury doctor --model flash --json` targets zenmux with resolved model.
+    let doc_out = mercury(dir.path(), &cfg)
+        .args(["doctor", "--model", "flash", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    let doc_providers = doc_json["providers"].as_array().unwrap();
+    assert_eq!(doc_providers.len(), 1);
+    assert_eq!(doc_providers[0]["name"], "zenmux");
+    assert_eq!(doc_providers[0]["model"], "inclusionai/llada2.1-flash");
+
+    // 5. `mercury models --model flash --json` targets zenmux with resolved configured_model.
+    let models_out = mercury(dir.path(), &cfg)
+        .args(["models", "--model", "flash", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let models_json: Value = serde_json::from_slice(&models_out.stdout).unwrap();
+    assert_eq!(models_json["ok"], true);
+    let model_providers = models_json["providers"].as_array().unwrap();
+    assert_eq!(model_providers.len(), 1);
+    assert_eq!(model_providers[0]["name"], "zenmux");
+    assert_eq!(
+        model_providers[0]["configured_model"],
+        "inclusionai/llada2.1-flash"
+    );
+    assert_eq!(model_providers[0]["configured_model_available"], true);
+
+    // 6. `mercury bench --model flash --json` targets zenmux with resolved model.
+    let bench_out = mercury(dir.path(), &cfg)
+        .args(["bench", "--model", "flash", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let bench_json: Value = serde_json::from_slice(&bench_out.stdout).unwrap();
+    assert_eq!(bench_json["ok"], true);
+    let bench_providers = bench_json["providers"].as_array().unwrap();
+    assert_eq!(bench_providers.len(), 1);
+    assert_eq!(bench_providers[0]["name"], "zenmux");
+    assert_eq!(bench_providers[0]["model"], "inclusionai/llada2.1-flash");
+}
+
+#[test]
+fn config_show_displays_merged_aliases_and_rejects_invalid_aliases_as_usage_error() {
+    let root = tempfile::tempdir().unwrap();
+    let global_path = root.path().join("global.toml");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path = project_dir.join(".mercury.toml");
+
+    std::fs::write(
+        &global_path,
+        r#"
+[aliases]
+fast = "openrouter:qwen/qwen3-coder"
+mini = ""
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+[aliases]
+review = "zenmux:inclusionai/llada2.1-flash"
+"#,
+    )
+    .unwrap();
+
+    let plain_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .env_remove("MERCURY_PROVIDER")
+        .args(["config", "show"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let plain = String::from_utf8(plain_out.stdout).unwrap();
+    assert!(plain.contains("aliases:"), "{plain}");
+    assert!(
+        plain.contains("deepseek     openrouter:deepseek/deepseek-v4-flash  [preset]"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("fast         openrouter:qwen/qwen3-coder  [global]"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("review       zenmux:inclusionai/llada2.1-flash  [project]"),
+        "{plain}"
+    );
+    assert!(
+        !plain.contains("  mini "),
+        "unset alias should not appear:\n{plain}"
+    );
+
+    let json_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .env_remove("MERCURY_PROVIDER")
+        .args(["config", "show", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["aliases"].get("mini").is_none());
+    assert_eq!(v["aliases"]["flash"]["provider"], "zenmux");
+    assert_eq!(v["aliases"]["flash"]["model"], "inclusionai/llada2.1-flash");
+    assert_eq!(v["aliases"]["flash"]["source"], "preset");
+    assert_eq!(v["aliases"]["fast"]["source"], "global");
+    assert_eq!(v["aliases"]["review"]["source"], "project");
+
+    // Unknown provider prefix in `[aliases]` fails with exit code 2 (usage error).
+    let bad_cfg = root.path().join("bad.toml");
+    std::fs::write(&bad_cfg, "[aliases]\nbroken = \"ghost:model-1\"\n").unwrap();
+    let err_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .args([
+            "--config",
+            bad_cfg.to_str().unwrap(),
+            "--json",
+            "config",
+            "show",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_json: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error_code"], "usage_error");
+    assert!(err_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown provider `ghost`"));
+}

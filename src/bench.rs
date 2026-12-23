@@ -97,10 +97,11 @@ async fn probe_provider(
     name: String,
     mut provider: Provider,
     opts: &BenchOptions,
+    model_override: Option<&str>,
     ledger: Arc<Ledger>,
     explicit_target: bool,
 ) -> BenchRow {
-    provider.apply_model_override(opts.model.as_deref());
+    provider.apply_model_override(model_override);
     let applied_profile = config::normalize_profile(opts.profile.as_deref())
         .filter(|pr| provider.profiles.contains_key(*pr))
         .map(str::to_string);
@@ -183,14 +184,23 @@ async fn probe_provider(
 
 /// Run the micro-benchmark concurrently against all selected providers.
 pub async fn run_bench(cfg: &Config, opts: &BenchOptions) -> Result<BenchReport> {
-    let explicit_target = matches!(opts.provider.as_deref(), Some(name) if name != "auto");
-    let targets = cfg.select_providers(opts.provider.as_deref())?;
+    let resolved = cfg.resolve_model_target(opts.provider.as_deref(), opts.model.as_deref());
+    let explicit_target = matches!(resolved.provider, Some(name) if name != "auto");
+    let targets = cfg.select_providers(resolved.provider)?;
     if let Some(pr) = config::normalize_profile(opts.profile.as_deref()) {
         config::validate_profile(&targets, pr)?;
     }
     let ledger = Ledger::new(opts.max_cost.or(cfg.max_cost_usd));
     let providers = crate::ops::run_unordered_in_order(targets, opts.concurrency, |(n, p)| {
-        probe_provider(cfg, n, p, opts, Arc::clone(&ledger), explicit_target)
+        probe_provider(
+            cfg,
+            n,
+            p,
+            opts,
+            resolved.model,
+            Arc::clone(&ledger),
+            explicit_target,
+        )
     })
     .await;
     let (probed, passed, _) = summarize(&providers);

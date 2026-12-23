@@ -218,6 +218,11 @@ enabled = false                           # opt-in content-addressed disk respon
 # dir = "~/.cache/mercury/responses"      # overrides $XDG_CACHE_HOME/mercury/responses (or set MERCURY_CACHE_DIR)
 ttl_secs = 1209600                        # 14 days (0 disables expiration)
 
+[aliases]
+# Built-in presets: mini -> local:inclusionAI/LLaDA2.1-mini, flash -> zenmux:inclusionai/llada2.1-flash,
+# deepseek -> openrouter:deepseek/deepseek-v4-flash. Use "" in a higher layer to unset an alias.
+fast = "openrouter:qwen/qwen3.7-flash"    # `mercury gen --model fast` selects openrouter + model
+
 [providers.local]
 base_url = "http://127.0.0.1:30000/v1"
 model = "inclusionAI/LLaDA2.1-mini"
