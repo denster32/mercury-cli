@@ -71,36 +71,55 @@ fn record_candidate(
     }
 }
 
-fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathBuf, FileStamp> {
+enum WatchTarget {
+    File(PathBuf),
+    Dir(PathBuf),
+    Glob { root: PathBuf, plan: ops::GlobPlan },
+}
+
+fn scan_watched_paths(
+    targets: &[WatchTarget],
+    include_ignored: bool,
+) -> HashMap<PathBuf, FileStamp> {
     let mut out = HashMap::new();
     let mut seen_canon = HashSet::new();
-    for root in roots {
-        if root.is_file() {
-            record_candidate(root, &mut out, &mut seen_canon);
-            continue;
-        }
-        if !root.is_dir() {
-            continue;
-        }
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder
-            .hidden(!include_ignored)
-            .follow_links(false)
-            .parents(!include_ignored)
-            .ignore(false)
-            .git_ignore(!include_ignored)
-            .git_global(!include_ignored)
-            .git_exclude(!include_ignored)
-            .require_git(false)
-            .sort_by_file_name(|a, b| a.cmp(b))
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || !e.file_type().is_some_and(|ft| ft.is_dir())
-                    || !ops::is_skipped_dir(e.file_name())
-            });
-        for entry in builder.build().flatten() {
-            if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                record_candidate(entry.path(), &mut out, &mut seen_canon);
+    for target in targets {
+        match target {
+            WatchTarget::File(path) => {
+                if path.is_file() {
+                    record_candidate(path, &mut out, &mut seen_canon);
+                }
+            }
+            WatchTarget::Dir(root) => {
+                if !root.is_dir() {
+                    continue;
+                }
+                let builder =
+                    ops::build_context_walker(root, None, include_ignored, include_ignored);
+                for entry in builder.build().flatten() {
+                    if entry.depth() == 0 {
+                        continue;
+                    }
+                    if ops::match_walk_entry(&entry, root, None).is_some() {
+                        record_candidate(entry.path(), &mut out, &mut seen_canon);
+                    }
+                }
+            }
+            WatchTarget::Glob { root, plan } => {
+                if !root.is_dir() {
+                    continue;
+                }
+                let allow_hidden = plan.allow_hidden() || include_ignored;
+                let builder =
+                    ops::build_context_walker(root, Some(plan), allow_hidden, include_ignored);
+                for entry in builder.build().flatten() {
+                    if entry.depth() == 0 {
+                        continue;
+                    }
+                    if ops::match_walk_entry(&entry, root, Some(plan)).is_some() {
+                        record_candidate(entry.path(), &mut out, &mut seen_canon);
+                    }
+                }
             }
         }
     }
@@ -108,7 +127,7 @@ fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathB
 }
 
 pub struct WatchState {
-    roots: Vec<PathBuf>,
+    targets: Vec<WatchTarget>,
     include_ignored: bool,
     marker: String,
     seen: HashMap<PathBuf, FileStamp>,
@@ -118,14 +137,38 @@ pub struct WatchState {
 
 impl WatchState {
     pub fn new(roots: Vec<PathBuf>, include_ignored: bool, marker: String) -> Result<Self> {
-        for root in &roots {
-            if !root.exists() {
+        let mut targets = Vec::with_capacity(roots.len());
+        for root in roots {
+            let meta = std::fs::metadata(&root).ok();
+            if meta.as_ref().is_some_and(|m| m.is_file()) {
+                targets.push(WatchTarget::File(root));
+            } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
+                targets.push(WatchTarget::Dir(root));
+            } else if ops::has_glob_meta(&root.to_string_lossy()) {
+                let (base_dir, _synthesized_dot, rel_glob) = ops::split_glob_path(&root);
+                let plan = ops::GlobPlan::compile_with_dot_wildcards(
+                    &rel_glob,
+                    &root,
+                    include_ignored,
+                    "watch",
+                )?;
+                if !base_dir.exists() {
+                    bail!("watch path does not exist: {}", base_dir.display());
+                }
+                if !base_dir.is_dir() {
+                    bail!("watch glob base is not a directory: {}", base_dir.display());
+                }
+                targets.push(WatchTarget::Glob {
+                    root: base_dir,
+                    plan,
+                });
+            } else {
                 bail!("watch path does not exist: {}", root.display());
             }
         }
-        let seen = scan_watched_paths(&roots, include_ignored);
+        let seen = scan_watched_paths(&targets, include_ignored);
         Ok(Self {
-            roots,
+            targets,
             include_ignored,
             marker,
             seen,
@@ -141,7 +184,7 @@ impl WatchState {
     /// Poll watched paths once. Changes enter `pending` and are dispatched after
     /// one quiet poll cycle (debounce). Files without `marker` are skipped silently.
     pub fn poll(&mut self) -> Vec<TriggeredFile> {
-        let current = scan_watched_paths(&self.roots, self.include_ignored);
+        let current = scan_watched_paths(&self.targets, self.include_ignored);
         self.seen.retain(|p, _| current.contains_key(p));
         self.pending.retain(|p, _| current.contains_key(p));
         self.suppressed.retain(|p, _| current.contains_key(p));
@@ -397,5 +440,118 @@ mod tests {
         assert!(state.poll().is_empty());
         let ready_fixed = state.poll();
         assert_eq!(ready_fixed.len(), 1);
+    }
+
+    #[test]
+    fn glob_watching_matches_existing_new_files_and_respects_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+        let existing = src.join("existing.rs");
+        std::fs::write(&existing, "fn existing() {}\n").unwrap();
+        std::fs::write(src.join("notes.txt"), "// MERCURY:FILL ignored ext\n").unwrap();
+
+        let pattern = src.join("**").join("*.rs");
+        let mut state =
+            WatchState::new(vec![pattern.clone()], false, "MERCURY:FILL".to_string()).unwrap();
+        assert_eq!(state.tracked_count(), 1);
+
+        // Non-matching extension and gitignored .rs file must not trigger.
+        std::fs::write(src.join("nested").join("other.txt"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(src.join("ignored.rs"), "// MERCURY:FILL\n").unwrap();
+        assert!(state.poll().is_empty());
+        assert!(state.poll().is_empty());
+
+        // Existing and newly created matching .rs files trigger after one quiet poll.
+        std::fs::write(&existing, "// MERCURY:FILL existing\n").unwrap();
+        let created = src.join("nested").join("new.rs");
+        std::fs::write(&created, "// MERCURY:FILL created\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        let ready_paths: Vec<PathBuf> = ready.into_iter().map(|t| t.path).collect();
+        assert_eq!(ready_paths, vec![existing, created]);
+
+        // With include_ignored = true, gitignored matching files are watched and triggered.
+        let mut state_inc =
+            WatchState::new(vec![pattern], true, "MERCURY:FILL".to_string()).unwrap();
+        std::fs::write(src.join("ignored.rs"), "// MERCURY:FILL updated\n").unwrap();
+        assert!(state_inc.poll().is_empty());
+        let ready_inc = state_inc.poll();
+        assert_eq!(ready_inc.len(), 1);
+        assert_eq!(ready_inc[0].path, src.join("ignored.rs"));
+    }
+
+    #[test]
+    fn glob_allows_zero_initial_matches_and_validates_syntax_and_base_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // Valid glob with zero initial matches succeeds and detects later matching files.
+        let mut state = WatchState::new(
+            vec![src.join("**").join("*.rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+        assert_eq!(state.tracked_count(), 0);
+        let later = src.join("later.rs");
+        std::fs::write(&later, "// MERCURY:FILL later\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, later);
+
+        // Invalid glob syntax returns UsageError at startup.
+        let bad_glob = WatchState::new(
+            vec![src.join("[z-a].rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        );
+        let err = match bad_glob {
+            Ok(_) => panic!("invalid glob syntax must fail"),
+            Err(e) => e,
+        };
+        assert!(err.downcast_ref::<crate::UsageError>().is_some());
+        assert!(err.to_string().contains("invalid watch glob pattern"));
+
+        // Missing glob base directory fails at startup.
+        let missing_base = WatchState::new(
+            vec![dir.path().join("missing").join("**").join("*.rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        );
+        assert!(missing_base
+            .err()
+            .expect("missing glob base must fail")
+            .to_string()
+            .contains("watch path does not exist"));
+
+        // Missing literal path fails at startup.
+        let missing_literal = WatchState::new(
+            vec![dir.path().join("missing.rs")],
+            false,
+            "MERCURY:FILL".to_string(),
+        );
+        assert!(missing_literal
+            .err()
+            .expect("missing literal path must fail")
+            .to_string()
+            .contains("watch path does not exist"));
+
+        // Existing literal file containing glob characters is watched literally.
+        let bracket_dir = dir.path().join("app").join("[id]");
+        std::fs::create_dir_all(&bracket_dir).unwrap();
+        let literal = bracket_dir.join("page.tsx");
+        std::fs::write(&literal, "export const x = 1;\n").unwrap();
+        let mut literal_state =
+            WatchState::new(vec![literal.clone()], false, "MERCURY:FILL".to_string()).unwrap();
+        assert_eq!(literal_state.tracked_count(), 1);
+        std::fs::write(&literal, "// MERCURY:FILL page\n").unwrap();
+        assert!(literal_state.poll().is_empty());
+        let ready_lit = literal_state.poll();
+        assert_eq!(ready_lit.len(), 1);
+        assert_eq!(ready_lit[0].path, literal);
     }
 }

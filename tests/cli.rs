@@ -17848,6 +17848,359 @@ fn fill_watch_json_emits_ndjson_for_multiple_cycles() {
 }
 
 #[test]
+fn fill_watch_rejects_confirm_with_usage_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a.rs");
+    std::fs::write(&target, "// MERCURY:FILL return 1\n").unwrap();
+    let cfg = stub_config(dir.path(), "http://127.0.0.1:1");
+
+    // Plain --watch --confirm fails fast with exit code 2.
+    let out = mercury(dir.path(), &cfg)
+        .args(["fill", "--watch", "--confirm", "."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--confirm cannot be combined with --watch"),
+        "stderr: {stderr}"
+    );
+
+    // --watch --confirm --verify also fails fast with exit code 2 without writing.
+    let out_verify = mercury(dir.path(), &cfg)
+        .args(["fill", "--watch", "--confirm", "--verify", "true", "."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let stderr_verify = String::from_utf8(out_verify.stderr).unwrap();
+    assert!(
+        stderr_verify.contains("--confirm cannot be combined with --watch"),
+        "stderr: {stderr_verify}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "// MERCURY:FILL return 1\n"
+    );
+
+    // Under --json, exits 2 with a structured JSON usage error.
+    let out_json = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "--watch", "--confirm", "."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&out_json.stdout).expect("valid json usage error");
+    assert_eq!(parsed["ok"], false);
+}
+
+#[test]
+fn fill_watch_glob_startup_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    let cfg = stub_config(dir.path(), "http://127.0.0.1:1");
+
+    // Invalid glob syntax exits 2.
+    let bad = mercury(dir.path(), &cfg)
+        .args(["fill", "--watch", "src/[z-a].rs"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let bad_stderr = String::from_utf8(bad.stderr).unwrap();
+    assert!(
+        bad_stderr.contains("invalid watch glob pattern"),
+        "stderr: {bad_stderr}"
+    );
+
+    // Missing glob base directory exits 1.
+    let missing = mercury(dir.path(), &cfg)
+        .args(["fill", "--watch", "missing/**/*.rs"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let missing_stderr = String::from_utf8(missing.stderr).unwrap();
+    assert!(
+        missing_stderr.contains("watch path does not exist"),
+        "stderr: {missing_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fill_watch_require_clean_git_refuses_dirty_and_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run_git(&["init", "-q"]);
+    let tracked = src.join("tracked.rs");
+    std::fs::write(&tracked, "fn tracked() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "src/tracked.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet filled = 42;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. CLI --require-clean-git refuses dirty tracked and untracked files and suppresses repeats.
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--json",
+            "fill",
+            "--watch",
+            "--write",
+            "--require-clean-git",
+            "--interval-ms",
+            "100",
+            "src",
+        ],
+    );
+    thread::sleep(Duration::from_millis(200));
+    let dirty_body = "fn tracked() {\n    // MERCURY:FILL return 42\n}\n";
+    let untracked = src.join("untracked.rs");
+    let untracked_body = "fn u() {\n    // MERCURY:FILL return 7\n}\n";
+    std::fs::write(&tracked, dirty_body).unwrap();
+    std::fs::write(&untracked, untracked_body).unwrap();
+
+    // Wait several poll intervals to verify error is reported once and repeats are suppressed.
+    thread::sleep(Duration::from_millis(650));
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stub.count(), 0, "dirty git guard must not call model");
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), dirty_body);
+    assert_eq!(std::fs::read_to_string(&untracked).unwrap(), untracked_body);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 suppressed dirty_git cycle, got: {stdout}"
+    );
+    let rep: Value = serde_json::from_str(lines[0]).expect("valid NDJSON report");
+    assert_eq!(rep["ok"], false);
+    assert_eq!(rep["files"][0]["written"], false);
+    assert_eq!(rep["files"][0]["error_code"], "dirty_git");
+
+    // 2. Config `require_clean_git = true` also enforces the guard without the CLI flag.
+    let cfg_guard = dir.path().join("mercury-clean.toml");
+    std::fs::write(
+        &cfg_guard,
+        format!(
+            "require_clean_git = true\ndefault = \"stub\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"stub-model\"\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+    let child2 = spawn_watch(
+        dir.path(),
+        &cfg_guard,
+        &[
+            "--json",
+            "fill",
+            "--watch",
+            "--write",
+            "--interval-ms",
+            "100",
+            "src",
+        ],
+    );
+    thread::sleep(Duration::from_millis(200));
+    let dirty_body2 = "fn tracked() {\n    // MERCURY:FILL return 99\n}\n";
+    std::fs::write(&tracked, dirty_body2).unwrap();
+    thread::sleep(Duration::from_millis(550));
+    send_sigint(&child2);
+    let output2 = child2.wait_with_output().unwrap();
+    assert_eq!(output2.status.code(), Some(0));
+    assert_eq!(stub.count(), 0);
+    assert_eq!(std::fs::read_to_string(&tracked).unwrap(), dirty_body2);
+    let stdout2 = String::from_utf8(output2.stdout).unwrap();
+    let lines2: Vec<&str> = stdout2.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines2.len(), 1, "expected 1 NDJSON line, got: {stdout2}");
+    let rep2: Value = serde_json::from_str(lines2[0]).expect("valid NDJSON report");
+    assert_eq!(rep2["ok"], false);
+    assert_eq!(rep2["files"][0]["error_code"], "dirty_git");
+}
+
+#[cfg(unix)]
+#[test]
+fn fill_watch_glob_triggers_matching_files_and_respects_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("nested")).unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "ignored.rs\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet glob_filled = 1;\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Glob starts cleanly with zero initial matches, fills new matching .rs, ignores .txt and .gitignore'd .rs.
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "fill",
+            "--watch",
+            "--write",
+            "--interval-ms",
+            "100",
+            "src/**/*.rs",
+        ],
+    );
+    thread::sleep(Duration::from_millis(200));
+    let notes = src.join("notes.txt");
+    let ignored = src.join("ignored.rs");
+    let nested = src.join("nested").join("app.rs");
+    std::fs::write(&notes, "// MERCURY:FILL skip txt\n").unwrap();
+    std::fs::write(&ignored, "// MERCURY:FILL skip ignored\n").unwrap();
+    std::fs::write(&nested, "fn app() {\n    // MERCURY:FILL fill app\n}\n").unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&nested)
+                .map(|s| s.contains("let glob_filled = 1;"))
+                .unwrap_or(false)
+        }),
+        "glob watch did not fill matching file"
+    );
+    thread::sleep(Duration::from_millis(350));
+    send_sigint(&child);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stub.count(), 1, "only matching non-ignored .rs should fill");
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "// MERCURY:FILL skip txt\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ignored).unwrap(),
+        "// MERCURY:FILL skip ignored\n"
+    );
+
+    // 2. With --include-ignored, gitignored matching .rs file IS filled.
+    let child2 = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "fill",
+            "--watch",
+            "--write",
+            "--include-ignored",
+            "--interval-ms",
+            "100",
+            "src/**/*.rs",
+        ],
+    );
+    thread::sleep(Duration::from_millis(200));
+    std::fs::write(
+        &ignored,
+        "fn ign() {\n    // MERCURY:FILL fill ignored\n}\n",
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&ignored)
+                .map(|s| s.contains("let glob_filled = 1;"))
+                .unwrap_or(false)
+        }),
+        "glob watch with --include-ignored did not fill ignored.rs"
+    );
+    send_sigint(&child2);
+    let output2 = child2.wait_with_output().unwrap();
+    assert_eq!(output2.status.code(), Some(0));
+}
+
+#[test]
+fn fill_watch_max_cost_failed_cycle_exits_nonzero() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet x = 42;\n```")));
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "default = \"stub\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"stub-model\"\nprice_in_per_mtok = 1000.0\nprice_out_per_mtok = 1000.0\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--json",
+            "--max-cost",
+            "0.0001",
+            "fill",
+            "--watch",
+            "--write",
+            "--max-tokens",
+            "256",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let original = "fn main() {\n    // MERCURY:FILL set x\n}\n";
+    let target = watch_dir.join("main.rs");
+    std::fs::write(&target, original).unwrap();
+
+    let output = child
+        .wait_with_output()
+        .expect("watch process exits on budget failure");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit 1 on budget-failed cycle, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    assert_eq!(stub.count(), 0);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected 1 NDJSON line, got: {stdout}");
+    let report: Value = serde_json::from_str(lines[0]).expect("compact JSON RunReport");
+    assert_eq!(report["ok"], false);
+    assert!(report["files"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("spend limit"));
+}
+
+#[test]
 fn cli_edit_expands_globs_directories_respects_gitignore_and_validates_lines() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
