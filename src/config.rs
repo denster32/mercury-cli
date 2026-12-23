@@ -2048,6 +2048,757 @@ pub fn apply_profile(candidates: &mut [(String, Provider)], profile: &str) -> Re
     Ok(())
 }
 
+/// Target config file scope for `mercury config set` and `mercury config unset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigScope {
+    Global,
+    Project,
+    Explicit,
+}
+
+impl std::fmt::Display for ConfigScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Global => "global",
+            Self::Project => "project",
+            Self::Explicit => "explicit",
+        })
+    }
+}
+
+/// Resolve the target config file path for `mercury config set` / `unset`.
+pub fn resolve_target_path(
+    explicit: Option<&Path>,
+    project: bool,
+    cwd: Option<&Path>,
+) -> Result<(ConfigScope, PathBuf)> {
+    if explicit.is_some() && project {
+        return Err(UsageError::new("cannot combine `--project` with `--config`").into());
+    }
+    if let Some(path) = explicit {
+        return Ok((ConfigScope::Explicit, path.to_path_buf()));
+    }
+    let paths = resolve_paths(None, cwd);
+    if project {
+        let path =
+            paths.project.path.map(PathBuf::from).context(
+                "cannot determine project config path: current directory is unavailable",
+            )?;
+        Ok((ConfigScope::Project, path))
+    } else {
+        let path = paths.global.path.map(PathBuf::from).context(
+            "cannot determine global config path (set HOME, XDG_CONFIG_HOME, MERCURY_CONFIG, or pass --config PATH)",
+        )?;
+        Ok((ConfigScope::Global, path))
+    }
+}
+
+/// Supported scalar fields under `[providers.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderScalarField {
+    BaseUrl,
+    Model,
+    ApiKeyEnv,
+    Diffusion,
+    PriceInPerMtok,
+    PriceOutPerMtok,
+    TimeoutSecs,
+    RequestUsageCost,
+    AuthHeader,
+    AuthPrefix,
+}
+
+impl ProviderScalarField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BaseUrl => "base_url",
+            Self::Model => "model",
+            Self::ApiKeyEnv => "api_key_env",
+            Self::Diffusion => "diffusion",
+            Self::PriceInPerMtok => "price_in_per_mtok",
+            Self::PriceOutPerMtok => "price_out_per_mtok",
+            Self::TimeoutSecs => "timeout_secs",
+            Self::RequestUsageCost => "request_usage_cost",
+            Self::AuthHeader => "auth_header",
+            Self::AuthPrefix => "auth_prefix",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "base_url" => Self::BaseUrl,
+            "model" => Self::Model,
+            "api_key_env" => Self::ApiKeyEnv,
+            "diffusion" => Self::Diffusion,
+            "price_in_per_mtok" => Self::PriceInPerMtok,
+            "price_out_per_mtok" => Self::PriceOutPerMtok,
+            "timeout_secs" => Self::TimeoutSecs,
+            "request_usage_cost" => Self::RequestUsageCost,
+            "auth_header" => Self::AuthHeader,
+            "auth_prefix" => Self::AuthPrefix,
+            _ => return None,
+        })
+    }
+}
+
+/// Supported dotted configuration keys for `mercury config get`, `set`, and `unset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigKey {
+    Default,
+    Fallback,
+    Concurrency,
+    MaxCostUsd,
+    Instructions,
+    InstructionsFile,
+    RequireCleanGit,
+    Undo,
+    History,
+    LoggingEnabled,
+    LoggingPath,
+    LoggingContent,
+    LoggingMaxChars,
+    CacheEnabled,
+    CacheDir,
+    CacheTtlSecs,
+    Provider {
+        name: String,
+        field: ProviderScalarField,
+    },
+}
+
+const PROVIDER_SCALAR_FIELDS_HELP: &str = "base_url, model, api_key_env, diffusion, price_in_per_mtok, price_out_per_mtok, timeout_secs, request_usage_cost, auth_header, auth_prefix";
+
+fn secret_key_error(key: &str) -> anyhow::Error {
+    UsageError::new(format!(
+        "refusing to manage secret key `{key}` in TOML config; store API keys with `mercury keys set <PROVIDER_OR_ENV>` instead"
+    ))
+    .into()
+}
+
+impl ConfigKey {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(UsageError::new("config key cannot be empty").into());
+        }
+        match key {
+            "default" => return Ok(Self::Default),
+            "fallback" => return Ok(Self::Fallback),
+            "concurrency" => return Ok(Self::Concurrency),
+            "max_cost_usd" => return Ok(Self::MaxCostUsd),
+            "instructions" => return Ok(Self::Instructions),
+            "instructions_file" => return Ok(Self::InstructionsFile),
+            "require_clean_git" => return Ok(Self::RequireCleanGit),
+            "undo" => return Ok(Self::Undo),
+            "history" => return Ok(Self::History),
+            "logging.enabled" => return Ok(Self::LoggingEnabled),
+            "logging.path" => return Ok(Self::LoggingPath),
+            "logging.content" => return Ok(Self::LoggingContent),
+            "logging.max_chars" => return Ok(Self::LoggingMaxChars),
+            "cache.enabled" => return Ok(Self::CacheEnabled),
+            "cache.dir" => return Ok(Self::CacheDir),
+            "cache.ttl_secs" => return Ok(Self::CacheTtlSecs),
+            "logging" => {
+                return Err(UsageError::new(
+                    "`logging` is a table; specify a key such as `logging.enabled`, `logging.path`, `logging.content`, or `logging.max_chars`",
+                )
+                .into());
+            }
+            "cache" => {
+                return Err(UsageError::new(
+                    "`cache` is a table; specify a key such as `cache.enabled`, `cache.dir`, or `cache.ttl_secs`",
+                )
+                .into());
+            }
+            "providers" => {
+                return Err(UsageError::new(
+                    "`providers` is a table; specify a key such as `providers.<name>.model` or `providers.<name>.timeout_secs`",
+                )
+                .into());
+            }
+            _ => {}
+        }
+
+        if let Some(rest) = key.strip_prefix("providers.") {
+            let parts: Vec<&str> = rest.split('.').collect();
+            let name = parts[0];
+            if name.is_empty() || name.chars().any(char::is_whitespace) {
+                return Err(UsageError::new(format!(
+                    "invalid provider config key `{key}`; expected `providers.<name>.<field>`"
+                ))
+                .into());
+            }
+            if parts.len() == 1 {
+                return Err(UsageError::new(format!(
+                    "`{key}` names a provider table; specify a scalar field such as `providers.{name}.model` or `providers.{name}.timeout_secs`"
+                ))
+                .into());
+            }
+            let field = parts[1];
+            if matches!(field, "headers" | "extra" | "profiles") {
+                return Err(UsageError::new(format!(
+                    "`{key}` targets a complex nested provider map (`providers.{name}.{field}`), which remains TOML-edited and is not supported by `mercury config` scalar commands"
+                ))
+                .into());
+            }
+            if parts.len() == 2 {
+                if let Some(parsed) = ProviderScalarField::parse(field) {
+                    return Ok(Self::Provider {
+                        name: name.to_string(),
+                        field: parsed,
+                    });
+                }
+            }
+            if is_secret_key(key) || parts[1..].iter().any(|p| is_secret_key(p)) {
+                return Err(secret_key_error(key));
+            }
+            return Err(UsageError::new(format!(
+                "unknown provider config key `{key}`; supported provider fields: {PROVIDER_SCALAR_FIELDS_HELP}"
+            ))
+            .into());
+        }
+
+        if is_secret_key(key) || key.split('.').any(is_secret_key) {
+            return Err(secret_key_error(key));
+        }
+
+        Err(UsageError::new(format!(
+            "unknown config key `{key}`; supported keys: default, fallback, concurrency, max_cost_usd, instructions, instructions_file, require_clean_git, undo, history, logging.<enabled|path|content|max_chars>, cache.<enabled|dir|ttl_secs>, providers.<name>.<field>"
+        ))
+        .into())
+    }
+
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Default => "default".to_string(),
+            Self::Fallback => "fallback".to_string(),
+            Self::Concurrency => "concurrency".to_string(),
+            Self::MaxCostUsd => "max_cost_usd".to_string(),
+            Self::Instructions => "instructions".to_string(),
+            Self::InstructionsFile => "instructions_file".to_string(),
+            Self::RequireCleanGit => "require_clean_git".to_string(),
+            Self::Undo => "undo".to_string(),
+            Self::History => "history".to_string(),
+            Self::LoggingEnabled => "logging.enabled".to_string(),
+            Self::LoggingPath => "logging.path".to_string(),
+            Self::LoggingContent => "logging.content".to_string(),
+            Self::LoggingMaxChars => "logging.max_chars".to_string(),
+            Self::CacheEnabled => "cache.enabled".to_string(),
+            Self::CacheDir => "cache.dir".to_string(),
+            Self::CacheTtlSecs => "cache.ttl_secs".to_string(),
+            Self::Provider { name, field } => format!("providers.{name}.{}", field.as_str()),
+        }
+    }
+}
+
+/// Typed value validated for a specific [`ConfigKey`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigValue {
+    String(String),
+    StringList(Vec<String>),
+    Bool(bool),
+    Usize(usize),
+    U64(u64),
+    F64(f64),
+    LogContentMode(LogContentMode),
+}
+
+fn parse_bool_value(key: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(UsageError::new(format!(
+            "invalid boolean value for `{key}`: `{raw}` (expected `true` or `false`)"
+        ))
+        .into()),
+    }
+}
+
+fn parse_usize_value(key: &str, raw: &str, min: usize) -> Result<usize> {
+    let parsed: usize = raw.trim().parse().map_err(|_| {
+        UsageError::new(format!(
+            "invalid integer value for `{key}`: `{raw}` (expected a non-negative integer)"
+        ))
+    })?;
+    if parsed < min || parsed > i64::MAX as usize {
+        return Err(UsageError::new(format!(
+            "invalid value for `{key}`: `{raw}` (must be between {min} and {})",
+            i64::MAX
+        ))
+        .into());
+    }
+    Ok(parsed)
+}
+
+fn parse_u64_value(key: &str, raw: &str, min: u64) -> Result<u64> {
+    let parsed: u64 = raw.trim().parse().map_err(|_| {
+        UsageError::new(format!(
+            "invalid integer value for `{key}`: `{raw}` (expected a non-negative integer)"
+        ))
+    })?;
+    if parsed < min || parsed > i64::MAX as u64 {
+        return Err(UsageError::new(format!(
+            "invalid value for `{key}`: `{raw}` (must be between {min} and {})",
+            i64::MAX
+        ))
+        .into());
+    }
+    Ok(parsed)
+}
+
+impl ConfigValue {
+    pub fn parse_for_key(key: &ConfigKey, raw_values: &[String]) -> Result<Self> {
+        let key_name = key.canonical();
+        if matches!(key, ConfigKey::Fallback) {
+            let mut items = Vec::new();
+            for arg in raw_values {
+                for part in arg.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        return Err(UsageError::new(
+                            "invalid value for `fallback`: provider names must be non-empty (pass a comma-separated list or multiple values, e.g. `local,zenmux,openrouter`)",
+                        )
+                        .into());
+                    }
+                    items.push(trimmed.to_string());
+                }
+            }
+            if items.is_empty() {
+                return Err(UsageError::new(
+                    "invalid value for `fallback`: expected at least one provider name",
+                )
+                .into());
+            }
+            return Ok(Self::StringList(items));
+        }
+
+        if raw_values.len() != 1 {
+            return Err(UsageError::new(format!(
+                "key `{key_name}` takes a single value (got {} values)",
+                raw_values.len()
+            ))
+            .into());
+        }
+        let raw = &raw_values[0];
+
+        match key {
+            ConfigKey::Default => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(UsageError::new("`default` cannot be empty").into());
+                }
+                Ok(Self::String(trimmed.to_string()))
+            }
+            ConfigKey::Fallback => unreachable!(),
+            ConfigKey::Concurrency => Ok(Self::Usize(parse_usize_value(&key_name, raw, 1)?)),
+            ConfigKey::MaxCostUsd => {
+                let parsed: f64 = raw.trim().parse().map_err(|_| {
+                    UsageError::new(format!(
+                        "invalid number for `{key_name}`: `{raw}` (expected a finite number greater than 0)"
+                    ))
+                })?;
+                if !is_valid_positive_usd(parsed) {
+                    return Err(UsageError::new(format!(
+                        "invalid value for `{key_name}`: `{raw}` (must be a finite number greater than 0)"
+                    ))
+                    .into());
+                }
+                Ok(Self::F64(parsed))
+            }
+            ConfigKey::Instructions
+            | ConfigKey::InstructionsFile
+            | ConfigKey::LoggingPath
+            | ConfigKey::CacheDir => Ok(Self::String(raw.clone())),
+            ConfigKey::RequireCleanGit
+            | ConfigKey::Undo
+            | ConfigKey::History
+            | ConfigKey::LoggingEnabled
+            | ConfigKey::CacheEnabled => Ok(Self::Bool(parse_bool_value(&key_name, raw)?)),
+            ConfigKey::LoggingContent => match raw.trim().to_ascii_lowercase().as_str() {
+                "none" => Ok(Self::LogContentMode(LogContentMode::None)),
+                "preview" => Ok(Self::LogContentMode(LogContentMode::Preview)),
+                "full" => Ok(Self::LogContentMode(LogContentMode::Full)),
+                _ => Err(UsageError::new(format!(
+                    "invalid value for `{key_name}`: `{raw}` (expected `none`, `preview`, or `full`)"
+                ))
+                .into()),
+            },
+            ConfigKey::LoggingMaxChars => Ok(Self::Usize(parse_usize_value(&key_name, raw, 0)?)),
+            ConfigKey::CacheTtlSecs => Ok(Self::U64(parse_u64_value(&key_name, raw, 0)?)),
+            ConfigKey::Provider { name, field } => match field {
+                ProviderScalarField::BaseUrl => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+                    {
+                        return Err(UsageError::new(format!(
+                            "invalid value for `{key_name}`: `{raw}` (must start with `http://` or `https://`)"
+                        ))
+                        .into());
+                    }
+                    Ok(Self::String(trimmed.to_string()))
+                }
+                ProviderScalarField::Model => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            UsageError::new(format!("`{key_name}` cannot be empty")).into()
+                        );
+                    }
+                    Ok(Self::String(trimmed.to_string()))
+                }
+                ProviderScalarField::ApiKeyEnv => Ok(Self::String(raw.trim().to_string())),
+                ProviderScalarField::Diffusion | ProviderScalarField::RequestUsageCost => {
+                    Ok(Self::Bool(parse_bool_value(&key_name, raw)?))
+                }
+                ProviderScalarField::PriceInPerMtok | ProviderScalarField::PriceOutPerMtok => {
+                    let parsed: f64 = raw.trim().parse().map_err(|_| {
+                        UsageError::new(format!(
+                            "invalid number for `{key_name}`: `{raw}` (expected a finite number >= 0)"
+                        ))
+                    })?;
+                    if !parsed.is_finite() || parsed < 0.0 {
+                        return Err(UsageError::new(format!(
+                            "invalid value for `{key_name}`: `{raw}` (must be a finite number >= 0)"
+                        ))
+                        .into());
+                    }
+                    Ok(Self::F64(parsed))
+                }
+                ProviderScalarField::TimeoutSecs => {
+                    Ok(Self::U64(parse_u64_value(&key_name, raw, 1)?))
+                }
+                ProviderScalarField::AuthHeader => {
+                    validate_header_name(name, "auth_header", raw)
+                        .map_err(|e| UsageError::new(e.to_string()))?;
+                    Ok(Self::String(raw.to_string()))
+                }
+                ProviderScalarField::AuthPrefix => {
+                    reqwest::header::HeaderValue::from_str(raw).map_err(|e| {
+                        UsageError::new(format!("invalid value for `{key_name}`: {e}"))
+                    })?;
+                    Ok(Self::String(raw.clone()))
+                }
+            },
+        }
+    }
+
+    pub fn to_toml_value(&self) -> toml_edit::Value {
+        match self {
+            Self::String(s) => toml_edit::Value::from(s.as_str()),
+            Self::StringList(list) => {
+                let mut arr = toml_edit::Array::new();
+                for item in list {
+                    arr.push(item.as_str());
+                }
+                toml_edit::Value::Array(arr)
+            }
+            Self::Bool(b) => toml_edit::Value::from(*b),
+            Self::Usize(n) => toml_edit::Value::from(*n as i64),
+            Self::U64(n) => toml_edit::Value::from(*n as i64),
+            Self::F64(f) => toml_edit::Value::from(*f),
+            Self::LogContentMode(m) => toml_edit::Value::from(m.to_string()),
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::String(s) => serde_json::json!(s),
+            Self::StringList(list) => serde_json::json!(list),
+            Self::Bool(b) => serde_json::json!(b),
+            Self::Usize(n) => serde_json::json!(n),
+            Self::U64(n) => serde_json::json!(n),
+            Self::F64(f) => serde_json::json!(f),
+            Self::LogContentMode(m) => serde_json::json!(m),
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::String(s) => f.write_str(s),
+            Self::StringList(list) => f.write_str(&list.join(",")),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Usize(n) => write!(f, "{n}"),
+            Self::U64(n) => write!(f, "{n}"),
+            Self::F64(n) => write!(f, "{n}"),
+            Self::LogContentMode(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl Config {
+    /// Resolve the effective value and origin source for a single [`ConfigKey`].
+    pub fn get_value(&self, key: &ConfigKey) -> Result<(serde_json::Value, ConfigSource)> {
+        let source = self
+            .setting_sources
+            .get(&key.canonical())
+            .copied()
+            .unwrap_or(ConfigSource::Preset);
+        let value = match key {
+            ConfigKey::Default => serde_json::json!(self.default),
+            ConfigKey::Fallback => serde_json::json!(self.fallback),
+            ConfigKey::Concurrency => serde_json::json!(self.concurrency),
+            ConfigKey::MaxCostUsd => serde_json::json!(self.max_cost_usd),
+            ConfigKey::Instructions => serde_json::json!(self.instructions),
+            ConfigKey::InstructionsFile => serde_json::json!(self.instructions_file),
+            ConfigKey::RequireCleanGit => serde_json::json!(self.require_clean_git),
+            ConfigKey::Undo => serde_json::json!(self.undo),
+            ConfigKey::History => serde_json::json!(self.history),
+            ConfigKey::LoggingEnabled => serde_json::json!(self.logging.enabled),
+            ConfigKey::LoggingPath => serde_json::json!(self
+                .logging
+                .path
+                .as_ref()
+                .cloned()
+                .or_else(default_log_path)
+                .map(|p| p.display().to_string())),
+            ConfigKey::LoggingContent => serde_json::json!(self.logging.content),
+            ConfigKey::LoggingMaxChars => serde_json::json!(self.logging.max_chars),
+            ConfigKey::CacheEnabled => serde_json::json!(self.cache.enabled),
+            ConfigKey::CacheDir => serde_json::json!(self
+                .cache
+                .dir
+                .as_ref()
+                .cloned()
+                .or_else(default_cache_dir)
+                .map(|p| p.display().to_string())),
+            ConfigKey::CacheTtlSecs => serde_json::json!(self.cache.ttl_secs),
+            ConfigKey::Provider { name, field } => {
+                let provider = self.providers.get(name).ok_or_else(|| {
+                    let available: Vec<&str> = self.providers.keys().map(String::as_str).collect();
+                    UsageError::new(format!(
+                        "unknown provider `{name}` (available: {})",
+                        available.join(", ")
+                    ))
+                })?;
+                match field {
+                    ProviderScalarField::BaseUrl => {
+                        serde_json::json!(redact_url(&provider.base_url))
+                    }
+                    ProviderScalarField::Model => serde_json::json!(provider.model),
+                    ProviderScalarField::ApiKeyEnv => serde_json::json!(provider.api_key_env),
+                    ProviderScalarField::Diffusion => serde_json::json!(provider.diffusion),
+                    ProviderScalarField::PriceInPerMtok => {
+                        serde_json::json!(provider.price_in_per_mtok)
+                    }
+                    ProviderScalarField::PriceOutPerMtok => {
+                        serde_json::json!(provider.price_out_per_mtok)
+                    }
+                    ProviderScalarField::TimeoutSecs => serde_json::json!(provider.timeout_secs),
+                    ProviderScalarField::RequestUsageCost => {
+                        serde_json::json!(provider.request_usage_cost)
+                    }
+                    ProviderScalarField::AuthHeader => serde_json::json!(provider.auth_header),
+                    ProviderScalarField::AuthPrefix => serde_json::json!(provider.auth_prefix),
+                }
+            }
+        };
+        Ok((value, source))
+    }
+}
+
+fn parse_toml_doc(existing: Option<&str>) -> Result<toml_edit::DocumentMut> {
+    let Some(text) = existing else {
+        return Ok(toml_edit::DocumentMut::new());
+    };
+    let normalized = if text.is_empty() || text.ends_with('\n') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("{text}\n"))
+    };
+    normalized.parse().context("parsing existing TOML config")
+}
+
+fn ensure_table<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+    implicit: bool,
+) -> Result<&'a mut dyn toml_edit::TableLike> {
+    if !parent.contains_key(key) {
+        let mut tbl = toml_edit::Table::new();
+        tbl.set_implicit(implicit);
+        parent.insert(key, toml_edit::Item::Table(tbl));
+    }
+    parent
+        .get_mut(key)
+        .and_then(|item| item.as_table_like_mut())
+        .with_context(|| format!("`{key}` in config must be a TOML table"))
+}
+
+fn set_preserving_decor(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    mut val: toml_edit::Value,
+) {
+    if let Some(existing) = table.get(key).and_then(|item| item.as_value()) {
+        *val.decor_mut() = existing.decor().clone();
+    }
+    table.insert(key, toml_edit::Item::Value(val));
+}
+
+fn finalize_and_validate_toml(doc: &toml_edit::DocumentMut) -> Result<String> {
+    let mut rendered = doc.to_string();
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    let _: ConfigFile = toml::from_str(&rendered)
+        .context("validating updated TOML config against Mercury schema")?;
+    Ok(rendered)
+}
+
+/// Apply a comment-preserving `set` edit to a TOML config string and validate
+/// the result through [`ConfigFile`]. Returns `(rendered_toml, changed)`.
+pub fn edit_toml_set(
+    existing: Option<&str>,
+    key: &ConfigKey,
+    value: &ConfigValue,
+) -> Result<(String, bool)> {
+    let mut doc = parse_toml_doc(existing)?;
+    let toml_val = value.to_toml_value();
+    match key {
+        ConfigKey::Default
+        | ConfigKey::Fallback
+        | ConfigKey::Concurrency
+        | ConfigKey::MaxCostUsd
+        | ConfigKey::Instructions
+        | ConfigKey::InstructionsFile
+        | ConfigKey::RequireCleanGit
+        | ConfigKey::Undo
+        | ConfigKey::History => {
+            set_preserving_decor(doc.as_table_mut(), &key.canonical(), toml_val);
+        }
+        ConfigKey::LoggingEnabled
+        | ConfigKey::LoggingPath
+        | ConfigKey::LoggingContent
+        | ConfigKey::LoggingMaxChars => {
+            let field = key.canonical();
+            let field = field.strip_prefix("logging.").unwrap_or(&field);
+            let tbl = ensure_table(doc.as_table_mut(), "logging", false)?;
+            set_preserving_decor(tbl, field, toml_val);
+        }
+        ConfigKey::CacheEnabled | ConfigKey::CacheDir | ConfigKey::CacheTtlSecs => {
+            let field = key.canonical();
+            let field = field.strip_prefix("cache.").unwrap_or(&field);
+            let tbl = ensure_table(doc.as_table_mut(), "cache", false)?;
+            set_preserving_decor(tbl, field, toml_val);
+        }
+        ConfigKey::Provider { name, field } => {
+            let providers = ensure_table(doc.as_table_mut(), "providers", true)?;
+            let provider_tbl = ensure_table(providers, name, false)?;
+            set_preserving_decor(provider_tbl, field.as_str(), toml_val);
+        }
+    }
+    let rendered = finalize_and_validate_toml(&doc)?;
+    let changed = existing.is_none_or(|orig| orig != rendered);
+    Ok((rendered, changed))
+}
+
+/// Apply a comment-preserving `unset` edit to a TOML config string, cleaning up
+/// empty child tables and validating the result through [`ConfigFile`].
+/// Returns `Ok(None)` when the key (or file) is already absent.
+pub fn edit_toml_unset(existing: Option<&str>, key: &ConfigKey) -> Result<Option<String>> {
+    let Some(text) = existing else {
+        return Ok(None);
+    };
+    let mut doc = parse_toml_doc(Some(text))?;
+    let removed = match key {
+        ConfigKey::Default
+        | ConfigKey::Fallback
+        | ConfigKey::Concurrency
+        | ConfigKey::MaxCostUsd
+        | ConfigKey::Instructions
+        | ConfigKey::InstructionsFile
+        | ConfigKey::RequireCleanGit
+        | ConfigKey::Undo
+        | ConfigKey::History => doc.as_table_mut().remove(&key.canonical()).is_some(),
+        ConfigKey::LoggingEnabled
+        | ConfigKey::LoggingPath
+        | ConfigKey::LoggingContent
+        | ConfigKey::LoggingMaxChars => {
+            let field = key.canonical();
+            let field = field.strip_prefix("logging.").unwrap_or(&field);
+            unset_in_section(&mut doc, "logging", field)?
+        }
+        ConfigKey::CacheEnabled | ConfigKey::CacheDir | ConfigKey::CacheTtlSecs => {
+            let field = key.canonical();
+            let field = field.strip_prefix("cache.").unwrap_or(&field);
+            unset_in_section(&mut doc, "cache", field)?
+        }
+        ConfigKey::Provider { name, field } => {
+            if !doc.contains_key("providers") {
+                false
+            } else {
+                let mut remove_providers = false;
+                let removed = {
+                    let providers = doc
+                        .get_mut("providers")
+                        .and_then(|item| item.as_table_like_mut())
+                        .context("`providers` in config must be a TOML table")?;
+                    if !providers.contains_key(name) {
+                        false
+                    } else {
+                        let mut remove_provider = false;
+                        let removed = {
+                            let provider_tbl = providers
+                                .get_mut(name)
+                                .and_then(|item| item.as_table_like_mut())
+                                .with_context(|| {
+                                    format!("`providers.{name}` in config must be a TOML table")
+                                })?;
+                            let removed = provider_tbl.remove(field.as_str()).is_some();
+                            if removed && provider_tbl.is_empty() {
+                                remove_provider = true;
+                            }
+                            removed
+                        };
+                        if remove_provider {
+                            providers.remove(name);
+                        }
+                        if providers.is_empty() {
+                            remove_providers = true;
+                        }
+                        removed
+                    }
+                };
+                if remove_providers {
+                    doc.as_table_mut().remove("providers");
+                }
+                removed
+            }
+        }
+    };
+
+    if !removed {
+        return Ok(None);
+    }
+    Ok(Some(finalize_and_validate_toml(&doc)?))
+}
+
+fn unset_in_section(doc: &mut toml_edit::DocumentMut, section: &str, field: &str) -> Result<bool> {
+    if !doc.contains_key(section) {
+        return Ok(false);
+    }
+    let mut remove_section = false;
+    let removed = {
+        let tbl = doc
+            .get_mut(section)
+            .and_then(|item| item.as_table_like_mut())
+            .with_context(|| format!("`{section}` in config must be a TOML table"))?;
+        let removed = tbl.remove(field).is_some();
+        if removed && tbl.is_empty() {
+            remove_section = true;
+        }
+        removed
+    };
+    if remove_section {
+        doc.as_table_mut().remove(section);
+    }
+    Ok(removed)
+}
+
 /// Starter config written by `mercury init`.
 pub const STARTER_CONFIG: &str = r#"# Mercury config. Every provider is an OpenAI-compatible /chat/completions endpoint.
 # Built-in presets: local, zenmux, openrouter. Entries here override or extend them.
@@ -3869,5 +4620,190 @@ auth_prefix = "Bearer \n"
         assert!(secrets.contains(&"tok-secret-456".to_string()));
         assert!(!secrets.contains(&"https://mercury.dev".to_string()));
         assert!(!secrets.contains(&"Mercury".to_string()));
+    }
+
+    #[test]
+    fn config_key_and_value_parsing_validates_schema_and_guardrails() {
+        // Valid keys across all supported sections.
+        for key in [
+            "default",
+            "fallback",
+            "concurrency",
+            "max_cost_usd",
+            "instructions",
+            "instructions_file",
+            "require_clean_git",
+            "undo",
+            "history",
+            "logging.enabled",
+            "logging.path",
+            "logging.content",
+            "logging.max_chars",
+            "cache.enabled",
+            "cache.dir",
+            "cache.ttl_secs",
+            "providers.openrouter.base_url",
+            "providers.openrouter.model",
+            "providers.openrouter.api_key_env",
+            "providers.openrouter.diffusion",
+            "providers.openrouter.price_in_per_mtok",
+            "providers.openrouter.price_out_per_mtok",
+            "providers.openrouter.timeout_secs",
+            "providers.openrouter.request_usage_cost",
+            "providers.openrouter.auth_header",
+            "providers.openrouter.auth_prefix",
+        ] {
+            let parsed = ConfigKey::parse(key).unwrap_or_else(|e| panic!("key {key} failed: {e}"));
+            assert_eq!(parsed.canonical(), key);
+        }
+
+        // Complex nested provider maps are rejected with a clear message.
+        for complex in [
+            "providers.openrouter.headers",
+            "providers.openrouter.headers.X-Title",
+            "providers.openrouter.extra",
+            "providers.openrouter.extra.steps",
+            "providers.openrouter.profiles",
+            "providers.openrouter.profiles.fast.steps",
+        ] {
+            let err = ConfigKey::parse(complex).unwrap_err().to_string();
+            assert!(
+                err.contains("TOML-edited") && err.contains("complex nested provider map"),
+                "unexpected error for {complex}: {err}"
+            );
+        }
+
+        // Secret keys direct users to `mercury keys set`.
+        for secret in [
+            "api_key",
+            "providers.openrouter.api_key",
+            "providers.openrouter.token",
+            "my_secret",
+            "password",
+        ] {
+            let err = ConfigKey::parse(secret).unwrap_err().to_string();
+            assert!(
+                err.contains("mercury keys set"),
+                "expected keys set hint for {secret}, got: {err}"
+            );
+        }
+
+        // Unknown keys fail with UsageError.
+        let err = ConfigKey::parse("nonexistent_setting").unwrap_err();
+        assert!(err.downcast_ref::<UsageError>().is_some());
+
+        // Typed value parsing.
+        assert_eq!(
+            ConfigValue::parse_for_key(&ConfigKey::History, &["true".into()]).unwrap(),
+            ConfigValue::Bool(true)
+        );
+        assert!(ConfigValue::parse_for_key(&ConfigKey::History, &["yes".into()]).is_err());
+
+        assert_eq!(
+            ConfigValue::parse_for_key(
+                &ConfigKey::Fallback,
+                &["local, zenmux".into(), "openrouter".into()]
+            )
+            .unwrap(),
+            ConfigValue::StringList(vec!["local".into(), "zenmux".into(), "openrouter".into()])
+        );
+        assert!(
+            ConfigValue::parse_for_key(&ConfigKey::Fallback, &["local,,zenmux".into()]).is_err()
+        );
+
+        assert_eq!(
+            ConfigValue::parse_for_key(&ConfigKey::LoggingContent, &["full".into()]).unwrap(),
+            ConfigValue::LogContentMode(LogContentMode::Full)
+        );
+        assert!(
+            ConfigValue::parse_for_key(&ConfigKey::LoggingContent, &["verbose".into()]).is_err()
+        );
+
+        assert!(ConfigValue::parse_for_key(&ConfigKey::MaxCostUsd, &["0".into()]).is_err());
+        assert!(ConfigValue::parse_for_key(&ConfigKey::MaxCostUsd, &["-1.5".into()]).is_err());
+        assert!(ConfigValue::parse_for_key(&ConfigKey::Concurrency, &["0".into()]).is_err());
+        assert!(ConfigValue::parse_for_key(
+            &ConfigKey::Provider {
+                name: "openrouter".into(),
+                field: ProviderScalarField::TimeoutSecs,
+            },
+            &["0".into()]
+        )
+        .is_err());
+        assert!(ConfigValue::parse_for_key(
+            &ConfigKey::Provider {
+                name: "openrouter".into(),
+                field: ProviderScalarField::BaseUrl,
+            },
+            &["ftp://example.com".into()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn edit_toml_set_and_unset_preserve_comments_and_clean_empty_tables() {
+        let initial = "\
+# Top comment
+default = \"auto\" # inline default comment
+history = false # keep history comment
+
+# Logging section
+[logging]
+content = \"none\" # capture mode
+";
+
+        let (after_set, changed) =
+            edit_toml_set(Some(initial), &ConfigKey::History, &ConfigValue::Bool(true)).unwrap();
+        assert!(changed);
+        assert!(after_set.contains("# Top comment"));
+        assert!(after_set.contains("default = \"auto\" # inline default comment"));
+        assert!(after_set.contains("history = true # keep history comment"));
+        assert!(after_set.contains("# Logging section"));
+
+        // Setting the same value again reports unchanged.
+        let (_, changed_again) = edit_toml_set(
+            Some(&after_set),
+            &ConfigKey::History,
+            &ConfigValue::Bool(true),
+        )
+        .unwrap();
+        assert!(!changed_again);
+
+        // Creating a nested provider table preserves existing comments and omits redundant [providers].
+        let timeout_key = ConfigKey::Provider {
+            name: "openrouter".into(),
+            field: ProviderScalarField::TimeoutSecs,
+        };
+        let (with_timeout, changed) =
+            edit_toml_set(Some(&after_set), &timeout_key, &ConfigValue::U64(45)).unwrap();
+        assert!(changed);
+        assert!(with_timeout.contains("[providers.openrouter]"));
+        assert!(with_timeout.contains("timeout_secs = 45"));
+        assert!(!with_timeout.contains("\n[providers]\n"));
+
+        // Unsetting the only key in [providers.openrouter] cleans up both child and parent tables.
+        let after_unset = edit_toml_unset(Some(&with_timeout), &timeout_key)
+            .unwrap()
+            .expect("should have removed timeout_secs");
+        assert!(!after_unset.contains("timeout_secs"));
+        assert!(!after_unset.contains("[providers.openrouter]"));
+        assert!(!after_unset.contains("[providers]"));
+        assert!(after_unset.contains("# Top comment"));
+
+        // Unsetting an already missing key is an idempotent no-op.
+        assert!(edit_toml_unset(Some(&after_unset), &timeout_key)
+            .unwrap()
+            .is_none());
+        assert!(edit_toml_unset(None, &timeout_key).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_target_path_rejects_project_and_config_conflict() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let explicit = dir.path().join("custom.toml");
+        let err = resolve_target_path(Some(&explicit), true, Some(dir.path())).unwrap_err();
+        assert!(err.downcast_ref::<UsageError>().is_some());
+        assert!(err.to_string().contains("--project"));
+        assert!(err.to_string().contains("--config"));
     }
 }

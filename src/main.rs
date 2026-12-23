@@ -288,7 +288,7 @@ enum Command {
         #[arg(long = "query", value_name = "TERM")]
         query: Vec<String>,
     },
-    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    /// Inspect or modify Mercury configuration (`show`, `path`, `get`, `set`, `unset`).
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
@@ -397,12 +397,36 @@ enum CacheAction {
     Path,
 }
 
-#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
 enum ConfigCommand {
     /// Show merged settings, effective sources, and redacted provider config (default).
     Show,
     /// Show resolved config file paths and whether they exist.
     Path,
+    /// Get the effective value and source of a single configuration key.
+    Get {
+        /// Dotted config key (e.g. `history`, `logging.content`, `cache.enabled`, `providers.openrouter.timeout_secs`).
+        key: String,
+    },
+    /// Set a configuration key in the global, project (`--project`), or `--config` file.
+    Set {
+        /// Write to the project config (`.mercury.toml`) instead of the global config.
+        #[arg(long)]
+        project: bool,
+        /// Dotted config key (e.g. `history`, `logging.content`, `cache.enabled`, `providers.openrouter.timeout_secs`).
+        key: String,
+        /// Value(s) to assign. Pass a comma-separated list or multiple values for `fallback`.
+        #[arg(required = true, num_args = 1.., allow_negative_numbers = true)]
+        value: Vec<String>,
+    },
+    /// Remove a configuration key from the global, project (`--project`), or `--config` file.
+    Unset {
+        /// Remove from the project config (`.mercury.toml`) instead of the global config.
+        #[arg(long)]
+        project: bool,
+        /// Dotted config key to remove.
+        key: String,
+    },
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -1390,6 +1414,36 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Config {
+            action:
+                Some(ConfigCommand::Set {
+                    project,
+                    key,
+                    value,
+                }),
+        } => {
+            return run_config_set(
+                cli.global.config.as_deref(),
+                project,
+                &key,
+                &value,
+                cli.global.json,
+                cli.global.quiet,
+            )
+            .await;
+        }
+        Command::Config {
+            action: Some(ConfigCommand::Unset { project, key }),
+        } => {
+            return run_config_unset(
+                cli.global.config.as_deref(),
+                project,
+                &key,
+                cli.global.json,
+                cli.global.quiet,
+            )
+            .await;
+        }
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
@@ -1484,7 +1538,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
             if (continue_last || cid.is_some()) && !history_on {
                 return Err(UsageError::new(
-                    "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
+                    "conversation history is off; run `mercury config set history true` (or set `history = true` in your Mercury config) to use --continue or --cid",
                 )
                 .into());
             }
@@ -1965,7 +2019,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
-            ConfigCommand::Path => unreachable!("handled before config load"),
+            ConfigCommand::Get { key } => run_config_get(&ctx, &key),
+            ConfigCommand::Path | ConfigCommand::Set { .. } | ConfigCommand::Unset { .. } => {
+                unreachable!("handled before config load")
+            }
         },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
@@ -2662,6 +2719,167 @@ struct ConfigShowJson<'a> {
     report: &'a config::ConfigReport,
 }
 
+#[derive(Serialize)]
+struct ConfigGetJson<'a> {
+    ok: bool,
+    key: &'a str,
+    value: serde_json::Value,
+    source: config::ConfigSource,
+}
+
+#[derive(Serialize)]
+struct ConfigSetJson<'a> {
+    ok: bool,
+    action: &'static str,
+    key: &'a str,
+    value: serde_json::Value,
+    scope: config::ConfigScope,
+    path: String,
+    changed: bool,
+}
+
+#[derive(Serialize)]
+struct ConfigUnsetJson<'a> {
+    ok: bool,
+    action: &'static str,
+    key: &'a str,
+    scope: config::ConfigScope,
+    path: String,
+    changed: bool,
+}
+
+fn format_json_config_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => "unset".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        serde_json::Value::Object(_) => val.to_string(),
+    }
+}
+
+fn run_config_get(ctx: &Ctx, raw_key: &str) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let (value, source) = ctx.cfg.get_value(&key)?;
+    let canonical = key.canonical();
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigGetJson {
+                ok: true,
+                key: &canonical,
+                value,
+                source,
+            })?
+        );
+    } else {
+        println!("{}  [{source}]", format_json_config_value(&value));
+    }
+    Ok(exit::OK)
+}
+
+async fn read_optional_config_file(path: &std::path::Path) -> Result<Option<String>> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading config {}", path.display())),
+    }
+}
+
+async fn run_config_set(
+    explicit: Option<&std::path::Path>,
+    project: bool,
+    raw_key: &str,
+    raw_values: &[String],
+    json_out: bool,
+    quiet: bool,
+) -> Result<u8> {
+    let cwd = std::env::current_dir().ok();
+    let (scope, path) = config::resolve_target_path(explicit, project, cwd.as_deref())?;
+    let key = config::ConfigKey::parse(raw_key)?;
+    let value = config::ConfigValue::parse_for_key(&key, raw_values)?;
+    let existing = read_optional_config_file(&path).await?;
+    let (rendered, changed) = config::edit_toml_set(existing.as_deref(), &key, &value)?;
+    if changed {
+        ops::write_atomic(&path, &rendered)
+            .await
+            .with_context(|| format!("writing config {}", path.display()))?;
+    }
+    let canonical = key.canonical();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigSetJson {
+                ok: true,
+                action: "set",
+                key: &canonical,
+                value: value.to_json_value(),
+                scope,
+                path: path.display().to_string(),
+                changed,
+            })?
+        );
+    } else if !quiet {
+        println!("set {canonical} = {value} in {} ({scope})", path.display());
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_unset(
+    explicit: Option<&std::path::Path>,
+    project: bool,
+    raw_key: &str,
+    json_out: bool,
+    quiet: bool,
+) -> Result<u8> {
+    let cwd = std::env::current_dir().ok();
+    let (scope, path) = config::resolve_target_path(explicit, project, cwd.as_deref())?;
+    let key = config::ConfigKey::parse(raw_key)?;
+    let existing = read_optional_config_file(&path).await?;
+    let updated = config::edit_toml_unset(existing.as_deref(), &key)?;
+    let changed = if let Some(rendered) = updated {
+        ops::write_atomic(&path, &rendered)
+            .await
+            .with_context(|| format!("writing config {}", path.display()))?;
+        true
+    } else {
+        false
+    };
+    let canonical = key.canonical();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigUnsetJson {
+                ok: true,
+                action: "unset",
+                key: &canonical,
+                scope,
+                path: path.display().to_string(),
+                changed,
+            })?
+        );
+    } else if !quiet {
+        if changed {
+            println!("unset {canonical} in {} ({scope})", path.display());
+        } else {
+            println!(
+                "{canonical} is not set in {} ({scope}) (no change)",
+                path.display()
+            );
+        }
+    }
+    Ok(exit::OK)
+}
+
 fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
     if entry.active {
         "active"
@@ -3195,7 +3413,7 @@ fn run_logs(ctx: &Ctx, args: LogsRunArgs<'_>) -> Result<u8> {
                 .find_map(|e| e.response.as_deref().filter(|r| !r.trim().is_empty()))
             else {
                 let msg = if ctx.cfg.logging.content == config::LogContentMode::None {
-                    "no matching log entry contains a non-empty response (hint: set `[logging] content = \"full\"` or `\"preview\"` to persist responses)"
+                    "no matching log entry contains a non-empty response (hint: run `mercury config set logging.content full` or `mercury config set logging.content preview`, or set `[logging] content = \"full\"` to persist responses)"
                 } else {
                     "no matching log entry contains a non-empty response"
                 };

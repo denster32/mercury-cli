@@ -98,6 +98,9 @@ mercury models                                                     # list live m
 mercury models -p local -q llama                                   # filter models on one provider by case-insensitive substring
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
+mercury config get logging.content                                 # print a single resolved setting and its source (supports --json)
+mercury config set history true                                    # update a setting atomically with schema validation and preserved comments (add --project for .mercury.toml or --config PATH)
+mercury config unset providers.openrouter.timeout_secs             # remove a setting from global, --project, or --config TOML (idempotent)
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)

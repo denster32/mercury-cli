@@ -52,6 +52,9 @@ mercury models                                    # query GET {base_url}/models 
 mercury config                                                     # merged settings, [logging], instructions (-v for full text), sources, and redacted providers (default: show)
 mercury config show --json
 mercury config path --json
+mercury config get logging.content --json                          # effective value and source for one key
+mercury config set --project cache.enabled true --json             # typed, schema-validated, comment-preserving TOML update (global by default, --project, or --config PATH)
+mercury config unset providers.openrouter.timeout_secs --json      # idempotently remove a key and empty child tables
 mercury doctor
 mercury keys list --json
 mercury logs --stats --since 24h

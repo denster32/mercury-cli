@@ -22697,3 +22697,350 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn config_set_get_unset_roundtrip_preserves_comments_and_supports_scopes_and_json() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let xdg = dir.path().join("xdg");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let clean_cmd = || {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(&project)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_NO_LOG")
+            .env_remove("MERCURY_LOG_FILE")
+            .env_remove("MERCURY_CACHE")
+            .env_remove("MERCURY_CACHE_DIR");
+        cmd
+    };
+
+    // 1. Default global config does not exist yet; `config set` creates parent dirs & writes atomically.
+    let global_cfg = xdg.join("mercury").join("config.toml");
+    assert!(!global_cfg.exists());
+
+    let out = clean_cmd()
+        .args(["--json", "config", "set", "history", "true"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["action"], "set");
+    assert_eq!(j["key"], "history");
+    assert_eq!(j["value"], true);
+    assert_eq!(j["scope"], "global");
+    assert_eq!(j["changed"], true);
+    assert!(global_cfg.is_file());
+
+    // Prepend a comment to the global config and verify subsequent edits preserve it.
+    let existing = std::fs::read_to_string(&global_cfg).unwrap();
+    std::fs::write(&global_cfg, format!("# Global user comment\n{existing}")).unwrap();
+
+    clean_cmd()
+        .args(["config", "set", "logging.content", "full"])
+        .assert()
+        .success();
+    clean_cmd()
+        .args(["config", "set", "providers.openrouter.timeout_secs", "42"])
+        .assert()
+        .success();
+    clean_cmd()
+        .args(["config", "set", "fallback", "openrouter,zenmux"])
+        .assert()
+        .success();
+
+    let global_text = std::fs::read_to_string(&global_cfg).unwrap();
+    assert!(
+        global_text.contains("# Global user comment"),
+        "{global_text}"
+    );
+    assert!(global_text.contains("history = true"), "{global_text}");
+    assert!(global_text.contains("content = \"full\""), "{global_text}");
+    assert!(global_text.contains("timeout_secs = 42"), "{global_text}");
+
+    // 2. `config get` reads resolved values and sources (human & --json).
+    let out = clean_cmd()
+        .args(["config", "get", "logging.content"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("full") && stdout.contains("[global]"),
+        "got: {stdout}"
+    );
+
+    let out = clean_cmd()
+        .args([
+            "--json",
+            "config",
+            "get",
+            "providers.openrouter.timeout_secs",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["key"], "providers.openrouter.timeout_secs");
+    assert_eq!(j["value"], 42);
+    assert_eq!(j["source"], "global");
+
+    let out = clean_cmd()
+        .args(["--json", "config", "get", "fallback"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["value"], serde_json::json!(["openrouter", "zenmux"]));
+    assert_eq!(j["source"], "global");
+
+    // 3. `--project` writes to `.mercury.toml` and overrides global.
+    let out = clean_cmd()
+        .args([
+            "--json",
+            "config",
+            "set",
+            "--project",
+            "cache.enabled",
+            "true",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["scope"], "project");
+    assert_eq!(j["value"], true);
+    assert_eq!(j["changed"], true);
+    assert!(project.join(".mercury.toml").is_file());
+
+    let out = clean_cmd()
+        .args(["--json", "config", "get", "cache.enabled"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["value"], true);
+    assert_eq!(j["source"], "project");
+
+    // 4. `config unset` removes the key, cleans up empty child table, and is idempotent.
+    let out = clean_cmd()
+        .args([
+            "--json",
+            "config",
+            "unset",
+            "providers.openrouter.timeout_secs",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["action"], "unset");
+    assert_eq!(j["changed"], true);
+
+    let global_after = std::fs::read_to_string(&global_cfg).unwrap();
+    assert!(global_after.contains("# Global user comment"));
+    assert!(!global_after.contains("timeout_secs"));
+    assert!(!global_after.contains("[providers.openrouter]"));
+
+    // Repeating unset is an idempotent no-op.
+    let out = clean_cmd()
+        .args([
+            "--json",
+            "config",
+            "unset",
+            "providers.openrouter.timeout_secs",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["changed"], false);
+
+    // 5. Explicit `--config PATH` targets only that file.
+    let explicit = dir.path().join("explicit.toml");
+    clean_cmd()
+        .args([
+            "--config",
+            explicit.to_str().unwrap(),
+            "config",
+            "set",
+            "concurrency",
+            "4",
+        ])
+        .assert()
+        .success();
+    let out = clean_cmd()
+        .args([
+            "--config",
+            explicit.to_str().unwrap(),
+            "--json",
+            "config",
+            "get",
+            "concurrency",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["value"], 4);
+    assert_eq!(j["source"], "explicit");
+}
+
+#[test]
+fn config_set_and_unset_guardrails_leave_files_untouched_on_error() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = dir.path().join("custom.toml");
+    let original = "# keep intact\nhistory = false\n";
+    std::fs::write(&cfg, original).unwrap();
+
+    // Reject `--project` combined with `--config`.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "config",
+            "set",
+            "--project",
+            "history",
+            "true",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--project"));
+
+    // Reject secret keys and direct users to `mercury keys set`.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "config",
+            "set",
+            "providers.openrouter.api_key",
+            "sk-secret",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("mercury keys set"));
+
+    // Reject complex nested provider maps with a clear explanation.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "config",
+            "set",
+            "providers.openrouter.headers.X-Title",
+            "Mercury",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("TOML-edited"));
+
+    // Reject invalid type and unknown key without modifying disk.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "config",
+            "set",
+            "history",
+            "not-a-bool",
+        ])
+        .assert()
+        .code(2);
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "config",
+            "set",
+            "unknown_key",
+            "123",
+        ])
+        .assert()
+        .code(2);
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
+
+    // Malformed target TOML fails non-zero without altering the file on disk.
+    let broken = dir.path().join("broken.toml");
+    let broken_body = "history = [unterminated\n";
+    std::fs::write(&broken, broken_body).unwrap();
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            broken.to_str().unwrap(),
+            "config",
+            "set",
+            "history",
+            "true",
+        ])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(&broken).unwrap(), broken_body);
+}
+
+#[test]
+fn error_hints_reference_mercury_config_set() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        r#"default = "local"
+fallback = ["local"]
+[logging]
+enabled = true
+content = "none"
+"#,
+    );
+
+    // Disabled history hint suggests `mercury config set history true`.
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "--continue", "hello"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("mercury config set history true"),
+        "expected config set hint, got: {stderr}"
+    );
+
+    // Empty log response with `logging.content = "none"` suggests `mercury config set logging.content full`.
+    let log_file = dir.path().join("logs.jsonl");
+    std::fs::write(
+        &log_file,
+        r#"{"ts":"2026-01-01T00:00:00Z","source":"cli","command":"gen","provider":"local","model":"m","status":"ok","latency_ms":10}"#,
+    )
+    .unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .env("MERCURY_LOG_FILE", &log_file)
+        .args(["logs", "--response"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("mercury config set logging.content full"),
+        "expected logging.content hint, got: {stderr}"
+    );
+}
