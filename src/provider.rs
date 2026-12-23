@@ -1568,10 +1568,12 @@ impl Client {
                 continue;
             }
             last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
+            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let cache_key = self.cache.as_ref().map(|cache| {
-                cache.key_for(
+                cache.key_for_with_api_key(
                     name,
                     provider,
+                    api_key,
                     messages,
                     opts,
                     self.profile.as_deref(),
@@ -1633,7 +1635,6 @@ impl Client {
                     continue;
                 }
             };
-            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
