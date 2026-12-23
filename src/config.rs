@@ -511,6 +511,9 @@ pub struct ConfigFile {
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_clean_git: Option<bool>,
+    /// Automatically stage and commit written files after verified writes (default: false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_commit: Option<bool>,
     /// Save pre-write undo snapshots on `--write` runs (default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<bool>,
@@ -559,6 +562,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
     pub require_clean_git: bool,
+    pub auto_commit: bool,
     pub undo: bool,
     /// Whether `mercury gen` keeps conversation history on disk (default: false).
     pub history: bool,
@@ -835,6 +839,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
     if over.require_clean_git.is_some() {
         base.require_clean_git = over.require_clean_git;
+    }
+    if over.auto_commit.is_some() {
+        base.auto_commit = over.auto_commit;
     }
     if over.undo.is_some() {
         base.undo = over.undo;
@@ -1138,6 +1145,9 @@ fn record_layer_sources(
     if file.require_clean_git.is_some() {
         setting_sources.insert("require_clean_git".to_string(), source);
     }
+    if file.auto_commit.is_some() {
+        setting_sources.insert("auto_commit".to_string(), source);
+    }
     if file.undo.is_some() {
         setting_sources.insert("undo".to_string(), source);
     }
@@ -1255,6 +1265,7 @@ impl Config {
             "concurrency",
             "max_cost_usd",
             "require_clean_git",
+            "auto_commit",
             "undo",
             "history",
             "logging.enabled",
@@ -1417,6 +1428,7 @@ impl Config {
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             require_clean_git: merged.require_clean_git.unwrap_or(false),
+            auto_commit: merged.auto_commit.unwrap_or(false),
             undo: merged.undo.unwrap_or(true),
             history: merged.history.unwrap_or(false),
             providers,
@@ -1582,6 +1594,7 @@ impl Config {
             "concurrency",
             "max_cost_usd",
             "require_clean_git",
+            "auto_commit",
             "undo",
             "history",
         ];
@@ -1696,6 +1709,7 @@ impl Config {
             concurrency: self.concurrency,
             max_cost_usd: self.max_cost_usd,
             require_clean_git: self.require_clean_git,
+            auto_commit: self.auto_commit,
             undo: self.undo,
             history: self.history,
             local_configured: self.is_local_configured(),
@@ -1790,6 +1804,7 @@ pub struct ConfigReport {
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
     pub require_clean_git: bool,
+    pub auto_commit: bool,
     pub undo: bool,
     pub history: bool,
     pub local_configured: bool,
