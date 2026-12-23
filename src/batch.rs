@@ -217,6 +217,7 @@ pub fn failed_jsonl(raw_lines: &[String], results: &[Value]) -> String {
 pub struct BatchReport {
     pub results: Vec<Value>,
     pub verify: Option<VerifyReport>,
+    pub undo_saved: bool,
 }
 
 impl BatchReport {
@@ -488,32 +489,34 @@ where
     )
     .await;
 
-    let verify = if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
-        None
-    } else {
-        let selected = {
-            let readonly: Vec<(&Path, &FileReport)> = outcomes
-                .iter()
+    let (verify, undo_saved) =
+        if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
+            (None, false)
+        } else {
+            let selected = {
+                let readonly: Vec<(&Path, &FileReport)> = outcomes
+                    .iter()
+                    .filter_map(|outcome| match outcome {
+                        JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
+                        JobOutcome::Json(_) => None,
+                    })
+                    .collect();
+                confirm(&readonly)
+            };
+            let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
+                .iter_mut()
                 .filter_map(|outcome| match outcome {
-                    JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
+                    JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
                     JobOutcome::Json(_) => None,
                 })
                 .collect();
-            confirm(&readonly)
+            ops::commit_selected_writes_with_undo(&mut entries, &selected, opts).await
         };
-        let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
-            .iter_mut()
-            .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => Some((file.path.as_path(), &mut file.report)),
-                JobOutcome::Json(_) => None,
-            })
-            .collect();
-        ops::commit_selected_writes(&mut entries, &selected, opts).await
-    };
 
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify,
+        undo_saved,
     }
 }
 
@@ -635,7 +638,7 @@ where
     )
     .await;
 
-    let verify = {
+    let (verify, undo_saved) = {
         let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
@@ -658,6 +661,7 @@ where
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify,
+        undo_saved,
     }
 }
 
@@ -1948,6 +1952,7 @@ mod tests {
                 json!({ "id": 1, "ok": true }),
             ],
             verify: None,
+            undo_saved: false,
         };
         let (body, ok) = passing.to_json_envelope(false).unwrap();
         assert!(ok);
@@ -1968,6 +1973,7 @@ mod tests {
                 json!({ "id": 1, "ok": false, "error": "boom" }),
             ],
             verify: None,
+            undo_saved: false,
         };
         let (fail_body, fail_ok) = with_failure.to_json_envelope(false).unwrap();
         assert!(!fail_ok);
@@ -1985,6 +1991,7 @@ mod tests {
                 output_tail: String::new(),
                 revert_errors: vec![],
             }),
+            undo_saved: false,
         };
         let (vp_body, vp_ok) = verify_pass.to_json_envelope(false).unwrap();
         assert!(vp_ok);
@@ -2003,6 +2010,7 @@ mod tests {
                 output_tail: "failed".into(),
                 revert_errors: vec![],
             }),
+            undo_saved: false,
         };
         let (vf_body, vf_ok) = verify_fail.to_json_envelope(false).unwrap();
         assert!(!vf_ok);

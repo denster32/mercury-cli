@@ -51,7 +51,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
+pub fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -409,6 +409,8 @@ pub struct RunReport {
     pub verify: Option<VerifyReport>,
     pub usage: Usage,
     pub wall_ms: u64,
+    #[serde(skip)]
+    pub undo_saved: bool,
 }
 
 impl RunReport {
@@ -1474,9 +1476,19 @@ pub async fn commit_selected_writes(
     selected: &[bool],
     opts: &RunOptions,
 ) -> Option<VerifyReport> {
+    commit_selected_writes_with_undo(entries, selected, opts)
+        .await
+        .0
+}
+
+pub async fn commit_selected_writes_with_undo(
+    entries: &mut [(&Path, &mut FileReport)],
+    selected: &[bool],
+    opts: &RunOptions,
+) -> (Option<VerifyReport>, bool) {
     let mut commit_opts = opts.clone();
     commit_opts.write = true;
-    commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
+    commit_staged_writes_outcome(entries, &commit_opts, Some(selected), |path, content| {
         Box::pin(write_atomic(path, content))
     })
     .await
@@ -1486,13 +1498,13 @@ async fn save_undo_snapshot_if_enabled(
     entries: &[(&Path, &FileReport)],
     opts: &RunOptions,
     verify_report: Option<&VerifyReport>,
-) {
+) -> bool {
     let Some(command) = opts.undo_command.as_deref() else {
-        return;
+        return false;
     };
     let verify_passed = verify_report.is_none_or(|v| v.passed);
     if !verify_passed {
-        return;
+        return false;
     }
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
@@ -1512,6 +1524,7 @@ async fn save_undo_snapshot_if_enabled(
             path: canonical,
             original: original.to_string(),
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
+            created: false,
         });
     }
     if !snapshot_entries.is_empty() {
@@ -1519,14 +1532,17 @@ async fn save_undo_snapshot_if_enabled(
             (crate::config::default_undo_dir(), std::env::current_dir())
         {
             let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-            if let Err(err) =
-                crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
-                    .await
+            match crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
+                .await
             {
-                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+                Ok(_) => return true,
+                Err(err) => {
+                    eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+                }
             }
         }
     }
+    false
 }
 
 /// Target file and task metadata needed to re-run a repair pass after a failed `--verify`.
@@ -1604,12 +1620,12 @@ pub(crate) async fn commit_and_verify_with_retries<F>(
     permits: &Arc<Semaphore>,
     mut total_usage: Option<&mut Usage>,
     mut writer: F,
-) -> Option<VerifyReport>
+) -> (Option<VerifyReport>, bool)
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
     if !opts.write || opts.dry_run {
-        return None;
+        return (None, false);
     }
 
     if opts.verify_retries == 0 || opts.verify.is_none() {
@@ -1617,10 +1633,12 @@ where
             .iter_mut()
             .map(|t| (t.path, &mut *t.report))
             .collect();
-        return commit_staged_writes_with(&mut entries, opts, None, writer).await;
+        return commit_staged_writes_outcome(&mut entries, opts, None, writer).await;
     }
 
-    let cmd = opts.verify.as_deref()?;
+    let Some(cmd) = opts.verify.as_deref() else {
+        return (None, false);
+    };
 
     let to_write: Vec<usize> = targets
         .iter()
@@ -1634,7 +1652,7 @@ where
             targets[i].report.ok = false;
             targets[i].report.error = Some(msg.clone());
         }
-        return None;
+        return (None, false);
     }
     let write_results = {
         let items: Vec<(&Path, &str)> = to_write
@@ -1675,7 +1693,7 @@ where
         })
         .collect();
     if touched.is_empty() {
-        return None;
+        return (None, false);
     }
 
     let mut verify_report =
@@ -1820,7 +1838,7 @@ where
             run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
     }
 
-    if !verify_report.passed {
+    let undo_saved = if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
             .filter_map(|&idx| {
@@ -1847,15 +1865,17 @@ where
                 }
             }
         }
+        false
     } else {
         let snapshot_entries: Vec<(&Path, &FileReport)> =
             targets.iter().map(|t| (t.path, &*t.report)).collect();
-        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
-    }
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await
+    };
 
-    Some(verify_report)
+    (Some(verify_report), undo_saved)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn commit_staged_writes_with<F>(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
@@ -1865,8 +1885,22 @@ async fn commit_staged_writes_with<F>(
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
+    commit_staged_writes_outcome(entries, opts, selected, writer)
+        .await
+        .0
+}
+
+async fn commit_staged_writes_outcome<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    selected: Option<&[bool]>,
+    writer: F,
+) -> (Option<VerifyReport>, bool)
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
     if !opts.write || opts.dry_run {
-        return None;
+        return (None, false);
     }
 
     let to_write: Vec<usize> = entries
@@ -1886,7 +1920,7 @@ where
             report.ok = false;
             report.error = Some(msg.clone());
         }
-        return None;
+        return (None, false);
     }
     let write_results = {
         let items: Vec<(&Path, &str)> = to_write
@@ -1949,9 +1983,10 @@ where
 
     let snapshot_entries: Vec<(&Path, &FileReport)> =
         entries.iter().map(|(p, r)| (*p, &**r)).collect();
-    save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
+    let undo_saved =
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
 
-    verify_report
+    (verify_report, undo_saved)
 }
 
 /// Run a single job against in-memory content (e.g. stdin filter mode) without
@@ -1990,6 +2025,7 @@ pub async fn run_in_memory_job(
         verify: None,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved: false,
     }
 }
 
@@ -2137,7 +2173,7 @@ where
         }
     }
 
-    let verify = {
+    let (verify, undo_saved) = {
         let mut targets: Vec<RepairTarget<'_>> = jobs
             .iter()
             .zip(files.iter_mut())
@@ -2162,6 +2198,7 @@ where
         verify,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved,
     }
 }
 

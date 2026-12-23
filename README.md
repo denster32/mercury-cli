@@ -1,8 +1,11 @@
 # mercury
 
-# Undo: restore files from the most recent write run in this workspace (edit/fill/batch).
+# Undo: inspect or restore files from write runs in this workspace (edit/fill/batch/gen --output).
 mercury undo                                                       # restores files atomically; refuses if files changed on disk since mercury wrote them
-mercury undo --dry-run --json                                      # preview paths that would be restored without touching disk
+mercury undo --list                                                # list retained snapshots (up to 20 per workspace, newest first) with ID, timestamp, command, and files
+mercury undo --diff                                                # preview unified revert diffs without modifying disk or consuming the snapshot (respects --color)
+mercury undo --dry-run --json                                      # preview paths and revert diffs without touching disk
+mercury undo --id <SNAPSHOT_ID>                                    # restore a specific retained snapshot by ID
 mercury undo --force                                               # override post-write drift checks and restore anyway
 
 **A fast, cheap code worker that other AI agents call.**
@@ -78,7 +81,7 @@ mercury fill --watch --write --interval-ms 400 src/                 # poll for s
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument or stdin).
-mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
+mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; supports --require-clean-git and --no-undo; records an undo snapshot by default)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
