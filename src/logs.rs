@@ -833,6 +833,115 @@ pub struct LogFilter<'a> {
     pub limit: Option<usize>,
 }
 
+struct QueryMatcher {
+    needle_lower: String,
+    is_ascii: bool,
+    anchor_idx: usize,
+    anchor_byte: u8,
+}
+
+impl QueryMatcher {
+    fn from_filter(filter: &LogFilter<'_>) -> Option<Self> {
+        let needle = filter.query.filter(|q| !q.is_empty())?;
+        let is_ascii = needle.is_ascii();
+        let needle_lower = if is_ascii {
+            needle.to_ascii_lowercase()
+        } else {
+            needle.to_lowercase()
+        };
+        let (anchor_idx, anchor_byte) = if is_ascii {
+            needle_lower
+                .as_bytes()
+                .iter()
+                .copied()
+                .enumerate()
+                .min_by_key(|&(_, b)| Self::ascii_byte_rank(b))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        Some(Self {
+            needle_lower,
+            is_ascii,
+            anchor_idx,
+            anchor_byte,
+        })
+    }
+
+    #[inline]
+    fn ascii_byte_rank(b: u8) -> u8 {
+        match b {
+            b' ' => 255,
+            b if !b.is_ascii_alphabetic() => 0,
+            b'z' | b'q' | b'x' | b'j' => 1,
+            b'k' | b'v' | b'b' | b'y' | b'w' | b'g' => 2,
+            b'p' | b'f' | b'm' | b'u' | b'c' => 3,
+            b'd' | b'l' | b'h' | b'r' => 4,
+            _ => 5,
+        }
+    }
+
+    #[inline]
+    fn find_ascii_anchor(hay: &[u8], anchor_byte: u8, fold_case: bool) -> Option<usize> {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        const CASE_BIT: u64 = 0x2020_2020_2020_2020;
+        let target = u64::from_ne_bytes([anchor_byte; 8]);
+        let chunks = hay.chunks_exact(8);
+        let rem = chunks.remainder();
+        for (ci, chunk) in chunks.enumerate() {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            let diff = (if fold_case { word | CASE_BIT } else { word }) ^ target;
+            if (diff.wrapping_sub(LO) & !diff & HI) != 0 {
+                if let Some(j) = chunk
+                    .iter()
+                    .position(|&b| (if fold_case { b | 0x20 } else { b }) == anchor_byte)
+                {
+                    return Some(ci * 8 + j);
+                }
+            }
+        }
+        rem.iter()
+            .position(|&b| (if fold_case { b | 0x20 } else { b }) == anchor_byte)
+            .map(|j| hay.len() - rem.len() + j)
+    }
+
+    #[inline]
+    fn matches_str(&self, field: &str) -> bool {
+        if self.is_ascii && field.is_ascii() {
+            let needle = self.needle_lower.as_bytes();
+            let hay = field.as_bytes();
+            if needle.len() > hay.len() {
+                return false;
+            }
+            let anchor = self.anchor_idx;
+            let anchor_byte = self.anchor_byte;
+            let fold_case = anchor_byte.is_ascii_alphabetic();
+            let end = hay.len() - needle.len() + anchor;
+            let mut pos = anchor;
+            while pos <= end {
+                let Some(rel) = Self::find_ascii_anchor(&hay[pos..=end], anchor_byte, fold_case)
+                else {
+                    return false;
+                };
+                let start = pos + rel - anchor;
+                if hay[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+                    return true;
+                }
+                pos += rel + 1;
+            }
+            false
+        } else {
+            field.to_lowercase().contains(&self.needle_lower)
+        }
+    }
+
+    #[inline]
+    fn matches_fields(&self, fields: [Option<&str>; 4]) -> bool {
+        fields.into_iter().flatten().any(|f| self.matches_str(f))
+    }
+}
+
 impl LogFilter<'_> {
     fn has_header_filter(&self) -> bool {
         self.since_ms.is_some()
@@ -840,10 +949,6 @@ impl LogFilter<'_> {
             || self.model.is_some()
             || self.status.is_some()
             || self.source.is_some()
-    }
-
-    fn has_query(&self) -> bool {
-        self.query.is_some_and(|q| !q.is_empty())
     }
 
     fn matches_header(
@@ -901,30 +1006,21 @@ impl LogFilter<'_> {
         true
     }
 
-    fn matches_query(&self, entry: &LogEntry) -> bool {
-        let Some(needle) = self.query.filter(|q| !q.is_empty()) else {
-            return true;
-        };
-        let needle_lower = needle.to_lowercase();
-        [
-            entry.prompt.as_deref(),
-            entry.response.as_deref(),
-            entry.error.as_deref(),
-            entry.error_code.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|field| field.to_lowercase().contains(&needle_lower))
-    }
-
-    fn matches_entry(&self, entry: &LogEntry) -> bool {
+    fn matches_entry_with_matcher(&self, entry: &LogEntry, matcher: Option<&QueryMatcher>) -> bool {
         self.matches_header(
             &entry.provider,
             &entry.model,
             entry.status,
             entry.source,
             &entry.timestamp,
-        ) && self.matches_query(entry)
+        ) && matcher.is_none_or(|m| {
+            m.matches_fields([
+                entry.error_code.as_deref(),
+                entry.error.as_deref(),
+                entry.prompt.as_deref(),
+                entry.response.as_deref(),
+            ])
+        })
     }
 
     fn matches_stats_row(&self, row: &StatsRow) -> bool {
@@ -936,14 +1032,34 @@ impl LogFilter<'_> {
             &row.timestamp,
         )
     }
+
+    fn matches_stats_query_record(
+        &self,
+        row: &StatsQueryRecord<'_>,
+        matcher: &QueryMatcher,
+    ) -> bool {
+        self.matches_header(
+            row.provider.as_ref(),
+            row.model.as_ref(),
+            row.status,
+            row.source,
+            row.timestamp.as_ref(),
+        ) && matcher.matches_fields([
+            row.error_code.as_deref(),
+            row.error.as_deref(),
+            row.prompt.as_deref(),
+            row.response.as_deref(),
+        ])
+    }
 }
 
 /// Filter entries by provider, model, status, source, text query, and timestamp cutoff,
 /// then take the most recent `limit` entries (preserving chronological order).
 pub fn filter_entries(entries: Vec<LogEntry>, filter: &LogFilter<'_>) -> Vec<LogEntry> {
+    let matcher = QueryMatcher::from_filter(filter);
     let mut matched: Vec<LogEntry> = entries
         .into_iter()
-        .filter(|e| filter.matches_entry(e))
+        .filter(|e| filter.matches_entry_with_matcher(e, matcher.as_ref()))
         .collect();
 
     if let Some(limit) = filter.limit {
@@ -976,6 +1092,73 @@ struct StatsRow {
     #[serde(default)]
     fell_back_from: Vec<String>,
     status: LogStatus,
+}
+
+fn deserialize_opt_cow_str<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct BorrowedCow<'a>(#[serde(borrow)] Cow<'a, str>);
+    Option::<BorrowedCow<'de>>::deserialize(deserializer).map(|opt| opt.map(|b| b.0))
+}
+
+/// Borrowed projection of [`LogEntry`] for `--stats --query` scans.
+/// Borrows unescaped string fields directly from the line buffer while preserving
+/// exact required-field validation and optional payload matching.
+#[derive(Debug, Deserialize)]
+struct StatsQueryRecord<'a> {
+    #[serde(borrow)]
+    timestamp: Cow<'a, str>,
+    source: LogSource,
+    #[serde(borrow)]
+    provider: Cow<'a, str>,
+    #[serde(borrow)]
+    model: Cow<'a, str>,
+    #[allow(dead_code)]
+    diffusion: bool,
+    latency_ms: u64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default, borrow)]
+    fell_back_from: Vec<Cow<'a, str>>,
+    status: LogStatus,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str")]
+    error: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str")]
+    error_code: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str")]
+    prompt: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str")]
+    response: Option<Cow<'a, str>>,
+}
+
+struct CompactStatsRow {
+    provider: String,
+    status: LogStatus,
+    fell_back: bool,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cost_usd: Option<f64>,
+    latency_ms: u64,
+}
+
+impl StatsQueryRecord<'_> {
+    fn to_compact(&self) -> CompactStatsRow {
+        CompactStatsRow {
+            provider: self.provider.as_ref().to_owned(),
+            status: self.status,
+            fell_back: !self.fell_back_from.is_empty(),
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cost_usd: self.cost_usd,
+            latency_ms: self.latency_ms,
+        }
+    }
 }
 
 struct StatsSample<'a> {
@@ -1058,6 +1241,30 @@ impl StatsCollector {
             provider: &r.provider,
             status: r.status,
             fell_back: !r.fell_back_from.is_empty(),
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: r.completion_tokens,
+            cost_usd: r.cost_usd,
+            latency_ms: r.latency_ms,
+        });
+    }
+
+    fn add_query_record(&mut self, r: &StatsQueryRecord<'_>) {
+        self.add(StatsSample {
+            provider: r.provider.as_ref(),
+            status: r.status,
+            fell_back: !r.fell_back_from.is_empty(),
+            prompt_tokens: r.prompt_tokens,
+            completion_tokens: r.completion_tokens,
+            cost_usd: r.cost_usd,
+            latency_ms: r.latency_ms,
+        });
+    }
+
+    fn add_compact(&mut self, r: &CompactStatsRow) {
+        self.add(StatsSample {
+            provider: &r.provider,
+            status: r.status,
+            fell_back: r.fell_back,
             prompt_tokens: r.prompt_tokens,
             completion_tokens: r.completion_tokens,
             cost_usd: r.cost_usd,
@@ -1228,6 +1435,7 @@ struct LogLineHeader<'a> {
 #[cfg(test)]
 thread_local! {
     static TEST_STATS_ROW_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_STATS_QUERY_RECORD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_HEADER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1243,6 +1451,13 @@ fn parse_stats_row(trimmed: &str) -> serde_json::Result<StatsRow> {
     #[cfg(test)]
     TEST_STATS_ROW_PARSES.with(|c| c.set(c.get() + 1));
     serde_json::from_str::<StatsRow>(trimmed)
+}
+
+#[inline]
+fn parse_stats_query_record(trimmed: &str) -> serde_json::Result<StatsQueryRecord<'_>> {
+    #[cfg(test)]
+    TEST_STATS_QUERY_RECORD_PARSES.with(|c| c.set(c.get() + 1));
+    serde_json::from_str::<StatsQueryRecord<'_>>(trimmed)
 }
 
 /// Result of querying a JSONL request log file along with scan diagnostics.
@@ -1291,7 +1506,10 @@ where
     R: Read + Seek,
     T: serde::de::DeserializeOwned,
 {
-    Ok(read_reverse_matching_seekable_with_counts(reader, file_len, path, filter, |_| true)?.0)
+    Ok(
+        read_reverse_matching_seekable_with_counts(reader, file_len, path, filter, None, |_| true)?
+            .0,
+    )
 }
 
 fn read_reverse_matching_seekable_with_counts<R, T, F>(
@@ -1299,6 +1517,7 @@ fn read_reverse_matching_seekable_with_counts<R, T, F>(
     file_len: u64,
     path: &Path,
     filter: &LogFilter<'_>,
+    matcher: Option<&QueryMatcher>,
     matches: F,
 ) -> Result<(Vec<T>, ScanCounts)>
 where
@@ -1313,7 +1532,7 @@ where
     let stop_cutoff = filter
         .since_ms
         .map(|ms| ms.saturating_sub(OUT_OF_ORDER_GRACE_MS));
-    let use_header_prefilter = filter.has_header_filter();
+    let use_header_prefilter = matcher.is_none() && filter.has_header_filter();
     let mut consecutive_old = 0usize;
     let mut collected = match filter.limit {
         Some(limit) => Vec::with_capacity(limit.min(1024)),
@@ -1326,7 +1545,43 @@ where
         if trimmed.is_empty() {
             return Ok(true);
         }
-        if use_header_prefilter {
+        if let Some(m) = matcher {
+            let Ok(row) = parse_stats_query_record(trimmed) else {
+                scan.skipped_lines += 1;
+                return Ok(true);
+            };
+            let parsed_ts = if filter.since_ms.is_some() {
+                parse_utc_timestamp_ms(row.timestamp.as_ref())
+            } else {
+                None
+            };
+            if let (Some(stop_ms), Some(ts)) = (stop_cutoff, parsed_ts) {
+                if ts < stop_ms {
+                    consecutive_old += 1;
+                    if consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
+                        scan.valid_entries += 1;
+                        return Ok(false);
+                    }
+                } else {
+                    consecutive_old = 0;
+                }
+            }
+            if !(filter.matches_header_with_parsed_ts(
+                row.provider.as_ref(),
+                row.model.as_ref(),
+                row.status,
+                row.source,
+                parsed_ts,
+            ) && m.matches_fields([
+                row.error_code.as_deref(),
+                row.error.as_deref(),
+                row.prompt.as_deref(),
+                row.response.as_deref(),
+            ])) {
+                scan.valid_entries += 1;
+                return Ok(true);
+            }
+        } else if use_header_prefilter {
             let Ok(header) = parse_log_line_header(trimmed) else {
                 scan.skipped_lines += 1;
                 return Ok(true);
@@ -1380,6 +1635,7 @@ where
     Ok((collected, scan))
 }
 
+#[cfg(test)]
 fn read_reverse_stats_seekable_with_counts<R>(
     reader: &mut R,
     file_len: u64,
@@ -1388,6 +1644,20 @@ fn read_reverse_stats_seekable_with_counts<R>(
 ) -> Result<(LogStatsReport, ScanCounts)>
 where
     R: Read + Seek,
+{
+    read_reverse_stats_no_query(reader, file_len, path, filter)
+}
+
+fn read_reverse_stats_with_parser<R, P>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    filter: &LogFilter<'_>,
+    mut parse_and_collect: P,
+) -> Result<(LogStatsReport, ScanCounts)>
+where
+    R: Read + Seek,
+    P: FnMut(&str, &mut StatsCollector) -> Option<(Option<i64>, bool)>,
 {
     let mut collector = StatsCollector::default();
     let mut scan = ScanCounts::default();
@@ -1406,16 +1676,11 @@ where
         if trimmed.is_empty() {
             return Ok(true);
         }
-        let Ok(row) = parse_stats_row(trimmed) else {
+        let Some((parsed_ts, is_match)) = parse_and_collect(trimmed, &mut collector) else {
             scan.skipped_lines += 1;
             return Ok(true);
         };
         scan.valid_entries += 1;
-        let parsed_ts = if filter.since_ms.is_some() {
-            parse_utc_timestamp_ms(&row.timestamp)
-        } else {
-            None
-        };
         if let (Some(stop_ms), Some(ts)) = (stop_cutoff, parsed_ts) {
             if ts < stop_ms {
                 consecutive_old += 1;
@@ -1426,14 +1691,7 @@ where
                 consecutive_old = 0;
             }
         }
-        if filter.matches_header_with_parsed_ts(
-            &row.provider,
-            &row.model,
-            row.status,
-            row.source,
-            parsed_ts,
-        ) {
-            collector.add_row(&row);
+        if is_match {
             matched += 1;
             if let Some(limit) = filter.limit {
                 if matched >= limit {
@@ -1446,9 +1704,66 @@ where
     Ok((collector.finish(), scan))
 }
 
+fn read_reverse_stats_no_query<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    filter: &LogFilter<'_>,
+) -> Result<(LogStatsReport, ScanCounts)> {
+    read_reverse_stats_with_parser(reader, file_len, path, filter, |trimmed, collector| {
+        let row = parse_stats_row(trimmed).ok()?;
+        let parsed_ts = filter
+            .since_ms
+            .and_then(|_| parse_utc_timestamp_ms(&row.timestamp));
+        let is_match = filter.matches_header_with_parsed_ts(
+            &row.provider,
+            &row.model,
+            row.status,
+            row.source,
+            parsed_ts,
+        );
+        if is_match {
+            collector.add_row(&row);
+        }
+        Some((parsed_ts, is_match))
+    })
+}
+
+fn read_reverse_stats_with_query<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    filter: &LogFilter<'_>,
+    matcher: &QueryMatcher,
+) -> Result<(LogStatsReport, ScanCounts)> {
+    read_reverse_stats_with_parser(reader, file_len, path, filter, |trimmed, collector| {
+        let row = parse_stats_query_record(trimmed).ok()?;
+        let parsed_ts = filter
+            .since_ms
+            .and_then(|_| parse_utc_timestamp_ms(row.timestamp.as_ref()));
+        let is_match = filter.matches_header_with_parsed_ts(
+            row.provider.as_ref(),
+            row.model.as_ref(),
+            row.status,
+            row.source,
+            parsed_ts,
+        ) && matcher.matches_fields([
+            row.error_code.as_deref(),
+            row.error.as_deref(),
+            row.prompt.as_deref(),
+            row.response.as_deref(),
+        ]);
+        if is_match {
+            collector.add_query_record(&row);
+        }
+        Some((parsed_ts, is_match))
+    })
+}
+
 fn query_reverse_records<T, F>(
     path: &Path,
     filter: &LogFilter<'_>,
+    matcher: Option<&QueryMatcher>,
     matches: F,
 ) -> Result<LogQueryResult<Vec<T>>>
 where
@@ -1463,7 +1778,7 @@ where
     }
     if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
         let (data, scan) = read_reverse_matching_seekable_with_counts(
-            &mut file, file_len, path, filter, &matches,
+            &mut file, file_len, path, filter, matcher, &matches,
         )?;
         return Ok(LogQueryResult::from_scan(data, scan));
     }
@@ -1492,8 +1807,11 @@ pub fn query_entries_with_diagnostics(
     path: &Path,
     filter: &LogFilter<'_>,
 ) -> Result<LogQueryResult<Vec<LogEntry>>> {
+    let matcher = QueryMatcher::from_filter(filter);
     if filter.limit.is_some() || filter.since_ms.is_some() {
-        return query_reverse_records(path, filter, |e: &LogEntry| filter.matches_entry(e));
+        return query_reverse_records(path, filter, matcher.as_ref(), |e: &LogEntry| {
+            filter.matches_entry_with_matcher(e, matcher.as_ref())
+        });
     }
     let Some(file) = open_log_file_optional(path)? else {
         return Ok(LogQueryResult::missing(Vec::new()));
@@ -1502,7 +1820,7 @@ pub fn query_entries_with_diagnostics(
     let scan = scan_forward_matching(
         file,
         path,
-        |entry: &LogEntry| filter.matches_entry(entry),
+        |entry: &LogEntry| filter.matches_entry_with_matcher(entry, matcher.as_ref()),
         |entry| entries.push(entry),
     )?;
     Ok(LogQueryResult::from_scan(entries, scan))
@@ -1514,112 +1832,101 @@ pub fn query_entries(path: &Path, filter: &LogFilter<'_>) -> Result<Vec<LogEntry
 }
 
 /// Stream and aggregate log statistics directly from `path` without materializing
-/// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`) unless
-/// `filter.query` is set, along with file existence and skipped malformed-line diagnostics.
+/// full [`LogEntry`] payloads (`prompt`, `response`, `error`, `finish_reason`),
+/// along with file existence and skipped malformed-line diagnostics.
 pub fn query_stats_with_diagnostics(
     path: &Path,
     filter: &LogFilter<'_>,
 ) -> Result<LogQueryResult<LogStatsReport>> {
-    if filter.has_query() {
-        if filter.limit.is_some() || filter.since_ms.is_some() {
-            let res: LogQueryResult<Vec<LogEntry>> =
-                query_reverse_records(path, filter, |e: &LogEntry| filter.matches_entry(e))?;
-            return Ok(LogQueryResult {
-                data: compute_stats(&res.data),
-                exists: res.exists,
-                total_entries: res.total_entries,
-                skipped_lines: res.skipped_lines,
-            });
-        }
-        let Some(file) = open_log_file_optional(path)? else {
-            return Ok(LogQueryResult::missing(StatsCollector::default().finish()));
-        };
-        let mut collector = StatsCollector::default();
-        let scan = scan_forward_matching(
-            file,
-            path,
-            |entry: &LogEntry| filter.matches_entry(entry),
-            |entry| collector.add_entry(&entry),
-        )?;
-        return Ok(LogQueryResult::from_scan(collector.finish(), scan));
-    }
-
     let Some(mut file) = open_log_file_optional(path)? else {
-        return Ok(LogQueryResult {
-            data: StatsCollector::default().finish(),
-            exists: false,
-            total_entries: 0,
-            skipped_lines: 0,
-        });
+        return Ok(LogQueryResult::missing(StatsCollector::default().finish()));
     };
     if filter.limit == Some(0) {
-        return Ok(LogQueryResult {
-            data: StatsCollector::default().finish(),
-            exists: true,
-            total_entries: 0,
-            skipped_lines: 0,
-        });
+        return Ok(LogQueryResult::from_scan(
+            StatsCollector::default().finish(),
+            ScanCounts::default(),
+        ));
     }
+    let matcher = QueryMatcher::from_filter(filter);
     if filter.limit.is_some() || filter.since_ms.is_some() {
         if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
-            let (data, scan) =
-                read_reverse_stats_seekable_with_counts(&mut file, file_len, path, filter)?;
-            return Ok(LogQueryResult {
-                data,
-                exists: true,
-                total_entries: scan.valid_entries,
-                skipped_lines: scan.skipped_lines,
-            });
+            let (data, scan) = if let Some(m) = matcher.as_ref() {
+                read_reverse_stats_with_query(&mut file, file_len, path, filter, m)?
+            } else {
+                read_reverse_stats_no_query(&mut file, file_len, path, filter)?
+            };
+            return Ok(LogQueryResult::from_scan(data, scan));
         }
         // Fallback for non-seekable paths (e.g. FIFOs/streams) with a row cap.
         if let Some(limit) = filter.limit {
             let mut scan = ScanCounts::default();
-            let mut ring: VecDeque<StatsRow> = VecDeque::with_capacity(limit.min(1024));
-            for_each_line_forward(file, path, |trimmed| match parse_stats_row(trimmed) {
-                Ok(row) => {
-                    scan.valid_entries += 1;
-                    if filter.matches_stats_row(&row) {
-                        if ring.len() == limit {
-                            ring.pop_front();
-                        }
-                        ring.push_back(row);
-                    }
-                }
-                Err(_) => {
-                    scan.skipped_lines += 1;
-                }
-            })?;
             let mut collector = StatsCollector::default();
-            for row in &ring {
-                collector.add_row(row);
+            if let Some(m) = matcher.as_ref() {
+                let mut ring: VecDeque<CompactStatsRow> = VecDeque::with_capacity(limit.min(1024));
+                for_each_line_forward(file, path, |trimmed| {
+                    match parse_stats_query_record(trimmed) {
+                        Ok(row) => {
+                            scan.valid_entries += 1;
+                            if filter.matches_stats_query_record(&row, m) {
+                                if ring.len() == limit {
+                                    ring.pop_front();
+                                }
+                                ring.push_back(row.to_compact());
+                            }
+                        }
+                        Err(_) => scan.skipped_lines += 1,
+                    }
+                })?;
+                for row in &ring {
+                    collector.add_compact(row);
+                }
+            } else {
+                let mut ring: VecDeque<StatsRow> = VecDeque::with_capacity(limit.min(1024));
+                for_each_line_forward(file, path, |trimmed| match parse_stats_row(trimmed) {
+                    Ok(row) => {
+                        scan.valid_entries += 1;
+                        if filter.matches_stats_row(&row) {
+                            if ring.len() == limit {
+                                ring.pop_front();
+                            }
+                            ring.push_back(row);
+                        }
+                    }
+                    Err(_) => scan.skipped_lines += 1,
+                })?;
+                for row in &ring {
+                    collector.add_row(row);
+                }
             }
-            return Ok(LogQueryResult {
-                data: collector.finish(),
-                exists: true,
-                total_entries: scan.valid_entries,
-                skipped_lines: scan.skipped_lines,
-            });
+            return Ok(LogQueryResult::from_scan(collector.finish(), scan));
         }
     }
     let mut collector = StatsCollector::default();
     let mut scan = ScanCounts::default();
-    for_each_line_forward(file, path, |trimmed| match parse_stats_row(trimmed) {
-        Ok(row) => {
-            scan.valid_entries += 1;
-            if filter.matches_stats_row(&row) {
-                collector.add_row(&row);
+    if let Some(m) = matcher.as_ref() {
+        for_each_line_forward(file, path, |trimmed| {
+            match parse_stats_query_record(trimmed) {
+                Ok(row) => {
+                    scan.valid_entries += 1;
+                    if filter.matches_stats_query_record(&row, m) {
+                        collector.add_query_record(&row);
+                    }
+                }
+                Err(_) => scan.skipped_lines += 1,
             }
-        }
-        Err(_) => {
-            scan.skipped_lines += 1;
-        }
-    })?;
-    Ok(LogQueryResult {
-        data: collector.finish(),
-        exists: true,
-        total_entries: scan.valid_entries,
-        skipped_lines: scan.skipped_lines,
-    })
+        })?;
+    } else {
+        for_each_line_forward(file, path, |trimmed| match parse_stats_row(trimmed) {
+            Ok(row) => {
+                scan.valid_entries += 1;
+                if filter.matches_stats_row(&row) {
+                    collector.add_row(&row);
+                }
+            }
+            Err(_) => scan.skipped_lines += 1,
+        })?;
+    }
+    Ok(LogQueryResult::from_scan(collector.finish(), scan))
 }
 
 /// Stream and aggregate log statistics directly from `path` without materializing
@@ -3340,5 +3647,351 @@ mod tests {
         assert_eq!(res_limit.total_entries, 3);
         assert_eq!(res_limit.skipped_lines, 2);
         assert_eq!(res_limit.data, compute_stats(&[e3]));
+    }
+
+    #[test]
+    fn query_stats_query_parity_unicode_escaped_malformed_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("query_stats_parity.jsonl");
+
+        // Verify borrowed vs owned deserialization on StatsQueryRecord directly.
+        let mut plain_entry = sample_entry("zenmux", "llada", "2026-12-18T12:00:00.000Z", true);
+        plain_entry.prompt = Some("plain ascii prompt".into());
+        plain_entry.response = Some("plain ascii response".into());
+        let plain_json = serde_json::to_string(&plain_entry).unwrap();
+        let plain_rec = parse_stats_query_record(&plain_json).unwrap();
+        assert!(matches!(plain_rec.prompt, Some(Cow::Borrowed(_))));
+        assert!(matches!(plain_rec.response, Some(Cow::Borrowed(_))));
+
+        let mut esc_entry = sample_entry("zenmux", "llada", "2026-12-18T12:01:00.000Z", true);
+        esc_entry.prompt = Some("line1\n\"quoted\"\\path".into());
+        esc_entry.response = Some("resp\twith\n\"TIMEOUT\"".into());
+        let esc_json = serde_json::to_string(&esc_entry).unwrap();
+        let esc_rec = parse_stats_query_record(&esc_json).unwrap();
+        assert!(matches!(esc_rec.prompt, Some(Cow::Owned(_))));
+        assert!(matches!(esc_rec.response, Some(Cow::Owned(_))));
+
+        // Build a rich corpus covering old entries, Turkish İ, multi-byte UTF-8,
+        // escaped JSON payloads, fallbacks, and malformed lines.
+        let mut e_old = sample_entry("zenmux", "llada", "2026-12-18T08:00:00.000Z", false);
+        e_old.prompt = Some("old timeout entry".into());
+
+        let mut e_turkish = sample_entry("zenmux", "llada", "2026-12-18T12:05:00.000Z", true);
+        e_turkish.source = LogSource::Cli;
+        e_turkish.prompt = Some("İstanbul gateway check".into());
+        e_turkish.response = Some("ÜBER résumé 🚀 日本語".into());
+        e_turkish.fell_back_from = vec!["local".into()];
+        e_turkish.latency_ms = 210;
+
+        let mut e_escaped =
+            sample_entry("openrouter", "deepseek", "2026-12-18T12:10:00.000Z", false);
+        e_escaped.source = LogSource::Mcp;
+        e_escaped.prompt = Some("line1\n\"quoted\"\\path".into());
+        e_escaped.response = Some("resp\twith\n\"TIMEOUT\"".into());
+        e_escaped.error = Some("upstream \"timeout\"\nerror".into());
+        e_escaped.error_code = Some("ERR_TIMEOUT".into());
+        e_escaped.cost_usd = Some(0.0125);
+        e_escaped.latency_ms = 430;
+
+        let mut e_ascii_i = sample_entry("zenmux", "llada", "2026-12-18T12:15:00.000Z", true);
+        e_ascii_i.source = LogSource::Mcp;
+        e_ascii_i.prompt = Some("simple ascii i only".into());
+        e_ascii_i.response = Some("ok".into());
+        e_ascii_i.latency_ms = 90;
+
+        let mut e_decomposed =
+            sample_entry("openrouter", "deepseek", "2026-12-18T12:20:00.000Z", true);
+        e_decomposed.source = LogSource::Cli;
+        e_decomposed.prompt = Some("decomposed i\u{307}stanbul".into());
+        e_decomposed.response = Some("normal response".into());
+        e_decomposed.latency_ms = 160;
+
+        let s_old = serde_json::to_string(&e_old).unwrap();
+        let s_turkish = serde_json::to_string(&e_turkish).unwrap();
+        let s_escaped = serde_json::to_string(&e_escaped).unwrap();
+        let s_ascii_i = serde_json::to_string(&e_ascii_i).unwrap();
+        let s_decomposed = serde_json::to_string(&e_decomposed).unwrap();
+        let missing_source = r#"{"timestamp":"2026-12-18T12:12:00.000Z","provider":"zenmux","model":"llada","diffusion":true,"latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok","prompt":"timeout"}"#;
+        let missing_diffusion = r#"{"timestamp":"2026-12-18T12:13:00.000Z","source":"cli","provider":"zenmux","model":"llada","latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok","prompt":"timeout"}"#;
+
+        write_jsonl_lines(
+            &path,
+            &[
+                "",
+                s_old.as_str(),
+                "{corrupt-json",
+                s_turkish.as_str(),
+                missing_source,
+                s_escaped.as_str(),
+                missing_diffusion,
+                s_ascii_i.as_str(),
+                s_decomposed.as_str(),
+            ],
+            "\n",
+            true,
+        );
+
+        let since_1200 = parse_utc_timestamp_ms("2026-12-18T12:00:00.000Z");
+        let filters = [
+            // ASCII query across forward, reverse --since, reverse --limit, and combined
+            LogFilter {
+                query: Some("timeout"),
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("TIMEOUT"),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("timeout"),
+                limit: Some(1),
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("timeout"),
+                since_ms: since_1200,
+                limit: Some(5),
+                ..Default::default()
+            },
+            // Turkish İ: ASCII "i" must match "İ" (lowercases to "i\u{307}")
+            LogFilter {
+                query: Some("i"),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+            // Non-ASCII "İ" matches "İstanbul" and "i\u{307}stanbul", but NOT plain ASCII "i"
+            LogFilter {
+                query: Some("İ"),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("İSTANBUL"),
+                since_ms: since_1200,
+                limit: Some(1),
+                ..Default::default()
+            },
+            // Multi-byte UTF-8 case-folding and CJK/emoji
+            LogFilter {
+                query: Some("über"),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("日本語"),
+                limit: Some(2),
+                ..Default::default()
+            },
+            // Escaped JSON strings in prompt, response, and error
+            LogFilter {
+                query: Some("line1\n\"quoted\""),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("with\n\"timeout\""),
+                since_ms: since_1200,
+                limit: Some(2),
+                ..Default::default()
+            },
+            LogFilter {
+                query: Some("upstream \"timeout\"\nerror"),
+                ..Default::default()
+            },
+            // Combined header + query + since + limit
+            LogFilter {
+                provider: Some("openrouter"),
+                model: Some("deepseek"),
+                status: Some(LogStatus::Error),
+                source: Some(LogSource::Mcp),
+                query: Some("err_timeout"),
+                since_ms: since_1200,
+                limit: Some(3),
+            },
+            // Empty query falls back to no-query stats path
+            LogFilter {
+                query: Some(""),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+        ];
+
+        for filter in &filters {
+            assert_query_parity(&path, filter);
+            let expected = compute_stats(&filter_entries(read_entries(&path).unwrap(), filter));
+            let res = query_stats_with_diagnostics(&path, filter).unwrap();
+            assert!(res.exists);
+            assert_eq!(res.data, expected, "stats parity failed for {filter:?}");
+            if filter.limit.is_none() {
+                assert_eq!(
+                    res.skipped_lines, 3,
+                    "expected 3 malformed lines for {filter:?}"
+                );
+            } else {
+                assert!(
+                    res.skipped_lines <= 3,
+                    "unexpected skipped_lines for {filter:?}"
+                );
+            }
+        }
+
+        // Explicitly confirm Turkish İ does not match plain ASCII "i" entry.
+        let turkish_res = query_stats_with_diagnostics(
+            &path,
+            &LogFilter {
+                query: Some("İ"),
+                since_ms: since_1200,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(turkish_res.data.total.calls, 2);
+    }
+
+    #[test]
+    fn query_stats_reverse_with_query_parses_each_line_once_without_header_prefilter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single_parse_query.jsonl");
+
+        let mut e1 = sample_entry("zenmux", "llada", "2026-12-18T12:00:00.000Z", true);
+        e1.prompt = Some("request timed out: TIMEOUT".into());
+        let mut e2 = sample_entry("openrouter", "deepseek", "2026-12-18T12:05:00.000Z", true);
+        e2.prompt = Some("healthy response".into());
+        let mut e3 = sample_entry("zenmux", "llada", "2026-12-18T12:10:00.000Z", false);
+        e3.error = Some("gateway timeout".into());
+
+        let s1 = serde_json::to_string(&e1).unwrap();
+        let s2 = serde_json::to_string(&e2).unwrap();
+        let s3 = serde_json::to_string(&e3).unwrap();
+        write_jsonl_lines(&path, &[&s1, "{bad-json", &s2, &s3], "\n", true);
+
+        TEST_STATS_ROW_PARSES.with(|c| c.set(0));
+        TEST_STATS_QUERY_RECORD_PARSES.with(|c| c.set(0));
+        TEST_HEADER_PARSES.with(|c| c.set(0));
+
+        let filter = LogFilter {
+            provider: Some("zenmux"),
+            model: Some("llada"),
+            query: Some("timeout"),
+            since_ms: parse_utc_timestamp_ms("2026-12-18T11:00:00.000Z"),
+            limit: Some(10),
+            ..Default::default()
+        };
+        let res = query_stats_with_diagnostics(&path, &filter).unwrap();
+
+        assert_eq!(res.data, compute_stats(&[e1, e3]));
+        assert_eq!(res.total_entries, 3);
+        assert_eq!(res.skipped_lines, 1);
+        assert_eq!(
+            TEST_HEADER_PARSES.with(|c| c.get()),
+            0,
+            "reverse --stats --since --query must not pre-parse LogLineHeader"
+        );
+        assert_eq!(
+            TEST_STATS_ROW_PARSES.with(|c| c.get()),
+            0,
+            "reverse --stats --since --query must use StatsQueryRecord"
+        );
+        assert_eq!(
+            TEST_STATS_QUERY_RECORD_PARSES.with(|c| c.get()),
+            4,
+            "each non-empty line must be parsed exactly once as StatsQueryRecord"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_stats_with_query_fifo_handles_limit_since_and_malformed_lines() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("stats_query_fifo.jsonl");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in a temporary directory.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let mut e1 = sample_entry("zenmux", "llada", "2026-12-18T11:00:00.000Z", false);
+        e1.error = Some("old timeout".into());
+        let mut e2 = sample_entry("zenmux", "llada", "2026-12-18T12:05:00.000Z", false);
+        e2.prompt = Some("escaped \"TIMEOUT\"\ncheck".into());
+        e2.latency_ms = 200;
+        let mut e3 = sample_entry("openrouter", "deepseek", "2026-12-18T12:08:00.000Z", true);
+        e3.prompt = Some("no match here".into());
+        let mut e4 = sample_entry("openrouter", "deepseek", "2026-12-18T12:10:00.000Z", false);
+        e4.error_code = Some("gateway_timeout".into());
+        e4.fell_back_from = vec!["zenmux".into()];
+        e4.latency_ms = 350;
+
+        let missing_source = r#"{"timestamp":"2026-12-18T12:06:00.000Z","provider":"zenmux","model":"llada","diffusion":true,"latency_ms":10,"prompt_tokens":1,"completion_tokens":1,"status":"ok","prompt":"timeout"}"#;
+        let payload = format!(
+            "{}\n{{corrupt\n{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&e1).unwrap(),
+            serde_json::to_string(&e2).unwrap(),
+            missing_source,
+            serde_json::to_string(&e3).unwrap(),
+            serde_json::to_string(&e4).unwrap(),
+        );
+
+        let since_1200 = parse_utc_timestamp_ms("2026-12-18T12:00:00.000Z");
+
+        // 1) Non-seekable FIFO with `--query` + `--since` and `limit: None` streams directly.
+        let fifo_w1 = fifo.clone();
+        let p1 = payload.clone();
+        let w1 = std::thread::spawn(move || fs::write(&fifo_w1, p1).unwrap());
+        let res_since = query_stats_with_diagnostics(
+            &fifo,
+            &LogFilter {
+                query: Some("timeout"),
+                since_ms: since_1200,
+                limit: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w1.join().unwrap();
+        assert!(res_since.exists);
+        assert_eq!(res_since.total_entries, 4);
+        assert_eq!(res_since.skipped_lines, 2);
+        assert_eq!(res_since.data, compute_stats(&[e2.clone(), e4.clone()]));
+
+        // 2) Non-seekable FIFO with `--query` + `--since` + `limit: Some(1)` uses bounded VecDeque.
+        let fifo_w2 = fifo.clone();
+        let p2 = payload.clone();
+        let w2 = std::thread::spawn(move || fs::write(&fifo_w2, p2).unwrap());
+        let res_limit = query_stats_with_diagnostics(
+            &fifo,
+            &LogFilter {
+                query: Some("timeout"),
+                since_ms: since_1200,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w2.join().unwrap();
+        assert!(res_limit.exists);
+        assert_eq!(res_limit.total_entries, 4);
+        assert_eq!(res_limit.skipped_lines, 2);
+        assert_eq!(res_limit.data, compute_stats(&[e4.clone()]));
+
+        // 3) Non-seekable FIFO with `--query` only (no limit/since) streams forward directly.
+        let fifo_w3 = fifo.clone();
+        let w3 = std::thread::spawn(move || fs::write(&fifo_w3, payload).unwrap());
+        let res_all = query_stats_with_diagnostics(
+            &fifo,
+            &LogFilter {
+                query: Some("timeout"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w3.join().unwrap();
+        assert!(res_all.exists);
+        assert_eq!(res_all.total_entries, 4);
+        assert_eq!(res_all.skipped_lines, 2);
+        assert_eq!(res_all.data, compute_stats(&[e1, e2, e4]));
     }
 }
