@@ -26,6 +26,7 @@ const RUNTIME_OVERRIDE_ENV_VARS: &[&str] = &[
     "MERCURY_MODEL",
     "MERCURY_PROFILE",
     "MERCURY_CONFIG",
+    "MERCURY_KEYS_FILE",
 ];
 
 const REDACTED_VALUE: &str = "<redacted>";
@@ -1514,5 +1515,37 @@ BETA_TOKEN = "neighbor-table-secret"
         );
         assert!(!json_plan.preview_diff.contains("a//"));
         assert!(!json_plan.preview_diff.contains("b//"));
+    }
+
+    #[test]
+    fn collect_and_scope_forwarded_env_preserves_mercury_keys_file() {
+        let cfg = Config::from_file(crate::config::ConfigFile::default(), vec![]).unwrap();
+        let raw = collect_forwarded_env_with(&cfg, |name| match name {
+            "MERCURY_KEYS_FILE" => Some("/custom/path/keys.json".into()),
+            _ => None,
+        });
+        assert_eq!(
+            raw.get("MERCURY_KEYS_FILE").map(String::as_str),
+            Some("/custom/path/keys.json")
+        );
+
+        let secrets = configured_secret_env_vars(&cfg);
+        for host in [
+            McpHost::Claude,
+            McpHost::Codex,
+            McpHost::Cursor,
+            McpHost::Vscode,
+            McpHost::Windsurf,
+            McpHost::Gemini,
+            McpHost::Zed,
+        ] {
+            let scoped = scope_forwarded_env(host, false, raw.clone(), &secrets);
+            assert_eq!(
+                scoped.get("MERCURY_KEYS_FILE").map(String::as_str),
+                Some("/custom/path/keys.json"),
+                "host {:?} should preserve MERCURY_KEYS_FILE as a literal path",
+                host
+            );
+        }
     }
 }

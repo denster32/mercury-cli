@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use crate::config::{self, Config, ConfigFile, Provider};
+use crate::keys::{self, KeySource};
 use crate::ops::{self, ShutdownRx};
 
 /// Result of a completed interactive `mercury init` session.
@@ -24,7 +25,7 @@ pub struct WizardResult {
     pub provider_name: String,
     /// Environment variable name for the API key, if any (never a literal secret).
     pub api_key_env: Option<String>,
-    /// Whether `api_key_env` is already set and non-empty in the environment.
+    /// Whether `api_key_env` is already set in the environment or `keys.json`.
     pub api_key_is_set: bool,
 }
 
@@ -57,16 +58,21 @@ impl PresetChoice {
     }
 }
 
-/// Run the interactive init wizard against real process environment variables.
+/// Run the interactive init wizard against real process environment variables and `keys.json`.
 pub async fn run_wizard(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
     shutdown: Option<ShutdownRx>,
 ) -> Result<WizardResult> {
     let presets = config::presets();
-    run_wizard_with_env(reader, writer, &presets, shutdown, |name| {
-        env::var(name).ok().filter(|v| !v.trim().is_empty())
-    })
+    run_wizard_with_sources(
+        reader,
+        writer,
+        &presets,
+        shutdown,
+        |name| env::var(name).ok().filter(|v| !v.trim().is_empty()),
+        keys::lookup_key,
+    )
     .await
 }
 
@@ -75,25 +81,55 @@ pub async fn run_wizard_with_env<F>(
     reader: &mut (impl AsyncBufRead + Unpin),
     writer: &mut impl Write,
     presets: &BTreeMap<String, Provider>,
-    mut shutdown: Option<ShutdownRx>,
+    shutdown: Option<ShutdownRx>,
     env_var: F,
 ) -> Result<WizardResult>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let local_set = env_var("MERCURY_LOCAL_URL").is_some();
-    let zenmux_set = env_var("ZENMUX_API_KEY").is_some();
-    let openrouter_set = env_var("OPENROUTER_API_KEY").is_some();
+    run_wizard_with_sources(reader, writer, presets, shutdown, env_var, |_| None).await
+}
+
+/// Run the interactive init wizard with injected presets, environment lookup, and key-store lookup.
+pub async fn run_wizard_with_sources<F, G>(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    writer: &mut impl Write,
+    presets: &BTreeMap<String, Provider>,
+    mut shutdown: Option<ShutdownRx>,
+    env_var: F,
+    key_store: G,
+) -> Result<WizardResult>
+where
+    F: Fn(&str) -> Option<String>,
+    G: Fn(&str) -> Option<String>,
+{
+    let lookup_key_source = |name: &str| -> Option<KeySource> {
+        if env_var(name).is_some_and(|v| !v.trim().is_empty()) {
+            Some(KeySource::Env)
+        } else if key_store(name).is_some_and(|v| !v.trim().is_empty()) {
+            Some(KeySource::Store)
+        } else {
+            None
+        }
+    };
+    let local_set = env_var("MERCURY_LOCAL_URL").is_some_and(|v| !v.trim().is_empty());
+    let zenmux_source = lookup_key_source("ZENMUX_API_KEY");
+    let openrouter_source = lookup_key_source("OPENROUTER_API_KEY");
     let default_choice = if local_set {
         PresetChoice::Local
-    } else if zenmux_set {
+    } else if zenmux_source.is_some() {
         PresetChoice::Zenmux
-    } else if openrouter_set {
+    } else if openrouter_source.is_some() {
         PresetChoice::OpenRouter
     } else {
         PresetChoice::Zenmux
     };
-    let status = |set| if set { "set" } else { "unset" };
+    let local_status = if local_set { "set" } else { "unset" };
+    let key_status = |src: Option<KeySource>| match src {
+        Some(KeySource::Env) => "set via env",
+        Some(KeySource::Store) => "set via keys.json",
+        None => "unset",
+    };
 
     writeln!(
         writer,
@@ -103,9 +139,9 @@ where
            2. zenmux      Hosted LLaDA 2.1 diffusion LLM          (ZENMUX_API_KEY: {})\n\
            3. openrouter  Fast autoregressive fallback            (OPENROUTER_API_KEY: {})\n\
            4. custom      Any OpenAI-compatible /v1 endpoint",
-        status(local_set),
-        status(zenmux_set),
-        status(openrouter_set),
+        local_status,
+        key_status(zenmux_source),
+        key_status(openrouter_source),
     )?;
 
     let choice = prompt_loop(
@@ -251,7 +287,7 @@ where
 
     let api_key_is_set = api_key_env
         .as_deref()
-        .is_some_and(|name| env_var(name).is_some());
+        .is_some_and(|name| lookup_key_source(name).is_some());
 
     Ok(WizardResult {
         toml,
@@ -268,7 +304,8 @@ pub fn format_next_steps(path: &Path, result: &WizardResult) -> String {
         Some(env_name) if !result.api_key_is_set => {
             let _ = write!(
                 out,
-                "\nNext steps:\n  1. Export your API key:\n     export {env_name}=...\n  2. Run `mercury doctor` to verify your setup.\n"
+                "\nNext steps:\n  1. Save your API key (or export it in your shell):\n     mercury keys set {}\n     export {env_name}=...\n  2. Run `mercury doctor` to verify your setup.\n",
+                result.provider_name
             );
         }
         _ => out.push_str("\nNext steps:\n  Run `mercury doctor` to verify your setup.\n"),
@@ -364,7 +401,7 @@ fn render_config(
     };
     let mut out = String::from(
         "# Mercury config. Generated by `mercury init`.\n\
-         # Every provider is an OpenAI-compatible /chat/completions endpoint; API keys stay in env vars.\n\n",
+         # Every provider is an OpenAI-compatible /chat/completions endpoint; API keys live in `mercury keys` or env vars.\n\n",
     );
     let _ = writeln!(out, "default = {}", toml_str(default_val));
     if !set_as_default && is_custom && !matches!(provider_name, "local" | "zenmux" | "openrouter") {
@@ -621,5 +658,75 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("interrupted by SIGINT"));
+    }
+
+    #[tokio::test]
+    async fn key_store_marks_preset_ready_drives_default_and_suppresses_unset_next_steps() {
+        let input = "\n\n\n\n\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+        let res = run_wizard_with_sources(
+            &mut reader,
+            &mut writer,
+            &test_presets(),
+            None,
+            |_| None,
+            |k| (k == "OPENROUTER_API_KEY").then(|| "sk-stored-key".to_string()),
+        )
+        .await
+        .unwrap();
+
+        let prompt_output = String::from_utf8(writer).unwrap();
+        assert!(prompt_output.contains("OPENROUTER_API_KEY: set via keys.json"));
+        assert!(prompt_output.contains("ZENMUX_API_KEY: unset"));
+        assert_eq!(res.provider_name, "openrouter");
+        assert!(res.api_key_is_set);
+        assert!(res.toml.contains("mercury keys"));
+
+        let steps = format_next_steps(Path::new(".mercury.toml"), &res);
+        assert!(!steps.contains("mercury keys set"));
+        assert!(!steps.contains("export OPENROUTER_API_KEY"));
+        assert!(steps.contains("mercury doctor"));
+    }
+
+    #[tokio::test]
+    async fn env_takes_precedence_over_key_store_and_unset_next_steps_suggest_keys_set() {
+        let input = "\n\n\n\n\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+        let res = run_wizard_with_sources(
+            &mut reader,
+            &mut writer,
+            &test_presets(),
+            None,
+            |k| (k == "ZENMUX_API_KEY").then(|| "sk-env-key".to_string()),
+            |k| {
+                matches!(k, "ZENMUX_API_KEY" | "OPENROUTER_API_KEY")
+                    .then(|| "sk-stored-key".to_string())
+            },
+        )
+        .await
+        .unwrap();
+
+        let prompt_output = String::from_utf8(writer).unwrap();
+        assert!(prompt_output.contains("ZENMUX_API_KEY: set via env"));
+        assert!(prompt_output.contains("OPENROUTER_API_KEY: set via keys.json"));
+        assert_eq!(res.provider_name, "zenmux");
+        assert!(res.api_key_is_set);
+
+        let unset = WizardResult {
+            toml: res.toml,
+            provider_name: "zenmux".into(),
+            api_key_env: Some("ZENMUX_API_KEY".into()),
+            api_key_is_set: false,
+        };
+        let steps = format_next_steps(Path::new(".mercury.toml"), &unset);
+        let keys_pos = steps
+            .find("mercury keys set zenmux")
+            .expect("expected mercury keys set hint");
+        let export_pos = steps
+            .find("export ZENMUX_API_KEY=...")
+            .expect("expected export hint");
+        assert!(keys_pos < export_pos);
     }
 }

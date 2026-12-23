@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::config::Provider;
+use crate::keys::KeySource;
 
 /// Plain-language category for network/connection failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +81,7 @@ pub enum ProviderError {
         api_key_env: Option<String>,
         kind: ConnectKind,
     },
-    #[error("{provider}: {}", fmt_http(provider, *status, body, base_url, model, api_key_env.as_deref()))]
+    #[error("{provider}: {}", fmt_http(provider, *status, body, base_url, model, api_key_env.as_deref(), *api_key_source))]
     Http {
         provider: String,
         status: u16,
@@ -88,6 +89,7 @@ pub enum ProviderError {
         base_url: String,
         model: String,
         api_key_env: Option<String>,
+        api_key_source: Option<KeySource>,
         structured_output_rejection: bool,
         retry_after_ms: Option<u64>,
     },
@@ -171,6 +173,7 @@ fn fmt_http(
     base_url: &str,
     model: &str,
     api_key_env: Option<&str>,
+    api_key_source: Option<KeySource>,
 ) -> String {
     let detail = body.trim().trim_end_matches('.');
     let suffix = if detail.is_empty() {
@@ -180,9 +183,12 @@ fn fmt_http(
     };
     match status {
         401 | 403 => {
-            let hint = match api_key_env {
-                Some(env_name) => format!("Check ${env_name}."),
-                None => format!("Configure api_key_env for {provider}."),
+            let hint = match (api_key_source, api_key_env) {
+                (Some(KeySource::Store), _) => format!(
+                    "The key from keys.json was rejected. Update it with `mercury keys set {provider}`."
+                ),
+                (Some(KeySource::Env) | None, Some(env_name)) => format!("Check ${env_name}."),
+                (_, None) => format!("Configure api_key_env for {provider}."),
             };
             format!("authentication failed (HTTP {status}){suffix}. {hint}")
         }
@@ -292,6 +298,7 @@ impl ProviderError {
                 base_url,
                 model,
                 api_key_env,
+                api_key_source,
                 ..
             } => fmt_http(
                 provider,
@@ -300,6 +307,7 @@ impl ProviderError {
                 base_url,
                 model,
                 api_key_env.as_deref(),
+                *api_key_source,
             ),
             ProviderError::Malformed {
                 base_url, detail, ..
@@ -617,6 +625,7 @@ pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
     candidate_keys: Arc<[Option<String>]>,
+    candidate_key_sources: Arc<[Option<KeySource>]>,
     candidate_secrets: Arc<[String]>,
     pub ledger: Arc<Ledger>,
     pub max_retries: u32,
@@ -962,35 +971,46 @@ fn is_stream_options_http_400(redacted_raw: &str, summary: &str) -> bool {
     http_400_matches_signals(redacted_raw, summary, STREAM_OPTIONS_SIGNALS)
 }
 
+struct ResolvedCandidateKeys {
+    keys: Arc<[Option<String>]>,
+    sources: Arc<[Option<KeySource>]>,
+    secrets: Arc<[String]>,
+}
+
 impl Client {
-    fn resolve_candidate_keys(
-        candidates: &[(String, Provider)],
-    ) -> (Arc<[Option<String>]>, Arc<[String]>) {
+    fn resolve_candidate_keys(candidates: &[(String, Provider)]) -> ResolvedCandidateKeys {
         let mut store: Option<std::collections::BTreeMap<String, String>> = None;
         let mut keys = Vec::with_capacity(candidates.len());
+        let mut key_sources = Vec::with_capacity(candidates.len());
         let mut secrets = Vec::new();
         for (_, provider) in candidates {
             let resolved = provider.api_key_env.as_deref().and_then(|name| {
                 if let Some(val) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
-                    return Some(val);
+                    return Some((val, KeySource::Env));
                 }
                 let map = store.get_or_insert_with(crate::keys::load_default_keys);
                 map.get(name)
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
+                    .map(|v| (v, KeySource::Store))
             });
-            for secret in resolved
-                .iter()
-                .cloned()
-                .chain(provider.header_secret_values())
-            {
+            let (key, source) = match resolved {
+                Some((k, src)) => (Some(k), Some(src)),
+                None => (None, None),
+            };
+            for secret in key.iter().cloned().chain(provider.header_secret_values()) {
                 if !secret.is_empty() && !secrets.contains(&secret) {
                     secrets.push(secret);
                 }
             }
-            keys.push(resolved);
+            keys.push(key);
+            key_sources.push(source);
         }
-        (Arc::from(keys), Arc::from(secrets))
+        ResolvedCandidateKeys {
+            keys: Arc::from(keys),
+            sources: Arc::from(key_sources),
+            secrets: Arc::from(secrets),
+        }
     }
 
     pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
@@ -999,15 +1019,16 @@ impl Client {
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("building HTTP client");
-        let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
+        let resolved = Self::resolve_candidate_keys(&candidates);
         let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let capabilities = Arc::new(Mutex::new(HashMap::new()));
         Self {
             http,
             candidates,
-            candidate_keys,
-            candidate_secrets,
+            candidate_keys: resolved.keys,
+            candidate_key_sources: resolved.sources,
+            candidate_secrets: resolved.secrets,
             ledger,
             max_retries: 2,
             base_backoff_ms: 400,
@@ -1239,6 +1260,7 @@ impl Client {
             http: self.http.clone(),
             candidates: self.candidates.clone(),
             candidate_keys: self.candidate_keys.clone(),
+            candidate_key_sources: self.candidate_key_sources.clone(),
             candidate_secrets: self.candidate_secrets.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
             max_retries: self.max_retries,
@@ -1634,6 +1656,7 @@ impl Client {
                 }
             };
             let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
+            let api_key_source = self.candidate_key_sources.get(idx).copied().flatten();
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
@@ -1660,6 +1683,7 @@ impl Client {
                         name,
                         provider,
                         api_key,
+                        api_key_source,
                         messages,
                         opts,
                         reservation,
@@ -1668,8 +1692,17 @@ impl Client {
                     .await
                 }
                 None => {
-                    self.chat_one(name, provider, api_key, messages, opts, reservation, None)
-                        .await
+                    self.chat_one(
+                        name,
+                        provider,
+                        api_key,
+                        api_key_source,
+                        messages,
+                        opts,
+                        reservation,
+                        None,
+                    )
+                    .await
                 }
             };
             match result {
@@ -1804,6 +1837,7 @@ impl Client {
         name: &str,
         provider: &Provider,
         api_key: Option<&str>,
+        api_key_source: Option<KeySource>,
         messages: &[Message],
         opts: &ChatOptions,
         reservation: Option<Reservation<'_>>,
@@ -2004,6 +2038,7 @@ impl Client {
                         base_url: provider.base_url.clone(),
                         model: provider.model.clone(),
                         api_key_env: provider.api_key_env.clone(),
+                        api_key_source,
                         structured_output_rejection,
                         retry_after_ms: wait.map(|d| d.as_millis() as u64),
                     };
@@ -2230,7 +2265,10 @@ impl Client {
         let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
         let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(20));
         let started = Instant::now();
-        let api_key = provider.api_key();
+        let (api_key, api_key_source) = match provider.api_key_with_source() {
+            Some((key, source)) => (Some(key), Some(source)),
+            None => (None, None),
+        };
         let secrets = provider_secrets(api_key.as_deref(), provider);
         let safe_url = redact_trace_url(&url, &secrets);
         if self.verbose {
@@ -2279,6 +2317,7 @@ impl Client {
                 base_url: crate::config::redact_url(&provider.base_url),
                 model: provider.model.clone(),
                 api_key_env: provider.api_key_env.clone(),
+                api_key_source,
                 structured_output_rejection: false,
                 retry_after_ms: wait.map(|d| d.as_millis() as u64),
             });
@@ -2696,6 +2735,7 @@ mod tests {
             base_url: "http://x/v1".into(),
             model: "m".into(),
             api_key_env: None,
+            api_key_source: None,
             structured_output_rejection: false,
             retry_after_ms: None,
         };
@@ -2708,6 +2748,7 @@ mod tests {
             base_url: "http://x/v1".into(),
             model: "m".into(),
             api_key_env: None,
+            api_key_source: None,
             structured_output_rejection: true,
             retry_after_ms: None,
         };
@@ -2720,6 +2761,7 @@ mod tests {
             base_url: "http://x/v1".into(),
             model: "m".into(),
             api_key_env: None,
+            api_key_source: None,
             structured_output_rejection: false,
             retry_after_ms: None,
         };
@@ -3171,6 +3213,7 @@ mod tests {
                 base_url: "https://zenmux.ai/api/v1".into(),
                 model: "inclusionai/llada2.1-flash".into(),
                 api_key_env: Some("ZENMUX_API_KEY".into()),
+                api_key_source: None,
                 structured_output_rejection: false,
                 retry_after_ms: None,
             }
@@ -3320,6 +3363,7 @@ mod tests {
                         base_url: "https://zenmux.ai/api/v1".into(),
                         model: "m".into(),
                         api_key_env: Some("ZENMUX_API_KEY".into()),
+                        api_key_source: None,
                         structured_output_rejection: false,
                         retry_after_ms: None,
                     },
@@ -4273,6 +4317,7 @@ mod tests {
             base_url: cred_url.into(),
             model: "llada".into(),
             api_key_env: None,
+            api_key_source: None,
             structured_output_rejection: false,
             retry_after_ms: None,
         };
@@ -4319,6 +4364,7 @@ mod tests {
             base_url: "http://127.0.0.1:30000/v1?model=llada".into(),
             model: "llada".into(),
             api_key_env: None,
+            api_key_source: None,
             structured_output_rejection: false,
             retry_after_ms: None,
         };
@@ -4895,5 +4941,140 @@ mod tests {
         };
         assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
         assert!(started2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn http_401_and_403_distinguish_key_store_from_env_source() {
+        for status in [401u16, 403u16] {
+            let from_store = ProviderError::Http {
+                provider: "zenmux".into(),
+                status,
+                body: "Invalid API key".into(),
+                base_url: "https://zenmux.ai/api/v1".into(),
+                model: "inclusionai/llada2.1-flash".into(),
+                api_key_env: Some("ZENMUX_API_KEY".into()),
+                api_key_source: Some(KeySource::Store),
+                structured_output_rejection: false,
+                retry_after_ms: None,
+            }
+            .to_string();
+            assert!(
+                from_store.contains("keys.json")
+                    && from_store.contains("mercury keys set zenmux")
+                    && !from_store.contains("Check $ZENMUX_API_KEY"),
+                "unexpected store 401/403 message: {from_store}"
+            );
+
+            let from_env = ProviderError::Http {
+                provider: "zenmux".into(),
+                status,
+                body: "Invalid API key".into(),
+                base_url: "https://zenmux.ai/api/v1".into(),
+                model: "inclusionai/llada2.1-flash".into(),
+                api_key_env: Some("ZENMUX_API_KEY".into()),
+                api_key_source: Some(KeySource::Env),
+                structured_output_rejection: false,
+                retry_after_ms: None,
+            }
+            .to_string();
+            assert!(
+                from_env.contains("Check $ZENMUX_API_KEY.")
+                    && !from_env.contains("keys.json")
+                    && !from_env.contains("mercury keys set"),
+                "unexpected env 401/403 message: {from_env}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn client_chat_and_list_models_attach_key_source_on_http_401() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys_path = dir.path().join("keys.json");
+        write_test_keys_file(&keys_path, &[("MERCURY_TEST_401_KEY", "sk-store-bad-1234")]);
+
+        let (models_url, _) = start_models_server(401, r#"{"error":{"message":"bad key"}}"#);
+        let (chat_store_url, _) = start_models_server(401, r#"{"error":{"message":"bad key"}}"#);
+        let (chat_env_url, _) = start_models_server(401, r#"{"error":{"message":"bad key"}}"#);
+
+        let mut p_chat_store = stub_provider(&chat_store_url);
+        p_chat_store.api_key_env = Some("MERCURY_TEST_401_KEY".into());
+        let mut p_chat_env = stub_provider(&chat_env_url);
+        p_chat_env.api_key_env = Some("MERCURY_TEST_401_KEY".into());
+        let mut p_models = stub_provider(&models_url);
+        p_models.api_key_env = Some("MERCURY_TEST_401_KEY".into());
+
+        // 1. Key from keys.json -> error points to keys.json and `mercury keys set`.
+        let (chat_client, models_client) = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_401_KEY", None),
+            ]);
+            let chat_client = Client::new(vec![("zenmux".into(), p_chat_store)], Ledger::new(None));
+            let models_client = Client::new(vec![], Ledger::new(None));
+            (chat_client, models_client)
+        };
+
+        let chat_err = chat_client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            chat_err,
+            ProviderError::Http {
+                status: 401,
+                api_key_source: Some(KeySource::Store),
+                ..
+            }
+        ));
+        let chat_msg = chat_err.to_string();
+        assert!(chat_msg.contains("keys.json"), "{chat_msg}");
+        assert!(chat_msg.contains("mercury keys set zenmux"), "{chat_msg}");
+
+        // list_models resolves key_with_source at call time.
+        let models_err = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_401_KEY", None),
+            ]);
+            models_client
+                .list_models("zenmux", &p_models)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(
+            models_err,
+            ProviderError::Http {
+                status: 401,
+                api_key_source: Some(KeySource::Store),
+                ..
+            }
+        ));
+        assert!(models_err.to_string().contains("mercury keys set zenmux"));
+
+        // 2. Key from env -> error keeps `Check $MERCURY_TEST_401_KEY.`.
+        let env_client = {
+            let _lock = KEY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _env = EnvGuard::set(&[
+                ("MERCURY_KEYS_FILE", Some(keys_path.to_str().unwrap())),
+                ("MERCURY_TEST_401_KEY", Some("sk-env-bad-5678")),
+            ]);
+            Client::new(vec![("zenmux".into(), p_chat_env)], Ledger::new(None))
+        };
+        let env_err = env_client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            env_err,
+            ProviderError::Http {
+                status: 401,
+                api_key_source: Some(KeySource::Env),
+                ..
+            }
+        ));
+        assert!(env_err.to_string().contains("Check $MERCURY_TEST_401_KEY."));
     }
 }

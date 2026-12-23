@@ -1309,9 +1309,10 @@ async fn run_init(
         } else {
             println!("{} already up to date (mcp: {})", report.path, report.host);
         }
-        if !json && !quiet && report.env_keys.is_empty() {
+        let has_ready_provider = cfg.providers.keys().any(|name| cfg.is_provider_ready(name));
+        if !json && !quiet && report.env_keys.is_empty() && !has_ready_provider {
             println!(
-                "\nNote: no provider environment variables were forwarded.\nNext steps:\n  1. Export a provider key or local server URL:\n     export ZENMUX_API_KEY=...      # hosted LLaDA 2.1 diffusion LLM\n     export OPENROUTER_API_KEY=...  # fast autoregressive fallback\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
+                "\nNote: no provider environment variables were forwarded and no stored keys were found.\nNext steps:\n  1. Save a provider key once (or export env vars / local server URL):\n     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n     mercury keys set openrouter    # fast autoregressive fallback\n     export ZENMUX_API_KEY=...      # or set via environment variable\n     export OPENROUTER_API_KEY=...  # or set via environment variable\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. If using environment variables, re-run `mercury init --mcp {}{} --force` to forward them, then run `mercury doctor` to verify your setup.",
                 report.host,
                 if global { " --global" } else { "" },
             );
@@ -2190,7 +2191,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
                 } else if name == "local" && !ctx.cfg.is_local_configured() {
                     "not configured".to_string()
                 } else if let Some(var) = p.api_key_env.as_deref().filter(|s| !s.is_empty()) {
-                    format!("no ${var}")
+                    format!("no ${var} (or `mercury keys set {name}`)")
                 } else {
                     "no key".to_string()
                 };
@@ -2911,9 +2912,12 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
         ),
     );
+    let keys_file = keys::default_keys_path()
+        .filter(|p| p.is_file())
+        .map(|p| p.display().to_string());
     if !ctx.g.json {
-        if let Some(keys_path) = keys::default_keys_path().filter(|p| p.is_file()) {
-            println!("keys file:    {}", keys_path.display());
+        if let Some(ref keys_path) = keys_file {
+            println!("keys file:    {keys_path}");
         }
     }
     let auto = ctx.cfg.candidates(Some("auto")).ok();
@@ -2991,14 +2995,15 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         rows.push(row);
     }
     if ctx.g.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "ok": any_ok,
-                "config_files": config_files,
-                "providers": rows
-            }))?
-        );
+        let mut out = json!({
+            "ok": any_ok,
+            "config_files": config_files,
+            "providers": rows
+        });
+        if let Some(keys_path) = keys_file {
+            out["keys_file"] = json!(keys_path);
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else if !any_ok {
         print_no_provider_hints();
     }
