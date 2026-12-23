@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::KeySource;
-use crate::UsageError;
+use crate::{ProviderNotConfiguredError, UsageError};
 
 /// One OpenAI-compatible endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1540,10 +1540,11 @@ impl Config {
         if name != "auto" {
             let p = self.get_provider(name)?;
             if !p.is_ready() {
-                bail!(
+                return Err(ProviderNotConfiguredError::new(format!(
                     "provider `{name}` needs ${} to be set (or run `mercury keys set {name}`)",
                     p.api_key_env.as_deref().unwrap_or("?")
-                );
+                ))
+                .into());
             }
             return Ok(vec![(name.to_string(), p.clone())]);
         }
@@ -1558,12 +1559,13 @@ impl Config {
             .filter(|(_, p)| p.is_ready())
             .collect();
         if list.is_empty() {
-            bail!(
+            return Err(ProviderNotConfiguredError::new(
                 "no provider is ready. Run `mercury keys set zenmux` (hosted diffusion LLM) \
                  or `mercury keys set openrouter` (fast fallback), or set ZENMUX_API_KEY, \
                  OPENROUTER_API_KEY, or MERCURY_LOCAL_URL for a local server. Run `mercury doctor` \
-                 for details."
-            );
+                 for details.",
+            )
+            .into());
         }
         Ok(list)
     }
