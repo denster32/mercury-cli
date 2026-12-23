@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
@@ -737,16 +738,20 @@ struct ConfirmCandidate<'a> {
     diff: &'a str,
 }
 
-fn confirm_candidates(
+async fn confirm_candidates(
     entries: &[ConfirmCandidate<'_>],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let mut selected = vec![false; entries.len()];
     let mut approve_all = false;
     let mut line = String::new();
     for (idx, item) in entries.iter().enumerate() {
+        if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+            return vec![false; entries.len()];
+        }
         if !item.ok || !item.changed {
             continue;
         }
@@ -764,6 +769,9 @@ fn confirm_candidates(
         }
         let (added, removed) = tasks::diff_stats(item.diff);
         loop {
+            if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+                return vec![false; entries.len()];
+            }
             let _ = write!(
                 err,
                 "Apply changes to {} (+{added}/-{removed})? [y/N/a/q] ",
@@ -771,7 +779,12 @@ fn confirm_candidates(
             );
             let _ = err.flush();
             line.clear();
-            match input.read_line(&mut line) {
+            let read = tokio::select! {
+                biased;
+                _ = ops::wait_for_shutdown(shutdown) => return vec![false; entries.len()],
+                res = input.read_line(&mut line) => res,
+            };
+            match read {
                 Ok(0) | Err(_) => return selected,
                 Ok(_) => match parse_confirm_reply(&line) {
                     Some(ConfirmAction::Yes) => {
@@ -795,11 +808,12 @@ fn confirm_candidates(
     selected
 }
 
-fn confirm_file_changes(
+async fn confirm_file_changes(
     entries: &[(&Path, &FileReport)],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let candidates: Vec<ConfirmCandidate<'_>> = entries
         .iter()
@@ -810,7 +824,7 @@ fn confirm_file_changes(
             diff: &report.diff,
         })
         .collect();
-    confirm_candidates(&candidates, color, input, err)
+    confirm_candidates(&candidates, color, input, err, shutdown).await
 }
 
 const MAX_PROGRESS_LABEL_CHARS: usize = 40;
@@ -1863,9 +1877,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &opts,
                     |entries| {
                         progress.borrow_mut().finish();
-                        let stdin = std::io::stdin();
-                        let stderr = std::io::stderr();
-                        confirm_file_changes(entries, color, &mut stdin.lock(), &mut stderr.lock())
+                        let shutdown = ctx.shutdown.clone();
+                        Box::pin(async move {
+                            let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                            let mut stderr = std::io::stderr();
+                            let mut shutdown = Some(shutdown);
+                            confirm_file_changes(
+                                entries,
+                                color,
+                                &mut stdin,
+                                &mut stderr,
+                                &mut shutdown,
+                            )
+                            .await
+                        })
                     },
                     Some(|event: ProgressEvent| {
                         progress.borrow_mut().update(&event);
@@ -2028,7 +2053,8 @@ async fn probe_provider_models(
     targets: Vec<(String, config::Provider)>,
     explicit_target: bool,
 ) -> Vec<(String, config::Provider, ProviderModelsStatus)> {
-    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    let mut client =
+        Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(ctx.shutdown.clone()));
     client.verbose = ctx.g.verbose;
     let probes = targets.into_iter().map(|(name, provider)| {
         let client = &client;
@@ -2514,9 +2540,10 @@ async fn run_file_jobs(
                     .map(|j| j.path.as_path())
                     .zip(report.files.iter())
                     .collect();
-                let stdin = std::io::stdin();
-                let stderr = std::io::stderr();
-                confirm_file_changes(&readonly, color, &mut stdin.lock(), &mut stderr.lock())
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut stderr = std::io::stderr();
+                let mut shutdown = Some(ctx.shutdown.clone());
+                confirm_file_changes(&readonly, color, &mut stdin, &mut stderr, &mut shutdown).await
             };
             let commit_opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
             let mut entries: Vec<(&Path, &mut FileReport)> = jobs
@@ -3020,6 +3047,7 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         runs,
         verbose: ctx.g.verbose,
         concurrency: ctx.concurrency(),
+        shutdown: Some(ctx.shutdown.clone()),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
     let (probed, passed, completed) = bench::summarize(&report.providers);
@@ -5400,8 +5428,8 @@ mod tests {
         assert_eq!(parse_confirm_reply("maybe"), None);
     }
 
-    #[test]
-    fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
+    #[tokio::test]
+    async fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
         let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let entries = [
             ConfirmCandidate {
@@ -5443,9 +5471,9 @@ mod tests {
         ];
 
         // Invalid input retries, Enter skips b.rs, `a` approves c.rs and d.rs without prompting d.rs.
-        let mut input = std::io::Cursor::new("x\ny\n\na\n");
+        let mut input = std::io::Cursor::new(b"x\ny\n\na\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, true, true]);
         let prompt_out = String::from_utf8(err).unwrap();
         assert!(prompt_out.contains("Apply changes to a.rs (+1/-1)? [y/N/a/q] "));
@@ -5457,19 +5485,69 @@ mod tests {
         assert!(!prompt_out.contains("failed.rs"));
 
         // `q` stops prompting remaining files.
-        let mut input = std::io::Cursor::new("y\nq\n");
+        let mut input = std::io::Cursor::new(b"y\nq\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, true, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, true, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, false, false]);
         let colored_out = String::from_utf8(err).unwrap();
         assert!(colored_out.contains("\x1b["));
         assert!(!colored_out.contains("Apply changes to c.rs"));
 
         // EOF immediately leaves remaining files unselected.
-        let mut input = std::io::Cursor::new("");
+        let mut input = std::io::Cursor::new(b"".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![false; 6]);
+    }
+
+    #[tokio::test]
+    async fn confirm_candidates_returns_all_false_on_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let entries = [
+            ConfirmCandidate {
+                path: "a.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "b.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+        ];
+
+        // Approve file 1, then fire SIGINT while blocked on file 2: all selections must be false.
+        let (mut writer_end, reader_end) = tokio::io::duplex(64);
+        writer_end.write_all(b"y\n").await.unwrap();
+        let mut input = tokio::io::BufReader::new(reader_end);
+        let mut err = Vec::new();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(Some(exit::SIGINT));
+        });
+        let started = std::time::Instant::now();
+        let selected =
+            confirm_candidates(&entries, false, &mut input, &mut err, &mut Some(rx)).await;
+        assert_eq!(selected, vec![false, false]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let prompt_out = String::from_utf8(err).unwrap();
+        assert!(prompt_out.contains("Apply changes to a.rs"));
+        assert!(prompt_out.contains("Apply changes to b.rs"));
+
+        // Pre-signaled shutdown returns all false immediately without prompting.
+        let (_writer2, reader2) = tokio::io::duplex(64);
+        let mut input2 = tokio::io::BufReader::new(reader2);
+        let mut err2 = Vec::new();
+        let (_tx2, rx2) = tokio::sync::watch::channel(Some(exit::SIGTERM));
+        let selected2 =
+            confirm_candidates(&entries, false, &mut input2, &mut err2, &mut Some(rx2)).await;
+        assert_eq!(selected2, vec![false, false]);
+        assert!(err2.is_empty());
     }
 
     #[test]
