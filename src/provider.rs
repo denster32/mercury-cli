@@ -822,14 +822,6 @@ fn apply_provider_auth(
     req
 }
 
-/// Redact a single optional secret (an API key) from `text`.
-pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
-    match secret {
-        Some(k) => redact_secrets(text, &[k.to_string()]),
-        None => text,
-    }
-}
-
 pub(crate) fn redact_secrets(mut text: String, secrets: &[String]) -> String {
     for secret in secrets {
         if secret.len() >= 4 && text.contains(secret.as_str()) {
@@ -2286,16 +2278,13 @@ impl Client {
         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
             provider: name.into(),
             base_url: crate::config::redact_url(&provider.base_url),
-            detail: redact_secret(
-                collapse_whitespace(&e.without_url().to_string()),
-                api_key.as_deref(),
-            ),
+            detail: redact_secrets(collapse_whitespace(&e.without_url().to_string()), &secrets),
         })?;
         let parsed: ModelsResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
                 provider: name.into(),
                 base_url: crate::config::redact_url(&provider.base_url),
-                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+                detail: redact_secrets(format!("invalid /models response: {e}"), &secrets),
             })?;
         let mut models: Vec<String> = parsed
             .data
@@ -4740,6 +4729,31 @@ mod tests {
         let pbad = stub_provider(&url_bad);
         let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
         assert!(matches!(err_bad, ProviderError::Malformed { .. }));
+
+        let (url_header_leak, _) = start_models_server(
+            200,
+            r#"{"data": "leaked gw-secret-token-9999 and bearer-gw-token-8888"}"#,
+        );
+        let mut p_hdr = stub_provider(&url_header_leak);
+        p_hdr
+            .headers
+            .insert("X-Gateway-Token".into(), "gw-secret-token-9999".into());
+        p_hdr.headers.insert(
+            "X-Proxy-Authorization".into(),
+            "Bearer bearer-gw-token-8888".into(),
+        );
+        let err_hdr = client.list_models("phdr", &p_hdr).await.unwrap_err();
+        let hdr_msg = err_hdr.to_string();
+        assert!(matches!(err_hdr, ProviderError::Malformed { .. }));
+        assert!(
+            !hdr_msg.contains("gw-secret-token-9999"),
+            "custom header secret leaked in malformed /models error: {hdr_msg}"
+        );
+        assert!(
+            !hdr_msg.contains("bearer-gw-token-8888"),
+            "bearer header secret leaked in malformed /models error: {hdr_msg}"
+        );
+        assert!(hdr_msg.contains("[REDACTED]"));
     }
 
     #[tokio::test]

@@ -5,7 +5,8 @@
 //! `MERCURY_CONVERSATIONS_FILE`), independent of `[logging] content` and `--no-log`.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -154,6 +155,144 @@ pub fn prune_turns(
         .collect()
 }
 
+fn store_lock_path(path: &Path) -> Result<PathBuf> {
+    let target = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    let mut os: OsString = target.into_os_string();
+    os.push(".lock");
+    Ok(PathBuf::from(os))
+}
+
+#[cfg(unix)]
+struct StoreLock {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.file` is an open file descriptor owned by `StoreLock`.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(unix)]
+fn acquire_store_lock_blocking(path: &Path) -> Result<StoreLock> {
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+
+    let lock_path = store_lock_path(path)?;
+    if let Some(dir) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating parent directory {}", dir.display()))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("opening conversations lock file {}", lock_path.display()))?;
+    file.set_permissions(Permissions::from_mode(0o600))
+        .with_context(|| format!("setting permissions on lock file {}", lock_path.display()))?;
+
+    loop {
+        // SAFETY: `file` is an open file descriptor owned by this function.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(StoreLock { file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err)
+            .with_context(|| format!("acquiring advisory lock on {}", lock_path.display()));
+    }
+}
+
+#[cfg(not(unix))]
+struct StoreLock {
+    path: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_store_lock_blocking(path: &Path) -> Result<StoreLock> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    const LOCK_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+    const LOCK_STALE_AGE: Duration = Duration::from_secs(30);
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(5);
+    const MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+    let lock_path = store_lock_path(path)?;
+    if let Some(dir) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating parent directory {}", dir.display()))?;
+    }
+
+    let deadline = Instant::now() + LOCK_RETRY_TIMEOUT;
+    let mut backoff = INITIAL_BACKOFF;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(StoreLock { path: lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let is_stale = std::fs::metadata(&lock_path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= LOCK_STALE_AGE);
+                if is_stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out waiting for conversations lock file {}",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("creating conversations lock file {}", lock_path.display())
+                });
+            }
+        }
+    }
+}
+
+async fn acquire_store_lock(path: &Path) -> Result<StoreLock> {
+    let owned_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || acquire_store_lock_blocking(&owned_path))
+        .await
+        .context("conversations lock task failed")?
+}
+
 /// Redact secrets in `turn`, append it to `path`, prune old conversations
 /// beyond `max_conversations`, and write the JSONL store atomically with
 /// `0o600` permissions on Unix.
@@ -169,6 +308,8 @@ pub async fn save_turn(
         .filter(|s| !s.trim().is_empty());
     turn.user = logs::redact_text(&turn.user, secrets);
     turn.assistant = logs::redact_text(&turn.assistant, secrets);
+
+    let _lock = acquire_store_lock(path).await?;
 
     let mut turns = load_turns(path)?;
     if turn.conversation_id.trim().is_empty() {
@@ -342,6 +483,47 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+            let lock_mode = std::fs::metadata(dir.path().join("conversations.jsonl.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn save_turn_serializes_concurrent_writers_without_losing_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.jsonl");
+
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let path = path.clone();
+            handles.push(tokio::spawn(async move {
+                save_turn(
+                    &path,
+                    sample_turn("", &format!("prompt-{i}"), &format!("reply-{i}")),
+                    &[],
+                    MAX_CONVERSATIONS,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+
+        let mut saved_ids = Vec::new();
+        for handle in handles {
+            saved_ids.push(handle.await.unwrap().conversation_id);
+        }
+
+        let loaded = load_turns(&path).unwrap();
+        assert_eq!(loaded.len(), 16, "all 16 concurrent turns must survive");
+        for cid in &saved_ids {
+            let resolved = resolve_history(&path, false, Some(cid))
+                .unwrap()
+                .expect("saved conversation id must resolve");
+            assert_eq!(resolved.conversation_id, *cid);
         }
     }
 }

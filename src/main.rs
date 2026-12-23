@@ -1589,7 +1589,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                         .cfg
                         .providers
                         .values()
-                        .filter_map(|p| p.api_key())
+                        .flat_map(|p| p.secret_values())
                         .collect();
                     let turn = ConversationTurn {
                         conversation_id: resume_cid.unwrap_or_default(),
