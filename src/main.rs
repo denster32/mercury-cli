@@ -2576,7 +2576,7 @@ async fn run_fill_watch(
         state.tracked_count(),
         interval.as_millis()
     ));
-    let (mut cycles, mut budget_stopped) = (0usize, false);
+    let (mut cycles, mut budget_stopped, mut any_ok) = (0usize, false, false);
     while stop_rx.borrow().is_none() {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -2586,7 +2586,14 @@ async fn run_fill_watch(
         if triggered.is_empty() {
             continue;
         }
-        if client.ledger.check().is_err() {
+        if let Err(err) = client.ledger.check() {
+            if ctx.g.json {
+                let envelope = ErrorInfo::from_provider(&err).to_error_envelope(&err.to_string());
+                println!("{envelope}");
+                let _ = std::io::stdout().flush();
+            } else {
+                eprintln!("mercury: error: {err}");
+            }
             budget_stopped = true;
             break;
         }
@@ -2598,6 +2605,9 @@ async fn run_fill_watch(
             })
             .collect();
         let report = ops::run_jobs(&client, &jobs, &opts).await;
+        if report.files.iter().any(|f| f.ok) {
+            any_ok = true;
+        }
         state.record_report(&triggered, &report);
         cycles += 1;
         print_report_with_json_mode(ctx, &report, mode, true);
@@ -2622,7 +2632,11 @@ async fn run_fill_watch(
         "watch {reason}: {cycles} cycle(s) · spent ${:.4}",
         client.ledger.spent()
     ));
-    Ok(exit::OK)
+    if budget_stopped {
+        Ok(if any_ok { exit::PARTIAL } else { exit::ERROR })
+    } else {
+        Ok(exit::OK)
+    }
 }
 
 async fn run_stdin_file_job(
@@ -3625,6 +3639,8 @@ fn check_usage(
     if command.confirm_requested() {
         let msg = if json {
             Some("--confirm cannot be combined with --json")
+        } else if matches!(command, Command::Fill { watch: true, .. }) {
+            Some("--confirm cannot be combined with fill --watch")
         } else if matches!(command, Command::Edit { files, .. } | Command::Fill { files, .. } if has_stdin_target(files))
         {
             Some("--confirm cannot be combined with reading target source from stdin (-)")
@@ -5644,6 +5660,38 @@ mod tests {
                 );
                 assert!(String::from_utf8(stderr).unwrap().contains("stdin"));
             }
+        }
+
+        // 5b. fill --watch --confirm fails on both TTY and non-TTY.
+        let fill_watch_confirm = Command::Fill {
+            files: vec![PathBuf::from(".")],
+            filename: None,
+            hint: None,
+            marker: tasks::DEFAULT_FILL_MARKER.into(),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            no_instructions: false,
+            max_tokens: None,
+            watch: true,
+            interval_ms: watch::DEFAULT_INTERVAL_MS,
+            apply: confirm_apply.clone(),
+        };
+        for tty in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert_eq!(
+                check_usage(
+                    &fill_watch_confirm,
+                    tty,
+                    false,
+                    false,
+                    &mut stdout,
+                    &mut stderr
+                ),
+                Some(exit::USAGE)
+            );
+            assert!(String::from_utf8(stderr).unwrap().contains("fill --watch"));
         }
 
         // 6. clap rejects --confirm combined with --write.

@@ -17609,8 +17609,8 @@ fn fill_watch_max_cost_exits_cleanly_with_ndjson() {
         .expect("watch process exits on max-cost");
     assert_eq!(
         output.status.code(),
-        Some(0),
-        "expected clean exit 0 on --max-cost, stderr: {}",
+        Some(4),
+        "expected partial exit 4 on --max-cost after 1 succeeded cycle, stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let content = std::fs::read_to_string(&target).unwrap();
@@ -17623,6 +17623,192 @@ fn fill_watch_max_cost_exits_cleanly_with_ndjson() {
     let report: Value = serde_json::from_str(lines[0]).expect("compact JSON RunReport");
     assert_eq!(report["ok"], true);
     assert_eq!(report["files"][0]["written"], true);
+}
+
+#[test]
+fn fill_watch_max_cost_first_cycle_failure_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet x = 42;\n```")));
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "default = \"stub\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"stub-model\"\nprice_in_per_mtok = 1000.0\nprice_out_per_mtok = 1000.0\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--json",
+            "--max-cost",
+            "0.001",
+            "fill",
+            "--watch",
+            "--write",
+            "--max-tokens",
+            "256",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let target = watch_dir.join("main.rs");
+    let original = "fn main() {\n    // MERCURY:FILL set x\n}\n";
+    std::fs::write(&target, original).unwrap();
+
+    let output = child
+        .wait_with_output()
+        .expect("watch process exits on first-cycle max-cost failure");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit 1 on first-cycle budget failure, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    assert_eq!(stub.count(), 0);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected 1 NDJSON line, got: {stdout}");
+    let report: Value = serde_json::from_str(lines[0]).expect("compact JSON RunReport");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["files"][0]["ok"], false);
+    assert_eq!(report["files"][0]["error_code"], "budget_exceeded");
+}
+
+#[test]
+fn fill_watch_pre_cycle_budget_stop_emits_json_error_and_exits_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("src");
+    std::fs::create_dir_all(&watch_dir).unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nlet x = 42;\n```")));
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "default = \"stub\"\n[providers.stub]\nbase_url = \"{}\"\nmodel = \"stub-model\"\nprice_in_per_mtok = 1000.0\nprice_out_per_mtok = 1000.0\n",
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    // --max-cost 0.0000001 rounds to 0 micro-USD, so pre-cycle ledger.check() fails immediately.
+    let child = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--json",
+            "--max-cost",
+            "0.0000001",
+            "fill",
+            "--watch",
+            "--write",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+
+    thread::sleep(Duration::from_millis(200));
+    let target = watch_dir.join("main.rs");
+    std::fs::write(&target, "fn main() {\n    // MERCURY:FILL set x\n}\n").unwrap();
+
+    let output = child
+        .wait_with_output()
+        .expect("watch process exits on pre-cycle ledger check");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit 1 on pre-cycle budget stop, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stub.count(), 0);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected 1 NDJSON error line on pre-cycle stop, got: {stdout}"
+    );
+    let err_obj: Value = serde_json::from_str(lines[0]).expect("valid compact JSON error envelope");
+    assert_eq!(err_obj["ok"], false);
+    assert_eq!(err_obj["error_code"], "budget_exceeded");
+    assert_eq!(err_obj["retryable"], false);
+    assert!(err_obj["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("spend limit"));
+
+    // Non-JSON mode prints the pre-cycle budget error to stderr and exits 1.
+    let child_text = spawn_watch(
+        dir.path(),
+        &cfg,
+        &[
+            "--max-cost",
+            "0.0000001",
+            "fill",
+            "--watch",
+            "--interval-ms",
+            "100",
+            watch_dir.to_str().unwrap(),
+        ],
+    );
+    thread::sleep(Duration::from_millis(200));
+    let target2 = watch_dir.join("other.rs");
+    std::fs::write(&target2, "fn other() {\n    // MERCURY:FILL set y\n}\n").unwrap();
+
+    let out_text = child_text
+        .wait_with_output()
+        .expect("non-json watch process exits on pre-cycle ledger check");
+    assert_eq!(out_text.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_text.stdout).trim().is_empty(),
+        "expected empty stdout in non-json pre-cycle stop"
+    );
+    let stderr_text = String::from_utf8_lossy(&out_text.stderr);
+    assert!(
+        stderr_text.contains("mercury: error:") && stderr_text.contains("spend limit"),
+        "expected mercury: error: spend limit on stderr, got: {stderr_text}"
+    );
+    assert_eq!(stub.count(), 0);
+}
+
+#[test]
+fn fill_watch_rejects_confirm_flag_with_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(&cfg, "").unwrap();
+
+    mercury(dir.path(), &cfg)
+        .args(["fill", "--watch", "--confirm", "."])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "--confirm cannot be combined with fill --watch",
+        ));
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--json", "fill", "--watch", "--confirm", "."])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid json usage error");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error_code"], "usage_error");
+    assert_eq!(parsed["retryable"], false);
 }
 
 #[cfg(unix)]
