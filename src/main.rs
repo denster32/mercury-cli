@@ -138,9 +138,15 @@ enum Command {
         /// Context file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        /// Include .gitignore/.mercuryignore-ignored and hidden files when expanding --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Glob pattern to exclude when expanding --context directories or globs (repeatable).
+        #[arg(long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Extra .gitignore-syntax ignore file applied when expanding --context directories or globs.
+        #[arg(long = "ignore-file", value_name = "PATH")]
+        ignore_file: Option<PathBuf>,
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
@@ -191,9 +197,15 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
+        /// Include .gitignore/.mercuryignore-ignored and hidden files when expanding target or --context directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Glob pattern to exclude when expanding target or --context directories or globs (repeatable).
+        #[arg(long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Extra .gitignore-syntax ignore file applied when expanding target or --context directories or globs.
+        #[arg(long = "ignore-file", value_name = "PATH")]
+        ignore_file: Option<PathBuf>,
         /// Additional instructions appended to the edit system prompt.
         #[arg(long)]
         system: Option<String>,
@@ -225,9 +237,15 @@ enum Command {
         /// Read-only reference file, directory, or glob pattern to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
-        /// Include .gitignore-ignored and hidden files when expanding target, --context, or --watch directories or globs.
+        /// Include .gitignore/.mercuryignore-ignored and hidden files when expanding target, --context, or --watch directories or globs.
         #[arg(long)]
         include_ignored: bool,
+        /// Glob pattern to exclude when expanding target, --context, or --watch directories or globs (repeatable).
+        #[arg(long = "exclude", value_name = "GLOB")]
+        exclude: Vec<String>,
+        /// Extra .gitignore-syntax ignore file applied when expanding target, --context, or --watch directories or globs.
+        #[arg(long = "ignore-file", value_name = "PATH")]
+        ignore_file: Option<PathBuf>,
         /// Additional instructions appended to the fill system prompt.
         #[arg(long)]
         system: Option<String>,
@@ -1426,6 +1444,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             prompt,
             context,
             include_ignored,
+            exclude,
+            ignore_file,
             system,
             no_instructions,
             code,
@@ -1436,6 +1456,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             continue_last,
             cid,
         } => {
+            ops::validate_walk_filters(&exclude, ignore_file.as_deref())?;
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin(&ctx.shutdown).await?,
                 Some(p) => {
@@ -1525,7 +1546,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 instructions,
                 context: ops::read_context_with_options(
                     &context,
-                    ops::ContextOptions { include_ignored },
+                    ops::ContextOptions {
+                        include_ignored,
+                        exclude,
+                        ignore_file,
+                    },
                 )
                 .await?,
                 history,
@@ -1674,12 +1699,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             symbol,
             context,
             include_ignored,
+            exclude,
+            ignore_file,
             system,
             no_instructions,
             max_tokens,
             no_edit_guards,
             apply,
         } => {
+            ops::validate_walk_filters(&exclude, ignore_file.as_deref())?;
             let stdin_target = has_stdin_target(&files);
             let instruction = if instruction == "-" {
                 read_stdin(&ctx.shutdown).await?
@@ -1704,9 +1732,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 no_instructions,
                 skip_safety_guards: no_edit_guards,
             };
-            let ctx_files =
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?;
+            let walk_opts = ops::ContextOptions {
+                include_ignored,
+                exclude,
+                ignore_file,
+            };
+            let ctx_files = ops::read_context_with_options(&context, walk_opts.clone()).await?;
             if stdin_target {
                 let original = read_stdin(&ctx.shutdown).await?;
                 let job = FileJob {
@@ -1718,7 +1749,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             let files = ops::expand_targets(
                 &files,
                 ops::TargetOptions {
-                    include_ignored,
+                    include_ignored: walk_opts.include_ignored,
+                    exclude: walk_opts.exclude,
+                    ignore_file: walk_opts.ignore_file,
                     ..Default::default()
                 },
             )
@@ -1740,6 +1773,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             marker,
             context,
             include_ignored,
+            exclude,
+            ignore_file,
             system,
             no_instructions,
             max_tokens,
@@ -1747,6 +1782,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             interval_ms,
             apply,
         } => {
+            ops::validate_walk_filters(&exclude, ignore_file.as_deref())?;
             let stdin_target = has_stdin_target(&files);
             let task = FileTask::Fill {
                 marker: Some(marker.clone()),
@@ -1754,9 +1790,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 system,
                 no_instructions,
             };
-            let ctx_files =
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?;
+            let walk_opts = ops::ContextOptions {
+                include_ignored,
+                exclude,
+                ignore_file,
+            };
+            let ctx_files = ops::read_context_with_options(&context, walk_opts.clone()).await?;
             if watch {
                 let roots = if files.is_empty() {
                     vec![PathBuf::from(".")]
@@ -1765,7 +1804,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 };
                 return run_fill_watch(
                     &ctx,
-                    WatchState::new(roots, include_ignored, marker)?,
+                    WatchState::with_options(roots, walk_opts, marker)?,
                     Duration::from_millis(interval_ms),
                     task,
                     apply,
@@ -1785,7 +1824,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             let files = ops::expand_targets(
                 &files,
                 ops::TargetOptions {
-                    include_ignored,
+                    include_ignored: walk_opts.include_ignored,
+                    exclude: walk_opts.exclude,
+                    ignore_file: walk_opts.ignore_file,
                     fill_marker: Some(marker.clone()),
                     ..Default::default()
                 },
@@ -3985,6 +4026,8 @@ mod tests {
                 prompt,
                 context: Vec::new(),
                 include_ignored: false,
+                exclude: Vec::new(),
+                ignore_file: None,
                 system: None,
                 no_instructions: false,
                 code: false,
@@ -4013,6 +4056,8 @@ mod tests {
                 prompt,
                 context: Vec::new(),
                 include_ignored: false,
+                exclude: Vec::new(),
+                ignore_file: None,
                 system: None,
                 no_instructions: false,
                 code: false,
@@ -4041,6 +4086,8 @@ mod tests {
             prompt: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             code: false,
@@ -4055,6 +4102,8 @@ mod tests {
             prompt: Some("-".into()),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             code: false,
@@ -4069,6 +4118,8 @@ mod tests {
             prompt: Some("hi".into()),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             code: false,
@@ -4114,6 +4165,8 @@ mod tests {
             prompt: Some("   ".into()),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             code: false,
@@ -4167,6 +4220,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -4278,6 +4333,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -4315,6 +4372,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -4647,6 +4706,8 @@ mod tests {
             prompt: Some("hi".into()),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             code: false,
@@ -4671,6 +4732,8 @@ mod tests {
             prompt: Some("hi".into()),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             code: false,
@@ -5220,6 +5283,8 @@ mod tests {
                 symbol: None,
                 context: Vec::new(),
                 include_ignored: false,
+                exclude: Vec::new(),
+                ignore_file: None,
                 system: None,
                 no_instructions: false,
                 max_tokens: None,
@@ -5486,6 +5551,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -5499,6 +5566,8 @@ mod tests {
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -5560,6 +5629,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -5593,6 +5664,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -5606,6 +5679,8 @@ mod tests {
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -5780,6 +5855,8 @@ mod tests {
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,
@@ -5806,6 +5883,8 @@ mod tests {
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             system: None,
             no_instructions: false,
             max_tokens: None,

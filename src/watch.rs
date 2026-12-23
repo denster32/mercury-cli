@@ -71,7 +71,10 @@ fn record_candidate(
     }
 }
 
-fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathBuf, FileStamp> {
+fn scan_watched_paths(
+    roots: &[PathBuf],
+    options: &ops::ContextOptions,
+) -> HashMap<PathBuf, FileStamp> {
     let mut out = HashMap::new();
     let mut seen_canon = HashSet::new();
     for root in roots {
@@ -82,22 +85,14 @@ fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathB
         if !root.is_dir() {
             continue;
         }
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder
-            .hidden(!include_ignored)
-            .follow_links(false)
-            .parents(!include_ignored)
-            .ignore(false)
-            .git_ignore(!include_ignored)
-            .git_global(!include_ignored)
-            .git_exclude(!include_ignored)
-            .require_git(false)
-            .sort_by_file_name(|a, b| a.cmp(b))
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || !e.file_type().is_some_and(|ft| ft.is_dir())
-                    || !ops::is_skipped_dir(e.file_name())
-            });
+        let Ok(mut builder) = ops::configure_walk_builder(root, options) else {
+            continue;
+        };
+        builder.filter_entry(|e| {
+            e.depth() == 0
+                || !e.file_type().is_some_and(|ft| ft.is_dir())
+                || !ops::is_skipped_dir(e.file_name())
+        });
         for entry in builder.build().flatten() {
             if entry.file_type().is_some_and(|ft| ft.is_file()) {
                 record_candidate(entry.path(), &mut out, &mut seen_canon);
@@ -109,7 +104,7 @@ fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathB
 
 pub struct WatchState {
     roots: Vec<PathBuf>,
-    include_ignored: bool,
+    options: ops::ContextOptions,
     marker: String,
     seen: HashMap<PathBuf, FileStamp>,
     pending: HashMap<PathBuf, u64>,
@@ -118,15 +113,31 @@ pub struct WatchState {
 
 impl WatchState {
     pub fn new(roots: Vec<PathBuf>, include_ignored: bool, marker: String) -> Result<Self> {
+        Self::with_options(
+            roots,
+            ops::ContextOptions {
+                include_ignored,
+                ..Default::default()
+            },
+            marker,
+        )
+    }
+
+    pub fn with_options(
+        roots: Vec<PathBuf>,
+        options: ops::ContextOptions,
+        marker: String,
+    ) -> Result<Self> {
+        ops::validate_walk_filters(&options.exclude, options.ignore_file.as_deref())?;
         for root in &roots {
             if !root.exists() {
                 bail!("watch path does not exist: {}", root.display());
             }
         }
-        let seen = scan_watched_paths(&roots, include_ignored);
+        let seen = scan_watched_paths(&roots, &options);
         Ok(Self {
             roots,
-            include_ignored,
+            options,
             marker,
             seen,
             pending: HashMap::new(),
@@ -141,7 +152,7 @@ impl WatchState {
     /// Poll watched paths once. Changes enter `pending` and are dispatched after
     /// one quiet poll cycle (debounce). Files without `marker` are skipped silently.
     pub fn poll(&mut self) -> Vec<TriggeredFile> {
-        let current = scan_watched_paths(&self.roots, self.include_ignored);
+        let current = scan_watched_paths(&self.roots, &self.options);
         self.seen.retain(|p, _| current.contains_key(p));
         self.pending.retain(|p, _| current.contains_key(p));
         self.suppressed.retain(|p, _| current.contains_key(p));
@@ -397,5 +408,64 @@ mod tests {
         assert!(state.poll().is_empty());
         let ready_fixed = state.poll();
         assert_eq!(ready_fixed.len(), 1);
+    }
+
+    #[test]
+    fn watch_honors_mercuryignore_exclude_and_ignore_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".mercuryignore"), "gen.rs\n").unwrap();
+        let extra_ignore = root.join(".mercuryignore.ci");
+        std::fs::write(&extra_ignore, "ci_skip.rs\n").unwrap();
+
+        let mut state = WatchState::with_options(
+            vec![root.to_path_buf()],
+            ops::ContextOptions {
+                include_ignored: false,
+                exclude: vec!["*_test.rs".into()],
+                ignore_file: Some(extra_ignore),
+            },
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(root.join("gen.rs"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(root.join("ci_skip.rs"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(root.join("foo_test.rs"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(root.join("keep.rs"), "// MERCURY:FILL\n").unwrap();
+
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, root.join("keep.rs"));
+
+        // With include_ignored = true, .mercuryignore is bypassed while --exclude still applies.
+        let mut state_inc = WatchState::with_options(
+            vec![root.to_path_buf()],
+            ops::ContextOptions {
+                include_ignored: true,
+                exclude: vec!["*_test.rs".into()],
+                ignore_file: None,
+            },
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("gen.rs"), "// MERCURY:FILL updated\n").unwrap();
+        std::fs::write(root.join("foo_test.rs"), "// MERCURY:FILL updated\n").unwrap();
+        assert!(state_inc.poll().is_empty());
+        let ready_inc = state_inc.poll();
+        assert_eq!(ready_inc.len(), 1);
+        assert_eq!(ready_inc[0].path, root.join("gen.rs"));
+
+        // Invalid --exclude glob fails fast in WatchState::with_options.
+        assert!(WatchState::with_options(
+            vec![root.to_path_buf()],
+            ops::ContextOptions {
+                exclude: vec!["[bad".into()],
+                ..Default::default()
+            },
+            "MERCURY:FILL".to_string(),
+        )
+        .is_err());
     }
 }

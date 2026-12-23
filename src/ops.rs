@@ -2318,22 +2318,32 @@ fn compile_non_dot_segment(chars: &[char], re: &mut String) {
 
 const MAX_DIAGNOSTIC_PROBE_ENTRIES: usize = 256;
 
+pub const MERCURY_IGNORE_FILE: &str = ".mercuryignore";
+
 /// Options controlling how [`read_context_with_options`] expands directories and globs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextOptions {
-    /// When true, include `.gitignore`-ignored and hidden files when expanding
-    /// directories and globs (VCS/build noise directories in `is_skipped_dir`
-    /// and the file/byte caps still apply).
+    /// When true, include `.gitignore`-ignored, `.mercuryignore`-ignored, and hidden
+    /// files when expanding directories and globs (VCS/build noise directories in
+    /// `is_skipped_dir`, explicit `exclude` globs, and the file/byte caps still apply).
     pub include_ignored: bool,
+    /// Additional glob patterns to exclude from directory and glob expansion.
+    pub exclude: Vec<String>,
+    /// Optional path to an extra `.gitignore`-syntax ignore file.
+    pub ignore_file: Option<PathBuf>,
 }
 
 /// Options controlling how [`expand_targets`] expands target directories and globs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetOptions {
-    /// When true, include `.gitignore`-ignored and hidden files when expanding
-    /// directories and globs (VCS/build noise directories in `is_skipped_dir`
-    /// and `max_expanded_files` still apply).
+    /// When true, include `.gitignore`-ignored, `.mercuryignore`-ignored, and hidden
+    /// files when expanding directories and globs (VCS/build noise directories in
+    /// `is_skipped_dir`, explicit `exclude` globs, and `max_expanded_files` still apply).
     pub include_ignored: bool,
+    /// Additional glob patterns to exclude from directory and glob expansion.
+    pub exclude: Vec<String>,
+    /// Optional path to an extra `.gitignore`-syntax ignore file.
+    pub ignore_file: Option<PathBuf>,
     /// When `Some(marker)`, directory and glob expansion skips files that do
     /// not contain `marker` (and errors if zero expanded files contain it).
     /// Explicitly named literal files are kept even without the marker.
@@ -2350,11 +2360,57 @@ impl Default for TargetOptions {
     fn default() -> Self {
         Self {
             include_ignored: false,
+            exclude: Vec::new(),
+            ignore_file: None,
             fill_marker: None,
             max_expanded_files: MAX_TARGET_FILES,
             max_scan_bytes: MAX_TARGET_SCAN_BYTES,
         }
     }
+}
+
+/// Validate `--exclude` globs and an optional `--ignore-file` path before walking.
+pub fn validate_walk_filters(exclude: &[String], ignore_file: Option<&Path>) -> Result<()> {
+    if let Some(path) = ignore_file {
+        if path.as_os_str().is_empty() {
+            return Err(UsageError::new("--ignore-file path cannot be empty").into());
+        }
+        let meta = std::fs::metadata(path)
+            .map_err(|e| anyhow::anyhow!("ignore file `{}` does not exist: {e}", path.display()))?;
+        if meta.is_dir() {
+            return Err(UsageError::new(format!(
+                "ignore file `{}` is a directory, not a file",
+                path.display()
+            ))
+            .into());
+        }
+    }
+    let _ = build_exclude_overrides(Path::new("."), exclude)?;
+    Ok(())
+}
+
+fn build_exclude_overrides(
+    root: &Path,
+    exclude: &[String],
+) -> Result<Option<ignore::overrides::Override>> {
+    if exclude.is_empty() {
+        return Ok(None);
+    }
+    let mut ob = ignore::overrides::OverrideBuilder::new(root);
+    for pat in exclude {
+        if pat.trim().is_empty() {
+            return Err(
+                UsageError::new("invalid --exclude glob pattern: pattern cannot be empty").into(),
+            );
+        }
+        let negated = format!("!{pat}");
+        ob.add(&negated)
+            .map_err(|e| UsageError::new(format!("invalid --exclude glob pattern `{pat}`: {e}")))?;
+    }
+    let overrides = ob
+        .build()
+        .map_err(|e| UsageError::new(format!("invalid --exclude glob pattern: {e}")))?;
+    Ok(Some(overrides))
 }
 
 /// Convert a relative glob (`*`, `**`, `?`, `[...]`) to a `regex_lite::Regex`.
@@ -2525,16 +2581,72 @@ struct WalkStats {
 enum ZeroMatchReason {
     Empty,
     BinaryOnly(usize),
+    Excluded,
+    IgnoreFile(PathBuf),
+    MercuryIgnored,
     GitIgnored,
     Hidden,
+}
+
+#[derive(Clone, Copy)]
+struct WalkFilterSpec<'a> {
+    allow_hidden: bool,
+    git_ignore: bool,
+    mercury_ignore: bool,
+    exclude: &'a [String],
+    ignore_file: Option<&'a Path>,
+}
+
+pub(crate) fn configure_walk_builder(
+    root: &Path,
+    opts: &ContextOptions,
+) -> Result<ignore::WalkBuilder> {
+    configure_walk_builder_spec(
+        root,
+        WalkFilterSpec {
+            allow_hidden: opts.include_ignored,
+            git_ignore: !opts.include_ignored,
+            mercury_ignore: !opts.include_ignored,
+            exclude: &opts.exclude,
+            ignore_file: opts.ignore_file.as_deref(),
+        },
+    )
+}
+
+fn configure_walk_builder_spec(
+    root: &Path,
+    spec: WalkFilterSpec<'_>,
+) -> Result<ignore::WalkBuilder> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(!spec.allow_hidden)
+        .follow_links(false)
+        .parents(spec.git_ignore || spec.mercury_ignore)
+        .ignore(false)
+        .git_ignore(spec.git_ignore)
+        .git_global(spec.git_ignore)
+        .git_exclude(spec.git_ignore)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b));
+    if spec.mercury_ignore {
+        builder.add_custom_ignore_filename(MERCURY_IGNORE_FILE);
+    }
+    if let Some(path) = spec.ignore_file {
+        if let Some(err) = builder.add_ignore(path) {
+            bail!("failed to load ignore file `{}`: {err}", path.display());
+        }
+    }
+    if let Some(overrides) = build_exclude_overrides(root, spec.exclude)? {
+        builder.overrides(overrides);
+    }
+    Ok(builder)
 }
 
 fn build_context_walker(
     root: &Path,
     plan: Option<&GlobPlan>,
-    allow_hidden: bool,
-    disable_git_ignore: bool,
-) -> ignore::WalkBuilder {
+    spec: WalkFilterSpec<'_>,
+) -> Result<ignore::WalkBuilder> {
     let max_depth = plan.and_then(|p| p.max_depth);
     let has_plan = plan.is_some();
     let allow_dot_wildcards = plan.is_some_and(|p| p.allow_dot_wildcards);
@@ -2545,17 +2657,7 @@ fn build_context_walker(
         .map(|p| p.hidden_dir_matchers.clone())
         .unwrap_or_default();
 
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .hidden(!allow_hidden)
-        .follow_links(false)
-        .parents(!disable_git_ignore)
-        .ignore(false)
-        .git_ignore(!disable_git_ignore)
-        .git_global(!disable_git_ignore)
-        .git_exclude(!disable_git_ignore)
-        .require_git(false)
-        .sort_by_file_name(|a, b| a.cmp(b));
+    let mut builder = configure_walk_builder_spec(root, spec)?;
     if let Some(max) = max_depth {
         builder.max_depth(Some(max));
     }
@@ -2586,7 +2688,7 @@ fn build_context_walker(
         }
         true
     });
-    builder
+    Ok(builder)
 }
 
 pub(crate) enum TextPrefixOutcome {
@@ -2642,13 +2744,10 @@ fn match_walk_entry(
 
 /// Bounded probe that stops on the first readable text file matching the walk
 /// configuration (or after inspecting `MAX_DIAGNOSTIC_PROBE_ENTRIES` files).
-fn probe_has_readable_text(
-    root: &Path,
-    plan: Option<&GlobPlan>,
-    allow_hidden: bool,
-    disable_git_ignore: bool,
-) -> bool {
-    let builder = build_context_walker(root, plan, allow_hidden, disable_git_ignore);
+fn probe_has_readable_text(root: &Path, plan: Option<&GlobPlan>, spec: WalkFilterSpec<'_>) -> bool {
+    let Ok(builder) = build_context_walker(root, plan, spec) else {
+        return false;
+    };
     let mut inspected = 0usize;
     for entry in builder.build().filter_map(Result::ok) {
         if entry.depth() == 0 {
@@ -2675,18 +2774,83 @@ fn diagnose_zero_match(
     root: &Path,
     plan: Option<&GlobPlan>,
     dot_plan: Option<&GlobPlan>,
-    opts: ContextOptions,
+    opts: &ContextOptions,
     stats: &WalkStats,
 ) -> ZeroMatchReason {
-    let allow_hidden = plan.is_some_and(|p| p.allow_hidden);
-    if !opts.include_ignored && std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
-        if probe_has_readable_text(root, plan, allow_hidden, true) {
-            return ZeroMatchReason::GitIgnored;
-        }
-        if (!allow_hidden || dot_plan.is_some())
-            && probe_has_readable_text(root, dot_plan.or(plan), true, true)
+    let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
+    if std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
+        if !opts.exclude.is_empty()
+            && probe_has_readable_text(
+                root,
+                plan,
+                WalkFilterSpec {
+                    allow_hidden,
+                    git_ignore: !opts.include_ignored,
+                    mercury_ignore: !opts.include_ignored,
+                    exclude: &[],
+                    ignore_file: opts.ignore_file.as_deref(),
+                },
+            )
         {
-            return ZeroMatchReason::Hidden;
+            return ZeroMatchReason::Excluded;
+        }
+        if let Some(ignore_file) = &opts.ignore_file {
+            if probe_has_readable_text(
+                root,
+                plan,
+                WalkFilterSpec {
+                    allow_hidden,
+                    git_ignore: !opts.include_ignored,
+                    mercury_ignore: !opts.include_ignored,
+                    exclude: &[],
+                    ignore_file: None,
+                },
+            ) {
+                return ZeroMatchReason::IgnoreFile(ignore_file.clone());
+            }
+        }
+        if !opts.include_ignored {
+            if probe_has_readable_text(
+                root,
+                plan,
+                WalkFilterSpec {
+                    allow_hidden,
+                    git_ignore: true,
+                    mercury_ignore: false,
+                    exclude: &[],
+                    ignore_file: None,
+                },
+            ) {
+                return ZeroMatchReason::MercuryIgnored;
+            }
+            if probe_has_readable_text(
+                root,
+                plan,
+                WalkFilterSpec {
+                    allow_hidden,
+                    git_ignore: false,
+                    mercury_ignore: false,
+                    exclude: &[],
+                    ignore_file: None,
+                },
+            ) {
+                return ZeroMatchReason::GitIgnored;
+            }
+            if (!allow_hidden || dot_plan.is_some())
+                && probe_has_readable_text(
+                    root,
+                    dot_plan.or(plan),
+                    WalkFilterSpec {
+                        allow_hidden: true,
+                        git_ignore: false,
+                        mercury_ignore: false,
+                        exclude: &[],
+                        ignore_file: None,
+                    },
+                )
+            {
+                return ZeroMatchReason::Hidden;
+            }
         }
     }
     if stats.skipped_non_text > 0 {
@@ -2712,6 +2876,20 @@ fn format_zero_match_error(
         ZeroMatchReason::BinaryOnly(n) => {
             let noun = if n == 1 { "file" } else { "files" };
             format!("{base} (skipped {n} binary or non-UTF-8 {noun})")
+        }
+        ZeroMatchReason::Excluded => {
+            format!("{base} (files were excluded by --exclude)")
+        }
+        ZeroMatchReason::IgnoreFile(path) => {
+            format!(
+                "{base} (files were excluded by --ignore-file `{}`)",
+                path.display()
+            )
+        }
+        ZeroMatchReason::MercuryIgnored => {
+            format!(
+                "{base} (files were excluded by {MERCURY_IGNORE_FILE}; pass --include-ignored to include them)"
+            )
         }
         ZeroMatchReason::GitIgnored => {
             format!("{base} (files were excluded by .gitignore; pass --include-ignored to include them)")
@@ -2755,11 +2933,21 @@ fn walk_dir<C: PathExpansionCollector>(
     root: &Path,
     strip_dot_prefix: bool,
     plan: Option<&GlobPlan>,
-    include_ignored: bool,
+    opts: &ContextOptions,
 ) -> Result<WalkStats> {
     let mut stats = WalkStats::default();
-    let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || include_ignored;
-    let builder = build_context_walker(root, plan, allow_hidden, include_ignored);
+    let allow_hidden = plan.is_some_and(|p| p.allow_hidden) || opts.include_ignored;
+    let builder = build_context_walker(
+        root,
+        plan,
+        WalkFilterSpec {
+            allow_hidden,
+            git_ignore: !opts.include_ignored,
+            mercury_ignore: !opts.include_ignored,
+            exclude: &opts.exclude,
+            ignore_file: opts.ignore_file.as_deref(),
+        },
+    )?;
     for entry in builder.build().filter_map(Result::ok) {
         if entry.depth() == 0 {
             continue;
@@ -2786,7 +2974,7 @@ fn check_zero_match<C: PathExpansionCollector>(
     root: &Path,
     plan: Option<&GlobPlan>,
     dot_plan: Option<&GlobPlan>,
-    include_ignored: bool,
+    opts: &ContextOptions,
     stats: &WalkStats,
 ) -> Result<()> {
     if stats.matched > 0 {
@@ -2827,8 +3015,7 @@ fn check_zero_match<C: PathExpansionCollector>(
             );
         }
     }
-    let ctx_opts = ContextOptions { include_ignored };
-    let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
+    let reason = diagnose_zero_match(root, plan, dot_plan, opts, stats);
     bail!(
         "{}",
         format_zero_match_error(scope, kind, verb, target, reason)
@@ -2838,8 +3025,9 @@ fn check_zero_match<C: PathExpansionCollector>(
 fn expand_paths_sync<C: PathExpansionCollector>(
     collector: &mut C,
     paths: &[PathBuf],
-    include_ignored: bool,
+    opts: &ContextOptions,
 ) -> Result<()> {
+    validate_walk_filters(&opts.exclude, opts.ignore_file.as_deref())?;
     for p in paths {
         let meta = std::fs::metadata(p).ok();
         let start = collector.len();
@@ -2848,28 +3036,22 @@ fn expand_paths_sync<C: PathExpansionCollector>(
             // contains glob characters (e.g. `app/[id]/page.tsx`).
             collector.push_explicit(p)?;
         } else if meta.as_ref().is_some_and(|m| m.is_dir()) {
-            let stats = walk_dir(collector, p, false, None, include_ignored)?;
-            check_zero_match(collector, p, p, None, None, include_ignored, &stats)?;
+            let stats = walk_dir(collector, p, false, None, opts)?;
+            check_zero_match(collector, p, p, None, None, opts, &stats)?;
         } else if has_glob_meta(&p.to_string_lossy()) {
             let (root, synthesized_dot, rel_glob) = split_glob_path(p);
             let plan = GlobPlan::compile_with_dot_wildcards(
                 &rel_glob,
                 p,
-                include_ignored,
+                opts.include_ignored,
                 collector.scope(),
             )?;
             let stats = if std::fs::metadata(&root).is_ok_and(|m| m.is_dir()) {
-                walk_dir(
-                    collector,
-                    &root,
-                    synthesized_dot,
-                    Some(&plan),
-                    include_ignored,
-                )?
+                walk_dir(collector, &root, synthesized_dot, Some(&plan), opts)?
             } else {
                 WalkStats::default()
             };
-            let dot_plan = if stats.matched == 0 && !include_ignored {
+            let dot_plan = if stats.matched == 0 && !opts.include_ignored {
                 Some(GlobPlan::compile_with_dot_wildcards(
                     &rel_glob,
                     p,
@@ -2885,7 +3067,7 @@ fn expand_paths_sync<C: PathExpansionCollector>(
                 &root,
                 Some(&plan),
                 dot_plan.as_ref(),
-                include_ignored,
+                opts,
                 &stats,
             )?;
         } else {
@@ -2933,7 +3115,7 @@ impl ContextCollector {
         plan: Option<&GlobPlan>,
         opts: ContextOptions,
     ) -> Result<WalkStats> {
-        walk_dir(self, root, strip_dot_prefix, plan, opts.include_ignored)
+        walk_dir(self, root, strip_dot_prefix, plan, &opts)
     }
 }
 
@@ -3017,7 +3199,7 @@ impl PathExpansionCollector for ContextCollector {
 
 fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(String, String)>> {
     let mut collector = ContextCollector::default();
-    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
+    expand_paths_sync(&mut collector, paths, &opts)?;
     Ok(collector.entries)
 }
 
@@ -3314,7 +3496,12 @@ fn expand_targets_sync(paths: &[PathBuf], opts: &TargetOptions) -> Result<Vec<Pa
         opts.max_scan_bytes,
         opts.fill_marker.as_deref(),
     );
-    expand_paths_sync(&mut collector, paths, opts.include_ignored)?;
+    let walk_opts = ContextOptions {
+        include_ignored: opts.include_ignored,
+        exclude: opts.exclude.clone(),
+        ignore_file: opts.ignore_file.clone(),
+    };
+    expand_paths_sync(&mut collector, paths, &walk_opts)?;
     Ok(collector.paths)
 }
 
@@ -4840,6 +5027,7 @@ mod tests {
             &[filtered],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -4897,6 +5085,7 @@ mod tests {
             std::slice::from_ref(&gen_dir),
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -4908,6 +5097,7 @@ mod tests {
             &[gen_dir.join("*.rs")],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -4938,6 +5128,7 @@ mod tests {
             std::slice::from_ref(&hidden_dir),
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -4949,6 +5140,7 @@ mod tests {
             &[hidden_dir.join("*")],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -4976,6 +5168,7 @@ mod tests {
             &[root.to_path_buf()],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -4997,6 +5190,7 @@ mod tests {
             &[many],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -6625,5 +6819,175 @@ fn demo() {
             .as_deref()
             .is_some_and(|e| e.contains("SIGTERM")));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[tokio::test]
+    async fn mercuryignore_exclude_and_ignore_file_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("src");
+        let sub = src.join("sub");
+        let snaps = src.join("snapshots");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&snaps).unwrap();
+
+        std::fs::write(root.join(".mercuryignore"), "*.lock\ngenerated.rs\n").unwrap();
+        std::fs::write(sub.join(".mercuryignore"), "local_skip.rs\n").unwrap();
+        std::fs::write(root.join("Cargo.lock"), "lockfile").unwrap();
+        std::fs::write(src.join("keep.rs"), "pub fn keep() {}").unwrap();
+        std::fs::write(src.join("keep_test.rs"), "fn test_keep() {}").unwrap();
+        std::fs::write(src.join("generated.rs"), "pub fn gen() {}").unwrap();
+        std::fs::write(sub.join("local_skip.rs"), "pub fn skip() {}").unwrap();
+        std::fs::write(sub.join("sub_keep.rs"), "pub fn sub_keep() {}").unwrap();
+        std::fs::write(snaps.join("a.snap"), "snapshot").unwrap();
+
+        // 1. Default walk honors root and nested .mercuryignore.
+        let targets = expand_targets(std::slice::from_ref(&src), TargetOptions::default())
+            .await
+            .unwrap();
+        let names: Vec<String> = targets
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["keep.rs", "keep_test.rs", "a.snap", "sub_keep.rs"]
+        );
+
+        // 2. Repeatable --exclude filters globs on top of .mercuryignore.
+        let targets = expand_targets(
+            std::slice::from_ref(&src),
+            TargetOptions {
+                exclude: vec!["**/*_test.rs".into(), "**/snapshots/**".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = targets
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["keep.rs", "sub_keep.rs"]);
+
+        // 3. --ignore-file loads additional gitignore-syntax rules.
+        let extra_ignore = root.join(".mercuryignore.ci");
+        std::fs::write(&extra_ignore, "sub_keep.rs\n").unwrap();
+        let targets = expand_targets(
+            std::slice::from_ref(&src),
+            TargetOptions {
+                exclude: vec!["**/*_test.rs".into(), "**/snapshots/**".into()],
+                ignore_file: Some(extra_ignore.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = targets
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["keep.rs"]);
+
+        // 4. Explicit literal file path still opens even when matched by .mercuryignore or --exclude.
+        let explicit = src.join("generated.rs");
+        let targets = expand_targets(
+            std::slice::from_ref(&explicit),
+            TargetOptions {
+                exclude: vec!["*.rs".into()],
+                ignore_file: Some(extra_ignore),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(targets, vec![explicit]);
+
+        // 5. --include-ignored bypasses .mercuryignore and .gitignore, while still honoring --exclude.
+        std::fs::write(root.join(".gitignore"), "git_ignored.rs\n").unwrap();
+        std::fs::write(src.join("git_ignored.rs"), "pub fn gi() {}").unwrap();
+        let targets = expand_targets(
+            std::slice::from_ref(&src),
+            TargetOptions {
+                include_ignored: true,
+                exclude: vec!["**/*_test.rs".into(), "**/snapshots/**".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let names: Vec<String> = targets
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"generated.rs".to_string()));
+        assert!(names.contains(&"git_ignored.rs".to_string()));
+        assert!(names.contains(&"local_skip.rs".to_string()));
+        assert!(!names.contains(&"keep_test.rs".to_string()));
+        assert!(!names.contains(&"a.snap".to_string()));
+    }
+
+    #[tokio::test]
+    async fn walk_filter_validation_and_zero_match_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Invalid --exclude glob returns UsageError.
+        let err = validate_walk_filters(&["[unclosed".into()], None).unwrap_err();
+        assert!(
+            err.chain().any(|c| c.is::<UsageError>()),
+            "expected UsageError for invalid --exclude glob, got: {err:#}"
+        );
+        let err = validate_walk_filters(&["   ".into()], None).unwrap_err();
+        assert!(err.chain().any(|c| c.is::<UsageError>()));
+
+        // Missing --ignore-file returns clear error.
+        let missing = root.join("nope.ignore");
+        let err = validate_walk_filters(&[], Some(&missing)).unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"));
+
+        // 1. Directory filtered entirely by .mercuryignore.
+        let mi_dir = root.join("mi_only");
+        std::fs::create_dir(&mi_dir).unwrap();
+        std::fs::write(mi_dir.join(".mercuryignore"), "*.rs\n").unwrap();
+        std::fs::write(mi_dir.join("a.rs"), "fn a() {}").unwrap();
+        let err = read_context(std::slice::from_ref(&mi_dir))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(".mercuryignore"), "got: {msg}");
+        assert!(msg.contains("--include-ignored"), "got: {msg}");
+        assert!(!msg.contains(".gitignore"), "got: {msg}");
+
+        // 2. Directory filtered entirely by --exclude.
+        let ex_dir = root.join("ex_only");
+        std::fs::create_dir(&ex_dir).unwrap();
+        std::fs::write(ex_dir.join("a_test.rs"), "fn t() {}").unwrap();
+        let err = read_context_with_options(
+            std::slice::from_ref(&ex_dir),
+            ContextOptions {
+                exclude: vec!["*_test.rs".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--exclude"), "got: {msg}");
+
+        // 3. Directory filtered entirely by --ignore-file.
+        let extra = root.join("custom.ignore");
+        std::fs::write(&extra, "*.rs\n").unwrap();
+        let err = read_context_with_options(
+            std::slice::from_ref(&ex_dir),
+            ContextOptions {
+                ignore_file: Some(extra),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--ignore-file"), "got: {msg}");
     }
 }

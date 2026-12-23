@@ -383,7 +383,10 @@ async fn parse_job_value(
                     instructions: None,
                     context: ops::read_context_with_options(
                         &context,
-                        ops::ContextOptions { include_ignored },
+                        ops::ContextOptions {
+                            include_ignored,
+                            ..Default::default()
+                        },
                     )
                     .await
                     .with_context(|| label.to_string())?,
@@ -757,7 +760,10 @@ where
                         if !context.is_empty() {
                             match ops::read_context_with_options(
                                 &context,
-                                ops::ContextOptions { include_ignored },
+                                ops::ContextOptions {
+                                    include_ignored,
+                                    ..Default::default()
+                                },
                             )
                             .await
                             {
