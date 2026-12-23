@@ -373,11 +373,17 @@ pub struct FileReport {
     pub new_content: Option<String>,
     #[serde(skip)]
     pub(crate) original: Option<String>,
+    #[serde(skip)]
+    pub(crate) edit_range: Option<tasks::LineRange>,
 }
 
 impl FileReport {
     pub(crate) fn original(&self) -> Option<&str> {
         self.original.as_deref()
+    }
+
+    pub(crate) fn edit_range(&self) -> Option<tasks::LineRange> {
+        self.edit_range
     }
 }
 
@@ -385,6 +391,20 @@ impl FileReport {
 pub struct RevertError {
     pub path: String,
     pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub attempt: u32,
+    pub error: String,
+    #[serde(flatten)]
+    pub error_info: Option<crate::ErrorInfo>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +415,10 @@ pub struct VerifyReport {
     pub duration_ms: u64,
     /// Last lines of combined stdout/stderr.
     pub output_tail: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repair_errors: Vec<RepairError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revert_errors: Vec<RevertError>,
 }
@@ -440,6 +464,25 @@ fn failed_with_meta(
         dry_run: None,
         new_content: None,
         original: None,
+        edit_range: None,
+    }
+}
+
+fn adjust_line_range(
+    range: tasks::LineRange,
+    old_content: &str,
+    new_content: &str,
+) -> tasks::LineRange {
+    let old_lines = old_content.lines().count();
+    let new_lines = new_content.lines().count();
+    let end = if new_lines >= old_lines {
+        range.end.saturating_add(new_lines - old_lines)
+    } else {
+        range.end.saturating_sub(old_lines - new_lines)
+    };
+    tasks::LineRange {
+        start: range.start,
+        end: end.clamp(range.start.saturating_sub(1), new_lines),
     }
 }
 
@@ -621,6 +664,10 @@ async fn run_one_with_content(
             ),
         };
     }
+    let initial_range = match &request {
+        FileRequest::Edit(req) => req.range,
+        FileRequest::Fill(_) => None,
+    };
     let result = match request {
         FileRequest::Edit(req) => {
             let _permit = permits.acquire().await.expect("semaphore open");
@@ -644,6 +691,7 @@ async fn run_one_with_content(
         Ok((new_content, meta)) => {
             let display = job.path.display().to_string();
             let changed = new_content != original;
+            let edit_range = initial_range.map(|r| adjust_line_range(r, &original, &new_content));
             FileReport {
                 diff: if changed {
                     tasks::unified_diff(&display, &original, &new_content)
@@ -661,6 +709,7 @@ async fn run_one_with_content(
                 dry_run: None,
                 new_content: Some(new_content),
                 original: Some(original),
+                edit_range,
             }
         }
     }
@@ -1093,6 +1142,8 @@ pub async fn run_verify_with_shutdown(
             exit_code: None,
             duration_ms: 0,
             output_tail: format!("interrupted by {}", signal_label(sig)),
+            attempts: 0,
+            repair_errors: Vec::new(),
             revert_errors: Vec::new(),
         };
     }
@@ -1129,6 +1180,8 @@ pub async fn run_verify_with_shutdown(
                 exit_code: None,
                 duration_ms: 0,
                 output_tail: format!("failed to start: {e}"),
+                attempts: 0,
+                repair_errors: Vec::new(),
                 revert_errors: Vec::new(),
             }
         }
@@ -1192,6 +1245,8 @@ pub async fn run_verify_with_shutdown(
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail,
+                attempts: 0,
+                repair_errors: Vec::new(),
                 revert_errors: Vec::new(),
             }
         }
@@ -1205,6 +1260,8 @@ pub async fn run_verify_with_shutdown(
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: format!("interrupted by {}", signal_label(sig)),
+                attempts: 0,
+                repair_errors: Vec::new(),
                 revert_errors: Vec::new(),
             }
         }
@@ -1217,6 +1274,8 @@ pub async fn run_verify_with_shutdown(
                 exit_code: None,
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: e.to_string(),
+                attempts: 0,
+                repair_errors: Vec::new(),
                 revert_errors: Vec::new(),
             }
         }
@@ -1231,6 +1290,8 @@ pub async fn run_verify_with_shutdown(
                 exit_code: status.code(),
                 duration_ms,
                 output_tail: tail,
+                attempts: 0,
+                repair_errors: Vec::new(),
                 revert_errors: Vec::new(),
             }
         }
@@ -1536,6 +1597,7 @@ pub(crate) struct RepairTarget<'a> {
     pub task: &'a FileTask,
     pub client: &'a Client,
     pub opts: &'a RunOptions,
+    pub range: Option<tasks::LineRange>,
 }
 
 fn build_repair_instruction(task: &FileTask, verify: &VerifyReport) -> String {
@@ -1680,15 +1742,24 @@ where
 
     let mut verify_report =
         run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+    let mut attempts: u32 = 0;
+    let mut repair_errors: Vec<RepairError> = Vec::new();
 
-    for _attempt in 1..=opts.verify_retries {
+    for attempt in 1..=opts.verify_retries {
         if verify_report.passed {
             break;
         }
         if shutdown_signal(opts.shutdown.as_ref()).is_some() {
             break;
         }
-        if targets[touched[0]].client.ledger.check().is_err() {
+        attempts = attempt;
+        if let Err(e) = targets[touched[0]].client.ledger.check() {
+            repair_errors.push(RepairError {
+                path: None,
+                attempt,
+                error: format!("{e:#}"),
+                error_info: Some(crate::ErrorInfo::from_provider(&e)),
+            });
             break;
         }
 
@@ -1716,6 +1787,7 @@ where
                     .flatten();
                 let sem = Arc::clone(permits);
                 let shutdown = opts.shutdown.clone();
+                let range = target.range;
                 async move {
                     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
                         anyhow::bail!("interrupted by {}", signal_label(sig));
@@ -1724,7 +1796,7 @@ where
                         path: target.path,
                         original: candidate,
                         instruction: &instruction,
-                        range: None,
+                        range,
                         context: &target.opts.context,
                         instructions,
                         system,
@@ -1759,6 +1831,12 @@ where
                         }
                         merge_meta(&mut targets[idx].report.meta, meta.clone());
                     }
+                    repair_errors.push(RepairError {
+                        path: Some(targets[idx].path.display().to_string()),
+                        attempt,
+                        error: format!("{e:#}"),
+                        error_info: Some(crate::ErrorInfo::from_anyhow(&e)),
+                    });
                     any_repair_failed = true;
                 }
             }
@@ -1787,6 +1865,15 @@ where
             for ((idx, new_content), res) in to_rewrite.into_iter().zip(rewrite_results) {
                 match res {
                     Ok(()) => {
+                        let prev_candidate = targets[idx]
+                            .report
+                            .new_content
+                            .as_deref()
+                            .unwrap_or_default();
+                        if let Some(range) = targets[idx].range {
+                            targets[idx].range =
+                                Some(adjust_line_range(range, prev_candidate, &new_content));
+                        }
                         let report = &mut targets[idx].report;
                         let display = report.path.clone();
                         let (changed, diff) = {
@@ -1804,9 +1891,17 @@ where
                         report.new_content = Some(new_content);
                     }
                     Err(e) => {
+                        let err_msg = format!("{e:#}");
+                        let err_info = crate::ErrorInfo::from_anyhow(&e);
+                        repair_errors.push(RepairError {
+                            path: Some(targets[idx].path.display().to_string()),
+                            attempt,
+                            error: err_msg.clone(),
+                            error_info: Some(err_info.clone()),
+                        });
                         targets[idx].report.ok = false;
-                        targets[idx].report.error = Some(format!("{e:#}"));
-                        targets[idx].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+                        targets[idx].report.error = Some(err_msg);
+                        targets[idx].report.error_info = Some(err_info);
                         write_failed = true;
                     }
                 }
@@ -1819,6 +1914,9 @@ where
         verify_report =
             run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
     }
+
+    verify_report.attempts = attempts;
+    verify_report.repair_errors = repair_errors;
 
     if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
@@ -2141,12 +2239,16 @@ where
         let mut targets: Vec<RepairTarget<'_>> = jobs
             .iter()
             .zip(files.iter_mut())
-            .map(|(job, report)| RepairTarget {
-                path: job.path.as_path(),
-                report,
-                task: &job.task,
-                client,
-                opts,
+            .map(|(job, report)| {
+                let range = report.edit_range();
+                RepairTarget {
+                    path: job.path.as_path(),
+                    report,
+                    task: &job.task,
+                    client,
+                    opts,
+                    range,
+                }
             })
             .collect();
         commit_and_verify_with_retries(&mut targets, opts, &sem, Some(&mut usage), writer).await
@@ -3954,6 +4056,7 @@ mod tests {
                 dry_run: None,
                 new_content: Some(new.to_string()),
                 original: Some(orig.to_string()),
+                edit_range: None,
             };
 
         // Guard check: !write and dry_run skip writer and return None.
@@ -5877,6 +5980,7 @@ mod order_tests {
             dry_run: None,
             new_content: Some(new.to_string()),
             original: Some(orig.to_string()),
+            edit_range: None,
         };
 
         // 1. Declining all files skips --verify and leaves disk untouched.
@@ -6614,6 +6718,7 @@ fn demo() {
             dry_run: None,
             new_content: Some("modified\n".into()),
             original: Some("original\n".into()),
+            edit_range: None,
         };
         let mut entries = [(target.as_path(), &mut report)];
         let verify = commit_staged_writes(&mut entries, &opts).await;
@@ -6625,5 +6730,69 @@ fn demo() {
             .as_deref()
             .is_some_and(|e| e.contains("SIGTERM")));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn adjust_line_range_tracks_same_growth_shrink_and_empty_deletion() {
+        let base = tasks::LineRange { start: 2, end: 3 };
+        let orig = "l1\nl2\nl3\nl4\n";
+
+        // Same line count
+        assert_eq!(
+            adjust_line_range(base, orig, "l1\nx2\nx3\nl4\n"),
+            tasks::LineRange { start: 2, end: 3 }
+        );
+        // Growth (+2 lines)
+        assert_eq!(
+            adjust_line_range(base, orig, "l1\na\nb\nc\nd\nl4\n"),
+            tasks::LineRange { start: 2, end: 5 }
+        );
+        // Shrink (-1 line)
+        assert_eq!(
+            adjust_line_range(base, orig, "l1\nonly\nl4\n"),
+            tasks::LineRange { start: 2, end: 2 }
+        );
+        // Complete deletion of region (-2 lines -> empty 2..=1 splice window)
+        assert_eq!(
+            adjust_line_range(base, orig, "l1\nl4\n"),
+            tasks::LineRange { start: 2, end: 1 }
+        );
+    }
+
+    #[test]
+    fn verify_report_json_omits_zero_attempts_and_empty_repair_errors() {
+        let base = VerifyReport {
+            command: "cargo check".into(),
+            passed: true,
+            exit_code: Some(0),
+            duration_ms: 10,
+            output_tail: String::new(),
+            attempts: 0,
+            repair_errors: Vec::new(),
+            revert_errors: Vec::new(),
+        };
+        let v = serde_json::to_value(&base).unwrap();
+        assert!(v.get("attempts").is_none());
+        assert!(v.get("repair_errors").is_none());
+
+        let with_telemetry = VerifyReport {
+            passed: false,
+            exit_code: Some(1),
+            attempts: 1,
+            repair_errors: vec![RepairError {
+                path: Some("a.rs".into()),
+                attempt: 1,
+                error: "HTTP 401".into(),
+                error_info: Some(crate::ErrorInfo::new("auth_failed", false)),
+            }],
+            ..base
+        };
+        let v2 = serde_json::to_value(&with_telemetry).unwrap();
+        assert_eq!(v2["attempts"], 1);
+        assert_eq!(v2["repair_errors"][0]["path"], "a.rs");
+        assert_eq!(v2["repair_errors"][0]["attempt"], 1);
+        assert_eq!(v2["repair_errors"][0]["error"], "HTTP 401");
+        assert_eq!(v2["repair_errors"][0]["error_code"], "auth_failed");
+        assert_eq!(v2["repair_errors"][0]["retryable"], false);
     }
 }

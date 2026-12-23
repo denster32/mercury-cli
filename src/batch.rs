@@ -639,13 +639,17 @@ where
         let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
             .iter_mut()
             .filter_map(|outcome| match outcome {
-                JobOutcome::File(file) => Some(ops::RepairTarget {
-                    path: file.path.as_path(),
-                    report: &mut file.report,
-                    task: &file.task,
-                    client: &file.client,
-                    opts: &file.opts,
-                }),
+                JobOutcome::File(file) => {
+                    let range = file.report.edit_range();
+                    Some(ops::RepairTarget {
+                        path: file.path.as_path(),
+                        report: &mut file.report,
+                        task: &file.task,
+                        client: &file.client,
+                        opts: &file.opts,
+                        range,
+                    })
+                }
                 JobOutcome::Json(_) => None,
             })
             .collect();
@@ -1983,6 +1987,8 @@ mod tests {
                 exit_code: Some(0),
                 duration_ms: 12,
                 output_tail: String::new(),
+                attempts: 0,
+                repair_errors: vec![],
                 revert_errors: vec![],
             }),
         };
@@ -2001,6 +2007,8 @@ mod tests {
                 exit_code: Some(1),
                 duration_ms: 34,
                 output_tail: "failed".into(),
+                attempts: 0,
+                repair_errors: vec![],
                 revert_errors: vec![],
             }),
         };

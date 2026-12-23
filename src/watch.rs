@@ -230,6 +230,7 @@ mod tests {
                 dry_run: None,
                 new_content: new_content.map(str::to_string),
                 original: None,
+                edit_range: None,
             }],
             verify: None,
             usage: Usage::default(),

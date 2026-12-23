@@ -191,6 +191,24 @@ fn tool_list() -> Value {
             "exit_code": {"type": ["integer", "null"]},
             "duration_ms": {"type": "integer"},
             "output_tail": {"type": "string"},
+            "attempts": {"type": "integer"},
+            "repair_errors": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "attempt": {"type": "integer"},
+                        "error": {"type": "string"},
+                        "error_code": {"type": "string"},
+                        "retryable": {"type": "boolean"},
+                        "retry_after_ms": {"type": "integer"},
+                        "http_status": {"type": "integer"},
+                        "provider": {"type": "string"}
+                    },
+                    "required": ["attempt", "error"]
+                }
+            },
             "revert_errors": {
                 "type": "array",
                 "items": {

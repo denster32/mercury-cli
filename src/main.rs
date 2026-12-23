@@ -624,23 +624,57 @@ fn fmt_cost(c: Option<f64>) -> String {
         .unwrap_or_else(|| "cost n/a".into())
 }
 
+fn write_repair_error(err: &ops::RepairError, stderr: &mut impl Write) {
+    match err.path.as_deref() {
+        Some(path) => {
+            let _ = writeln!(
+                stderr,
+                "mercury: repair attempt {} failed for {}: {}",
+                err.attempt, path, err.error
+            );
+        }
+        None => {
+            let _ = writeln!(
+                stderr,
+                "mercury: repair attempt {} failed: {}",
+                err.attempt, err.error
+            );
+        }
+    }
+}
+
 fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
     if let Some(v) = verify {
+        let retries = if v.attempts > 0 {
+            let noun = if v.attempts == 1 { "retry" } else { "retries" };
+            format!(" after {} repair {noun}", v.attempts)
+        } else {
+            String::new()
+        };
         if v.passed {
-            let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+            let _ = writeln!(stderr, "mercury: verify passed{retries}: {}", v.command);
         } else if v.revert_errors.is_empty() {
             let _ = writeln!(
                 stderr,
-                "mercury: verify FAILED ({}), all changes rolled back:\n{}",
-                v.command, v.output_tail
+                "mercury: verify FAILED ({}){retries}, all changes rolled back:",
+                v.command
             );
+            for err in &v.repair_errors {
+                write_repair_error(err, stderr);
+            }
+            if !v.output_tail.is_empty() || v.repair_errors.is_empty() {
+                let _ = writeln!(stderr, "{}", v.output_tail);
+            }
         } else {
             let _ = writeln!(
                 stderr,
-                "mercury: verify FAILED ({}), rollback FAILED for {} file(s):",
+                "mercury: verify FAILED ({}){retries}, rollback FAILED for {} file(s):",
                 v.command,
                 v.revert_errors.len()
             );
+            for err in &v.repair_errors {
+                write_repair_error(err, stderr);
+            }
             for err in &v.revert_errors {
                 let _ = writeln!(
                     stderr,
@@ -4399,6 +4433,8 @@ mod tests {
             exit_code: Some(if passed { 0 } else { 1 }),
             duration_ms: 42,
             output_tail: "test failed".into(),
+            attempts: 0,
+            repair_errors: Vec::new(),
             revert_errors: Vec::new(),
         }
     }
@@ -4433,6 +4469,39 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), rollback FAILED for 1 file(s):\n\
              mercury: rollback failed for src/lib.rs: permission denied\n\
+             test failed\n"
+        );
+
+        let mut retried_pass = sample_verify(true);
+        retried_pass.attempts = 1;
+        let mut buf = Vec::new();
+        write_verify_status(Some(&retried_pass), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify passed after 1 repair retry: cargo test\n"
+        );
+
+        let mut retried_fail = sample_verify(false);
+        retried_fail.attempts = 2;
+        retried_fail.repair_errors.push(ops::RepairError {
+            path: Some("src/lib.rs".into()),
+            attempt: 1,
+            error: "HTTP 401".into(),
+            error_info: None,
+        });
+        retried_fail.repair_errors.push(ops::RepairError {
+            path: None,
+            attempt: 2,
+            error: "budget exceeded".into(),
+            error_info: None,
+        });
+        let mut buf = Vec::new();
+        write_verify_status(Some(&retried_fail), &mut buf);
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "mercury: verify FAILED (cargo test) after 2 repair retries, all changes rolled back:\n\
+             mercury: repair attempt 1 failed for src/lib.rs: HTTP 401\n\
+             mercury: repair attempt 2 failed: budget exceeded\n\
              test failed\n"
         );
     }

@@ -21961,6 +21961,445 @@ fn verify_retries_truncated_repair_never_applied_and_rolls_back() {
 }
 
 #[test]
+fn verify_retries_scoped_edit_preserves_out_of_scope_lines_for_lines_regex_and_symbol() {
+    // 1. --lines 2:2 with multi-line growth across 2 repair retries
+    let dir = tempfile::tempdir().unwrap();
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let prompts_cap = Arc::clone(&prompts);
+    let stub = Stub::start(move |req, n| {
+        prompts_cap.lock().unwrap().push(user_prompt(req));
+        match n {
+            1 => (200, reply("```rust\nlet x = 10;\nlet y = 20;\n```")),
+            2 => (
+                200,
+                reply("```rust\nlet x = 11;\nlet y = 21;\nlet z = 31;\n```"),
+            ),
+            _ => (200, reply("```rust\nlet x = 42; // FIXED_LINE\n```")),
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let file = dir.path().join("scoped.rs");
+    std::fs::write(
+        &file,
+        "const KEEP_TOP: i32 = 1;\nlet x = 0;\nconst KEEP_BOT: i32 = 9;\n",
+    )
+    .unwrap();
+
+    let verify_cmd = verify_contains_cmd("FIXED_LINE", "scoped.rs");
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "scoped.rs",
+            "--lines",
+            "2:2",
+            "-i",
+            "set x to 42",
+            "--verify",
+            &verify_cmd,
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["verify"]["passed"], true);
+    assert_eq!(body["verify"]["attempts"], 2);
+    assert!(body["verify"].get("repair_errors").is_none());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "const KEEP_TOP: i32 = 1;\nlet x = 42; // FIXED_LINE\nconst KEEP_BOT: i32 = 9;\n"
+    );
+    let seen = prompts.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].contains("REGION to rewrite (lines 2-2)"));
+    assert!(seen[1].contains("REGION to rewrite (lines 2-3)"));
+    assert!(seen[2].contains("REGION to rewrite (lines 2-4)"));
+
+    // 2. --regex with --verify-retries 1
+    let dir_re = tempfile::tempdir().unwrap();
+    let stub_re = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nconst TARGET: &str = \"BAD\";\n```"))
+        } else {
+            (
+                200,
+                reply("```rust\nconst TARGET: &str = \"GOOD_RE\";\n```"),
+            )
+        }
+    });
+    let cfg_re = stub_config(dir_re.path(), &stub_re.url);
+    let file_re = dir_re.path().join("re.rs");
+    std::fs::write(
+        &file_re,
+        "const OUTSIDE_A: i32 = 1;\nconst TARGET: &str = \"INIT\";\nconst OUTSIDE_B: i32 = 2;\n",
+    )
+    .unwrap();
+    let verify_re = verify_contains_cmd("GOOD_RE", "re.rs");
+    let out_re = mercury(dir_re.path(), &cfg_re)
+        .args([
+            "--json",
+            "edit",
+            "re.rs",
+            "--regex",
+            "const TARGET:.*",
+            "-i",
+            "update TARGET",
+            "--verify",
+            &verify_re,
+            "--verify-retries",
+            "1",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body_re: Value = serde_json::from_slice(&out_re.stdout).unwrap();
+    assert_eq!(body_re["verify"]["attempts"], 1);
+    assert_eq!(
+        std::fs::read_to_string(&file_re).unwrap(),
+        "const OUTSIDE_A: i32 = 1;\nconst TARGET: &str = \"GOOD_RE\";\nconst OUTSIDE_B: i32 = 2;\n"
+    );
+
+    // 3. --symbol with --verify-retries 1
+    let dir_sym = tempfile::tempdir().unwrap();
+    let stub_sym = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nfn target() -> i32 {\n    0\n}\n```"))
+        } else {
+            (200, reply("```rust\nfn target() -> i32 {\n    777\n}\n```"))
+        }
+    });
+    let cfg_sym = stub_config(dir_sym.path(), &stub_sym.url);
+    let file_sym = dir_sym.path().join("sym.rs");
+    std::fs::write(
+        &file_sym,
+        "fn keep_before() -> i32 { 1 }\nfn target() -> i32 {\n    2\n}\nfn keep_after() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let verify_sym = verify_contains_cmd("777", "sym.rs");
+    let out_sym = mercury(dir_sym.path(), &cfg_sym)
+        .args([
+            "--json",
+            "edit",
+            "sym.rs",
+            "--symbol",
+            "target",
+            "-i",
+            "return 777",
+            "--verify",
+            &verify_sym,
+            "--verify-retries",
+            "1",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body_sym: Value = serde_json::from_slice(&out_sym.stdout).unwrap();
+    assert_eq!(body_sym["verify"]["attempts"], 1);
+    assert_eq!(
+        std::fs::read_to_string(&file_sym).unwrap(),
+        "fn keep_before() -> i32 { 1 }\nfn target() -> i32 {\n    777\n}\nfn keep_after() -> i32 { 3 }\n"
+    );
+}
+
+#[test]
+fn verify_retries_surfaces_http_401_truncated_and_budget_repair_errors() {
+    // 1. HTTP 401 during repair: JSON telemetry + human stderr summary
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, n| {
+        if n == 1 || n == 3 {
+            (200, reply("```rust\nfn v() -> i32 { 2 }\n```"))
+        } else {
+            (401, json!({ "error": { "message": "invalid api key" } }))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let file = dir.path().join("a.rs");
+    let orig = "fn v() -> i32 { 1 }\n";
+    std::fs::write(&file, orig).unwrap();
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "edit",
+            "a.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "echo auth_verify_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["verify"]["passed"], false);
+    assert_eq!(body["verify"]["attempts"], 1);
+    let errs = body["verify"]["repair_errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0]["path"], "a.rs");
+    assert_eq!(errs[0]["attempt"], 1);
+    assert_eq!(errs[0]["error_code"], "auth_failed");
+    assert_eq!(errs[0]["http_status"], 401);
+    assert_eq!(errs[0]["retryable"], false);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), orig);
+
+    // Human-readable stderr output surfaces retry count and repair error
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "echo auth_verify_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains("after 1 repair retry"))
+        .stderr(predicates::str::contains(
+            "repair attempt 1 failed for a.rs",
+        ));
+
+    // 2. Truncated repair output records output_truncated in verify.repair_errors
+    let dir_trunc = tempfile::tempdir().unwrap();
+    let stub_trunc = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nfn v() -> i32 { 2 }\n```"))
+        } else {
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "```rust\nfn v() -> i32 { " },
+                        "finish_reason": "length"
+                    }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                }),
+            )
+        }
+    });
+    let cfg_trunc = stub_config(dir_trunc.path(), &stub_trunc.url);
+    let file_trunc = dir_trunc.path().join("a.rs");
+    std::fs::write(&file_trunc, orig).unwrap();
+
+    let trunc_out = mercury(dir_trunc.path(), &cfg_trunc)
+        .args([
+            "--json",
+            "edit",
+            "a.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "echo trunc_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let trunc_body: Value = serde_json::from_slice(&trunc_out.stdout).unwrap();
+    assert_eq!(trunc_body["verify"]["attempts"], 1);
+    assert_eq!(trunc_body["verify"]["repair_errors"][0]["path"], "a.rs");
+    assert_eq!(trunc_body["verify"]["repair_errors"][0]["attempt"], 1);
+    assert_eq!(
+        trunc_body["verify"]["repair_errors"][0]["error_code"],
+        "output_truncated"
+    );
+    assert_eq!(std::fs::read_to_string(&file_trunc).unwrap(), orig);
+
+    // 3. --max-cost ledger stop records budget_exceeded in verify.repair_errors
+    let dir_cost = tempfile::tempdir().unwrap();
+    let stub_cost = Stub::start(|_req, _n| {
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\nfn v() -> i32 { 99 }\n```" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 1000 }
+            }),
+        )
+    });
+    let cfg_cost = write_config(
+        dir_cost.path(),
+        &format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+
+[providers.stub]
+base_url = "{}"
+model = "stub-model"
+price_in_per_mtok = 1000.0
+price_out_per_mtok = 1000.0
+"#,
+            stub_cost.url
+        ),
+    );
+    let file_cost = dir_cost.path().join("a.rs");
+    std::fs::write(&file_cost, orig).unwrap();
+
+    let cost_out = mercury(dir_cost.path(), &cfg_cost)
+        .args([
+            "--json",
+            "--max-cost",
+            "1.50",
+            "edit",
+            "a.rs",
+            "-i",
+            "change to 99",
+            "--max-tokens",
+            "64",
+            "--verify",
+            "echo budget_verify_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let cost_body: Value = serde_json::from_slice(&cost_out.stdout).unwrap();
+    assert_eq!(cost_body["verify"]["attempts"], 1);
+    assert_eq!(cost_body["verify"]["repair_errors"][0]["attempt"], 1);
+    assert!(cost_body["verify"]["repair_errors"][0]
+        .get("path")
+        .is_none());
+    assert_eq!(
+        cost_body["verify"]["repair_errors"][0]["error_code"],
+        "budget_exceeded"
+    );
+    assert_eq!(std::fs::read_to_string(&file_cost).unwrap(), orig);
+
+    // 4. --verify-retries 0 omits attempts and repair_errors from JSON
+    let dir_zero = tempfile::tempdir().unwrap();
+    let stub_zero = Stub::start(|_req, _n| (200, reply("```rust\nfn v() -> i32 { 2 }\n```")));
+    let cfg_zero = stub_config(dir_zero.path(), &stub_zero.url);
+    let file_zero = dir_zero.path().join("a.rs");
+    std::fs::write(&file_zero, orig).unwrap();
+    let zero_out = mercury(dir_zero.path(), &cfg_zero)
+        .args([
+            "--json",
+            "edit",
+            "a.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "echo fail_zero && exit 1",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let zero_body: Value = serde_json::from_slice(&zero_out.stdout).unwrap();
+    assert!(zero_body["verify"].get("attempts").is_none());
+    assert!(zero_body["verify"].get("repair_errors").is_none());
+}
+
+#[test]
+fn verify_retries_batch_preserves_scope_and_reports_retry_telemetry() {
+    // 1. Scoped batch edit with --verify-retries 1 keeps out-of-scope lines intact
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nlet v = 10;\n```"))
+        } else {
+            (200, reply("```rust\nlet v = 42; // BATCH_OK\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+    let file = dir.path().join("b.rs");
+    std::fs::write(
+        &file,
+        "const TOP: i32 = 1;\nlet v = 0;\nconst BOT: i32 = 2;\n",
+    )
+    .unwrap();
+
+    let verify_cmd = verify_contains_cmd("BATCH_OK", "b.rs");
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "batch",
+            "--verify",
+            &verify_cmd,
+            "--verify-retries",
+            "1",
+        ])
+        .write_stdin(
+            "{\"id\":\"j1\",\"op\":\"edit\",\"file\":\"b.rs\",\"lines\":\"2:2\",\"instruction\":\"set v to 42\"}\n",
+        )
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["verify"]["passed"], true);
+    assert_eq!(body["verify"]["attempts"], 1);
+    assert!(body["verify"].get("repair_errors").is_none());
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "const TOP: i32 = 1;\nlet v = 42; // BATCH_OK\nconst BOT: i32 = 2;\n"
+    );
+
+    // 2. Batch repair HTTP 401 records verify.repair_errors, rolls back, and exits 3
+    let dir_err = tempfile::tempdir().unwrap();
+    let stub_err = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nlet v = 10;\n```"))
+        } else {
+            (401, json!({ "error": { "message": "unauthorized" } }))
+        }
+    });
+    let cfg_err = stub_config(dir_err.path(), &stub_err.url);
+    let file_err = dir_err.path().join("b.rs");
+    let orig = "const TOP: i32 = 1;\nlet v = 0;\nconst BOT: i32 = 2;\n";
+    std::fs::write(&file_err, orig).unwrap();
+
+    let err_out = mercury(dir_err.path(), &cfg_err)
+        .args([
+            "--json",
+            "batch",
+            "--verify",
+            "echo batch_fail && exit 1",
+            "--verify-retries",
+            "1",
+        ])
+        .write_stdin(
+            "{\"id\":\"j1\",\"op\":\"edit\",\"file\":\"b.rs\",\"lines\":\"2:2\",\"instruction\":\"set v to 42\"}\n",
+        )
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let err_body: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_body["ok"], false);
+    assert_eq!(err_body["verify"]["passed"], false);
+    assert_eq!(err_body["verify"]["attempts"], 1);
+    assert_eq!(err_body["verify"]["repair_errors"][0]["path"], "b.rs");
+    assert_eq!(err_body["verify"]["repair_errors"][0]["attempt"], 1);
+    assert_eq!(
+        err_body["verify"]["repair_errors"][0]["error_code"],
+        "auth_failed"
+    );
+    assert_eq!(err_body["verify"]["repair_errors"][0]["http_status"], 401);
+    assert_eq!(std::fs::read_to_string(&file_err).unwrap(), orig);
+}
+
+#[test]
 fn mcp_require_clean_git_config_and_per_call_guards_all_write_tools() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
