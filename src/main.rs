@@ -1500,7 +1500,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     )
                     .into());
                 };
-                conversations::resolve_history(conv_path, continue_last, cid.as_deref())?
+                conversations::resolve_history(conv_path, continue_last, cid.as_deref()).await?
             } else {
                 None
             };

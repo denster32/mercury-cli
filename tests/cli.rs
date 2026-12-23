@@ -22342,6 +22342,7 @@ diffusion = true
 fn gen_history_is_opt_in_and_no_log_saves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let conv_dir = dir.path().join(".mercury-test-conversations");
     let stub = Stub::start(|_, n| match n {
         1 => (200, reply("SELECT * FROM users;")),
         _ => (200, reply("SELECT * FROM users LIMIT 20 OFFSET 0;")),
@@ -22359,6 +22360,7 @@ fn gen_history_is_opt_in_and_no_log_saves_nothing() {
     assert_eq!(v["ok"], true);
     assert!(v.get("conversation_id").is_none(), "got: {v}");
     assert!(!conv_file.exists(), "history must be off by default");
+    assert!(!conv_dir.exists(), "history must be off by default");
 
     // --continue and --cid explain how to turn history on, with usage exit 2.
     for args in [
@@ -22375,6 +22377,7 @@ fn gen_history_is_opt_in_and_no_log_saves_nothing() {
         assert!(stderr.contains("history = true"), "got: {stderr}");
     }
     assert!(!conv_file.exists());
+    assert!(!conv_dir.exists());
 
     // History on, but --no-log or MERCURY_NO_LOG=1: still nothing saved.
     let cfg = stub_config_with_history(dir.path(), &stub.url);
@@ -22388,6 +22391,7 @@ fn gen_history_is_opt_in_and_no_log_saves_nothing() {
         .assert()
         .success();
     assert!(!conv_file.exists(), "--no-log must not save history");
+    assert!(!conv_dir.exists(), "--no-log must not save history");
 }
 
 #[test]
@@ -22418,10 +22422,10 @@ fn gen_continue_replays_history_when_enabled() {
         first_stderr.contains(&format!("cid {cid}")),
         "expected cid in stderr stats, got: {first_stderr}"
     );
-    assert!(dir
-        .path()
-        .join(".mercury-test-conversations.jsonl")
-        .exists());
+    let conv_dir = dir.path().join(".mercury-test-conversations");
+    assert!(conv_dir.is_dir());
+    assert!(conv_dir.join(format!("{cid}.jsonl")).is_file());
+    assert!(conv_dir.join("index.json").is_file());
 
     // Reading history works under --no-log; only saving is skipped.
     let second = mercury(dir.path(), &cfg)
@@ -22547,13 +22551,22 @@ fn gen_continue_dry_run_previews_history_without_modifying_store() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, _| (200, reply("Initial answer")));
     let cfg = stub_config_with_history(dir.path(), &stub.url);
-    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let conv_dir = dir.path().join(".mercury-test-conversations");
 
-    mercury(dir.path(), &cfg)
-        .args(["gen", "Start question"])
+    let first = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "Start question"])
         .assert()
-        .success();
-    let before = std::fs::read_to_string(&conv_file).unwrap();
+        .success()
+        .get_output()
+        .clone();
+    let cid = serde_json::from_slice::<Value>(&first.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let thread_file = conv_dir.join(format!("{cid}.jsonl"));
+    let index_file = conv_dir.join("index.json");
+    let before_thread = std::fs::read_to_string(&thread_file).unwrap();
+    let before_index = std::fs::read_to_string(&index_file).unwrap();
 
     let preview_out = mercury(dir.path(), &cfg)
         .args([
@@ -22580,9 +22593,14 @@ fn gen_continue_dry_run_previews_history_without_modifying_store() {
     );
     assert_eq!(stub.count(), 1, "dry-run must not call the provider");
     assert_eq!(
-        std::fs::read_to_string(&conv_file).unwrap(),
-        before,
-        "dry-run must not modify conversations.jsonl"
+        std::fs::read_to_string(&thread_file).unwrap(),
+        before_thread,
+        "dry-run must not modify conversation thread file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&index_file).unwrap(),
+        before_index,
+        "dry-run must not modify conversation index"
     );
 }
 
@@ -22606,6 +22624,7 @@ fn gen_conversation_usage_errors_and_skip_saving_on_truncated_or_empty() {
     });
     let cfg = stub_config_with_history(dir.path(), &stub.url);
     let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let conv_dir = dir.path().join(".mercury-test-conversations");
 
     // --continue with no saved conversations -> exit code 2
     let no_saved = mercury(dir.path(), &cfg)
@@ -22642,6 +22661,7 @@ fn gen_conversation_usage_errors_and_skip_saving_on_truncated_or_empty() {
     assert_eq!(trunc_json["ok"], false);
     assert!(trunc_json.get("conversation_id").is_none());
     assert!(!conv_file.exists());
+    assert!(!conv_dir.exists());
 
     // Empty response -> exit code 0, no conversation saved, conversation_id omitted
     let empty = mercury(dir.path(), &cfg)
@@ -22654,6 +22674,7 @@ fn gen_conversation_usage_errors_and_skip_saving_on_truncated_or_empty() {
     assert_eq!(empty_json["ok"], true);
     assert!(empty_json.get("conversation_id").is_none());
     assert!(!conv_file.exists());
+    assert!(!conv_dir.exists());
 }
 
 #[test]
@@ -22675,25 +22696,96 @@ api_key_env = "TEST_STUB_API_KEY"
             stub.url
         ),
     );
-    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let conv_dir = dir.path().join(".mercury-test-conversations");
 
-    mercury(dir.path(), &cfg)
+    let out = mercury(dir.path(), &cfg)
         .env("TEST_STUB_API_KEY", secret)
-        .args(["gen", "Prompt containing sk-test-secret-key-987654321"])
+        .args([
+            "--json",
+            "gen",
+            "Prompt containing sk-test-secret-key-987654321",
+        ])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .clone();
+    let cid = serde_json::from_slice::<Value>(&out.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let conv_file = conv_dir.join(format!("{cid}.jsonl"));
 
     let raw = std::fs::read_to_string(&conv_file).unwrap();
     assert!(
         !raw.contains(secret),
-        "conversations.jsonl must not persist raw configured API keys: {raw}"
+        "conversation file must not persist raw configured API keys: {raw}"
     );
     assert!(raw.contains("[REDACTED]"));
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&conv_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let dir_mode = std::fs::metadata(&conv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(&conv_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let index_mode = std::fs::metadata(conv_dir.join("index.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(index_mode, 0o600);
     }
+}
+
+#[test]
+fn gen_lazily_migrates_legacy_monolithic_conversations_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("Migrated follow-up")));
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
+    let legacy_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let conv_dir = dir.path().join(".mercury-test-conversations");
+
+    let legacy_lines = [
+        json!({
+            "conversation_id": "legacy01",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "provider": "stub",
+            "model": "stub-dllm",
+            "user": "Legacy Q1",
+            "assistant": "Legacy A1"
+        })
+        .to_string(),
+        json!({
+            "conversation_id": "legacy02",
+            "timestamp": "2026-01-01T00:01:00Z",
+            "provider": "stub",
+            "model": "stub-dllm",
+            "user": "Other Q1",
+            "assistant": "Other A1"
+        })
+        .to_string(),
+    ];
+    std::fs::write(&legacy_file, format!("{}\n", legacy_lines.join("\n"))).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--continue", "Follow-up after upgrade"])
+        .assert()
+        .success();
+
+    assert!(!legacy_file.exists(), "legacy file should be migrated away");
+    assert!(conv_dir.join("legacy01.jsonl").is_file());
+    assert!(conv_dir.join("legacy02.jsonl").is_file());
+    assert!(conv_dir.join("index.json").is_file());
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["messages"],
+        json!([
+            {"role": "user", "content": "Other Q1"},
+            {"role": "assistant", "content": "Other A1"},
+            {"role": "user", "content": "Follow-up after upgrade"}
+        ])
+    );
 }
