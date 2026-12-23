@@ -22697,3 +22697,383 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn conversations_subcommand_list_show_delete_clear_path_and_history_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| (200, reply(&format!("answer-{n}"))));
+    let cfg_on = stub_config_with_history(dir.path(), &stub.url);
+    let cfg_off = dir.path().join("history-off.toml");
+    std::fs::write(
+        &cfg_off,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    // 1. `path` before file exists (plain and --json), even with history = false.
+    let path_before_plain = mercury(dir.path(), &cfg_off)
+        .args(["conversations", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let path_before_str = String::from_utf8(path_before_plain.stdout).unwrap();
+    assert!(path_before_str.contains(".mercury-test-conversations.jsonl"));
+    assert!(path_before_str.contains("missing"));
+
+    let path_before_json = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let pb: Value = serde_json::from_slice(&path_before_json.stdout).unwrap();
+    assert_eq!(pb["ok"], true);
+    assert_eq!(pb["exists"], false);
+    assert_eq!(pb["path"], conv_file.display().to_string());
+
+    // 2. Empty `conversations` list (default action).
+    let empty_list = mercury(dir.path(), &cfg_off)
+        .args(["conversations"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(empty_list.stdout)
+        .unwrap()
+        .contains("no saved conversations"));
+
+    // 3. Create two threads: A (2 turns, with --system) and B (1 turn), then touch A so A is newest.
+    let a1 = mercury(dir.path(), &cfg_on)
+        .args([
+            "--json",
+            "gen",
+            "--system",
+            "Be terse",
+            "First thread question",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid_a = serde_json::from_slice::<Value>(&a1.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let b1 = mercury(dir.path(), &cfg_on)
+        .args(["--json", "gen", "Second thread question"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let cid_b = serde_json::from_slice::<Value>(&b1.stdout).unwrap()["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    mercury(dir.path(), &cfg_on)
+        .args(["gen", "--cid", &cid_a, "First thread follow-up"])
+        .assert()
+        .success();
+
+    // 4. `conversations` / `conversations list` works even when `history = false`.
+    let list_plain = mercury(dir.path(), &cfg_off)
+        .args(["conversations"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let list_plain_str = String::from_utf8(list_plain.stdout).unwrap();
+    let pos_a = list_plain_str.find(&cid_a).expect("cid_a in list");
+    let pos_b = list_plain_str.find(&cid_b).expect("cid_b in list");
+    assert!(
+        pos_a < pos_b,
+        "expected newest-first order: {list_plain_str}"
+    );
+    assert!(list_plain_str.contains("2 turns"));
+    assert!(list_plain_str.contains("First thread question"));
+
+    let list_limited = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "list", "--limit", "1"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ll: Value = serde_json::from_slice(&list_limited.stdout).unwrap();
+    assert_eq!(ll["ok"], true);
+    assert_eq!(ll["exists"], true);
+    assert_eq!(ll["total_conversations"], 2);
+    assert_eq!(ll["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(ll["conversations"][0]["conversation_id"], cid_a);
+    assert_eq!(ll["conversations"][0]["turns"], 2);
+    assert_eq!(ll["conversations"][0]["provider"], "stub");
+    assert_eq!(ll["conversations"][0]["model"], "stub-dllm");
+    assert_eq!(ll["conversations"][0]["preview"], "First thread question");
+
+    // 5. `show <id>` plain and --json.
+    let show_plain = mercury(dir.path(), &cfg_off)
+        .args(["conversations", "show", &cid_a])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_str = String::from_utf8(show_plain.stdout).unwrap();
+    assert!(show_str.contains("Turn 1"));
+    assert!(show_str.contains("Turn 2"));
+    assert!(show_str.contains("stub/stub-dllm"));
+    assert!(show_str.contains("Be terse"));
+    assert!(show_str.contains("First thread question"));
+    assert!(show_str.contains("First thread follow-up"));
+    assert!(show_str.contains("answer-1"));
+    assert!(show_str.contains("answer-3"));
+
+    let show_json = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "show", &cid_a])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let sj: Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(sj["ok"], true);
+    assert_eq!(sj["conversation_id"], cid_a);
+    assert_eq!(sj["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(sj["turns"][0]["user_system"], "Be terse");
+
+    // 6. Unknown/blank IDs exit with code 2 (usage_error), and --limit on non-list exits 2.
+    for args in [
+        vec!["conversations", "show", "missing-id"],
+        vec!["conversations", "show", "   "],
+        vec!["conversations", "delete", "missing-id"],
+        vec!["conversations", "delete", "   "],
+        vec!["conversations", "--limit", "1", "show", &cid_a],
+    ] {
+        let out = mercury(dir.path(), &cfg_off)
+            .arg("--json")
+            .args(&args)
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["error_code"], "usage_error");
+    }
+
+    // 7. `delete <id>` removes only that thread and preserves 0o600 permissions.
+    let del_out = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "delete", &cid_a])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dj: Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(dj["ok"], true);
+    assert_eq!(dj["conversation_id"], cid_a);
+    assert_eq!(dj["deleted"], true);
+    assert_eq!(dj["removed_turns"], 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&conv_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let after_del = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ad: Value = serde_json::from_slice(&after_del.stdout).unwrap();
+    assert_eq!(ad["total_conversations"], 1);
+    assert_eq!(ad["conversations"][0]["conversation_id"], cid_b);
+
+    // 8. `path` now exists, and `clear` removes the file (second clear reports cleared: false).
+    let path_after = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "path"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&path_after.stdout).unwrap()["exists"],
+        true
+    );
+
+    let clear1 = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "clear"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let c1: Value = serde_json::from_slice(&clear1.stdout).unwrap();
+    assert_eq!(c1["ok"], true);
+    assert_eq!(c1["cleared"], true);
+    assert!(!conv_file.exists());
+
+    let clear2 = mercury(dir.path(), &cfg_off)
+        .args(["--json", "conversations", "clear"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let c2: Value = serde_json::from_slice(&clear2.stdout).unwrap();
+    assert_eq!(c2["ok"], true);
+    assert_eq!(c2["cleared"], false);
+}
+
+#[test]
+fn gen_resume_preserves_user_system_with_instructions_and_handles_legacy_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| (200, reply(&format!("haiku-{n}"))));
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"history = true
+instructions = "Always write idiomatic Rust."
+default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    // Turn 1: project instructions + explicit --system
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--system", "Reply in haiku", "Start"])
+        .assert()
+        .success();
+
+    // Turn 2: --continue with project instructions active preserves --system without duplicating instructions
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--continue", "Follow up"])
+        .assert()
+        .success();
+
+    // Turn 3: --continue with --no-instructions skips project instructions but keeps saved user_system
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--continue", "--no-instructions", "Third turn"])
+        .assert()
+        .success();
+
+    // Append a legacy turn lacking `user_system` and resume it with project instructions active
+    let legacy = json!({
+        "conversation_id": "legacy01",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "provider": "stub",
+        "model": "stub-dllm",
+        "system": "Project instructions:\nAlways write idiomatic Rust.\n\nAdditional instructions:\nOld rule",
+        "user": "Legacy Q",
+        "assistant": "Legacy A"
+    });
+    let mut existing = std::fs::read_to_string(&conv_file).unwrap();
+    existing.push_str(&legacy.to_string());
+    existing.push('\n');
+    std::fs::write(&conv_file, existing).unwrap();
+
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--cid", "legacy01", "Legacy follow-up"])
+        .assert()
+        .success();
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+
+    let expected_composed =
+        "Project instructions:\nAlways write idiomatic Rust.\n\nAdditional instructions:\nReply in haiku";
+    assert_eq!(reqs[0]["messages"][0]["role"], "system");
+    assert_eq!(reqs[0]["messages"][0]["content"], expected_composed);
+
+    assert_eq!(reqs[1]["messages"][0]["role"], "system");
+    assert_eq!(reqs[1]["messages"][0]["content"], expected_composed);
+    assert_eq!(
+        reqs[1]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .matches("Project instructions:")
+            .count(),
+        1
+    );
+
+    assert_eq!(reqs[2]["messages"][0]["role"], "system");
+    assert_eq!(reqs[2]["messages"][0]["content"], "Reply in haiku");
+
+    // Legacy turn does not duplicate Project instructions:
+    assert_eq!(reqs[3]["messages"][0]["role"], "system");
+    assert_eq!(
+        reqs[3]["messages"][0]["content"],
+        "Always write idiomatic Rust."
+    );
+}
+
+#[test]
+fn gen_conversation_store_redacts_custom_provider_header_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let api_key = "sk-test-hdr-api-key-111222";
+    let hdr_token = "secret-hdr-9999";
+    let hdr_full = format!("Token {hdr_token}");
+    let stub = Stub::start(move |_, _| {
+        (
+            200,
+            reply("Echo Token secret-hdr-9999 and secret-hdr-9999 and sk-test-hdr-api-key-111222"),
+        )
+    });
+    let cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"history = true
+default = "stub"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+api_key_env = "TEST_STUB_API_KEY"
+[providers.stub.headers]
+X-Api-Token = "{}"
+"#,
+            stub.url, hdr_full
+        ),
+    );
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    mercury(dir.path(), &cfg)
+        .env("TEST_STUB_API_KEY", api_key)
+        .args([
+            "gen",
+            "--system",
+            &format!("Sys {hdr_full} and {hdr_token}"),
+            &format!("User {hdr_full} and {hdr_token} and {api_key}"),
+        ])
+        .assert()
+        .success();
+
+    let raw = std::fs::read_to_string(&conv_file).unwrap();
+    assert!(
+        !raw.contains(&hdr_full),
+        "conversations.jsonl must not persist full secret header value: {raw}"
+    );
+    assert!(
+        !raw.contains(hdr_token),
+        "conversations.jsonl must not persist bare secret header token: {raw}"
+    );
+    assert!(
+        !raw.contains(api_key),
+        "conversations.jsonl must not persist raw API key: {raw}"
+    );
+    assert!(raw.contains("[REDACTED]"));
+}

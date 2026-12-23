@@ -100,6 +100,7 @@ mercury config                                                     # show merged
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
+mercury conversations list -n 10                                   # list, show, delete, locate, or clear saved `mercury gen` conversations (list, show <ID>, delete <ID>, clear, path; supports --json)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
 mercury cache stats                                                # inspect or clear the opt-in disk response cache (stats, path, clear; supports --json)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
