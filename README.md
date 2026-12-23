@@ -67,18 +67,20 @@ mercury edit src/*.rs --symbol parse_config -i "return Result"     # target a sy
 mercury edit src/*.rs --regex "struct Config\s*\{[^}]*\}" -i "..." # target a unique regex match
 mercury edit src/*.rs -i "..." --max-tokens 1024 --verify "cargo test -q"  # auto-rollback on failure (--verify-timeout SECS, default 600; --verify-retries N, 0-5 bounded repair loop; --no-edit-guards for intentional large deletions; --require-clean-git refuses dirty git targets; --no-undo skips undo snapshots)
 mercury edit handler.go -i "..." -c types.go -c "pkg/models/**/*.go"       # read-only context files, directories, or globs (--context; add --include-ignored to include .gitignore'd/hidden files)
-mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--no-instructions skips config rules)
+mercury edit src/*.rs -i "..." --system "Use anyhow::Context for IO errors" # extra per-call system rule (--system-file PATH loads from a file; --no-instructions skips config rules)
+mercury edit src/*.rs --instruction-file refactor.txt --confirm             # load multi-line instructions from a UTF-8 file (works with --confirm and stdin target `-`)
 cat src/lib.rs | mercury edit - --filename src/lib.rs -i "add error check"  # stdin filter mode: writes edited code to stdout (stats on stderr)
 
 # Fill: put one or more `MERCURY:FILL <hint>` lines across files, directories, or globs and fill them in parallel (directories/globs skip unmarked files).
 mercury fill src/parse.rs src/format.rs --write
 mercury fill src/ --write
-mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"
+mercury fill app.py --hint "validate the payload and raise ValueError" -c types.py --verify "pytest -q"  # or --instruction-file PATH and --system-file PATH
 mercury fill --watch --write --interval-ms 400 src/                 # poll for saves with MERCURY:FILL (defaults to `.`; NDJSON with --json; Ctrl+C to stop)
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
-# Gen: free-form generation (prompt from the argument or stdin).
+# Gen: free-form generation (prompt from the argument, --prompt-file, or stdin).
 mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output)
+mercury gen --prompt-file prompt.txt --system-file system.txt              # load prompt and system prompt from UTF-8 files (still appends piped stdin)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions
 mercury gen --stream "explain this stack trace" < trace.txt        # print tokens as they arrive (incompatible with --code, --schema, --json, --output, --dry-run)
