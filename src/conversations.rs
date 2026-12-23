@@ -589,6 +589,8 @@ mod tests {
 
         let conv_dir = store_dir(&path);
         let conv_file = conversation_file_path(&path, "sec1");
+        assert!(conv_dir.is_dir());
+        assert!(conv_dir.join(INDEX_FILE).is_file());
         let raw = fs::read_to_string(&conv_file).unwrap();
         assert!(!raw.contains(&secret));
         assert!(!raw.contains("tok_abcdefghij"));
@@ -726,7 +728,7 @@ mod tests {
         save_turn(&path, sample_turn("older", "u1", "a1"), &[], 50)
             .await
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(50));
         save_turn(&path, sample_turn("newer", "u2", "a2"), &[], 50)
             .await
             .unwrap();
@@ -762,7 +764,7 @@ mod tests {
             meta_before.ino()
         };
 
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(50));
         save_turn(&path, sample_turn("thread-b", "ub2", "ab2"), &[], 50)
             .await
             .unwrap();
