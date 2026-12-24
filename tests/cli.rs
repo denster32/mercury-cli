@@ -22697,3 +22697,295 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn gen_output_write_safety_flags_require_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("should never be called")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    for flag in ["--require-clean-git", "--no-undo"] {
+        let out = mercury(dir.path(), &cfg)
+            .args(["gen", flag, "say hi"])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("--output"),
+            "expected usage error mentioning --output for {flag}, got: {stderr}"
+        );
+
+        let json_out = mercury(dir.path(), &cfg)
+            .args(["--json", "gen", flag, "say hi"])
+            .assert()
+            .code(2)
+            .get_output()
+            .clone();
+        let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error_code"], "usage_error");
+        assert!(v["error"].as_str().is_some_and(|s| s.contains("--output")));
+    }
+    assert_eq!(stub.requests.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn gen_output_require_clean_git_refuses_dirty_file_before_llm() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("generated replacement\n")));
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-q"]);
+    let app = dir.path().join("app.txt");
+    std::fs::write(&app, "committed\n").unwrap();
+    run_git(&["add", "app.txt"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // Make app.txt dirty.
+    std::fs::write(&app, "uncommitted edit\n").unwrap();
+
+    // 1. Config-enabled `require_clean_git = true` refuses before any LLM call.
+    let cfg_strict = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "stub"
+fallback = ["stub"]
+require_clean_git = true
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+"#,
+            stub.url
+        ),
+    );
+    let out = mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["--json", "gen", "say hi", "--output", "app.txt"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error_code"], "dirty_git");
+    assert_eq!(v["retryable"], false);
+    assert_eq!(std::fs::read_to_string(&app).unwrap(), "uncommitted edit\n");
+    assert_eq!(stub.requests.lock().unwrap().len(), 0);
+
+    // 2. CLI `--require-clean-git` also refuses even when config has `require_clean_git = false`.
+    let cfg_default = stub_config(dir.path(), &stub.url);
+    let flag_out = mercury(dir.path(), &cfg_default)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "gen",
+            "say hi",
+            "--output",
+            "app.txt",
+            "--require-clean-git",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let fv: Value = serde_json::from_slice(&flag_out.stdout).unwrap();
+    assert_eq!(fv["ok"], false);
+    assert_eq!(fv["error_code"], "dirty_git");
+    assert_eq!(stub.requests.lock().unwrap().len(), 0);
+
+    // 3. `--dry-run` skips the clean-git refusal and does not call the LLM.
+    mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--dry-run",
+            "--json",
+            "gen",
+            "say hi",
+            "--output",
+            "app.txt",
+        ])
+        .assert()
+        .success();
+    assert_eq!(stub.requests.lock().unwrap().len(), 0);
+
+    // 4. After reverting dirty changes, `gen --output` succeeds.
+    run_git(&["checkout", "--", "app.txt"]);
+    mercury(dir.path(), &cfg_strict)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["gen", "say hi", "--output", "app.txt"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&app).unwrap(),
+        "generated replacement"
+    );
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn gen_output_overwrite_and_create_undo_cli_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| (200, reply(&format!("generated v{n}\n"))));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Overwriting an existing file saves a `gen` snapshot; `mercury undo` restores it.
+    let existing = dir.path().join("existing.txt");
+    std::fs::write(&existing, "original content\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["gen", "overwrite", "--output", "existing.txt"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "generated v1");
+
+    let undo_overwrite = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let uo: Value = serde_json::from_slice(&undo_overwrite.stdout).unwrap();
+    assert_eq!(uo["ok"], true);
+    assert_eq!(uo["command"], "gen");
+    assert_eq!(uo["restored"].as_array().unwrap().len(), 1);
+    assert!(uo.get("removed").is_none());
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "original content\n"
+    );
+
+    // 2. Creating a brand-new file in a nested dir saves `original: null`;
+    //    dry-run previews `removed`, drift triggers `undo_drift`, `--force` removes it
+    //    while keeping the parent directory intact.
+    let nested_dir = dir.path().join("sub");
+    let created = nested_dir.join("new_file.txt");
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["gen", "create", "--output", "sub/new_file.txt"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&created).unwrap(), "generated v2");
+
+    let dry_create = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--dry-run", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let dc: Value = serde_json::from_slice(&dry_create.stdout).unwrap();
+    assert_eq!(dc["ok"], true);
+    assert_eq!(dc["dry_run"], true);
+    assert_eq!(dc["command"], "gen");
+    assert!(dc["restored"].as_array().unwrap().is_empty());
+    assert_eq!(dc["removed"].as_array().unwrap().len(), 1);
+    assert!(created.exists());
+
+    // Modify created file externally -> `undo_drift` refusal.
+    std::fs::write(&created, "manual change\n").unwrap();
+    let drift_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let dv: Value = serde_json::from_slice(&drift_out.stdout).unwrap();
+    assert_eq!(dv["ok"], false);
+    assert_eq!(dv["error_code"], "undo_drift");
+    assert!(created.exists());
+
+    // `--force` deletes the created file and preserves the parent directory.
+    let forced_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--force"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let forced_stdout = String::from_utf8(forced_out.stdout).unwrap();
+    assert!(forced_stdout.contains("removed 1 file(s) from gen snapshot"));
+    assert!(!created.exists());
+    assert!(nested_dir.is_dir());
+
+    // 3. `--no-undo` writes without saving a snapshot.
+    let no_undo_file = dir.path().join("no_undo.txt");
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["gen", "no undo", "--output", "no_undo.txt", "--no-undo"])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&no_undo_file).unwrap(),
+        "generated v3"
+    );
+    let no_snap = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["undo", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let ns: Value = serde_json::from_slice(&no_snap.stdout).unwrap();
+    assert_eq!(ns["error_code"], "no_undo_snapshot");
+
+    // 4. MCP `mercury_undo` removes a `gen --output` created file and matches `undo_schema`.
+    let mcp_created = dir.path().join("mcp_gen.txt");
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["gen", "for mcp undo", "--output", "mcp_gen.txt"])
+        .assert()
+        .success();
+    assert!(mcp_created.exists());
+
+    let call_mcp = |req: Value| -> Value {
+        let out = mercury(dir.path(), &cfg)
+            .env("XDG_STATE_HOME", state_dir.path())
+            .arg("mcp")
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap()
+    };
+    let list_reply = call_mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let undo_schema = list_reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "mercury_undo")
+        .expect("mercury_undo present")["outputSchema"]
+        .clone();
+
+    let mcp_undo = call_mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "mercury_undo", "arguments": {}}
+    }));
+    assert_eq!(mcp_undo["result"]["isError"], false, "{mcp_undo}");
+    let sc = &mcp_undo["result"]["structuredContent"];
+    assert_matches_schema(sc, &undo_schema, "mercury_undo_removed");
+    assert_eq!(sc["ok"], true);
+    assert_eq!(sc["command"], "gen");
+    assert!(sc["restored"].as_array().unwrap().is_empty());
+    assert_eq!(sc["removed"].as_array().unwrap().len(), 1);
+    assert!(!mcp_created.exists());
+}
