@@ -170,6 +170,7 @@ pub enum Job {
         job: FileJob,
         context: Vec<PathBuf>,
         include_ignored: bool,
+        allow_urls: bool,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         profile: Option<String>,
@@ -266,6 +267,7 @@ async fn parse_job_value(
     default_index: usize,
     raw_line: String,
     schema_cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
+    allow_urls: bool,
 ) -> Result<Job> {
     validate_raw_job_keys(label, &value)?;
     let raw: RawJob =
@@ -307,6 +309,7 @@ async fn parse_job_value(
                 },
                 context,
                 include_ignored,
+                allow_urls,
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
@@ -341,6 +344,7 @@ async fn parse_job_value(
                 },
                 context,
                 include_ignored,
+                allow_urls,
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
@@ -383,7 +387,10 @@ async fn parse_job_value(
                     instructions: None,
                     context: ops::read_context_with_options(
                         &context,
-                        ops::ContextOptions { include_ignored },
+                        ops::ContextOptions {
+                            include_ignored,
+                            allow_urls,
+                        },
                     )
                     .await
                     .with_context(|| label.to_string())?,
@@ -419,6 +426,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
             jobs.len(),
             line.to_string(),
             &mut schema_cache,
+            true,
         )
         .await?;
         jobs.push(job);
@@ -431,7 +439,8 @@ pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
     let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
     for (idx, value) in values.into_iter().enumerate() {
         let label = format!("jobs[{idx}]");
-        let job = parse_job_value(&label, value, idx, String::new(), &mut schema_cache).await?;
+        let job =
+            parse_job_value(&label, value, idx, String::new(), &mut schema_cache, false).await?;
         jobs.push(job);
     }
     Ok(jobs)
@@ -736,6 +745,7 @@ where
                         job,
                         context,
                         include_ignored,
+                        allow_urls,
                         max_tokens,
                         temperature,
                         profile,
@@ -757,7 +767,10 @@ where
                         if !context.is_empty() {
                             match ops::read_context_with_options(
                                 &context,
-                                ops::ContextOptions { include_ignored },
+                                ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                },
                             )
                             .await
                             {
@@ -1159,6 +1172,7 @@ mod tests {
                 },
                 context: Vec::new(),
                 include_ignored: false,
+                allow_urls: false,
                 max_tokens: None,
                 temperature: None,
                 profile: None,

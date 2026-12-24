@@ -22697,3 +22697,446 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+struct ContextStub {
+    base_url: String,
+    paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl ContextStub {
+    fn start(
+        handler: impl Fn(&str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let recorded = recorded.clone();
+                let handler = handler.clone();
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_string();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    recorded.lock().unwrap().push(path.clone());
+                    let (status, headers, body) = handler(&path);
+                    let mut head = format!("HTTP/1.1 {status} OK\r\n");
+                    for (k, v) in headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str(&format!(
+                        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    ));
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        Self { base_url, paths }
+    }
+}
+
+#[test]
+fn context_url_fetch_across_gen_edit_fill_batch_with_order_dedup_and_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = Stub::start(|req, _| {
+        let prompt = req.to_string();
+        if prompt.contains("MERCURY:FILL") {
+            (200, reply("```rust\n    42\n```"))
+        } else if prompt.contains("edit target") {
+            (200, reply("```rust\nfn edited() {}\n```"))
+        } else {
+            (200, reply("ok"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &llm.url);
+
+    let ctx_stub = ContextStub::start(|path| {
+        match path {
+        "/spec.md" => (
+            200,
+            vec![("Content-Type".into(), "text/markdown; charset=utf-8".into())],
+            b"REMOTE_SPEC_MARKER".to_vec(),
+        ),
+        "/docs.html" => (
+            200,
+            vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+            b"<html><head><style>.hide{display:none}</style><script>evil()</script></head><body><h1>HTML_DOC_HEADING</h1><p>Keep &amp; clean</p></body></html>".to_vec(),
+        ),
+        "/redir" => (
+            302,
+            vec![("Location".into(), "/spec.md".into())],
+            Vec::new(),
+        ),
+        _ => (404, vec![("Content-Type".into(), "text/plain".into())], b"not found".to_vec()),
+    }
+    });
+
+    let local_a = dir.path().join("a.txt");
+    let local_b = dir.path().join("b.txt");
+    std::fs::write(&local_a, "LOCAL_A_MARKER").unwrap();
+    std::fs::write(&local_b, "LOCAL_B_MARKER").unwrap();
+
+    let spec_url = format!("{}/spec.md", ctx_stub.base_url);
+    let html_url = format!("{}/docs.html", ctx_stub.base_url);
+    let redir_url = format!("{}/redir", ctx_stub.base_url);
+
+    // 1. `mercury gen` with mixed local + URL + duplicate URL + HTML URL preserves order and deduplicates.
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args([
+            "gen",
+            "-c",
+            local_a.to_str().unwrap(),
+            "-c",
+            &spec_url,
+            "-c",
+            local_b.to_str().unwrap(),
+            "-c",
+            &spec_url,
+            "-c",
+            &html_url,
+            "summarize",
+        ])
+        .assert()
+        .success();
+
+    let gen_prompt = llm.requests.lock().unwrap()[0].to_string();
+    let idx_a = gen_prompt
+        .find("LOCAL_A_MARKER")
+        .expect("local A in prompt");
+    let idx_spec = gen_prompt
+        .find("REMOTE_SPEC_MARKER")
+        .expect("spec URL in prompt");
+    let idx_b = gen_prompt
+        .find("LOCAL_B_MARKER")
+        .expect("local B in prompt");
+    let idx_html = gen_prompt
+        .find("HTML_DOC_HEADING")
+        .expect("HTML URL in prompt");
+    assert!(
+        idx_a < idx_spec && idx_spec < idx_b && idx_b < idx_html,
+        "argument order must be preserved"
+    );
+    assert!(
+        gen_prompt.contains("Keep & clean"),
+        "HTML entities decoded: {gen_prompt}"
+    );
+    assert!(!gen_prompt.contains("evil()"), "script must be stripped");
+    assert!(
+        !gen_prompt.contains("display:none"),
+        "style must be stripped"
+    );
+    assert!(!gen_prompt.contains("<h1>"), "HTML tags must be stripped");
+    let spec_hits = ctx_stub
+        .paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.as_str() == "/spec.md")
+        .count();
+    assert_eq!(spec_hits, 1, "duplicate URL must be fetched only once");
+
+    // 2. `mercury edit` with redirected URL context
+    let edit_file = dir.path().join("edit.rs");
+    std::fs::write(&edit_file, "fn original() {} // edit target\n").unwrap();
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args([
+            "edit",
+            edit_file.to_str().unwrap(),
+            "-i",
+            "update",
+            "-c",
+            &redir_url,
+        ])
+        .assert()
+        .success();
+    assert!(llm.requests.lock().unwrap()[1]
+        .to_string()
+        .contains("REMOTE_SPEC_MARKER"));
+
+    // 3. `mercury fill` with URL context
+    let fill_file = dir.path().join("fill.rs");
+    std::fs::write(
+        &fill_file,
+        "fn answer() -> i32 {\n    // MERCURY:FILL return 42\n}\n",
+    )
+    .unwrap();
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args(["fill", fill_file.to_str().unwrap(), "-c", &spec_url])
+        .assert()
+        .success();
+    assert!(llm.requests.lock().unwrap()[2]
+        .to_string()
+        .contains("REMOTE_SPEC_MARKER"));
+
+    // 4. `mercury batch` with URL context in both `gen` and `edit` jobs
+    let jobs_file = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &jobs_file,
+        format!(
+            "{}\n{}\n",
+            json!({"id": "g1", "op": "gen", "prompt": "hi", "context": [&spec_url]}),
+            json!({"id": "e1", "op": "edit", "file": edit_file.to_str().unwrap(), "instruction": "update", "context": [&html_url]}),
+        ),
+    )
+    .unwrap();
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args(["batch", jobs_file.to_str().unwrap()])
+        .assert()
+        .success();
+    let all_prompts = llm.requests.lock().unwrap()[3..]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_prompts.contains("REMOTE_SPEC_MARKER"));
+    assert!(all_prompts.contains("HTML_DOC_HEADING"));
+}
+
+#[test]
+fn context_url_guards_enforce_size_binary_http_error_redirects_timeout_and_ssrf() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &llm.url);
+
+    let ctx_stub = ContextStub::start(|path| match path {
+        "/big" => (
+            200,
+            vec![("Content-Type".into(), "text/plain".into())],
+            vec![b'a'; 512 * 1024 + 1],
+        ),
+        "/bin-mime" => (
+            200,
+            vec![("Content-Type".into(), "application/octet-stream".into())],
+            b"hello".to_vec(),
+        ),
+        "/bin-nul" => (
+            200,
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"abc\0def".to_vec(),
+        ),
+        "/bad-utf8" => (
+            200,
+            vec![("Content-Type".into(), "text/plain".into())],
+            vec![0xff, 0xfe, 0xfd],
+        ),
+        "/missing" => (
+            404,
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"nope".to_vec(),
+        ),
+        "/loop" => (302, vec![("Location".into(), "/loop".into())], Vec::new()),
+        "/slow" => {
+            thread::sleep(Duration::from_millis(600));
+            (
+                200,
+                vec![("Content-Type".into(), "text/plain".into())],
+                b"late".to_vec(),
+            )
+        }
+        "/ssrf-redir" => (
+            302,
+            vec![(
+                "Location".into(),
+                "http://169.254.169.254/latest/meta-data/".into(),
+            )],
+            Vec::new(),
+        ),
+        _ => (
+            200,
+            vec![("Content-Type".into(), "text/plain".into())],
+            b"ok".to_vec(),
+        ),
+    });
+
+    // Oversized (> 512 KiB)
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args(["gen", "-c", &format!("{}/big", ctx_stub.base_url), "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("512 KiB"));
+
+    // Binary content-type
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args([
+            "gen",
+            "-c",
+            &format!("{}/bin-mime", ctx_stub.base_url),
+            "hi",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("unsupported content-type"));
+
+    // NUL byte binary payload
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args(["gen", "-c", &format!("{}/bin-nul", ctx_stub.base_url), "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("binary payload"));
+
+    // Non-UTF-8 payload
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args([
+            "gen",
+            "-c",
+            &format!("{}/bad-utf8", ctx_stub.base_url),
+            "hi",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("non-UTF-8"));
+
+    // HTTP 404
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args(["gen", "-c", &format!("{}/missing", ctx_stub.base_url), "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("HTTP 404"));
+
+    // Redirect cap (> 5 redirects)
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args(["gen", "-c", &format!("{}/loop", ctx_stub.base_url), "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("redirects"));
+
+    // Timeout
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .env("MERCURY_TEST_CONTEXT_URL_TIMEOUT_MS", "150")
+        .args(["gen", "-c", &format!("{}/slow", ctx_stub.base_url), "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("timed out"));
+
+    // SSRF direct loopback blocked by default (NO loopback override)
+    mercury(dir.path(), &cfg)
+        .args(["gen", "-c", &format!("{}/ok", ctx_stub.base_url), "hi"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("SSRF guard"));
+
+    // SSRF direct link-local & private blocked
+    for blocked in ["http://169.254.169.254/meta", "http://10.0.0.1/internal"] {
+        mercury(dir.path(), &cfg)
+            .args(["gen", "-c", blocked, "hi"])
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("SSRF guard"));
+    }
+
+    // SSRF redirect to link-local blocked even when loopback override is enabled for stub server
+    mercury(dir.path(), &cfg)
+        .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+        .args([
+            "gen",
+            "-c",
+            &format!("{}/ssrf-redir", ctx_stub.base_url),
+            "hi",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("SSRF guard"));
+}
+
+#[test]
+fn mcp_rejects_remote_context_urls_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = Stub::start(|_, _| (200, reply("ok")));
+    let cfg = stub_config(dir.path(), &llm.url);
+    let target = dir.path().join("t.rs");
+    std::fs::write(&target, "fn t() {}\n").unwrap();
+
+    let call_mcp = |req: Value| -> Value {
+        let out = mercury(dir.path(), &cfg)
+            .env("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT", "1")
+            .arg("mcp")
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap()
+    };
+
+    // mercury_generate rejects remote URL in context_files
+    let gen_resp = call_mcp(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "mercury_generate",
+            "arguments": {
+                "prompt": "hi",
+                "context_files": ["https://example.com/spec.md"]
+            }
+        }
+    }));
+    assert_eq!(gen_resp["error"]["code"], -32602, "{gen_resp}");
+    assert!(gen_resp["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("disabled by policy"));
+
+    // mercury_edit rejects remote URL in context_files
+    let edit_resp = call_mcp(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": {
+                "files": [target.to_str().unwrap()],
+                "instruction": "noop",
+                "context_files": ["https://example.com/spec.md"]
+            }
+        }
+    }));
+    assert_eq!(edit_resp["error"]["code"], -32602, "{edit_resp}");
+    assert!(edit_resp["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("disabled by policy"));
+
+    // mercury_batch rejects remote URL in gen job
+    let batch_resp = call_mcp(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {
+            "name": "mercury_batch",
+            "arguments": {
+                "jobs": [{"op": "gen", "prompt": "hi", "context_files": ["https://example.com/spec.md"]}]
+            }
+        }
+    }));
+    assert_eq!(batch_resp["error"]["code"], -32602, "{batch_resp}");
+    assert!(batch_resp["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("disabled by policy"));
+}

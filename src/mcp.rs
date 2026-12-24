@@ -1078,6 +1078,7 @@ async fn run_file_tool(
         exec.context_files,
         ops::ContextOptions {
             include_ignored: exec.include_ignored,
+            allow_urls: false,
         },
     )
     .await
@@ -1271,6 +1272,7 @@ async fn call_tool(
                     &parsed.context_files,
                     ops::ContextOptions {
                         include_ignored: parsed.include_ignored,
+                        allow_urls: false,
                     },
                 )
                 .await

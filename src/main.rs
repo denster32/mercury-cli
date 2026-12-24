@@ -135,7 +135,7 @@ enum Command {
     /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
     Gen {
         prompt: Option<String>,
-        /// Context file, directory, or glob pattern to include (repeatable).
+        /// Context file, directory, glob pattern, or HTTP(S) URL to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
@@ -188,7 +188,7 @@ enum Command {
         /// Only rewrite the declaration block for this symbol name.
         #[arg(long, conflicts_with_all = ["lines", "regex"])]
         symbol: Option<String>,
-        /// Read-only reference file, directory, or glob pattern to include (repeatable).
+        /// Read-only reference file, directory, glob pattern, or HTTP(S) URL to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// Include .gitignore-ignored and hidden files when expanding target or --context directories or globs.
@@ -222,7 +222,7 @@ enum Command {
         hint: Option<String>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER, value_parser = non_empty_marker)]
         marker: String,
-        /// Read-only reference file, directory, or glob pattern to include (repeatable).
+        /// Read-only reference file, directory, glob pattern, or HTTP(S) URL to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
         /// Include .gitignore-ignored and hidden files when expanding target, --context, or --watch directories or globs.
@@ -1525,7 +1525,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 instructions,
                 context: ops::read_context_with_options(
                     &context,
-                    ops::ContextOptions { include_ignored },
+                    ops::ContextOptions::with_urls(include_ignored),
                 )
                 .await?,
                 history,
@@ -1704,9 +1704,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 no_instructions,
                 skip_safety_guards: no_edit_guards,
             };
-            let ctx_files =
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?;
+            let ctx_files = ops::read_context_with_options(
+                &context,
+                ops::ContextOptions::with_urls(include_ignored),
+            )
+            .await?;
             if stdin_target {
                 let original = read_stdin(&ctx.shutdown).await?;
                 let job = FileJob {
@@ -1754,9 +1756,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 system,
                 no_instructions,
             };
-            let ctx_files =
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?;
+            let ctx_files = ops::read_context_with_options(
+                &context,
+                ops::ContextOptions::with_urls(include_ignored),
+            )
+            .await?;
             if watch {
                 let roots = if files.is_empty() {
                     vec![PathBuf::from(".")]
