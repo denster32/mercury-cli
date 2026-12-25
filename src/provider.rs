@@ -421,7 +421,7 @@ impl Completion {
     }
     pub fn tokens_per_sec(&self) -> Option<f64> {
         (self.latency_ms > 0 && self.usage.completion_tokens > 0)
-            .then(|| self.usage.completion_tokens as f64 * 1000.0 / self.latency_ms as f64)
+            .then_some(self.usage.completion_tokens as f64 * 1000.0 / self.latency_ms as f64)
     }
 }
 
