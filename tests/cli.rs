@@ -20940,11 +20940,19 @@ struct ModelsStub {
 
 impl ModelsStub {
     fn start(status: u16, body: Value) -> Self {
+        Self::start_with_headers(status, &[], body)
+    }
+
+    fn start_with_headers(status: u16, extra_headers: &[(&str, &str)], body: Value) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen: RecordedModelRequests = Arc::new(Mutex::new(Vec::new()));
         let seen_bg = seen.clone();
         let text = body.to_string();
+        let extra_hdrs: String = extra_headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -20971,7 +20979,7 @@ impl ModelsStub {
                 let reason = if status == 200 { "OK" } else { "ERR" };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{extra_hdrs}content-length: {}\r\nconnection: close\r\n\r\n{text}",
                     text.len()
                 );
             }
@@ -21262,6 +21270,252 @@ fn providers_default_is_offline_and_models_flag_fetches_live_models() {
         human_stdout.contains("models: alt-model, stub-dllm*"),
         "expected live models summary in stdout, got: {human_stdout}"
     );
+}
+
+#[test]
+fn providers_models_and_models_emit_error_info_align_exit_codes_and_warn_missing_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let ok_many = ModelsStub::start(
+        200,
+        json!({
+            "data": [
+                { "id": "m1" },
+                { "id": "m2" },
+                { "id": "m3" },
+                { "id": "m4" },
+                { "id": "m5" },
+                { "id": "m6" },
+                { "id": "z-configured" }
+            ]
+        }),
+    );
+    let ok_missing = ModelsStub::start(
+        200,
+        json!({
+            "data": [
+                { "id": "a1" },
+                { "id": "a2" },
+                { "id": "a3" },
+                { "id": "a4" },
+                { "id": "a5" },
+                { "id": "a6" }
+            ]
+        }),
+    );
+    let ok_empty = ModelsStub::start(200, json!({ "data": [] }));
+    let rate_limited = ModelsStub::start_with_headers(
+        429,
+        &[("Retry-After", "7")],
+        json!({ "error": { "message": "slow down" } }),
+    );
+    let malformed = ModelsStub::start(200, json!({ "data": "hdr-secret-tok-7777" }));
+
+    // 1. Partial failure (some ready providers succeed, some fail) -> exit 4 and ok: false.
+    let partial_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "ok_many"
+fallback = ["ok_many", "ok_missing", "ok_empty", "limited", "bad_json"]
+
+[providers.ok_many]
+base_url = "{ok_many}"
+model = "z-configured"
+
+[providers.ok_missing]
+base_url = "{ok_missing}"
+model = "absent-model"
+
+[providers.ok_empty]
+base_url = "{ok_empty}"
+model = "empty-configured"
+
+[providers.limited]
+base_url = "{limited}"
+model = "limited-model"
+
+[providers.bad_json]
+base_url = "{malformed}"
+model = "bad-model"
+headers = {{ "X-API-Token" = "hdr-secret-tok-7777" }}
+"#,
+            ok_many = ok_many.url,
+            ok_missing = ok_missing.url,
+            ok_empty = ok_empty.url,
+            limited = rate_limited.url,
+            malformed = malformed.url,
+        ),
+    );
+
+    // `mercury providers --models --json` returns exit 4, ok: false, and structured ErrorInfo fields.
+    let prov_partial = mercury(dir.path(), &partial_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["providers", "--models", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let prov_json: Value = serde_json::from_slice(&prov_partial.stdout).unwrap();
+    assert_eq!(prov_json["ok"], false);
+    let provs = prov_json["providers"].as_array().unwrap();
+    let find_prov = |name: &str| {
+        provs
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name} in {prov_json}"))
+    };
+    let limited_row = find_prov("limited");
+    assert_eq!(limited_row["models_status"], "error");
+    assert_eq!(limited_row["error_code"], "rate_limited");
+    assert_eq!(limited_row["retryable"], true);
+    assert_eq!(limited_row["http_status"], 429);
+    assert_eq!(limited_row["retry_after_ms"], 7000);
+    assert!(limited_row["models_error"]
+        .as_str()
+        .unwrap()
+        .contains("429"));
+    assert_eq!(limited_row["models_detail"], limited_row["models_error"]);
+
+    let bad_row = find_prov("bad_json");
+    assert_eq!(bad_row["models_status"], "error");
+    assert_eq!(bad_row["error_code"], "malformed_response");
+    assert_eq!(bad_row["retryable"], false);
+    assert!(bad_row.get("http_status").is_none());
+    assert!(bad_row.get("retry_after_ms").is_none());
+    let bad_err = bad_row["models_error"].as_str().unwrap();
+    assert!(
+        !bad_err.contains("hdr-secret-tok-7777"),
+        "custom header secret leaked in providers --models --json: {bad_err}"
+    );
+    assert!(bad_err.contains("[REDACTED]"));
+
+    // `mercury models --json` emits the same structured ErrorInfo fields on error rows.
+    let models_partial = mercury(dir.path(), &partial_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["models", "--json"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let models_json: Value = serde_json::from_slice(&models_partial.stdout).unwrap();
+    assert_eq!(models_json["ok"], false);
+    let m_provs = models_json["providers"].as_array().unwrap();
+    let find_m = |name: &str| {
+        m_provs
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name} in {models_json}"))
+    };
+    let m_limited = find_m("limited");
+    assert_eq!(m_limited["status"], "error");
+    assert_eq!(m_limited["error_code"], "rate_limited");
+    assert_eq!(m_limited["retryable"], true);
+    assert_eq!(m_limited["http_status"], 429);
+    assert_eq!(m_limited["retry_after_ms"], 7000);
+    assert!(m_limited["error"].as_str().unwrap().contains("429"));
+    assert_eq!(m_limited["detail"], m_limited["error"]);
+
+    let m_bad = find_m("bad_json");
+    assert_eq!(m_bad["status"], "error");
+    assert_eq!(m_bad["error_code"], "malformed_response");
+    assert_eq!(m_bad["retryable"], false);
+    assert!(m_bad.get("http_status").is_none());
+    assert!(!m_bad["error"]
+        .as_str()
+        .unwrap()
+        .contains("hdr-secret-tok-7777"));
+
+    // Human `providers --models` warns on missing configured models (including empty and >5 truncated)
+    // and does NOT warn when configured model is present past the first 5 entries.
+    let prov_text = mercury(dir.path(), &partial_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["providers", "--models"])
+        .assert()
+        .code(4)
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(prov_text.stdout).unwrap();
+    assert!(
+        stdout.contains("models: m1, m2, m3, m4, m5 (+2 more; 7 total)\n"),
+        "configured model past index 5 must not trigger missing warning: {stdout}"
+    );
+    assert!(
+        !stdout.contains("[configured `z-configured` not listed]"),
+        "unexpected missing warning for z-configured: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "models: a1, a2, a3, a4, a5 (+1 more; 6 total)  [configured `absent-model` not listed]"
+        ),
+        "expected missing warning for truncated list: {stdout}"
+    );
+    assert!(
+        stdout.contains("models: (none)  [configured `empty-configured` not listed]"),
+        "expected missing warning for empty list: {stdout}"
+    );
+
+    // 2. All ready providers fail -> exit 1 and ok: false.
+    let all_fail_cfg = write_config(
+        dir.path(),
+        &format!(
+            r#"default = "limited"
+fallback = ["limited"]
+[providers.limited]
+base_url = "{}"
+model = "limited-model"
+"#,
+            rate_limited.url
+        ),
+    );
+    let all_fail = mercury(dir.path(), &all_fail_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .args(["providers", "--models", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let all_fail_json: Value = serde_json::from_slice(&all_fail.stdout).unwrap();
+    assert_eq!(all_fail_json["ok"], false);
+
+    // 3. Zero ready providers -> providers --models exits 1 with ok: false,
+    // while offline `providers` still exits 0 with ok: true.
+    let unready_cfg = write_config(
+        dir.path(),
+        r#"default = "unready_only"
+fallback = ["unready_only"]
+[providers.unready_only]
+base_url = "http://127.0.0.1:9/v1"
+model = "some-model"
+api_key_env = "MERCURY_CLI_TEST_UNSET_PROVIDERS_KEY"
+"#,
+    );
+    let zero_ready_live = mercury(dir.path(), &unready_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_CLI_TEST_UNSET_PROVIDERS_KEY")
+        .args(["providers", "--models", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let zero_ready_live_json: Value = serde_json::from_slice(&zero_ready_live.stdout).unwrap();
+    assert_eq!(zero_ready_live_json["ok"], false);
+
+    let zero_ready_offline = mercury(dir.path(), &unready_cfg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_CLI_TEST_UNSET_PROVIDERS_KEY")
+        .args(["providers", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let zero_ready_offline_json: Value =
+        serde_json::from_slice(&zero_ready_offline.stdout).unwrap();
+    assert_eq!(zero_ready_offline_json["ok"], true);
 }
 
 #[test]
