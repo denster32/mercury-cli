@@ -1680,7 +1680,6 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             no_edit_guards,
             apply,
         } => {
-            let stdin_target = has_stdin_target(&files);
             let instruction = if instruction == "-" {
                 read_stdin(&ctx.shutdown).await?
             } else {
@@ -1707,31 +1706,22 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             let ctx_files =
                 ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
                     .await?;
-            if stdin_target {
-                let original = read_stdin(&ctx.shutdown).await?;
-                let job = FileJob {
-                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
-                    task,
-                };
-                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
-            }
-            let files = ops::expand_targets(
+            dispatch_file_task(
+                &ctx,
+                "edit",
                 &files,
+                filename,
+                task,
                 ops::TargetOptions {
                     include_ignored,
                     ..Default::default()
                 },
+                lines.as_deref(),
+                apply,
+                ctx_files,
+                max_tokens,
             )
-            .await?;
-            tasks::validate_lines_target_count(lines.as_deref(), files.len())?;
-            let jobs: Vec<FileJob> = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: task.clone(),
-                })
-                .collect();
-            run_file_jobs(&ctx, "edit", jobs, apply, ctx_files, max_tokens).await
+            .await
         }
         Command::Fill {
             files,
@@ -1747,7 +1737,6 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             interval_ms,
             apply,
         } => {
-            let stdin_target = has_stdin_target(&files);
             let task = FileTask::Fill {
                 marker: Some(marker.clone()),
                 hint,
@@ -1774,31 +1763,23 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 )
                 .await;
             }
-            if stdin_target {
-                let original = read_stdin(&ctx.shutdown).await?;
-                let job = FileJob {
-                    path: filename.unwrap_or_else(|| PathBuf::from("-")),
-                    task,
-                };
-                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
-            }
-            let files = ops::expand_targets(
+            dispatch_file_task(
+                &ctx,
+                "fill",
                 &files,
+                filename,
+                task,
                 ops::TargetOptions {
                     include_ignored,
-                    fill_marker: Some(marker.clone()),
+                    fill_marker: Some(marker),
                     ..Default::default()
                 },
+                None,
+                apply,
+                ctx_files,
+                max_tokens,
             )
-            .await?;
-            let jobs = files
-                .into_iter()
-                .map(|path| FileJob {
-                    path,
-                    task: task.clone(),
-                })
-                .collect();
-            run_file_jobs(&ctx, "fill", jobs, apply, ctx_files, max_tokens).await
+            .await
         }
         Command::Batch {
             file,
@@ -2442,13 +2423,12 @@ async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize
 
 fn file_run_options(
     ctx: &Ctx,
-    command_kind: &str,
-    record_undo: bool,
-    verify: &VerifyOptions,
+    undo_command: Option<&str>,
+    verify: Option<&VerifyOptions>,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> RunOptions {
-    RunOptions {
+    let opts = RunOptions {
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
@@ -2456,11 +2436,47 @@ fn file_run_options(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
-        undo_command: record_undo.then(|| command_kind.to_string()),
+        undo_command: undo_command.map(str::to_string),
         shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
+    };
+    match verify {
+        Some(verify) => opts.with_overrides(&ExecOverrides::default(), Some(verify)),
+        None => opts,
     }
-    .with_overrides(&ExecOverrides::default(), Some(verify))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_file_task(
+    ctx: &Ctx,
+    command_kind: &str,
+    files: &[PathBuf],
+    filename: Option<PathBuf>,
+    task: FileTask,
+    target_opts: ops::TargetOptions,
+    lines: Option<&str>,
+    apply: ApplyArgs,
+    context: Vec<(String, String)>,
+    max_tokens: Option<u32>,
+) -> Result<u8> {
+    if has_stdin_target(files) {
+        let original = read_stdin(&ctx.shutdown).await?;
+        let job = FileJob {
+            path: filename.unwrap_or_else(|| PathBuf::from("-")),
+            task,
+        };
+        return run_stdin_file_job(ctx, job, original, context, max_tokens).await;
+    }
+    let files = ops::expand_targets(files, target_opts).await?;
+    tasks::validate_lines_target_count(lines, files.len())?;
+    let jobs: Vec<FileJob> = files
+        .into_iter()
+        .map(|path| FileJob {
+            path,
+            task: task.clone(),
+        })
+        .collect();
+    run_file_jobs(ctx, command_kind, jobs, apply, context, max_tokens).await
 }
 
 async fn run_file_jobs(
@@ -2481,18 +2497,13 @@ async fn run_file_jobs(
         undo::check_clean_git(&targets).await?;
     }
     let client = ctx.client()?;
-    let base_opts = RunOptions {
-        dry_run: ctx.g.dry_run,
-        concurrency: ctx.concurrency(),
+    let base_opts = file_run_options(
+        ctx,
+        record_undo.then_some(command_kind),
+        None,
         context,
-        instructions: ctx.cfg.instructions.clone(),
-        temperature: ctx.g.temperature,
         max_tokens,
-        skip_safety_guards: false,
-        undo_command: record_undo.then(|| command_kind.to_string()),
-        shutdown: Some(ctx.shutdown.clone()),
-        ..Default::default()
-    };
+    );
     let mut progress = TtyProgress::stderr(ctx);
     let report = if confirm {
         let gen_opts = RunOptions {
@@ -2569,7 +2580,13 @@ async fn run_fill_watch(
         OutputMode::Diff
     };
     let client = ctx.client()?;
-    let opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let opts = file_run_options(
+        ctx,
+        record_undo.then_some("fill"),
+        Some(&verify),
+        context,
+        max_tokens,
+    );
     let mut stop_rx = ctx.shutdown.clone();
     ctx.stats(&format!(
         "watching {} file(s) every {}ms (Ctrl+C to stop)",
@@ -2633,17 +2650,7 @@ async fn run_stdin_file_job(
     max_tokens: Option<u32>,
 ) -> Result<u8> {
     let client = ctx.client()?;
-    let opts = RunOptions {
-        dry_run: ctx.g.dry_run,
-        concurrency: ctx.concurrency(),
-        context,
-        instructions: ctx.cfg.instructions.clone(),
-        temperature: ctx.g.temperature,
-        max_tokens,
-        skip_safety_guards: false,
-        shutdown: Some(ctx.shutdown.clone()),
-        ..Default::default()
-    };
+    let opts = file_run_options(ctx, None, None, context, max_tokens);
     let report = ops::run_in_memory_job(&client, &job, original, &opts).await;
     Ok(print_report(ctx, &report, OutputMode::StdinFilter))
 }
@@ -5994,5 +6001,76 @@ mod tests {
             "meta-llama/Llama-3.1-8B",
             &["llama".into(), "70b".into()]
         ));
+    }
+
+    #[test]
+    fn file_run_options_without_undo_or_verify_preserves_defaults() {
+        let cli = Cli::try_parse_from([
+            "mercury",
+            "--dry-run",
+            "-j",
+            "3",
+            "--temperature",
+            "0.25",
+            "providers",
+        ])
+        .unwrap();
+        let mut cfg = Config::from_file(config::ConfigFile::default(), Vec::new()).unwrap();
+        cfg.instructions = Some("follow repo conventions".into());
+        let (_tx, shutdown) = tokio::sync::watch::channel(None);
+        let ctx = Ctx {
+            cfg,
+            g: cli.global,
+            shutdown,
+        };
+        let context = vec![("ctx.rs".into(), "fn helper() {}".into())];
+
+        let opts = file_run_options(&ctx, None, None, context.clone(), Some(512));
+
+        assert!(opts.dry_run);
+        assert_eq!(opts.concurrency, 3);
+        assert_eq!(opts.context, context);
+        assert_eq!(
+            opts.instructions.as_deref(),
+            Some("follow repo conventions")
+        );
+        assert_eq!(opts.temperature, Some(0.25));
+        assert_eq!(opts.max_tokens, Some(512));
+        assert!(!opts.skip_safety_guards);
+        assert_eq!(opts.undo_command, None);
+        assert!(opts.shutdown.is_some());
+        assert!(!opts.write);
+        assert!(!opts.check_duplicates);
+        assert_eq!(opts.verify, None);
+        assert_eq!(opts.verify_timeout, Duration::ZERO);
+        assert_eq!(opts.verify_retries, 0);
+    }
+
+    #[test]
+    fn file_run_options_applies_undo_and_verify_overrides() {
+        let cli = Cli::try_parse_from(["mercury", "providers"]).unwrap();
+        let (_tx, shutdown) = tokio::sync::watch::channel(None);
+        let ctx = Ctx {
+            cfg: Config::from_file(config::ConfigFile::default(), Vec::new()).unwrap(),
+            g: cli.global,
+            shutdown,
+        };
+        let verify = VerifyOptions {
+            write: false,
+            verify: Some("cargo test".into()),
+            verify_timeout: Some(45),
+            verify_retries: 2,
+        };
+
+        let opts = file_run_options(&ctx, Some("fill"), Some(&verify), Vec::new(), None);
+
+        assert!(!opts.dry_run);
+        assert_eq!(opts.concurrency, ctx.concurrency());
+        assert_eq!(opts.undo_command.as_deref(), Some("fill"));
+        assert!(opts.shutdown.is_some());
+        assert!(opts.write);
+        assert_eq!(opts.verify.as_deref(), Some("cargo test"));
+        assert_eq!(opts.verify_timeout, Duration::from_secs(45));
+        assert_eq!(opts.verify_retries, 2);
     }
 }
