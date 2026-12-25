@@ -22884,8 +22884,22 @@ timeout_secs = 45
 fn config_set_and_unset_preserve_comments_create_dirs_respect_scopes_and_reject_invalid() {
     let root = tempfile::tempdir().unwrap();
     let global_path = root.path().join("nested").join("dir").join("global.toml");
-    let project_dir = root.path().join("workspace");
-    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir = {
+        let dir = root.path().join("workspace");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
     let project_path = project_dir.join(".mercury.toml");
 
     // `config set` creates missing parent directories for default global (MERCURY_CONFIG) target.
