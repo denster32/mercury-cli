@@ -242,7 +242,86 @@ fn tool_list() -> Value {
             "messages"
         ]
     });
-    let file_report_schema = json!({
+    fn with_error_info(mut schema: Value) -> Value {
+        schema["properties"]
+            .as_object_mut()
+            .expect("schema properties")
+            .extend([
+                ("error".into(), json!({"type": "string"})),
+                ("error_code".into(), json!({"type": "string"})),
+                ("retryable".into(), json!({"type": "boolean"})),
+                ("retry_after_ms".into(), json!({"type": "integer"})),
+                ("http_status".into(), json!({"type": "integer"})),
+                ("provider".into(), json!({"type": "string"})),
+            ]);
+        schema
+    }
+
+    fn insert_context_properties(
+        props: &mut serde_json::Map<String, Value>,
+        include_ignored_desc: &str,
+    ) {
+        props.extend([
+            ("context_files".into(), json!({"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."})),
+            ("context".into(), json!({"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."})),
+            ("include_ignored".into(), json!({"type": "boolean", "default": false, "description": include_ignored_desc})),
+        ]);
+    }
+
+    fn insert_sampling_properties(
+        props: &mut serde_json::Map<String, Value>,
+        max_tokens_desc: &str,
+        temperature_desc: &str,
+        profile_desc: &str,
+    ) {
+        props.extend([
+            (
+                "max_tokens".into(),
+                json!({"type": "integer", "description": max_tokens_desc}),
+            ),
+            (
+                "temperature".into(),
+                json!({"type": "number", "description": temperature_desc}),
+            ),
+            (
+                "profile".into(),
+                json!({"type": "string", "description": profile_desc}),
+            ),
+        ]);
+    }
+
+    fn insert_write_safety_properties(
+        props: &mut serde_json::Map<String, Value>,
+        verify_desc: &str,
+        require_clean_git_desc: &str,
+        no_undo_desc: &str,
+        dry_run_desc: &str,
+    ) {
+        props.extend([
+            ("write".into(), json!({"type": "boolean", "default": false})),
+            ("verify".into(), json!({"type": "string", "description": verify_desc})),
+            ("verify_timeout".into(), json!({"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."})),
+            ("require_clean_git".into(), json!({"type": "boolean", "default": false, "description": require_clean_git_desc})),
+            ("no_undo".into(), json!({"type": "boolean", "default": false, "description": no_undo_desc})),
+            ("dry_run".into(), json!({"type": "boolean", "default": false, "description": dry_run_desc})),
+        ]);
+    }
+
+    fn input_schema(
+        mut properties: Value,
+        required: &[&str],
+        extend: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) -> Value {
+        extend(properties.as_object_mut().expect("properties object"));
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties,
+            "required": required,
+        })
+    }
+
+    let file_report_schema = with_error_info(json!({
         "type": "object",
         "properties": {
             "path": {"type": "string"},
@@ -251,17 +330,11 @@ fn tool_list() -> Value {
             "written": {"type": "boolean"},
             "reverted": {"type": "boolean"},
             "diff": {"type": "string"},
-            "error": {"type": "string"},
-            "error_code": {"type": "string"},
-            "retryable": {"type": "boolean"},
-            "retry_after_ms": {"type": "integer"},
-            "http_status": {"type": "integer"},
-            "provider": {"type": "string"},
             "meta": meta_schema,
             "dry_run": dry_run_preview_schema
         },
         "required": ["path", "ok", "changed", "written"]
-    });
+    }));
     let run_report_schema = json!({
         "type": "object",
         "properties": {
@@ -274,20 +347,14 @@ fn tool_list() -> Value {
         },
         "required": ["ok", "files", "usage", "wall_ms"]
     });
-    let gen_schema = json!({
+    let gen_schema = with_error_info(json!({
         "type": "object",
         "properties": {
             "ok": {"type": "boolean"},
             "dry_run": {"type": "boolean"},
             "output": {"type": "string"},
             "truncated": {"type": "boolean"},
-            "error": {"type": "string"},
-            "error_code": {"type": "string"},
-            "retryable": {"type": "boolean"},
-            "retry_after_ms": {"type": "integer"},
-            "http_status": {"type": "integer"},
             "meta": meta_schema,
-            "provider": {"type": "string"},
             "model": {"type": "string"},
             "diffusion": {"type": "boolean"},
             "prompt_tokens": {"type": "integer"},
@@ -296,7 +363,24 @@ fn tool_list() -> Value {
             "messages": {"type": "array", "items": message_schema}
         },
         "required": ["ok"]
-    });
+    }));
+    let batch_item_schema = with_error_info(json!({
+        "type": "object",
+        "properties": {
+            "id": {},
+            "ok": {"type": "boolean"},
+            "path": {"type": "string"},
+            "changed": {"type": "boolean"},
+            "written": {"type": "boolean"},
+            "reverted": {"type": "boolean"},
+            "diff": {"type": "string"},
+            "output": {"type": "string"},
+            "truncated": {"type": "boolean"},
+            "meta": meta_schema,
+            "dry_run": dry_run_preview_schema
+        },
+        "required": ["id", "ok"]
+    }));
     let batch_schema = json!({
         "type": "object",
         "properties": {
@@ -304,29 +388,7 @@ fn tool_list() -> Value {
             "dry_run": {"type": "boolean"},
             "results": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {},
-                        "ok": {"type": "boolean"},
-                        "path": {"type": "string"},
-                        "changed": {"type": "boolean"},
-                        "written": {"type": "boolean"},
-                        "reverted": {"type": "boolean"},
-                        "diff": {"type": "string"},
-                        "output": {"type": "string"},
-                        "truncated": {"type": "boolean"},
-                        "error": {"type": "string"},
-                        "error_code": {"type": "string"},
-                        "retryable": {"type": "boolean"},
-                        "retry_after_ms": {"type": "integer"},
-                        "http_status": {"type": "integer"},
-                        "provider": {"type": "string"},
-                        "meta": meta_schema,
-                        "dry_run": dry_run_preview_schema
-                    },
-                    "required": ["id", "ok"]
-                }
+                "items": batch_item_schema
             },
             "verify": verify_schema
         },
@@ -444,6 +506,121 @@ fn tool_list() -> Value {
             ]
         })
     };
+    const TARGET_OR_CTX_IGNORED_DESC: &str = "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs.";
+    const TEMP_DESC: &str = "Optional sampling temperature override.";
+    const PROFILE_DESC: &str =
+        "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE].";
+    const FILE_VERIFY_DESC: &str =
+        "Shell command run after writing; non-zero exit reverts every file. Implies write=true.";
+    const FILE_CLEAN_GIT_DESC: &str = "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git).";
+    const FILE_NO_UNDO_DESC: &str =
+        "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo).";
+
+    let edit_input_schema = input_schema(
+        json!({
+            "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to edit (relative to the server's working directory)."},
+            "instruction": {"type": "string", "minLength": 1, "description": "Precise description of the change."},
+            "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
+            "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
+            "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
+            "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
+            "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
+            "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."}
+        }),
+        &["files", "instruction"],
+        |props| {
+            insert_context_properties(props, TARGET_OR_CTX_IGNORED_DESC);
+            insert_sampling_properties(
+                props,
+                "Maximum completion tokens per file for the edit.",
+                TEMP_DESC,
+                PROFILE_DESC,
+            );
+            insert_write_safety_properties(
+                props,
+                FILE_VERIFY_DESC,
+                FILE_CLEAN_GIT_DESC,
+                FILE_NO_UNDO_DESC,
+                "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+            );
+        },
+    );
+    let fill_input_schema = input_schema(
+        json!({
+            "file": {"type": "string", "minLength": 1, "description": "Single file path, directory, or glob pattern to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
+            "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
+            "hint": {"type": "string"},
+            "marker": {"type": "string", "default": "MERCURY:FILL"},
+            "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
+            "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."}
+        }),
+        &[],
+        |props| {
+            insert_context_properties(props, TARGET_OR_CTX_IGNORED_DESC);
+            insert_sampling_properties(
+                props,
+                "Maximum completion tokens per hole for the fill.",
+                TEMP_DESC,
+                PROFILE_DESC,
+            );
+            insert_write_safety_properties(
+                props,
+                FILE_VERIFY_DESC,
+                FILE_CLEAN_GIT_DESC,
+                FILE_NO_UNDO_DESC,
+                "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+            );
+        },
+    );
+    let generate_input_schema = input_schema(
+        json!({
+            "prompt": {"type": "string", "minLength": 1},
+            "system": {"type": "string"},
+            "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
+            "code_only": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code)."},
+            "code": {"type": "boolean", "default": false, "description": "Alias for code_only: return only the code from the first fenced block (conflicts with schema)."},
+            "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only / code)."},
+            "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model."}
+        }),
+        &["prompt"],
+        |props| {
+            insert_context_properties(
+                props,
+                "Include .gitignore-ignored and hidden files when expanding context_files directories or globs.",
+            );
+            insert_sampling_properties(
+                props,
+                "Maximum completion tokens.",
+                TEMP_DESC,
+                PROFILE_DESC,
+            );
+        },
+    );
+    let batch_input_schema = input_schema(
+        json!({
+            "jobs": {"type": "array", "minItems": 1, "items": batch_jobs_items_schema},
+            "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
+            "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
+            "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."}
+        }),
+        &["jobs"],
+        |props| {
+            insert_sampling_properties(
+                props,
+                "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens).",
+                "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature).",
+                "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile).",
+            );
+            insert_write_safety_properties(
+                props,
+                "Shell command run after writing; non-zero exit reverts every written file. Implies write=true.",
+                "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git).",
+                "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo).",
+                "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify.",
+            );
+        },
+    );
+
     json!([
         {
             "name": "mercury_edit",
@@ -454,33 +631,7 @@ fn tool_list() -> Value {
     and cheaply. Set write=true to apply; add verify (a shell command such as `cargo check`) to \
     roll back all files automatically if it fails (implies write=true).",
             "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to edit (relative to the server's working directory)."},
-                    "instruction": {"type": "string", "minLength": 1, "description": "Precise description of the change."},
-                    "lines": {"type": "string", "description": "Optional 1-based inclusive START:END range; only that region is rewritten (cheaper and safer for big files)."},
-                    "regex": {"type": "string", "description": "Optional regular expression; rewrites the lines enclosing the unique match (conflicts with lines and symbol)."},
-                    "symbol": {"type": "string", "description": "Optional symbol name (function, struct, class, etc.); rewrites its declaration block (conflicts with lines and regex)."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per file for the edit."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": ["files", "instruction"]
-            },
+            "inputSchema": edit_input_schema,
             "outputSchema": run_report_schema
         },
         {
@@ -492,31 +643,7 @@ fn tool_list() -> Value {
     Set write=true to apply; add verify (a shell command such as `cargo check`) to roll back \
     all files automatically if it fails (implies write=true).",
             "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "file": {"type": "string", "minLength": 1, "description": "Single file path, directory, or glob pattern to fill (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "files": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "File paths, directories, or glob patterns to fill in parallel (relative to the server's working directory; pass either `file` or `files`, not both)."},
-                    "hint": {"type": "string"},
-                    "marker": {"type": "string", "default": "MERCURY:FILL"},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens per hole for the fill."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
-                },
-                "required": []
-            },
+            "inputSchema": fill_input_schema,
             "outputSchema": run_report_schema
         },
         {
@@ -524,26 +651,7 @@ fn tool_list() -> Value {
             "description": "Generate text or code with a fast, cheap diffusion LLM worker \
     (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning.",
             "annotations": read_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "prompt": {"type": "string", "minLength": 1},
-                    "system": {"type": "string"},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
-                    "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
-                    "context": {"type": "array", "items": {"type": "string"}, "description": "Alias for context_files: read-only reference files, directories, or glob patterns to include."},
-                    "include_ignored": {"type": "boolean", "default": false, "description": "Include .gitignore-ignored and hidden files when expanding context_files directories or globs."},
-                    "code_only": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code)."},
-                    "code": {"type": "boolean", "default": false, "description": "Alias for code_only: return only the code from the first fenced block (conflicts with schema)."},
-                    "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only / code)."},
-                    "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
-                    "temperature": {"type": "number", "description": "Optional sampling temperature override."},
-                    "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model."}
-                },
-                "required": ["prompt"]
-            },
+            "inputSchema": generate_input_schema,
             "outputSchema": gen_schema
         },
         {
@@ -552,26 +660,7 @@ fn tool_list() -> Value {
     object like {\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"...\"}, \
     {\"op\":\"fill\",\"file\":\"b.rs\"} or {\"op\":\"gen\",\"prompt\":\"...\"}.",
             "annotations": write_annotations,
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "jobs": {"type": "array", "minItems": 1, "items": batch_jobs_items_schema},
-                    "max_tokens": {"type": "integer", "description": "Optional default maximum completion tokens for jobs in this batch (overridden by a per-job max_tokens)."},
-                    "temperature": {"type": "number", "description": "Optional default sampling temperature for jobs in this batch (overridden by a per-job temperature)."},
-                    "write": {"type": "boolean", "default": false},
-                    "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
-                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
-                    "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
-                    "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
-                    "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
-                    "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
-                    "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git)."},
-                    "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
-                },
-                "required": ["jobs"]
-            },
+            "inputSchema": batch_input_schema,
             "outputSchema": batch_schema
         },
         {
@@ -1048,6 +1137,88 @@ async fn generate_with_progress(
     Ok(r)
 }
 
+struct WriteSafetyArgs<'a> {
+    overrides: &'a ExecOverrides,
+    verify: &'a VerifyOptions,
+    require_clean_git: bool,
+    no_undo: bool,
+    dry_run: bool,
+}
+
+struct WriteSafetySetup<'a> {
+    client: Client,
+    base: &'a RunOptions,
+    overrides: &'a ExecOverrides,
+    verify: &'a VerifyOptions,
+    dry_run: bool,
+    write: bool,
+    require_clean_git: bool,
+    record_undo: bool,
+}
+
+struct PreparedWriteRun {
+    client: Client,
+    opts: RunOptions,
+    _guard: Option<LockGuard>,
+    normalized_paths: Option<Vec<PathBuf>>,
+}
+
+impl<'a> WriteSafetySetup<'a> {
+    fn resolve(
+        client: &Client,
+        base: &'a RunOptions,
+        args: WriteSafetyArgs<'a>,
+    ) -> std::result::Result<Self, McpError> {
+        let client = client
+            .with_optional_profile(args.overrides.profile.as_deref())
+            .map_err(classify_mcp_error)?;
+        Ok(Self {
+            client,
+            base,
+            overrides: args.overrides,
+            verify: args.verify,
+            dry_run: base.dry_run || args.dry_run,
+            write: args.verify.effective_write(),
+            require_clean_git: args.require_clean_git || base.require_clean_git,
+            record_undo: !args.no_undo && base.undo,
+        })
+    }
+
+    fn will_write(&self) -> bool {
+        self.write && !self.dry_run
+    }
+
+    async fn prepare(
+        self,
+        locks: &WorkspaceLocks,
+        target_paths: &[PathBuf],
+        undo_command: &str,
+    ) -> std::result::Result<PreparedWriteRun, McpError> {
+        let will_write = self.will_write();
+        let (guard, normalized_paths) = if will_write {
+            locks
+                .acquire(self.verify.verify.is_some(), target_paths)
+                .await
+        } else {
+            (None, None)
+        };
+        if will_write && self.require_clean_git {
+            undo::check_clean_git(target_paths)
+                .await
+                .map_err(McpError::ToolExecution)?;
+        }
+        let mut opts = self.base.with_overrides(self.overrides, Some(self.verify));
+        opts.dry_run = self.dry_run;
+        opts.undo_command = (will_write && self.record_undo).then(|| undo_command.to_string());
+        Ok(PreparedWriteRun {
+            client: self.client,
+            opts,
+            _guard: guard,
+            normalized_paths,
+        })
+    }
+}
+
 struct FileToolExec<'a> {
     context_files: &'a [PathBuf],
     include_ignored: bool,
@@ -1067,13 +1238,17 @@ async fn run_file_tool(
     exec: FileToolExec<'_>,
     task: FileTask,
 ) -> std::result::Result<(Value, bool), McpError> {
-    let client = client
-        .with_optional_profile(exec.overrides.profile.as_deref())
-        .map_err(classify_mcp_error)?;
-    let dry_run = base.dry_run || exec.dry_run;
-    let write = exec.verify.effective_write();
-    let require_clean_git = exec.require_clean_git || base.require_clean_git;
-    let record_undo = !exec.no_undo && base.undo;
+    let setup = WriteSafetySetup::resolve(
+        client,
+        base,
+        WriteSafetyArgs {
+            overrides: exec.overrides,
+            verify: exec.verify,
+            require_clean_git: exec.require_clean_git,
+            no_undo: exec.no_undo,
+            dry_run: exec.dry_run,
+        },
+    )?;
     let context = ops::read_context_with_options(
         exec.context_files,
         ops::ContextOptions {
@@ -1082,20 +1257,12 @@ async fn run_file_tool(
     )
     .await
     .map_err(classify_mcp_error)?;
-    let (_guard, normalized_paths) = if write && !dry_run {
-        locks.acquire(exec.verify.verify.is_some(), &files).await
-    } else {
-        (None, None)
-    };
-    if write && !dry_run && require_clean_git {
-        undo::check_clean_git(&files)
-            .await
-            .map_err(McpError::ToolExecution)?;
-    }
     let command_kind = match &task {
         FileTask::Edit { .. } => "edit",
         FileTask::Fill { .. } => "fill",
     };
+    let mut prepared = setup.prepare(locks, &files, command_kind).await?;
+    prepared.opts.context = context;
     let jobs: Vec<FileJob> = files
         .into_iter()
         .map(|path| FileJob {
@@ -1103,15 +1270,11 @@ async fn run_file_tool(
             task: task.clone(),
         })
         .collect();
-    let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
-    opts.dry_run = dry_run;
-    opts.context = context;
-    opts.undo_command = (write && !dry_run && record_undo).then(|| command_kind.to_string());
     let report = ops::run_jobs_with_normalized(
-        &client,
+        &prepared.client,
         &jobs,
-        &opts,
-        normalized_paths.as_deref(),
+        &prepared.opts,
+        prepared.normalized_paths.as_deref(),
         llm_permits.cloned(),
     )
     .await;
@@ -1318,17 +1481,21 @@ async fn call_tool(
                     "`jobs` must list at least one job"
                 )));
             }
-            let client = client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(classify_mcp_error)?;
-            let dry_run = base.dry_run || parsed.dry_run;
-            let write = parsed.verify.effective_write();
-            let require_clean_git = parsed.require_clean_git || base.require_clean_git;
-            let record_undo = !parsed.no_undo && base.undo;
+            let setup = WriteSafetySetup::resolve(
+                client,
+                base,
+                WriteSafetyArgs {
+                    overrides: &parsed.overrides,
+                    verify: &parsed.verify,
+                    require_clean_git: parsed.require_clean_git,
+                    no_undo: parsed.no_undo,
+                    dry_run: parsed.dry_run,
+                },
+            )?;
             let jobs = batch::parse_values(parsed.jobs)
                 .await
                 .map_err(classify_mcp_error)?;
-            let target_paths: Vec<PathBuf> = if write && !dry_run {
+            let target_paths: Vec<PathBuf> = if setup.will_write() {
                 jobs.iter()
                     .filter_map(|j| match j {
                         batch::Job::File { job, .. } => Some(job.path.clone()),
@@ -1338,37 +1505,23 @@ async fn call_tool(
             } else {
                 Vec::new()
             };
-            let (_guard, normalized_paths) = if write && !dry_run {
-                locks
-                    .acquire(parsed.verify.verify.is_some(), &target_paths)
-                    .await
-            } else {
-                (None, None)
-            };
-            if write && !dry_run && require_clean_git {
-                undo::check_clean_git(&target_paths)
-                    .await
-                    .map_err(McpError::ToolExecution)?;
-            }
-            let mut opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
-            opts.dry_run = dry_run;
+            let mut prepared = setup.prepare(locks, &target_paths, "batch").await?;
             if parsed.no_instructions {
-                opts.instructions = None;
+                prepared.opts.instructions = None;
             }
-            opts.skip_safety_guards = parsed.skip_safety_guards;
-            opts.fail_fast = base.fail_fast || parsed.fail_fast;
-            opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
+            prepared.opts.skip_safety_guards = parsed.skip_safety_guards;
+            prepared.opts.fail_fast = base.fail_fast || parsed.fail_fast;
             let report = batch::run_with_report_and_normalized(
-                &client,
+                &prepared.client,
                 jobs,
-                &opts,
-                normalized_paths.as_deref(),
+                &prepared.opts,
+                prepared.normalized_paths.as_deref(),
                 "skipped due to fail_fast",
                 llm_permits.cloned(),
             )
             .await;
             report
-                .to_json_envelope(dry_run)
+                .to_json_envelope(prepared.opts.dry_run)
                 .map_err(McpError::ToolExecution)
         }
         "mercury_undo" => {
@@ -4262,5 +4415,326 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reply["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn write_safety_error_classification_order_and_dry_run_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_status = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(dir.path())
+            .output()
+            .expect("git init");
+        assert!(
+            git_status.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&git_status.stderr)
+        );
+
+        let file = dir.path().join("dirty.rs");
+        std::fs::write(&file, "fn main() {}\n// MERCURY:FILL\n").unwrap();
+        let file_str = file.to_string_lossy().into_owned();
+
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+
+        // 1. Profile error (InvalidParams / -32602) takes precedence over locks and clean-git check.
+        let excl = locks.acquire_exclusive().await;
+        for (i, (name, arguments)) in [
+            (
+                "mercury_edit",
+                json!({
+                    "files": [file_str],
+                    "instruction": "noop",
+                    "profile": "no_such_profile",
+                    "write": true,
+                    "require_clean_git": true
+                }),
+            ),
+            (
+                "mercury_fill",
+                json!({
+                    "file": file_str,
+                    "profile": "no_such_profile",
+                    "write": true,
+                    "require_clean_git": true
+                }),
+            ),
+            (
+                "mercury_batch",
+                json!({
+                    "jobs": [{ "op": "edit", "file": file_str, "instruction": "noop" }],
+                    "profile": "no_such_profile",
+                    "write": true,
+                    "require_clean_git": true
+                }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = tokio::time::timeout(
+                Duration::from_millis(200),
+                handle_with_locks(
+                    &client,
+                    &base,
+                    &locks,
+                    None,
+                    None,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": i + 1,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": arguments }
+                    }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} blocked on lock instead of failing profile check"))
+            .unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
+            let msg = reply["error"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.to_lowercase().contains("unknown profile"),
+                "{name}: expected unknown profile error, got `{msg}`"
+            );
+        }
+
+        // 2. dry_run=true bypasses workspace locks and clean-git checks even when write=true.
+        for (i, (name, arguments)) in [
+            (
+                "mercury_edit",
+                json!({
+                    "files": [file_str],
+                    "instruction": "noop",
+                    "write": true,
+                    "require_clean_git": true,
+                    "dry_run": true
+                }),
+            ),
+            (
+                "mercury_fill",
+                json!({
+                    "file": file_str,
+                    "write": true,
+                    "require_clean_git": true,
+                    "dry_run": true
+                }),
+            ),
+            (
+                "mercury_batch",
+                json!({
+                    "jobs": [{ "op": "edit", "file": file_str, "instruction": "noop" }],
+                    "write": true,
+                    "require_clean_git": true,
+                    "dry_run": true
+                }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = tokio::time::timeout(
+                Duration::from_millis(200),
+                handle_with_locks(
+                    &client,
+                    &base,
+                    &locks,
+                    None,
+                    None,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 10 + i,
+                        "method": "tools/call",
+                        "params": { "name": name, "arguments": arguments }
+                    }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} dry_run blocked on workspace lock"))
+            .unwrap();
+            assert!(reply.get("error").is_none(), "{name}: {reply}");
+            assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+            assert_eq!(
+                reply["result"]["structuredContent"]["dry_run"], true,
+                "{name}: {reply}"
+            );
+        }
+        drop(excl);
+
+        // 3. With valid profile and write=true + require_clean_git=true on a dirty file,
+        // clean-git failure maps to ToolExecution (result.isError: true, not -32602).
+        for (i, (name, arguments)) in [
+            (
+                "mercury_edit",
+                json!({
+                    "files": [file_str],
+                    "instruction": "noop",
+                    "write": true,
+                    "require_clean_git": true
+                }),
+            ),
+            (
+                "mercury_fill",
+                json!({
+                    "file": file_str,
+                    "write": true,
+                    "require_clean_git": true
+                }),
+            ),
+            (
+                "mercury_batch",
+                json!({
+                    "jobs": [{ "op": "edit", "file": file_str, "instruction": "noop" }],
+                    "write": true,
+                    "require_clean_git": true
+                }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 20 + i,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(reply.get("error").is_none(), "{name}: {reply}");
+            assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        }
+    }
+
+    #[test]
+    fn tool_list_shared_schema_builders_preserve_exact_fields() {
+        let tools_val = tool_list();
+        let tools = tools_val.as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "mercury_edit",
+                "mercury_fill",
+                "mercury_generate",
+                "mercury_batch",
+                "mercury_undo",
+            ]
+        );
+
+        let tool_by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+
+        // Every output schema carrying ErrorInfo must declare all six fields with exact types.
+        let expected_error_fields = [
+            ("error", "string"),
+            ("error_code", "string"),
+            ("retryable", "boolean"),
+            ("retry_after_ms", "integer"),
+            ("http_status", "integer"),
+            ("provider", "string"),
+        ];
+        for (label, props) in [
+            (
+                "mercury_edit.files.items",
+                &tool_by_name("mercury_edit")["outputSchema"]["properties"]["files"]["items"]
+                    ["properties"],
+            ),
+            (
+                "mercury_fill.files.items",
+                &tool_by_name("mercury_fill")["outputSchema"]["properties"]["files"]["items"]
+                    ["properties"],
+            ),
+            (
+                "mercury_generate",
+                &tool_by_name("mercury_generate")["outputSchema"]["properties"],
+            ),
+            (
+                "mercury_batch.results.items",
+                &tool_by_name("mercury_batch")["outputSchema"]["properties"]["results"]["items"]
+                    ["properties"],
+            ),
+        ] {
+            for (field, ty) in expected_error_fields {
+                assert_eq!(
+                    props[field]["type"], ty,
+                    "{label}.{field} must have type {ty}"
+                );
+            }
+        }
+
+        // Verify shared context properties and tool-specific include_ignored descriptions.
+        for (name, expected_ignored_desc) in [
+            (
+                "mercury_edit",
+                "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs.",
+            ),
+            (
+                "mercury_fill",
+                "Include .gitignore-ignored and hidden files when expanding target or context_files directories or globs.",
+            ),
+            (
+                "mercury_generate",
+                "Include .gitignore-ignored and hidden files when expanding context_files directories or globs.",
+            ),
+        ] {
+            let props = &tool_by_name(name)["inputSchema"]["properties"];
+            assert_eq!(props["context_files"]["type"], "array");
+            assert_eq!(props["context"]["type"], "array");
+            assert_eq!(props["include_ignored"]["default"], false);
+            assert_eq!(props["include_ignored"]["description"], expected_ignored_desc);
+        }
+
+        // Verify shared write-safety properties and tool-specific descriptions across write tools.
+        for (name, verify_desc, clean_git_desc, no_undo_desc, dry_run_desc) in [
+            (
+                "mercury_edit",
+                "Shell command run after writing; non-zero exit reverts every file. Implies write=true.",
+                "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git).",
+                "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo).",
+                "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+            ),
+            (
+                "mercury_fill",
+                "Shell command run after writing; non-zero exit reverts every file. Implies write=true.",
+                "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git).",
+                "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo).",
+                "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify.",
+            ),
+            (
+                "mercury_batch",
+                "Shell command run after writing; non-zero exit reverts every written file. Implies write=true.",
+                "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git).",
+                "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo).",
+                "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify.",
+            ),
+        ] {
+            let props = &tool_by_name(name)["inputSchema"]["properties"];
+            assert_eq!(props["write"], json!({"type": "boolean", "default": false}));
+            assert_eq!(props["verify"]["description"], verify_desc);
+            assert_eq!(
+                props["verify_timeout"]["default"],
+                ops::DEFAULT_VERIFY_TIMEOUT_SECS
+            );
+            assert_eq!(props["require_clean_git"]["default"], false);
+            assert_eq!(props["require_clean_git"]["description"], clean_git_desc);
+            assert_eq!(props["no_undo"]["default"], false);
+            assert_eq!(props["no_undo"]["description"], no_undo_desc);
+            assert_eq!(props["dry_run"]["default"], false);
+            assert_eq!(props["dry_run"]["description"], dry_run_desc);
+        }
     }
 }
