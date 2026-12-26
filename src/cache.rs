@@ -16,7 +16,7 @@ use tokio::sync::OnceCell;
 
 use crate::config::Provider;
 use crate::ops;
-use crate::provider::{redact_secret, ChatOptions, Completion, Message};
+use crate::provider::{redact_secrets, ChatOptions, Completion, Message};
 
 /// On-disk cache entry format version. Bump when the entry schema or key layout changes.
 pub const CACHE_VERSION: u32 = 1;
@@ -324,9 +324,14 @@ pub fn compute_cache_key_with_api_key(
     profile: Option<&str>,
     client_extra: &Map<String, Value>,
 ) -> String {
-    let base_url = redact_secret(
+    let mut secrets = Vec::new();
+    if let Some(key) = api_key {
+        secrets.push(key.to_string());
+    }
+    secrets.extend(provider.header_secret_values());
+    let base_url = redact_secrets(
         crate::config::redact_url(provider.base_url.trim_end_matches('/')),
-        api_key,
+        &secrets,
     );
 
     let mut merged_extra = BTreeMap::<String, Value>::new();
@@ -632,6 +637,38 @@ mod tests {
         extra.insert("steps".into(), json!(32));
         let k4 = compute_cache_key("stub", &p1, &msgs, &opts2, None, &extra);
         assert_ne!(k1, k4, "extra field must alter cache key");
+    }
+
+    #[test]
+    fn cache_key_redacts_custom_header_secrets_in_base_url() {
+        let mut p1 =
+            stub_provider("https://gateway.example.com/tok-gw-alpha-1111/tok-bearer-alpha-2222/v1");
+        p1.model = "llada-2".into();
+        p1.headers
+            .insert("X-Gateway-Token".into(), "tok-gw-alpha-1111".into());
+        p1.headers.insert(
+            "X-Proxy-Authorization".into(),
+            "Bearer tok-bearer-alpha-2222".into(),
+        );
+
+        let mut p2 =
+            stub_provider("https://gateway.example.com/tok-gw-beta-3333/tok-bearer-beta-4444/v1");
+        p2.model = "llada-2".into();
+        p2.headers
+            .insert("X-Gateway-Token".into(), "tok-gw-beta-3333".into());
+        p2.headers.insert(
+            "X-Proxy-Authorization".into(),
+            "Bearer tok-bearer-beta-4444".into(),
+        );
+
+        let msgs = [Message::user("hello")];
+        let opts = ChatOptions::default();
+        let k1 = compute_cache_key("stub", &p1, &msgs, &opts, None, &Map::new());
+        let k2 = compute_cache_key("stub", &p2, &msgs, &opts, None, &Map::new());
+        assert_eq!(
+            k1, k2,
+            "custom header secrets embedded in base_url must normalize identically"
+        );
     }
 
     #[tokio::test]

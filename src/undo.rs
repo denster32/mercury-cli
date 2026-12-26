@@ -36,14 +36,18 @@ impl UndoError {
 }
 
 /// One file recorded in a pre-write undo snapshot.
+///
+/// `original` is `Some(text)` when the file existed before the write and `None`
+/// when mercury created a brand-new file (so undo removes it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoFileEntry {
     pub path: PathBuf,
-    pub original: String,
+    #[serde(default)]
+    pub original: Option<String>,
     pub post_write_hash: String,
 }
 
-/// Persisted pre-write snapshot for a single `edit`, `fill`, or `batch` write run.
+/// Persisted pre-write snapshot for a single `edit`, `fill`, `batch`, or `gen` write run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoSnapshot {
     pub version: u32,
@@ -63,6 +67,37 @@ pub struct UndoReport {
     pub command: String,
     pub timestamp: String,
     pub restored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+/// Summary of a git commit created by `--auto-commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommitReport {
+    pub hash: String,
+    pub message: String,
+}
+
+const MAX_COMMIT_SUBJECT_CHARS: usize = 72;
+
+/// Build a deterministic git commit subject line capped at 72 characters.
+pub fn build_commit_message(command: &str, detail: Option<&str>, written_count: usize) -> String {
+    let summary = detail
+        .and_then(|raw| raw.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if written_count == 1 {
+                "update 1 file".to_string()
+            } else {
+                format!("update {written_count} files")
+            }
+        });
+    let full = format!("mercury {command}: {summary}");
+    if full.chars().count() <= MAX_COMMIT_SUBJECT_CHARS {
+        return full;
+    }
+    let truncated: String = full.chars().take(MAX_COMMIT_SUBJECT_CHARS - 3).collect();
+    format!("{}...", truncated.trim_end())
 }
 
 /// Deterministic 128-bit FNV-1a hash formatted as `fnv1a128:<32-hex>`.
@@ -221,23 +256,41 @@ pub async fn restore_latest(
         }
     }
 
-    let restored: Vec<String> = snapshot
-        .files
-        .iter()
-        .map(|f| f.path.display().to_string())
-        .collect();
+    let mut restored = Vec::new();
+    let mut removed = Vec::new();
+    for entry in &snapshot.files {
+        let display = entry.path.display().to_string();
+        if entry.original.is_some() {
+            restored.push(display);
+        } else {
+            removed.push(display);
+        }
+    }
 
     if !dry_run {
-        let items: Vec<(&Path, &str)> = snapshot
+        let mut errors = Vec::new();
+        let to_restore: Vec<&UndoFileEntry> = snapshot
             .files
             .iter()
-            .map(|f| (f.path.as_path(), f.original.as_str()))
+            .filter(|f| f.original.is_some())
             .collect();
-        let results = ops::write_atomic_many(&items, concurrency).await;
-        let mut errors = Vec::new();
-        for (entry, res) in snapshot.files.iter().zip(results) {
-            if let Err(e) = res {
-                errors.push(format!("{}: {e:#}", entry.path.display()));
+        if !to_restore.is_empty() {
+            let items: Vec<(&Path, &str)> = to_restore
+                .iter()
+                .filter_map(|f| f.original.as_deref().map(|orig| (f.path.as_path(), orig)))
+                .collect();
+            let results = ops::write_atomic_many(&items, concurrency).await;
+            for (entry, res) in to_restore.iter().zip(results) {
+                if let Err(e) = res {
+                    errors.push(format!("{}: {e:#}", entry.path.display()));
+                }
+            }
+        }
+        for entry in snapshot.files.iter().filter(|f| f.original.is_none()) {
+            match tokio::fs::remove_file(&entry.path).await {
+                Ok(()) => {}
+                Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e:#}", entry.path.display())),
             }
         }
         if !errors.is_empty() {
@@ -259,6 +312,7 @@ pub async fn restore_latest(
         command: snapshot.command,
         timestamp: snapshot.timestamp,
         restored,
+        removed,
     })
 }
 
@@ -310,6 +364,97 @@ pub async fn check_clean_git(targets: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+fn git_output_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("exited with {}", output.status)
+}
+
+async fn auto_commit_files_in(
+    cwd: Option<&Path>,
+    paths: &[PathBuf],
+    message: &str,
+) -> Result<CommitReport> {
+    if paths.is_empty() {
+        bail!("auto-commit failed: no written files to commit");
+    }
+
+    let mut add_cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        add_cmd.current_dir(dir);
+    }
+    let add_out = add_cmd
+        .arg("add")
+        .arg("--")
+        .args(paths)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("auto-commit failed to run `git add`")?;
+    if !add_out.status.success() {
+        bail!(
+            "auto-commit failed (`git add`): {}",
+            git_output_detail(&add_out)
+        );
+    }
+
+    let mut commit_cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        commit_cmd.current_dir(dir);
+    }
+    let commit_out = commit_cmd
+        .arg("commit")
+        .arg("--only")
+        .arg("-m")
+        .arg(message)
+        .arg("--")
+        .args(paths)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("auto-commit failed to run `git commit`")?;
+    if !commit_out.status.success() {
+        bail!(
+            "auto-commit failed (`git commit`): {}",
+            git_output_detail(&commit_out)
+        );
+    }
+
+    let mut rev_cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        rev_cmd.current_dir(dir);
+    }
+    let rev_out = rev_cmd
+        .args(["rev-parse", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("auto-commit failed to run `git rev-parse HEAD`")?;
+    if !rev_out.status.success() {
+        bail!(
+            "auto-commit failed (`git rev-parse HEAD`): {}",
+            git_output_detail(&rev_out)
+        );
+    }
+    let hash = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+    Ok(CommitReport {
+        hash,
+        message: message.to_string(),
+    })
+}
+
+/// Stage and commit only the exact `paths` written by Mercury, leaving
+/// unrelated staged and unstaged changes untouched.
+pub async fn auto_commit_files(paths: &[PathBuf], message: &str) -> Result<CommitReport> {
+    auto_commit_files_in(None, paths, message).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,7 +497,7 @@ mod tests {
             "edit",
             vec![UndoFileEntry {
                 path: file.clone(),
-                original: "fn before() {}\n".to_string(),
+                original: Some("fn before() {}\n".to_string()),
                 post_write_hash: content_hash(b"fn after() {}\n"),
             }],
         )
@@ -397,7 +542,7 @@ mod tests {
                 "edit",
                 vec![UndoFileEntry {
                     path: file.clone(),
-                    original: format!("v{i}\n"),
+                    original: Some(format!("v{i}\n")),
                     post_write_hash: content_hash(b"fn before() {}\n"),
                 }],
             )
@@ -407,5 +552,190 @@ mod tests {
         let ws_dir = workspace_undo_dir(state_dir.path(), work_dir.path());
         let remaining = list_snapshot_files(&ws_dir).await.unwrap();
         assert_eq!(remaining.len(), MAX_SNAPSHOTS_PER_WORKSPACE);
+    }
+
+    #[test]
+    fn build_commit_message_formats_and_caps_at_72_chars() {
+        assert_eq!(
+            build_commit_message("edit", Some("  rename foo to bar\nsecond line"), 1),
+            "mercury edit: rename foo to bar"
+        );
+        assert_eq!(
+            build_commit_message("fill", Some("\n\n  validate input  \n"), 2),
+            "mercury fill: validate input"
+        );
+        assert_eq!(
+            build_commit_message("fill", None, 1),
+            "mercury fill: update 1 file"
+        );
+        assert_eq!(
+            build_commit_message("batch", Some("   "), 3),
+            "mercury batch: update 3 files"
+        );
+        let long = "a".repeat(100);
+        let capped = build_commit_message("edit", Some(&long), 1);
+        assert!(capped.chars().count() <= 72);
+        assert!(capped.ends_with("..."));
+    }
+
+    #[tokio::test]
+    async fn auto_commit_files_commits_only_targets_and_preserves_unrelated_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("a.rs"), "fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.path().join("staged.rs"), "fn s() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.path().join("unstaged.rs"), "fn u() -> i32 { 1 }\n").unwrap();
+        run_git(&["add", "a.rs", "staged.rs", "unstaged.rs"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(dir.path().join("staged.rs"), "fn s() -> i32 { 2 }\n").unwrap();
+        run_git(&["add", "staged.rs"]);
+        std::fs::write(dir.path().join("unstaged.rs"), "fn u() -> i32 { 2 }\n").unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() -> i32 { 2 }\n").unwrap();
+
+        let report = auto_commit_files_in(
+            Some(dir.path()),
+            &[PathBuf::from("a.rs")],
+            "mercury edit: return 2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.message, "mercury edit: return 2");
+        assert_eq!(report.hash.len(), 40);
+
+        let show = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["show", "--name-only", "--format=%s", "HEAD"])
+            .output()
+            .unwrap();
+        let show_str = String::from_utf8_lossy(&show.stdout);
+        assert!(show_str.contains("mercury edit: return 2"));
+        assert!(show_str.contains("a.rs"));
+        assert!(!show_str.contains("staged.rs"));
+        assert!(!show_str.contains("unstaged.rs"));
+
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        let status_str = String::from_utf8_lossy(&status.stdout);
+        assert!(status_str.contains("M  staged.rs"), "status: {status_str}");
+        assert!(
+            status_str.contains(" M unstaged.rs"),
+            "status: {status_str}"
+        );
+        assert!(!status_str.contains("a.rs"), "status: {status_str}");
+
+        // Outside a git repo returns an actionable error.
+        let non_git = tempfile::tempdir().unwrap();
+        std::fs::write(non_git.path().join("x.rs"), "fn x() {}\n").unwrap();
+        let err = auto_commit_files_in(Some(non_git.path()), &[PathBuf::from("x.rs")], "msg")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("auto-commit failed"));
+    }
+
+    #[tokio::test]
+    async fn v1_snapshot_deserializes_and_restores_without_regression() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let file = ops::normalize_target_path(&work_dir.path().join("legacy.rs"));
+        std::fs::write(&file, "fn after_v1() {}\n").unwrap();
+
+        let ws_dir = workspace_undo_dir(state_dir.path(), work_dir.path());
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "id": "00000000000000000001-deadbeef",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "workspace": work_dir.path().display().to_string(),
+            "command": "edit",
+            "files": [{
+                "path": file,
+                "original": "fn before_v1() {}\n",
+                "post_write_hash": content_hash(b"fn after_v1() {}\n"),
+            }]
+        });
+        std::fs::write(
+            ws_dir.join("00000000000000000001-deadbeef.json"),
+            serde_json::to_string_pretty(&v1_json).unwrap(),
+        )
+        .unwrap();
+
+        let report = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap();
+        assert_eq!(report.restored, vec![file.display().to_string()]);
+        assert!(report.removed.is_empty());
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert!(
+            serialized.get("removed").is_none(),
+            "empty removed array must be omitted from JSON: {serialized}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn before_v1() {}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_file_snapshot_removes_file_and_preserves_parent_dir() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let nested_dir = work_dir.path().join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let file = ops::normalize_target_path(&nested_dir.join("generated.txt"));
+        std::fs::write(&file, "generated content\n").unwrap();
+
+        let snap = save_snapshot(
+            state_dir.path(),
+            work_dir.path(),
+            "gen",
+            vec![UndoFileEntry {
+                path: file.clone(),
+                original: None,
+                post_write_hash: content_hash(b"generated content\n"),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap.command, "gen");
+
+        // Dry-run previews removal without deleting the file.
+        let dry = restore_latest(state_dir.path(), work_dir.path(), false, true, 4)
+            .await
+            .unwrap();
+        assert!(dry.restored.is_empty());
+        assert_eq!(dry.removed, vec![file.display().to_string()]);
+        assert!(file.exists());
+
+        // Drift detection refuses removal if the created file changed after gen.
+        std::fs::write(&file, "edited by user\n").unwrap();
+        let drift = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap_err();
+        let undo_err = drift.downcast_ref::<UndoError>().expect("UndoError::Drift");
+        assert_eq!(undo_err.error_code(), "undo_drift");
+        assert!(file.exists());
+
+        // --force removes the file while preserving its parent directory.
+        let forced = restore_latest(state_dir.path(), work_dir.path(), true, false, 4)
+            .await
+            .unwrap();
+        assert!(forced.restored.is_empty());
+        assert_eq!(forced.removed, vec![file.display().to_string()]);
+        assert!(!file.exists());
+        assert!(nested_dir.is_dir());
     }
 }
