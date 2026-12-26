@@ -23137,3 +23137,157 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn init_mcp_forwards_mercury_keys_file_and_skips_warning_when_key_store_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let xdg = dir.path().join("xdg");
+    let default_keys = xdg.join("mercury").join("keys.json");
+    std::fs::create_dir_all(default_keys.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        &default_keys,
+        r#"{"ZENMUX_API_KEY": "sk-stored-zenmux-1234"}"#,
+    )
+    .unwrap();
+
+    // 1. Default keys.json supplies a ready provider -> no unset warning even with no env vars.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_KEYS_FILE")
+        .args(["init", "--mcp", "claude"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        !stdout.contains("no provider environment variables were forwarded"),
+        "expected unset warning to be suppressed when keys.json has a valid key:\n{stdout}"
+    );
+
+    // 2. Custom MERCURY_KEYS_FILE is forwarded into the MCP host config as a literal path.
+    let custom_keys = dir.path().join("custom-keys.json");
+    std::fs::write(
+        &custom_keys,
+        r#"{"OPENROUTER_API_KEY": "sk-custom-or-5678"}"#,
+    )
+    .unwrap();
+    let custom_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("MERCURY_KEYS_FILE", &custom_keys)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("MERCURY_CONFIG")
+        .args(["init", "--mcp", "claude", "--force", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let report: Value = serde_json::from_slice(&custom_out.stdout).unwrap();
+    assert_eq!(report["env_keys"], json!(["MERCURY_KEYS_FILE"]));
+    let mcp_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"]["mercury"]["env"]["MERCURY_KEYS_FILE"],
+        custom_keys.display().to_string()
+    );
+
+    // 3. When neither env nor keys.json has credentials, warning recommends `mercury keys set`.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_home = empty_dir.path().join("home");
+    let empty_xdg = empty_dir.path().join("xdg");
+    std::fs::create_dir_all(&empty_home).unwrap();
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    let empty_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(empty_dir.path())
+        .env("HOME", &empty_home)
+        .env("USERPROFILE", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("MERCURY_LOCAL_MODEL")
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_KEYS_FILE")
+        .args(["init", "--mcp", "claude"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let empty_stdout = String::from_utf8(empty_out.stdout).unwrap();
+    assert!(empty_stdout.contains("no provider environment variables were forwarded"));
+    assert!(empty_stdout.contains("mercury keys set zenmux"));
+}
+
+#[test]
+fn doctor_json_includes_keys_file_when_present_and_providers_hints_keys_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), "default = \"auto\"\n");
+    let keys_file = dir.path().join("custom-keys.json");
+
+    // Without keys.json on disk, doctor --json omits keys_file.
+    let absent_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["doctor", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let absent_json: Value = serde_json::from_slice(&absent_out.stdout).unwrap();
+    assert!(
+        absent_json.get("keys_file").is_none(),
+        "keys_file should be omitted when missing: {absent_json}"
+    );
+
+    // With keys.json on disk, doctor --json includes keys_file.
+    std::fs::write(&keys_file, "{}\n").unwrap();
+    let present_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["doctor", "--json"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let present_json: Value = serde_json::from_slice(&present_out.stdout).unwrap();
+    assert_eq!(present_json["keys_file"], keys_file.display().to_string());
+
+    // `mercury providers` hints `mercury keys set` alongside `$VAR` for unready providers.
+    let prov_out = mercury(dir.path(), &cfg)
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .arg("providers")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let prov_text = String::from_utf8(prov_out.stdout).unwrap();
+    let zenmux_line = prov_text.lines().find(|l| l.starts_with("zenmux")).unwrap();
+    assert!(
+        zenmux_line.contains("no $ZENMUX_API_KEY")
+            && zenmux_line.contains("mercury keys set zenmux"),
+        "expected both $VAR and mercury keys set hint: {zenmux_line}"
+    );
+}

@@ -261,6 +261,7 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "m".into(),
             api_key_env: None,
+            api_key_source: None,
             structured_output_rejection: false,
             retry_after_ms,
         }
