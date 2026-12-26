@@ -905,17 +905,30 @@ pub fn validate_output_path(path: &Path) -> Result<()> {
 /// write to a unique exclusive temp file in the resolved target directory,
 /// sync, preserve permissions, then rename.
 pub async fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    write_atomic_inner(path, content, false).await
+    write_atomic_inner(path, content, false, true).await
 }
 
 /// Like [`write_atomic`], but on Unix enforces mode `0o600` (both when creating
 /// new files and when replacing existing files) before writing any bytes so
 /// secret-bearing configs are never world-readable.
 pub async fn write_atomic_private(path: &Path, content: &str) -> Result<()> {
-    write_atomic_inner(path, content, true).await
+    write_atomic_inner(path, content, true, true).await
 }
 
-async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result<()> {
+/// Like [`write_atomic_private`], but assumes the parent directory already
+/// exists instead of calling `create_dir_all` with default permissions.
+/// Callers that enforce `0o700` directory permissions can handle `NotFound`
+/// explicitly to recreate the parent directory privately.
+pub async fn write_atomic_private_in_existing_dir(path: &Path, content: &str) -> Result<()> {
+    write_atomic_inner(path, content, true, false).await
+}
+
+async fn write_atomic_inner(
+    path: &Path,
+    content: &str,
+    private: bool,
+    create_parent: bool,
+) -> Result<()> {
     let target = match tokio::fs::canonicalize(path).await {
         Ok(resolved) => resolved,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
@@ -935,9 +948,11 @@ async fn write_atomic_inner(path: &Path, content: &str, private: bool) -> Result
         .context("path has no file name")?
         .to_string_lossy();
 
-    tokio::fs::create_dir_all(dir)
-        .await
-        .with_context(|| format!("creating parent directory {}", dir.display()))?;
+    if create_parent {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .with_context(|| format!("creating parent directory {}", dir.display()))?;
+    }
 
     let (tmp_path, file) = create_unique_temp(dir, &name, private).await?;
     let mut guard = TempFileGuard::new(tmp_path);
