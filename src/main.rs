@@ -494,50 +494,95 @@ struct Ctx {
     shutdown: ops::ShutdownRx,
 }
 
+fn logging_enabled_for(cfg: &Config, g: &Global) -> bool {
+    !g.no_log && !config::no_log_env() && cfg.logging.enabled
+}
+
+fn cache_enabled_for(cfg: &Config, g: &Global) -> bool {
+    if g.no_cache {
+        false
+    } else if g.cache {
+        true
+    } else if let Some(env_val) = config::cache_env() {
+        env_val
+    } else {
+        cfg.cache.enabled
+    }
+}
+
+fn response_cache_for(cfg: &Config, g: &Global) -> Result<Option<Arc<ResponseCache>>> {
+    if !cache_enabled_for(cfg, g) || g.dry_run {
+        return Ok(None);
+    }
+    let Some(dir) = cfg.resolve_cache_dir()? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(ResponseCache::new(dir, cfg.cache.ttl_secs))))
+}
+
+fn logger_for(cfg: &Config, g: &Global, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
+    if !logging_enabled_for(cfg, g) {
+        return Ok(None);
+    }
+    let Some(path) = cfg.resolve_log_path()? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(RequestLogger::new(
+        path,
+        source,
+        cfg.logging.content,
+        cfg.logging.max_chars,
+        g.quiet,
+    ))))
+}
+
+fn build_client_with_http(
+    cfg: &Config,
+    g: &Global,
+    shutdown: &ops::ShutdownRx,
+    source: LogSource,
+    http: reqwest::Client,
+    extra: serde_json::Map<String, Value>,
+) -> Result<Client> {
+    let mut candidates = cfg.candidates(g.provider.as_deref())?;
+    for (_, p) in candidates.iter_mut() {
+        p.apply_model_override(g.model.as_deref());
+    }
+    let ledger = Ledger::new(g.max_cost.or(cfg.max_cost_usd));
+    let mut client = Client::new_with_http(http, candidates, ledger)
+        .with_logger(logger_for(cfg, g, source)?)
+        .with_cache(response_cache_for(cfg, g)?)
+        .with_shutdown(Some(shutdown.clone()));
+    client.extra = extra;
+    client.verbose = g.verbose;
+    client.with_optional_profile(g.profile.as_deref())
+}
+
+fn build_mcp_options(
+    cfg: &Config,
+    g: &Global,
+    verify_timeout: Duration,
+    shutdown: &ops::ShutdownRx,
+) -> RunOptions {
+    let concurrency = g.concurrency.unwrap_or(cfg.concurrency).max(1);
+    let mut base = mcp::default_options(concurrency);
+    base.dry_run = g.dry_run;
+    base.instructions = cfg.instructions.clone();
+    base.temperature = g.temperature;
+    base.verify_timeout = verify_timeout;
+    base.require_clean_git = cfg.require_clean_git;
+    base.undo = cfg.undo;
+    base.shutdown = Some(shutdown.clone());
+    base
+}
+
 impl Ctx {
     fn logging_enabled(&self) -> bool {
-        !self.g.no_log && !config::no_log_env() && self.cfg.logging.enabled
+        logging_enabled_for(&self.cfg, &self.g)
     }
 
     fn cache_enabled(&self) -> bool {
-        if self.g.no_cache {
-            false
-        } else if self.g.cache {
-            true
-        } else if let Some(env_val) = config::cache_env() {
-            env_val
-        } else {
-            self.cfg.cache.enabled
-        }
-    }
-
-    fn response_cache(&self) -> Result<Option<Arc<ResponseCache>>> {
-        if !self.cache_enabled() || self.g.dry_run {
-            return Ok(None);
-        }
-        let Some(dir) = self.cfg.resolve_cache_dir()? else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(ResponseCache::new(
-            dir,
-            self.cfg.cache.ttl_secs,
-        ))))
-    }
-
-    fn logger(&self, source: LogSource) -> Result<Option<Arc<RequestLogger>>> {
-        if !self.logging_enabled() {
-            return Ok(None);
-        }
-        let Some(path) = self.cfg.resolve_log_path()? else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(RequestLogger::new(
-            path,
-            source,
-            self.cfg.logging.content,
-            self.cfg.logging.max_chars,
-            self.g.quiet,
-        ))))
+        cache_enabled_for(&self.cfg, &self.g)
     }
 
     fn client(&self) -> Result<Client> {
@@ -546,18 +591,14 @@ impl Ctx {
 
     fn client_with_source(&self, source: LogSource) -> Result<Client> {
         let extra = parse_extra(&self.g.extra)?;
-        let mut candidates = self.cfg.candidates(self.g.provider.as_deref())?;
-        for (_, p) in candidates.iter_mut() {
-            p.apply_model_override(self.g.model.as_deref());
-        }
-        let ledger = Ledger::new(self.g.max_cost.or(self.cfg.max_cost_usd));
-        let mut client = Client::new(candidates, ledger)
-            .with_logger(self.logger(source)?)
-            .with_cache(self.response_cache()?)
-            .with_shutdown(Some(self.shutdown.clone()));
-        client.extra = extra;
-        client.verbose = self.g.verbose;
-        client.with_optional_profile(self.g.profile.as_deref())
+        build_client_with_http(
+            &self.cfg,
+            &self.g,
+            &self.shutdown,
+            source,
+            Client::default_http_client(),
+            extra,
+        )
     }
 
     fn concurrency(&self) -> usize {
@@ -1949,16 +1990,32 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             Ok(code)
         }
         Command::Mcp { timeout } => {
-            let client = ctx.client_with_source(LogSource::Mcp)?;
-            let mut base = mcp::default_options(ctx.concurrency());
-            base.dry_run = ctx.g.dry_run;
-            base.instructions = ctx.cfg.instructions.clone();
-            base.temperature = ctx.g.temperature;
-            base.verify_timeout = Duration::from_secs(timeout.verify_timeout);
-            base.require_clean_git = ctx.cfg.require_clean_git;
-            base.undo = ctx.cfg.undo;
-            base.shutdown = Some(ctx.shutdown.clone());
-            mcp::serve(client, base).await?;
+            let extra = parse_extra(&ctx.g.extra)?;
+            let verify_timeout = Duration::from_secs(timeout.verify_timeout);
+            let base = build_mcp_options(&ctx.cfg, &ctx.g, verify_timeout, &ctx.shutdown);
+            let explicit_config = ctx.g.config.clone();
+            let g = ctx.g;
+            let shutdown = ctx.shutdown;
+            let resolver = Arc::new(mcp::ReloadingClientResolver::new(
+                explicit_config,
+                Client::default_http_client(),
+                move |cfg, http| {
+                    let client = build_client_with_http(
+                        cfg,
+                        &g,
+                        &shutdown,
+                        LogSource::Mcp,
+                        http,
+                        extra.clone(),
+                    )?;
+                    let resolved_base = build_mcp_options(cfg, &g, verify_timeout, &shutdown);
+                    Ok(mcp::ResolvedClient {
+                        client,
+                        base: resolved_base,
+                    })
+                },
+            ));
+            mcp::serve(resolver, base).await?;
             Ok(exit::OK)
         }
         Command::Providers { models } => run_providers(&ctx, models).await,

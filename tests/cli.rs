@@ -23137,3 +23137,312 @@ api_key_env = "TEST_STUB_API_KEY"
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn mcp_starts_without_keys_and_reloads_keys_json_live() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let keys_file = home.path().join("keys.json");
+
+    let stub = Stub::start(|_, _| (200, reply("live-key-ok")));
+    std::fs::write(
+        dir.path().join(".mercury.toml"),
+        format!(
+            r#"default = "auto"
+fallback = ["stub"]
+[providers.stub]
+base_url = "{}"
+model = "stub-model"
+api_key_env = "MERCURY_TEST_LIVE_KEY"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("xdg-config"))
+        .env("XDG_STATE_HOME", home.path().join("xdg-state"))
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .env_remove("ZENMUX_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("MERCURY_TEST_LIVE_KEY")
+        .args(["-j", "1", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let _ = line_tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+
+    let send_and_recv = |stdin: &mut std::process::ChildStdin, msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        line_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected JSON-RPC reply from mercury mcp")
+    };
+
+    // 1. Handshake, ping, tools/list, and provider-free mercury_undo all work with zero keys.
+    let init = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "mercury");
+
+    let ping = send_and_recv(&mut stdin, json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    assert_eq!(ping["result"], json!({}));
+
+    let list = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+    );
+    assert!(list["result"]["tools"].as_array().unwrap().len() >= 5);
+
+    let undo = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mercury_undo","arguments":{"dry_run":true}}}),
+    );
+    assert_ne!(
+        undo["result"]["structuredContent"]["error_code"],
+        "provider_not_configured"
+    );
+
+    // 2. Provider-backed tool returns structured provider_not_configured error.
+    let unconfigured = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hello"}}}),
+    );
+    assert_eq!(unconfigured["result"]["isError"], true);
+    assert_eq!(
+        unconfigured["result"]["structuredContent"]["error_code"],
+        "provider_not_configured"
+    );
+    assert_eq!(
+        unconfigured["result"]["structuredContent"]["retryable"],
+        false
+    );
+    assert!(unconfigured["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("mercury keys set"));
+
+    // 3. Save a key via `mercury keys set` while `mercury mcp` is still running.
+    let mut keys_cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_mercury"));
+    keys_cmd
+        .current_dir(dir.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("xdg-config"))
+        .env("XDG_STATE_HOME", home.path().join("xdg-state"))
+        .env("MERCURY_KEYS_FILE", &keys_file)
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_TEST_LIVE_KEY")
+        .args(["keys", "set", "stub"])
+        .write_stdin("sk-live-reloaded-key\n")
+        .assert()
+        .success();
+
+    // 4. Next provider-backed tools/call succeeds immediately without restarting mercury mcp.
+    let ok = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"hello after key"}}}),
+    );
+    assert_eq!(ok["result"]["isError"], false, "reply: {ok}");
+    assert_eq!(ok["result"]["structuredContent"]["output"], "live-key-ok");
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    reader.join().unwrap();
+
+    let hdrs = stub.headers.lock().unwrap();
+    assert_eq!(hdrs.len(), 1);
+    assert_eq!(
+        hdrs[0].get("authorization").map(String::as_str),
+        Some("Bearer sk-live-reloaded-key")
+    );
+}
+
+#[test]
+fn mcp_reloads_project_config_live_and_recovers_from_invalid_toml() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project_cfg = dir.path().join(".mercury.toml");
+
+    let stub = Stub::start(|req, _| {
+        let model = req["model"].as_str().unwrap_or("");
+        let sys = req["messages"][0]["content"].as_str().unwrap_or("");
+        (200, reply(&format!("{model}|{sys}")))
+    });
+
+    std::fs::write(
+        &project_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+instructions = "instr-v1"
+[providers.stub]
+base_url = "{}"
+model = "model-v1"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let mut child = StdCommand::new(env!("CARGO_BIN_EXE_mercury"))
+        .current_dir(dir.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("xdg-config"))
+        .env("XDG_STATE_HOME", home.path().join("xdg-state"))
+        .env("MERCURY_KEYS_FILE", home.path().join("keys.json"))
+        .env_remove("MERCURY_CONFIG")
+        .env_remove("MERCURY_PROVIDER")
+        .env_remove("MERCURY_MODEL")
+        .env_remove("MERCURY_LOCAL_URL")
+        .args(["-j", "1", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.unwrap();
+            let _ = line_tx.send(serde_json::from_str::<Value>(&line).unwrap());
+        }
+    });
+
+    let send_and_recv = |stdin: &mut std::process::ChildStdin, msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        line_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected JSON-RPC reply from mercury mcp")
+    };
+
+    // 1. Initial call uses v1 model and instructions.
+    let r1 = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p1"}}}),
+    );
+    assert_eq!(r1["result"]["isError"], false, "r1: {r1}");
+    let out1 = r1["result"]["structuredContent"]["output"]
+        .as_str()
+        .unwrap();
+    assert!(out1.starts_with("model-v1|"), "unexpected out1: {out1}");
+    assert!(out1.contains("instr-v1"), "unexpected out1: {out1}");
+
+    // 2. Edit .mercury.toml live -> next call uses v2 model and instructions.
+    std::fs::write(
+        &project_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+instructions = "instr-v2-updated"
+[providers.stub]
+base_url = "{}"
+model = "model-v2-updated"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    let r2 = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p2"}}}),
+    );
+    assert_eq!(r2["result"]["isError"], false, "r2: {r2}");
+    let out2 = r2["result"]["structuredContent"]["output"]
+        .as_str()
+        .unwrap();
+    assert!(
+        out2.starts_with("model-v2-updated|"),
+        "unexpected out2: {out2}"
+    );
+    assert!(out2.contains("instr-v2-updated"), "unexpected out2: {out2}");
+
+    // 3. Save malformed TOML -> structured tool error without terminating server.
+    std::fs::write(&project_cfg, "[[malformed toml = ").unwrap();
+    let r3 = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p3"}}}),
+    );
+    assert_eq!(r3["result"]["isError"], true, "r3: {r3}");
+    assert_eq!(r3["result"]["structuredContent"]["ok"], false);
+    assert!(r3["result"]["structuredContent"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("parsing config"));
+
+    // Server stays connected and answers ping.
+    let ping = send_and_recv(&mut stdin, json!({"jsonrpc":"2.0","id":4,"method":"ping"}));
+    assert_eq!(ping["result"], json!({}));
+
+    // 4. Fix .mercury.toml -> next call succeeds with v3 settings.
+    std::fs::write(
+        &project_cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+instructions = "instr-v3-recovered"
+[providers.stub]
+base_url = "{}"
+model = "model-v3-recovered"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+    let r5 = send_and_recv(
+        &mut stdin,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mercury_generate","arguments":{"prompt":"p5"}}}),
+    );
+    assert_eq!(r5["result"]["isError"], false, "r5: {r5}");
+    let out5 = r5["result"]["structuredContent"]["output"]
+        .as_str()
+        .unwrap();
+    assert!(
+        out5.starts_with("model-v3-recovered|"),
+        "unexpected out5: {out5}"
+    );
+    assert!(
+        out5.contains("instr-v3-recovered"),
+        "unexpected out5: {out5}"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    reader.join().unwrap();
+}

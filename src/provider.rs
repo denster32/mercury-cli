@@ -993,12 +993,25 @@ impl Client {
         (Arc::from(keys), Arc::from(secrets))
     }
 
-    pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
-        let http = reqwest::Client::builder()
+    /// Build the default pooled HTTP client used by [`Client::new`].
+    pub fn default_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
-            .expect("building HTTP client");
+            .expect("building HTTP client")
+    }
+
+    pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
+        Self::new_with_http(Self::default_http_client(), candidates, ledger)
+    }
+
+    /// Build a client reusing an existing pooled `reqwest::Client`.
+    pub fn new_with_http(
+        http: reqwest::Client,
+        candidates: Vec<(String, Provider)>,
+        ledger: Arc<Ledger>,
+    ) -> Self {
         let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
         let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
@@ -1740,7 +1753,7 @@ impl Client {
             }
         }
         let err = match failed.len() {
-            0 => unreachable!("at least one candidate provider is always attempted"),
+            0 => ProviderError::AllFailed { attempts: vec![] },
             1 => failed.pop().expect("one failure").1,
             _ => ProviderError::AllFailed { attempts: failed },
         };
@@ -4914,5 +4927,19 @@ mod tests {
         };
         assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
         assert!(started2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn chat_inner_with_empty_candidates_returns_all_failed_without_panicking() {
+        let client = Client::new(vec![], Ledger::new(None));
+        let msgs = vec![Message::user("hello")];
+        let err = client
+            .chat(&msgs, &ChatOptions::default())
+            .await
+            .expect_err("empty candidate list must return an error");
+        match err {
+            ProviderError::AllFailed { attempts } => assert!(attempts.is_empty()),
+            other => panic!("expected ProviderError::AllFailed with empty attempts, got {other:?}"),
+        }
     }
 }
