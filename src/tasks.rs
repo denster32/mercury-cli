@@ -1102,28 +1102,36 @@ pub struct GenResult {
     pub meta: Meta,
 }
 
-fn canonicalize_context<'a>(
-    context: &'a [(String, String)],
-    exclude: &HashSet<PathBuf>,
-) -> Vec<(PathBuf, &'a (String, String))> {
-    let mut entries: Vec<(PathBuf, &'a (String, String))> = context
+pub(crate) fn context_refs(context: &[(String, String)]) -> Vec<(&str, &str)> {
+    context
         .iter()
-        .map(|entry| (ops::normalize_target_path(Path::new(&entry.0)), entry))
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect()
+}
+
+fn canonicalize_context<'a>(
+    context: &[(&'a str, &'a str)],
+    exclude: &HashSet<PathBuf>,
+) -> Vec<(PathBuf, (&'a str, &'a str))> {
+    let mut entries: Vec<(PathBuf, (&'a str, &'a str))> = context
+        .iter()
+        .copied()
+        .map(|entry| (ops::normalize_target_path(Path::new(entry.0)), entry))
         .filter(|(canon, _)| !exclude.contains(canon))
         .collect();
     entries.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1 .0.len().cmp(&b.1 .0.len()))
-            .then_with(|| a.1 .0.cmp(&b.1 .0))
+            .then_with(|| a.1 .0.cmp(b.1 .0))
     });
     entries.dedup_by(|a, b| a.0 == b.0);
     entries
 }
 
 fn ordered_context<'a>(
-    shared: &'a [(String, String)],
-    extra: &'a [(String, String)],
-) -> Vec<&'a (String, String)> {
+    shared: &[(&'a str, &'a str)],
+    extra: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
     let empty = HashSet::new();
     let shared_entries = canonicalize_context(shared, &empty);
     let seen: HashSet<PathBuf> = shared_entries.iter().map(|(c, _)| c.clone()).collect();
@@ -1343,15 +1351,17 @@ pub fn extract_and_validate_json(raw: &str, validator: &jsonschema::Validator) -
 }
 
 pub fn prepare_gen(req: &GenRequest) -> (Vec<Message>, ChatOptions) {
-    prepare_gen_with_shared(&[], req)
+    let context = context_refs(&req.context);
+    prepare_gen_with_context(req, &[], &context)
 }
 
-pub(crate) fn prepare_gen_with_shared(
-    shared_context: &[(String, String)],
+pub(crate) fn prepare_gen_with_context(
     req: &GenRequest,
+    shared_context: &[(&str, &str)],
+    context: &[(&str, &str)],
 ) -> (Vec<Message>, ChatOptions) {
     let mut user = String::new();
-    for (path, body) in ordered_context(shared_context, &req.context) {
+    for (path, body) in ordered_context(shared_context, context) {
         user.push_str(&format!("File `{path}`:\n```\n{body}\n```\n\n"));
     }
     user.push_str(&req.prompt);
@@ -1389,15 +1399,17 @@ pub(crate) fn prepare_gen_with_shared(
 }
 
 pub async fn generate(client: &Client, req: &GenRequest) -> Result<GenResult> {
-    generate_with_shared(client, &[], req).await
+    let context = context_refs(&req.context);
+    generate_with_context(client, req, &[], &context).await
 }
 
-pub(crate) async fn generate_with_shared(
+pub(crate) async fn generate_with_context(
     client: &Client,
-    shared_context: &[(String, String)],
     req: &GenRequest,
+    shared_context: &[(&str, &str)],
+    context: &[(&str, &str)],
 ) -> Result<GenResult> {
-    let (messages, opts) = prepare_gen_with_shared(shared_context, req);
+    let (messages, opts) = prepare_gen_with_context(req, shared_context, context);
     let c = client.chat(&messages, &opts).await?;
     let output = if let Some(schema) = &req.schema {
         if c.truncated() {
@@ -1694,13 +1706,11 @@ pub struct EditOutcome {
 
 #[cfg(test)]
 fn context_block(context: &[(String, String)]) -> String {
-    context_block_with_shared(&[], context)
+    let refs = context_refs(context);
+    context_block_with_shared(&[], &refs)
 }
 
-fn context_block_with_shared(
-    shared_context: &[(String, String)],
-    context: &[(String, String)],
-) -> String {
+fn context_block_with_shared(shared_context: &[(&str, &str)], context: &[(&str, &str)]) -> String {
     let mut s = String::new();
     for (path, body) in ordered_context(shared_context, context) {
         s.push_str(&format!(
@@ -1721,16 +1731,18 @@ pub struct PreparedEdit<'a> {
 }
 
 pub fn prepare_edit<'a>(req: &EditRequest<'a>) -> Result<PreparedEdit<'a>> {
-    prepare_edit_with_shared(&[], req)
+    let context = context_refs(req.context);
+    prepare_edit_with_context(req, &[], &context)
 }
 
-pub(crate) fn prepare_edit_with_shared<'a>(
-    shared_context: &[(String, String)],
+pub(crate) fn prepare_edit_with_context<'a>(
     req: &EditRequest<'a>,
+    shared_context: &[(&str, &str)],
+    context: &[(&str, &str)],
 ) -> Result<PreparedEdit<'a>> {
     let display = req.path.display().to_string();
     let lang = fence_lang(req.path);
-    let ctx = context_block_with_shared(shared_context, req.context);
+    let ctx = context_block_with_shared(shared_context, context);
 
     let (user, splice, budget): (String, Option<Splice<'a>>, u32) = match req.range {
         None => (
@@ -1791,16 +1803,18 @@ pub(crate) fn prepare_edit_with_shared<'a>(
 }
 
 pub async fn edit(client: &Client, req: &EditRequest<'_>) -> Result<EditOutcome> {
-    edit_with_shared(client, &[], req).await
+    let context = context_refs(req.context);
+    edit_with_context(client, req, &[], &context).await
 }
 
-pub(crate) async fn edit_with_shared(
+pub(crate) async fn edit_with_context(
     client: &Client,
-    shared_context: &[(String, String)],
     req: &EditRequest<'_>,
+    shared_context: &[(&str, &str)],
+    context: &[(&str, &str)],
 ) -> Result<EditOutcome> {
     let display = req.path.display().to_string();
-    let prepared = prepare_edit_with_shared(shared_context, req)?;
+    let prepared = prepare_edit_with_context(req, shared_context, context)?;
     let c = client.chat(&prepared.messages, &prepared.opts).await?;
     let meta = Meta::from(&c);
     if c.truncated() {
@@ -1875,12 +1889,14 @@ pub struct PreparedFill<'a> {
 }
 
 pub fn prepare_fill<'a>(req: &FillRequest<'a>) -> Result<PreparedFill<'a>> {
-    prepare_fill_with_shared(&[], req)
+    let context = context_refs(req.context);
+    prepare_fill_with_context(req, &[], &context)
 }
 
-pub(crate) fn prepare_fill_with_shared<'a>(
-    shared_context: &[(String, String)],
+pub(crate) fn prepare_fill_with_context<'a>(
     req: &FillRequest<'a>,
+    shared_context: &[(&str, &str)],
+    context: &[(&str, &str)],
 ) -> Result<PreparedFill<'a>> {
     let display = req.path.display().to_string();
     validate_fill_marker(req.marker).map_err(|e| UsageError::new(format!("{display}: {e}")))?;
@@ -1896,7 +1912,7 @@ pub(crate) fn prepare_fill_with_shared<'a>(
     }
 
     let lang = fence_lang(req.path);
-    let ctx = context_block_with_shared(shared_context, req.context);
+    let ctx = context_block_with_shared(shared_context, context);
     let mut holes = Vec::with_capacity(hits.len());
     let system = compose_system(Some(FILL_SYSTEM), req.instructions, req.system)
         .expect("FILL_SYSTEM is always present");
@@ -1987,25 +2003,28 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
 }
 
 pub async fn fill(client: &Client, req: &FillRequest<'_>) -> Result<FillOutcome> {
-    fill_with_shared(
+    let context = context_refs(req.context);
+    fill_with_context(
         client,
-        &[],
         req,
+        &[],
+        &context,
         crate::ops::RunOptions::default().concurrency,
         None,
     )
     .await
 }
 
-pub(crate) async fn fill_with_shared(
+pub(crate) async fn fill_with_context(
     client: &Client,
-    shared_context: &[(String, String)],
     req: &FillRequest<'_>,
+    shared_context: &[(&str, &str)],
+    context: &[(&str, &str)],
     concurrency: usize,
     permits: Option<Arc<Semaphore>>,
 ) -> Result<FillOutcome> {
     let display = req.path.display().to_string();
-    let prepared = prepare_fill_with_shared(shared_context, req)?;
+    let prepared = prepare_fill_with_context(req, shared_context, context)?;
     let multi = prepared.holes.len() > 1;
     struct HoleResult {
         completion: Option<Completion>,
