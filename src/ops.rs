@@ -393,6 +393,14 @@ pub struct FileReport {
 }
 
 impl FileReport {
+    pub fn failed(
+        path: &Path,
+        err: impl std::fmt::Display,
+        info: Option<crate::ErrorInfo>,
+    ) -> Self {
+        failed(path, err, info)
+    }
+
     pub(crate) fn original(&self) -> Option<&str> {
         self.original.as_deref()
     }
@@ -2631,7 +2639,7 @@ const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const MARKER_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
-fn has_glob_meta(s: &str) -> bool {
+pub(crate) fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
@@ -2648,7 +2656,7 @@ fn is_valid_utf8_prefix(buf: &[u8], may_be_truncated: bool) -> bool {
 }
 
 /// Split a glob path into `(walk_root, synthesized_dot, relative_glob)`.
-fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
+pub(crate) fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
     let mut root = PathBuf::new();
     let mut parts = Vec::new();
     for comp in pattern.components() {
@@ -2902,7 +2910,7 @@ fn compile_segment_regex(
     })
 }
 
-struct GlobPlan {
+pub(crate) struct GlobPlan {
     regex: regex_lite::Regex,
     allow_hidden: bool,
     allow_dot_wildcards: bool,
@@ -2918,7 +2926,11 @@ impl GlobPlan {
         Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false, "context")
     }
 
-    fn compile_with_dot_wildcards(
+    pub(crate) fn allow_hidden(&self) -> bool {
+        self.allow_hidden
+    }
+
+    pub(crate) fn compile_with_dot_wildcards(
         rel_glob: &str,
         raw_pattern: &Path,
         allow_dot_wildcards: bool,
@@ -2998,7 +3010,7 @@ enum ZeroMatchReason {
     Hidden,
 }
 
-fn build_context_walker(
+pub(crate) fn build_context_walker(
     root: &Path,
     plan: Option<&GlobPlan>,
     allow_hidden: bool,
@@ -3084,7 +3096,7 @@ pub(crate) fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     TextPrefixOutcome::Text { file, buf }
 }
 
-fn match_walk_entry(
+pub(crate) fn match_walk_entry(
     entry: &ignore::DirEntry,
     root: &Path,
     plan: Option<&GlobPlan>,
