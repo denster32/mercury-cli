@@ -68,14 +68,14 @@ enum WatchTarget {
 
 fn scan_watched_paths(
     targets: &[WatchTarget],
-    include_ignored: bool,
+    options: &ops::ContextOptions,
 ) -> HashMap<PathBuf, FileStamp> {
-    scan_watched_paths_with(targets, include_ignored, ops::normalize_target_path)
+    scan_watched_paths_with(targets, options, ops::normalize_target_path)
 }
 
 fn scan_watched_paths_with<F>(
     targets: &[WatchTarget],
-    include_ignored: bool,
+    options: &ops::ContextOptions,
     mut canonicalize_root: F,
 ) -> HashMap<PathBuf, FileStamp>
 where
@@ -98,20 +98,20 @@ where
                 scan_dir_target(
                     root,
                     None,
-                    include_ignored,
-                    include_ignored,
+                    options.include_ignored,
+                    options,
                     &mut canonicalize_root,
                     &mut seen_canon,
                     &mut out,
                 );
             }
             WatchTarget::Glob { root, plan } => {
-                let allow_hidden = plan.allow_hidden() || include_ignored;
+                let allow_hidden = plan.allow_hidden() || options.include_ignored;
                 scan_dir_target(
                     root,
                     Some(plan),
                     allow_hidden,
-                    include_ignored,
+                    options,
                     &mut canonicalize_root,
                     &mut seen_canon,
                     &mut out,
@@ -126,7 +126,7 @@ fn scan_dir_target<F>(
     root: &Path,
     plan: Option<&ops::GlobPlan>,
     allow_hidden: bool,
-    include_ignored: bool,
+    options: &ops::ContextOptions,
     canonicalize_root: &mut F,
     seen_canon: &mut HashSet<PathBuf>,
     out: &mut HashMap<PathBuf, FileStamp>,
@@ -137,7 +137,10 @@ fn scan_dir_target<F>(
         return;
     }
     let canon_root = canonicalize_root(root);
-    let builder = ops::build_context_walker(root, plan, allow_hidden, include_ignored);
+    let Ok(builder) = ops::build_context_walker_with_options(root, plan, allow_hidden, options)
+    else {
+        return;
+    };
     for entry in builder.build().flatten() {
         if entry.depth() == 0 {
             continue;
@@ -173,7 +176,7 @@ fn scan_dir_target<F>(
 
 pub struct WatchState {
     targets: Vec<WatchTarget>,
-    include_ignored: bool,
+    options: ops::ContextOptions,
     marker: String,
     seen: HashMap<PathBuf, FileStamp>,
     pending: HashMap<PathBuf, u64>,
@@ -182,6 +185,22 @@ pub struct WatchState {
 
 impl WatchState {
     pub fn new(roots: Vec<PathBuf>, include_ignored: bool, marker: String) -> Result<Self> {
+        Self::with_options(
+            roots,
+            ops::ContextOptions {
+                include_ignored,
+                ..Default::default()
+            },
+            marker,
+        )
+    }
+
+    pub fn with_options(
+        roots: Vec<PathBuf>,
+        options: ops::ContextOptions,
+        marker: String,
+    ) -> Result<Self> {
+        ops::validate_walk_filters(&options.exclude, options.ignore_file.as_deref())?;
         let mut targets = Vec::with_capacity(roots.len());
         for root in roots {
             let meta = std::fs::metadata(&root).ok();
@@ -194,7 +213,7 @@ impl WatchState {
                 let plan = ops::GlobPlan::compile_with_dot_wildcards(
                     &rel_glob,
                     &root,
-                    include_ignored,
+                    options.include_ignored,
                     "watch",
                 )?;
                 if !base_dir.exists() {
@@ -211,10 +230,10 @@ impl WatchState {
                 bail!("watch path does not exist: {}", root.display());
             }
         }
-        let seen = scan_watched_paths(&targets, include_ignored);
+        let seen = scan_watched_paths(&targets, &options);
         Ok(Self {
             targets,
-            include_ignored,
+            options,
             marker,
             seen,
             pending: HashMap::new(),
@@ -229,7 +248,7 @@ impl WatchState {
     /// Poll watched paths once. Changes enter `pending` and are dispatched after
     /// one quiet poll cycle (debounce). Files without `marker` are skipped silently.
     pub fn poll(&mut self) -> Vec<TriggeredFile> {
-        let current = scan_watched_paths(&self.targets, self.include_ignored);
+        let current = scan_watched_paths(&self.targets, &self.options);
         self.seen.retain(|p, _| current.contains_key(p));
         self.pending.retain(|p, _| current.contains_key(p));
         self.suppressed.retain(|p, _| current.contains_key(p));
@@ -491,6 +510,67 @@ mod tests {
     }
 
     #[test]
+    fn watch_honors_mercuryignore_exclude_and_ignore_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".mercuryignore"), "gen.rs\n").unwrap();
+        let extra_ignore = root.join(".mercuryignore.ci");
+        std::fs::write(&extra_ignore, "ci_skip.rs\n").unwrap();
+
+        let mut state = WatchState::with_options(
+            vec![root.to_path_buf()],
+            ops::ContextOptions {
+                include_ignored: false,
+                exclude: vec!["*_test.rs".into()],
+                ignore_file: Some(extra_ignore),
+                ..Default::default()
+            },
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(root.join("gen.rs"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(root.join("ci_skip.rs"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(root.join("foo_test.rs"), "// MERCURY:FILL\n").unwrap();
+        std::fs::write(root.join("keep.rs"), "// MERCURY:FILL\n").unwrap();
+
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, root.join("keep.rs"));
+
+        // With include_ignored = true, .mercuryignore is bypassed while --exclude still applies.
+        let mut state_inc = WatchState::with_options(
+            vec![root.to_path_buf()],
+            ops::ContextOptions {
+                include_ignored: true,
+                exclude: vec!["*_test.rs".into()],
+                ignore_file: None,
+                ..Default::default()
+            },
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("gen.rs"), "// MERCURY:FILL updated\n").unwrap();
+        std::fs::write(root.join("foo_test.rs"), "// MERCURY:FILL updated\n").unwrap();
+        assert!(state_inc.poll().is_empty());
+        let ready_inc = state_inc.poll();
+        assert_eq!(ready_inc.len(), 1);
+        assert_eq!(ready_inc[0].path, root.join("gen.rs"));
+
+        // Invalid --exclude glob fails fast in WatchState::with_options.
+        assert!(WatchState::with_options(
+            vec![root.to_path_buf()],
+            ops::ContextOptions {
+                exclude: vec!["[bad".into()],
+                ..Default::default()
+            },
+            "MERCURY:FILL".to_string(),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn glob_watching_matches_existing_new_files_and_respects_gitignore() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -685,7 +765,7 @@ mod tests {
                 WatchTarget::Dir(sub_a.clone()),
                 WatchTarget::File(single.clone()),
             ],
-            false,
+            &ops::ContextOptions::default(),
             |p| {
                 canon_calls += 1;
                 ops::normalize_target_path(p)

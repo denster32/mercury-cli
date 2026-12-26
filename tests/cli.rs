@@ -8792,6 +8792,8 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--symbol",
         "--context",
         "--include-ignored",
+        "--exclude",
+        "--ignore-file",
         "--max-tokens",
         "--no-edit-guards",
         "--failed-out",
@@ -26091,6 +26093,225 @@ model = "stub-dllm"
             assert_eq!(file_mode, 0o600);
         }
     }
+}
+
+#[test]
+fn mercuryignore_exclude_and_ignore_file_across_cli_batch_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = root.join("src");
+    let snaps = src.join("snapshots");
+    std::fs::create_dir_all(&snaps).unwrap();
+
+    std::fs::write(root.join(".mercuryignore"), "*.lock\ngenerated.rs\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "git_ignored.rs\n").unwrap();
+    std::fs::write(root.join(".mercuryignore.ci"), "ci_skip.rs\n").unwrap();
+    std::fs::write(src.join("keep.rs"), "fn keep() {}\n").unwrap();
+    std::fs::write(src.join("keep_test.rs"), "fn test_keep() {}\n").unwrap();
+    std::fs::write(src.join("generated.rs"), "fn generated() {}\n").unwrap();
+    std::fs::write(src.join("git_ignored.rs"), "fn git_ignored() {}\n").unwrap();
+    std::fs::write(src.join("ci_skip.rs"), "fn ci_skip() {}\n").unwrap();
+    std::fs::write(src.join("Cargo.lock"), "lock = 1\n").unwrap();
+    std::fs::write(snaps.join("case.snap"), "snap\n").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn updated() {}\n```")));
+    let cfg = stub_config(root, &stub.url);
+
+    // 1. `mercury edit src/` honors .mercuryignore, repeatable --exclude, and --ignore-file.
+    let out = mercury(root, &cfg)
+        .args([
+            "--json",
+            "edit",
+            "src",
+            "--exclude",
+            "**/*_test.rs",
+            "--exclude",
+            "**/snapshots/**",
+            "--ignore-file",
+            ".mercuryignore.ci",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files.len(), 1, "expected only keep.rs, got: {files:?}");
+    assert!(files[0].ends_with("keep.rs"), "got: {files:?}");
+
+    // 2. Explicit literal file path still opens even if matched by .mercuryignore or --exclude.
+    let out = mercury(root, &cfg)
+        .args([
+            "--json",
+            "edit",
+            "src/generated.rs",
+            "--exclude",
+            "*.rs",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert!(v["files"][0]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("generated.rs"));
+
+    // 3. --include-ignored bypasses .gitignore and .mercuryignore while still honoring --exclude.
+    let out = mercury(root, &cfg)
+        .args([
+            "--json",
+            "edit",
+            "src",
+            "--include-ignored",
+            "--exclude",
+            "**/*_test.rs",
+            "--exclude",
+            "**/snapshots/**",
+            "--exclude",
+            "*.lock",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let files: Vec<String> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_string())
+        .collect();
+    assert!(files.iter().any(|p| p.ends_with("generated.rs")));
+    assert!(files.iter().any(|p| p.ends_with("git_ignored.rs")));
+    assert!(!files.iter().any(|p| p.ends_with("keep_test.rs")));
+    assert!(!files.iter().any(|p| p.ends_with("case.snap")));
+    assert!(!files.iter().any(|p| p.ends_with("Cargo.lock")));
+
+    // 4. `gen --context` honors .mercuryignore and --exclude.
+    stub.requests.lock().unwrap().clear();
+    mercury(root, &cfg)
+        .args([
+            "gen",
+            "-c",
+            "src",
+            "--exclude",
+            "**/*_test.rs",
+            "--exclude",
+            "**/snapshots/**",
+            "--ignore-file",
+            ".mercuryignore.ci",
+            "summarize",
+        ])
+        .assert()
+        .success();
+    let reqs = stub.requests.lock().unwrap().clone();
+    let prompt = user_prompt(&reqs[0]);
+    assert!(prompt.contains("fn keep()"));
+    assert!(!prompt.contains("fn generated()"));
+    assert!(!prompt.contains("fn test_keep()"));
+    assert!(!prompt.contains("fn ci_skip()"));
+
+    // 5. Invalid --exclude glob exits with usage error (code 2).
+    mercury(root, &cfg)
+        .args(["edit", "src", "--exclude", "[unclosed", "-i", "update"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("invalid --exclude glob pattern"));
+
+    // 6. Missing --ignore-file exits with a clear error.
+    mercury(root, &cfg)
+        .args([
+            "edit",
+            "src",
+            "--ignore-file",
+            "does_not_exist.ignore",
+            "-i",
+            "update",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("does not exist"));
+
+    // 7. Zero-match diagnostics distinguish .mercuryignore, --exclude, and --ignore-file.
+    let mi_only = root.join("mi_only");
+    std::fs::create_dir(&mi_only).unwrap();
+    std::fs::write(mi_only.join(".mercuryignore"), "*.rs\n").unwrap();
+    std::fs::write(mi_only.join("only.rs"), "fn only() {}\n").unwrap();
+    mercury(root, &cfg)
+        .args(["edit", "mi_only", "-i", "update"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(".mercuryignore"));
+
+    mercury(root, &cfg)
+        .args(["edit", "src", "--exclude", "*", "-i", "update"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("--exclude"));
+
+    // 8. `batch` and `mcp` honor .mercuryignore automatically without schema changes.
+    stub.requests.lock().unwrap().clear();
+    let jobs = root.join("jobs.jsonl");
+    std::fs::write(
+        &jobs,
+        r#"{"id":"g1","op":"gen","prompt":"check ctx","context":["src"]}"#,
+    )
+    .unwrap();
+    mercury(root, &cfg)
+        .args(["batch", "jobs.jsonl"])
+        .assert()
+        .success();
+    let reqs = stub.requests.lock().unwrap().clone();
+    let batch_prompt = user_prompt(&reqs[0]);
+    assert!(batch_prompt.contains("fn keep()"));
+    assert!(!batch_prompt.contains("fn generated()"));
+    assert!(!batch_prompt.contains("lock = 1"));
+
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_edit",
+            "arguments": {
+                "files": ["src"],
+                "instruction": "update",
+                "dry_run": true
+            }
+        }
+    });
+    let mcp_out = mercury(root, &cfg)
+        .arg("mcp")
+        .write_stdin(format!("{mcp_req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let mcp_line = String::from_utf8(mcp_out.stdout).unwrap();
+    let mcp_val: Value = serde_json::from_str(mcp_line.lines().next().unwrap()).unwrap();
+    let mcp_files: Vec<&str> = mcp_val["result"]["structuredContent"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(mcp_files.iter().any(|p| p.ends_with("keep.rs")));
+    assert!(!mcp_files.iter().any(|p| p.ends_with("generated.rs")));
+    assert!(!mcp_files.iter().any(|p| p.ends_with("Cargo.lock")));
 }
 
 #[test]

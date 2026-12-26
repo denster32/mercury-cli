@@ -1584,6 +1584,7 @@ async fn run_file_tool(
         ops::ContextOptions {
             include_ignored: exec.include_ignored,
             allow_urls: false,
+            ..Default::default()
         },
     )
     .await
@@ -1808,6 +1809,7 @@ async fn call_tool(
                     ops::ContextOptions {
                         include_ignored: parsed.include_ignored,
                         allow_urls: false,
+                        ..Default::default()
                     },
                 )
                 .await

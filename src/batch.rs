@@ -330,6 +330,7 @@ async fn parse_job_value(
                 ops::ContextOptions {
                     include_ignored,
                     allow_urls,
+                    ..Default::default()
                 },
             )
             .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
@@ -380,6 +381,7 @@ async fn parse_job_value(
                 ops::ContextOptions {
                     include_ignored,
                     allow_urls,
+                    ..Default::default()
                 },
             )
             .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
@@ -440,6 +442,7 @@ async fn parse_job_value(
                 ops::ContextOptions {
                     include_ignored,
                     allow_urls,
+                    ..Default::default()
                 },
             )
             .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
@@ -535,6 +538,7 @@ where
                 ops::ContextOptions {
                     include_ignored: *include_ignored,
                     allow_urls: *allow_urls,
+                    ..Default::default()
                 },
             ),
             Job::File { .. } => continue,
@@ -548,15 +552,16 @@ where
                 ops::ContextOptions {
                     include_ignored: *include_ignored,
                     allow_urls: *allow_urls,
+                    ..Default::default()
                 },
             ),
         };
         for path in paths {
-            let key = (path.clone(), ctx_opts);
+            let key = (path.clone(), ctx_opts.clone());
             if cache.contains_key(&key) {
                 continue;
             }
-            let entry = read_entry(path.clone(), ctx_opts)
+            let entry = read_entry(path.clone(), ctx_opts.clone())
                 .await
                 .map(Arc::<[(String, String)]>::from)
                 .map_err(|e| (format!("{e:#}"), crate::ErrorInfo::from_anyhow(&e)));
@@ -569,11 +574,11 @@ where
 fn push_cached_context<'a>(
     out: &mut Vec<(&'a str, &'a str)>,
     paths: &[PathBuf],
-    ctx_opts: ops::ContextOptions,
+    ctx_opts: &ops::ContextOptions,
     cache: &'a ContextCache,
 ) -> Result<(), (String, crate::ErrorInfo)> {
     for path in paths {
-        match cache.get(&(path.clone(), ctx_opts)) {
+        match cache.get(&(path.clone(), ctx_opts.clone())) {
             Some(Ok(entries)) => {
                 out.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
             }
@@ -594,12 +599,12 @@ fn push_cached_context<'a>(
 
 fn collect_cached_context_arcs(
     paths: &[PathBuf],
-    ctx_opts: ops::ContextOptions,
+    ctx_opts: &ops::ContextOptions,
     cache: &ContextCache,
 ) -> Vec<Arc<[(String, String)]>> {
     paths
         .iter()
-        .filter_map(|path| match cache.get(&(path.clone(), ctx_opts)) {
+        .filter_map(|path| match cache.get(&(path.clone(), ctx_opts.clone())) {
             Some(Ok(entries)) => Some(Arc::clone(entries)),
             _ => None,
         })
@@ -1008,13 +1013,15 @@ where
                                 ctx.extend(
                                     opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())),
                                 );
+                                let file_ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                    ..Default::default()
+                                };
                                 match push_cached_context(
                                     &mut ctx,
                                     &context,
-                                    ops::ContextOptions {
-                                        include_ignored,
-                                        allow_urls,
-                                    },
+                                    &file_ctx_opts,
                                     context_cache,
                                 ) {
                                     Err((err, info)) => {
@@ -1037,10 +1044,7 @@ where
                                         let extra_context = if needs_repair_context {
                                             collect_cached_context_arcs(
                                                 &context,
-                                                ops::ContextOptions {
-                                                    include_ignored,
-                                                    allow_urls,
-                                                },
+                                                &file_ctx_opts,
                                                 context_cache,
                                             )
                                         } else {
@@ -1098,9 +1102,10 @@ where
                                 match push_cached_context(
                                     &mut ctx,
                                     &context,
-                                    ops::ContextOptions {
+                                    &ops::ContextOptions {
                                         include_ignored,
                                         allow_urls,
+                                        ..Default::default()
                                     },
                                     context_cache,
                                 ) {
@@ -1513,13 +1518,21 @@ mod tests {
         ];
         let mut read_counts: HashMap<(PathBuf, ops::ContextOptions), usize> = HashMap::new();
         let cache = load_context_cache(&jobs_for_cache, &dups, |path, ctx_opts| {
-            *read_counts.entry((path.clone(), ctx_opts)).or_insert(0) += 1;
+            *read_counts
+                .entry((path.clone(), ctx_opts.clone()))
+                .or_insert(0) += 1;
             async move { ops::read_context_with_options(&[path], ctx_opts).await }
         })
         .await;
         let expected_opts = ops::ContextOptions::with_urls(false);
-        assert_eq!(read_counts.get(&(ctx_a.clone(), expected_opts)), Some(&1));
-        assert_eq!(read_counts.get(&(ctx_b.clone(), expected_opts)), Some(&1));
+        assert_eq!(
+            read_counts.get(&(ctx_a.clone(), expected_opts.clone())),
+            Some(&1)
+        );
+        assert_eq!(
+            read_counts.get(&(ctx_b.clone(), expected_opts.clone())),
+            Some(&1)
+        );
         assert_eq!(
             read_counts.get(&(dup_only_ctx.clone(), expected_opts)),
             None
