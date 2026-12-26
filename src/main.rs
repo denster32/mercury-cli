@@ -162,6 +162,12 @@ enum Command {
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
+        /// Refuse to write if the target output file has uncommitted or untracked git changes (requires --output).
+        #[arg(long)]
+        require_clean_git: bool,
+        /// Skip saving a pre-write undo snapshot for this run (requires --output).
+        #[arg(long)]
+        no_undo: bool,
         /// Continue the most recent `mercury gen` conversation (needs `history = true` in config).
         #[arg(long = "continue", conflicts_with = "cid")]
         continue_last: bool,
@@ -1488,9 +1494,19 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             max_tokens,
             stream,
             output,
+            require_clean_git,
+            no_undo,
             continue_last,
             cid,
         } => {
+            if output.is_none() {
+                if require_clean_git {
+                    return Err(UsageError::new("--require-clean-git requires --output").into());
+                }
+                if no_undo {
+                    return Err(UsageError::new("--no-undo requires --output").into());
+                }
+            }
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin(&ctx.shutdown).await?,
                 Some(p) => {
@@ -1532,6 +1548,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             };
             if let Some(output_path) = &output {
                 ops::validate_output_path(output_path)?;
+                let effective_clean_git = require_clean_git || ctx.cfg.require_clean_git;
+                if !ctx.g.dry_run && effective_clean_git {
+                    undo::check_clean_git(std::slice::from_ref(output_path)).await?;
+                }
             }
             // Conversation history is opt-in (`history = true` in config) and
             // never written when request logging is turned off with --no-log.
@@ -1626,6 +1646,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 tasks::generate(&client, &req).await?
             };
             let mut output_meta: Option<(String, bool)> = None;
+            let record_undo = !no_undo && ctx.cfg.undo;
             if let Some(output_path) = output {
                 let display = output_path.display().to_string();
                 let mut written = false;
@@ -1633,8 +1654,30 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     if r.output.trim().is_empty() {
                         bail!("{display}: model returned empty output; refusing to write");
                     }
+                    let original = if record_undo {
+                        match tokio::fs::read_to_string(&output_path).await {
+                            Ok(text) => Some(text),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!("reading {display} before writing undo snapshot")
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     ops::write_atomic(&output_path, &r.output).await?;
                     written = true;
+                    if record_undo {
+                        ops::save_single_file_undo_snapshot(
+                            "gen",
+                            &output_path,
+                            original,
+                            &r.output,
+                        )
+                        .await;
+                    }
                 }
                 output_meta = Some((display, written));
             }
@@ -2540,25 +2583,39 @@ async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize
         undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if report.dry_run {
-        println!(
-            "dry-run: would restore {} file(s) from {} snapshot {}:",
-            report.restored.len(),
-            report.command,
-            report.snapshot_id
-        );
-        for path in &report.restored {
-            println!("  {path}");
-        }
     } else {
-        println!(
-            "restored {} file(s) from {} snapshot {}:",
-            report.restored.len(),
-            report.command,
-            report.snapshot_id
-        );
-        for path in &report.restored {
-            println!("  {path}");
+        let prefix = if report.dry_run {
+            "dry-run: would "
+        } else {
+            ""
+        };
+        if !report.restored.is_empty() || report.removed.is_empty() {
+            let verb = if report.dry_run {
+                "restore"
+            } else {
+                "restored"
+            };
+            println!(
+                "{prefix}{verb} {} file(s) from {} snapshot {}:",
+                report.restored.len(),
+                report.command,
+                report.snapshot_id
+            );
+            for path in &report.restored {
+                println!("  {path}");
+            }
+        }
+        if !report.removed.is_empty() {
+            let verb = if report.dry_run { "remove" } else { "removed" };
+            println!(
+                "{prefix}{verb} {} file(s) from {} snapshot {}:",
+                report.removed.len(),
+                report.command,
+                report.snapshot_id
+            );
+            for path in &report.removed {
+                println!("  {path}");
+            }
         }
     }
     Ok(exit::OK)
@@ -2704,10 +2761,32 @@ async fn run_fill_watch(
     let (mut cycles, mut budget_stopped, mut any_ok) = (0usize, false, false);
     while stop_rx.borrow().is_none() {
         tokio::select! {
+            biased;
+            _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(interval) => {}
-            _ = stop_rx.changed() => continue,
         }
-        let triggered = state.poll();
+        if stop_rx.borrow().is_some() {
+            break;
+        }
+        let mut poll_task = tokio::task::spawn_blocking(move || {
+            let triggered = state.poll();
+            (state, triggered)
+        });
+        let triggered = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                poll_task.abort();
+                break;
+            }
+            res = &mut poll_task => match res {
+                Ok((next_state, triggered)) => {
+                    state = next_state;
+                    triggered
+                }
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(_) => break,
+            },
+        };
         if triggered.is_empty() {
             continue;
         }
@@ -4081,7 +4160,10 @@ async fn main() -> ExitCode {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         if is_fill_watch {
-            return ExitCode::from(code);
+            // `run_fill_watch` may have detached an in-flight `spawn_blocking`
+            // scan when `stop_rx` fired; exit directly after flushing stdio so
+            // Tokio runtime teardown does not wait for that scan to finish.
+            std::process::exit(i32::from(code));
         }
         // `tokio::io::stdin()` reads on a blocking thread that cannot be
         // cancelled while stdin remains open; all cleanup and rollback have
@@ -4134,6 +4216,8 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                require_clean_git: false,
+                no_undo: false,
                 continue_last: false,
                 cid: None,
             };
@@ -4162,6 +4246,8 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                require_clean_git: false,
+                no_undo: false,
                 continue_last: false,
                 cid: None,
             };
@@ -4190,6 +4276,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
@@ -4204,6 +4292,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
@@ -4218,6 +4308,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
@@ -4263,6 +4355,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
@@ -4795,6 +4889,8 @@ mod tests {
             max_tokens: None,
             stream: true,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             schema: None,
             continue_last: false,
             cid: None,
@@ -4819,6 +4915,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             schema: None,
             continue_last: false,
             cid: None,
