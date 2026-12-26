@@ -929,6 +929,20 @@ fn redact_trace_url(url: &str, secrets: &[String]) -> String {
     redact_secrets(crate::config::redact_url(url), secrets)
 }
 
+/// Redacted raw non-2xx HTTP error body paired with its concise single-line summary.
+struct RedactedHttpBody {
+    raw: String,
+    summary: String,
+}
+
+/// Redact configured provider secrets from a raw non-2xx HTTP error body and produce
+/// its single-line summary.
+fn redact_http_error_body(raw_body: String, secrets: &[String]) -> RedactedHttpBody {
+    let raw = redact_secrets(raw_body, secrets);
+    let summary = summarize_http_body(&raw, secrets);
+    RedactedHttpBody { raw, summary }
+}
+
 /// Redact any echoed API key, secret header values, or secret token patterns from a
 /// raw upstream HTTP error body and cap its byte length for `--verbose` stderr diagnostics.
 fn verbose_http_body(raw: &str, secrets: &[String]) -> String {
@@ -2111,6 +2125,70 @@ impl Client {
         body
     }
 
+    fn map_connect_error(
+        &self,
+        name: &str,
+        provider: &Provider,
+        safe_url: String,
+        secrets: &[String],
+        err: &reqwest::Error,
+    ) -> ProviderError {
+        let err = ProviderError::Connect {
+            provider: name.into(),
+            url: safe_url,
+            model: provider.model.clone(),
+            api_key_env: provider.api_key_env.clone(),
+            kind: ConnectKind::from_reqwest(err),
+        };
+        if self.verbose {
+            let safe_err = redact_secrets(err.to_string(), secrets);
+            self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+        }
+        err
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_http_error(
+        &self,
+        name: &str,
+        provider: &Provider,
+        status: u16,
+        body: RedactedHttpBody,
+        secrets: &[String],
+        structured_output_rejection: bool,
+        retry_after: Option<Duration>,
+    ) -> ProviderError {
+        if self.verbose {
+            let detail = verbose_http_body(&body.raw, secrets);
+            if !detail.is_empty() {
+                self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+            }
+        }
+        ProviderError::Http {
+            provider: name.into(),
+            status,
+            body: body.summary,
+            base_url: redact_trace_url(&provider.base_url, secrets),
+            model: provider.model.clone(),
+            api_key_env: provider.api_key_env.clone(),
+            structured_output_rejection,
+            retry_after_ms: retry_after.map(|d| d.as_millis() as u64),
+        }
+    }
+
+    fn build_malformed_error(
+        name: &str,
+        provider: &Provider,
+        secrets: &[String],
+        detail: String,
+    ) -> ProviderError {
+        ProviderError::Malformed {
+            provider: name.into(),
+            base_url: redact_trace_url(&provider.base_url, secrets),
+            detail: redact_secrets(detail, secrets),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn chat_one(
         &self,
@@ -2205,17 +2283,7 @@ impl Client {
             let (err, wait) = match result {
                 Err(e) => {
                     let fast_fail = e.is_connect();
-                    let err = ProviderError::Connect {
-                        provider: name.into(),
-                        url: safe_url,
-                        model: provider.model.clone(),
-                        api_key_env: provider.api_key_env.clone(),
-                        kind: ConnectKind::from_reqwest(&e),
-                    };
-                    if self.verbose {
-                        let safe_err = redact_secrets(err.to_string(), &secrets);
-                        self.trace(format_args!("request to `{name}` failed: {safe_err}"));
-                    }
+                    let err = self.map_connect_error(name, provider, safe_url, &secrets, &e);
                     // A refused connection will not heal in a few hundred ms; fail over fast.
                     if fast_fail {
                         return Err(err);
@@ -2233,7 +2301,9 @@ impl Client {
                             .and_then(|v| v.to_str().ok())
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
-                            let parsed = self.read_stream(name, provider, resp, sink).await?;
+                            let parsed = self
+                                .read_stream(name, provider, &secrets, resp, sink)
+                                .await?;
                             let latency_ms = started.elapsed().as_millis() as u64;
                             return self.finish(
                                 name,
@@ -2245,14 +2315,16 @@ impl Client {
                             );
                         }
                         let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
-                            ProviderError::Malformed {
-                                provider: name.into(),
-                                base_url: provider.base_url.clone(),
-                                detail: collapse_whitespace(&e.without_url().to_string()),
-                            }
+                            Self::build_malformed_error(
+                                name,
+                                provider,
+                                &secrets,
+                                collapse_whitespace(&e.without_url().to_string()),
+                            )
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
+                        let c =
+                            self.parse(name, provider, &secrets, &bytes, latency_ms, reservation)?;
                         if let Some(sink) = sink.as_deref_mut() {
                             if !c.text.is_empty() {
                                 sink.push(&c.text);
@@ -2262,11 +2334,10 @@ impl Client {
                     }
                     let wait = retry_after(&resp);
                     let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
-                    let redacted_raw = redact_secrets(text, &secrets);
-                    let error_body = summarize_http_body(&redacted_raw, &secrets);
+                    let err_body = redact_http_error_body(text, &secrets);
                     if status == 400
                         && injected_stream_options
-                        && is_stream_options_http_400(&redacted_raw, &error_body)
+                        && is_stream_options_http_400(&err_body.raw, &err_body.summary)
                     {
                         self.trace(format_args!(
                             "provider `{name}` returned HTTP 400; stripping `stream_options` and retrying"
@@ -2278,8 +2349,8 @@ impl Client {
                         injected_stream_options = false;
                         continue;
                     }
-                    let structured_output_rejection =
-                        status == 400 && is_structured_output_http_400(&redacted_raw, &error_body);
+                    let structured_output_rejection = status == 400
+                        && is_structured_output_http_400(&err_body.raw, &err_body.summary);
                     if structured_output_rejection && rf_stage != RfStage::None {
                         if let Some(obj) = body.as_object_mut() {
                             match rf_stage {
@@ -2306,22 +2377,15 @@ impl Client {
                         self.record_max_rf_stage(cap_key.clone(), rf_stage);
                         continue;
                     }
-                    if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, &secrets);
-                        if !detail.is_empty() {
-                            self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
-                        }
-                    }
-                    let err = ProviderError::Http {
-                        provider: name.into(),
+                    let err = self.build_http_error(
+                        name,
+                        provider,
                         status,
-                        body: error_body,
-                        base_url: provider.base_url.clone(),
-                        model: provider.model.clone(),
-                        api_key_env: provider.api_key_env.clone(),
+                        err_body,
+                        &secrets,
                         structured_output_rejection,
-                        retry_after_ms: wait.map(|d| d.as_millis() as u64),
-                    };
+                        wait,
+                    );
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
                     }
@@ -2368,28 +2432,25 @@ impl Client {
         &self,
         name: &str,
         provider: &Provider,
+        secrets: &[String],
         bytes: &[u8],
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
-        let wire: WireResponse =
-            serde_json::from_slice(bytes).map_err(|e| ProviderError::Malformed {
-                provider: name.into(),
-                base_url: provider.base_url.clone(),
-                detail: format!(
+        let wire: WireResponse = serde_json::from_slice(bytes).map_err(|e| {
+            Self::build_malformed_error(
+                name,
+                provider,
+                secrets,
+                format!(
                     "{e}; body starts: {}",
                     truncate(&collapse_whitespace(&String::from_utf8_lossy(bytes)), 120)
                 ),
-            })?;
-        let choice = wire
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| ProviderError::Malformed {
-                provider: name.into(),
-                base_url: provider.base_url.clone(),
-                detail: "no choices in response".into(),
-            })?;
+            )
+        })?;
+        let choice = wire.choices.into_iter().next().ok_or_else(|| {
+            Self::build_malformed_error(name, provider, secrets, "no choices in response".into())
+        })?;
         let parsed = ParsedResponse {
             text: choice
                 .message
@@ -2408,14 +2469,12 @@ impl Client {
         &self,
         name: &str,
         provider: &Provider,
+        secrets: &[String],
         mut resp: reqwest::Response,
         sink: &mut dyn StreamSink,
     ) -> Result<ParsedResponse, ProviderError> {
-        let malformed = |detail: String| ProviderError::Malformed {
-            provider: name.into(),
-            base_url: provider.base_url.clone(),
-            detail,
-        };
+        let malformed =
+            |detail: String| Self::build_malformed_error(name, provider, secrets, detail);
         let mut buf: Vec<u8> = Vec::new();
         let mut parsed = ParsedResponse::default();
         let mut done = false;
@@ -2578,18 +2637,7 @@ impl Client {
         let resp = match self.or_shutdown(req.send()).await? {
             Ok(resp) => resp,
             Err(e) => {
-                let err = ProviderError::Connect {
-                    provider: name.into(),
-                    url: safe_url,
-                    model: provider.model.clone(),
-                    api_key_env: provider.api_key_env.clone(),
-                    kind: ConnectKind::from_reqwest(&e),
-                };
-                if self.verbose {
-                    let safe_err = redact_secrets(err.to_string(), &secrets);
-                    self.trace(format_args!("request to `{name}` failed: {safe_err}"));
-                }
-                return Err(err);
+                return Err(self.map_connect_error(name, provider, safe_url, &secrets, &e));
             }
         };
         let status = resp.status().as_u16();
@@ -2598,42 +2646,27 @@ impl Client {
         if !resp.status().is_success() {
             let wait = retry_after(&resp);
             let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
-            let redacted_raw = redact_secrets(text, &secrets);
-            let error_body = summarize_http_body(&redacted_raw, &secrets);
-            if self.verbose {
-                let detail = verbose_http_body(&redacted_raw, &secrets);
-                if !detail.is_empty() {
-                    self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
-                }
-            }
-            return Err(ProviderError::Http {
-                provider: name.into(),
-                status,
-                body: error_body,
-                base_url: crate::config::redact_url(&provider.base_url),
-                model: provider.model.clone(),
-                api_key_env: provider.api_key_env.clone(),
-                structured_output_rejection: false,
-                retry_after_ms: wait.map(|d| d.as_millis() as u64),
-            });
+            let err_body = redact_http_error_body(text, &secrets);
+            return Err(
+                self.build_http_error(name, provider, status, err_body, &secrets, false, wait)
+            );
         }
-        let bytes =
-            self.or_shutdown(resp.bytes())
-                .await?
-                .map_err(|e| ProviderError::Malformed {
-                    provider: name.into(),
-                    base_url: crate::config::redact_url(&provider.base_url),
-                    detail: redact_secrets(
-                        collapse_whitespace(&e.without_url().to_string()),
-                        &secrets,
-                    ),
-                })?;
-        let parsed: ModelsResponse =
-            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
-                provider: name.into(),
-                base_url: crate::config::redact_url(&provider.base_url),
-                detail: redact_secrets(format!("invalid /models response: {e}"), &secrets),
-            })?;
+        let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
+            Self::build_malformed_error(
+                name,
+                provider,
+                &secrets,
+                collapse_whitespace(&e.without_url().to_string()),
+            )
+        })?;
+        let parsed: ModelsResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            Self::build_malformed_error(
+                name,
+                provider,
+                &secrets,
+                format!("invalid /models response: {e}"),
+            )
+        })?;
         let mut models: Vec<String> = parsed
             .data
             .into_iter()
@@ -2879,7 +2912,7 @@ mod tests {
         let res = ledger.reserve(0.01).unwrap();
         let client = Client::new(vec![("p".into(), p.clone())], ledger.clone());
         let body = br#"{"choices":[{"message":{"content":"hi"}}]}"#;
-        let err = client.parse("p", &p, body, 10, Some(res)).unwrap_err();
+        let err = client.parse("p", &p, &[], body, 10, Some(res)).unwrap_err();
         assert!(matches!(err, ProviderError::UnpricedBudget { .. }));
         assert!((ledger.reserved() - 0.0).abs() < 1e-9);
         assert!((ledger.spent() - 0.0).abs() < 1e-9);
@@ -5455,6 +5488,209 @@ mod tests {
         assert_eq!(info.error_code, "malformed_response");
         assert!(!info.retryable);
         assert_eq!(info.http_status, None);
+    }
+
+    #[tokio::test]
+    async fn chat_one_and_list_models_redact_urls_and_secrets_in_http_and_malformed_errors() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        fn start_raw_server(status: u16, content_type: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let reason = if status == 200 { "OK" } else { "ERR" };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            url
+        }
+
+        let env_var = "MERCURY_TEST_ERROR_REDACTION_PARITY_KEY";
+        let api_key = "sk-parity-secret-1111";
+        let header_secret = "hdr-parity-secret-2222";
+        let leaked_markers = ["alice", "urlpass", "sk-query-3333", api_key, header_secret];
+
+        let make_provider = |base: &str| {
+            let cred_url = format!(
+                "{}?api_key=sk-query-3333&model=llada",
+                base.replace("http://", "http://alice:urlpass@")
+            );
+            let mut p = stub_provider(&cred_url);
+            p.api_key_env = Some(env_var.into());
+            p.headers
+                .insert("x-api-key".into(), header_secret.to_string());
+            p
+        };
+
+        let assert_redacted = |label: &str, err: &ProviderError| {
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            let (base_url, detail_or_body) = match err {
+                ProviderError::Http { base_url, body, .. } => (base_url.as_str(), body.as_str()),
+                ProviderError::Malformed {
+                    base_url, detail, ..
+                } => (base_url.as_str(), detail.as_str()),
+                other => panic!("{label}: unexpected error variant: {other:?}"),
+            };
+            for marker in leaked_markers {
+                assert!(
+                    !base_url.contains(marker),
+                    "{label}: base_url leaked `{marker}`: {base_url}"
+                );
+                assert!(
+                    !detail_or_body.contains(marker),
+                    "{label}: body/detail leaked `{marker}`: {detail_or_body}"
+                );
+                assert!(
+                    !debug.contains(marker),
+                    "{label}: Debug leaked `{marker}`: {debug}"
+                );
+                assert!(
+                    !display.contains(marker),
+                    "{label}: Display leaked `{marker}`: {display}"
+                );
+            }
+            assert!(
+                base_url.contains("http://[REDACTED]@") && base_url.contains("api_key=[REDACTED]"),
+                "{label}: expected redacted base_url, got: {base_url}"
+            );
+            assert!(
+                detail_or_body.contains("[REDACTED]"),
+                "{label}: expected redacted secret in body/detail, got: {detail_or_body}"
+            );
+        };
+
+        std::env::set_var(env_var, api_key);
+
+        let http_url = start_raw_server(
+            404,
+            "application/json",
+            r#"{"error":{"message":"missing sk-parity-secret-1111 and hdr-parity-secret-2222"}}"#,
+        );
+        let malformed_json_url = start_raw_server(
+            200,
+            "application/json",
+            r#"{"data":"sk-parity-secret-1111 hdr-parity-secret-2222"}"#,
+        );
+        let malformed_sse_url = start_raw_server(
+            200,
+            "text/event-stream",
+            "data: {\"error\":{\"message\":\"sse sk-parity-secret-1111 hdr-parity-secret-2222\"}}\n\n",
+        );
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // 1. chat_one HTTP error
+        let p_chat_http = make_provider(&http_url);
+        let mut c_chat_http =
+            Client::new(vec![("p".into(), p_chat_http.clone())], Ledger::new(None));
+        c_chat_http.max_retries = 0;
+        let err_chat_http = c_chat_http
+            .chat_one(
+                0,
+                false,
+                "p",
+                &p_chat_http,
+                Some(api_key),
+                &msgs,
+                &opts,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        // 2. list_models HTTP error
+        let err_models_http = c_chat_http
+            .list_models("p", &p_chat_http)
+            .await
+            .unwrap_err();
+
+        // 3. chat_one -> parse Malformed error (non-JSON echoing secrets)
+        let malformed_chat_url = start_raw_server(
+            200,
+            "application/json",
+            "not-json sk-parity-secret-1111 hdr-parity-secret-2222",
+        );
+        let p_chat_bad = make_provider(&malformed_chat_url);
+        let err_chat_malformed = c_chat_http
+            .chat_one(
+                0,
+                false,
+                "p",
+                &p_chat_bad,
+                Some(api_key),
+                &msgs,
+                &opts,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        // 4. chat_one -> read_stream Malformed error (SSE error echoing secrets)
+        let p_sse_bad = make_provider(&malformed_sse_url);
+        let mut sink = |_: &str| {};
+        let err_sse_malformed = c_chat_http
+            .chat_one(
+                0,
+                false,
+                "p",
+                &p_sse_bad,
+                Some(api_key),
+                &msgs,
+                &opts,
+                None,
+                Some(&mut sink),
+            )
+            .await
+            .unwrap_err();
+
+        // 5. list_models Malformed error (invalid /models JSON echoing secrets in serde error)
+        let p_models_bad = make_provider(&malformed_json_url);
+        let err_models_malformed = c_chat_http
+            .list_models("p", &p_models_bad)
+            .await
+            .unwrap_err();
+
+        std::env::remove_var(env_var);
+
+        assert!(matches!(
+            err_chat_http,
+            ProviderError::Http { status: 404, .. }
+        ));
+        assert_redacted("chat_one Http", &err_chat_http);
+
+        assert!(matches!(
+            err_models_http,
+            ProviderError::Http { status: 404, .. }
+        ));
+        assert_redacted("list_models Http", &err_models_http);
+
+        assert!(matches!(
+            err_chat_malformed,
+            ProviderError::Malformed { .. }
+        ));
+        assert_redacted("chat_one parse Malformed", &err_chat_malformed);
+
+        assert!(matches!(err_sse_malformed, ProviderError::Malformed { .. }));
+        assert_redacted("chat_one read_stream Malformed", &err_sse_malformed);
+
+        assert!(matches!(
+            err_models_malformed,
+            ProviderError::Malformed { .. }
+        ));
+        assert_redacted("list_models Malformed", &err_models_malformed);
     }
 
     #[tokio::test]
