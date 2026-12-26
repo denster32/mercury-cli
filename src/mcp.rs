@@ -24,6 +24,7 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 
 use crate::batch;
+use crate::config;
 use crate::ops::{
     self, CancelHandle, CancelSignal, ExecOverrides, FileJob, FileTask, ProgressSink, RunOptions,
     VerifyOptions,
@@ -387,7 +388,8 @@ fn tool_list() -> Value {
             "latency_ms": {"type": "integer"},
             "tokens_per_sec": {"type": "number"},
             "usage": usage_schema,
-            "fell_back_from": {"type": "array", "items": {"type": "string"}}
+            "fell_back_from": {"type": "array", "items": {"type": "string"}},
+            "cached": {"type": "boolean"}
         },
         "required": ["provider", "model", "diffusion", "latency_ms", "usage"]
     });
@@ -470,6 +472,14 @@ fn tool_list() -> Value {
         },
         "required": ["path", "ok", "changed", "written"]
     });
+    let commit_schema = json!({
+        "type": "object",
+        "properties": {
+            "hash": {"type": "string"},
+            "message": {"type": "string"}
+        },
+        "required": ["hash", "message"]
+    });
     let run_report_schema = json!({
         "type": "object",
         "properties": {
@@ -477,6 +487,8 @@ fn tool_list() -> Value {
             "dry_run": {"type": "boolean"},
             "files": {"type": "array", "items": file_report_schema},
             "verify": verify_schema,
+            "commit": commit_schema,
+            "error": {"type": "string"},
             "usage": usage_schema,
             "wall_ms": {"type": "integer"}
         },
@@ -536,9 +548,84 @@ fn tool_list() -> Value {
                     "required": ["id", "ok"]
                 }
             },
-            "verify": verify_schema
+            "verify": verify_schema,
+            "commit": commit_schema,
+            "error": {"type": "string"}
         },
         "required": ["ok", "results"]
+    });
+    let status_provider_schema = json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "base_url": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"},
+            "api_key_env": {"type": ["string", "null"]},
+            "api_key_set": {"type": "boolean"},
+            "ready": {"type": "boolean"},
+            "price_in_per_mtok": {"type": ["number", "null"]},
+            "price_out_per_mtok": {"type": ["number", "null"]},
+            "request_usage_cost": {"type": "boolean"},
+            "timeout_secs": {"type": ["integer", "null"]},
+            "profiles": {"type": "array", "items": {"type": "string"}},
+            "extra": {"type": "object"},
+            "profile_params": {"type": "object"}
+        },
+        "required": [
+            "name",
+            "base_url",
+            "model",
+            "diffusion",
+            "api_key_env",
+            "api_key_set",
+            "ready",
+            "price_in_per_mtok",
+            "price_out_per_mtok",
+            "request_usage_cost",
+            "timeout_secs",
+            "profiles",
+            "extra",
+            "profile_params"
+        ]
+    });
+    let status_chain_entry_schema = json!({
+        "type": "object",
+        "properties": {
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "diffusion": {"type": "boolean"}
+        },
+        "required": ["provider", "model", "diffusion"]
+    });
+    let status_schema = json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "default": {"type": "string"},
+            "fallback": {"type": "array", "items": {"type": "string"}},
+            "active_chain": {"type": "array", "items": status_chain_entry_schema},
+            "active_profile": {"type": ["string", "null"]},
+            "max_cost_usd": {"type": ["number", "null"]},
+            "concurrency": {"type": "integer"},
+            "dry_run": {"type": "boolean"},
+            "instructions_active": {"type": "boolean"},
+            "ready_providers": {"type": "array", "items": {"type": "string"}},
+            "providers": {"type": "array", "items": status_provider_schema}
+        },
+        "required": [
+            "ok",
+            "default",
+            "fallback",
+            "active_chain",
+            "active_profile",
+            "max_cost_usd",
+            "concurrency",
+            "dry_run",
+            "instructions_active",
+            "ready_providers",
+            "providers"
+        ]
     });
     let undo_schema = json!({
         "type": "object",
@@ -553,7 +640,8 @@ fn tool_list() -> Value {
         },
         "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
     });
-    // Edits, fills and batches may write files; generation only reads context; undo restores local files.
+    // Edits, fills and batches may write files; generation only reads context;
+    // status is purely local and read-only; undo restores local files.
     let write_annotations = json!({
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -565,6 +653,12 @@ fn tool_list() -> Value {
         "destructiveHint": false,
         "idempotentHint": false,
         "openWorldHint": true
+    });
+    let status_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
     });
     let undo_annotations = json!({
         "readOnlyHint": false,
@@ -583,6 +677,9 @@ fn tool_list() -> Value {
         let max_tokens = json!({"type": "integer", "description": "Optional per-job maximum completion tokens (overrides batch max_tokens)."});
         let temperature = json!({"type": "number", "description": "Optional per-job sampling temperature override (overrides batch temperature)."});
         let profile = json!({"type": "string", "description": "Optional per-job sampler profile name (overrides batch profile)."});
+        let provider = json!({"type": "string", "description": "Optional per-job provider name (or `auto`) to route this job to (overrides batch provider)."});
+        let model = json!({"type": "string", "description": "Optional per-job model ID override (overrides batch model)."});
+        let max_cost = json!({"type": "number", "description": "Optional per-job USD spend cap (must be positive and cannot exceed the batch or server ceiling)."});
         json!({
             "type": "object",
             "oneOf": [
@@ -605,7 +702,10 @@ fn tool_list() -> Value {
                         "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for this job."},
                         "max_tokens": max_tokens,
                         "temperature": temperature,
-                        "profile": profile
+                        "profile": profile,
+                        "provider": provider,
+                        "model": model,
+                        "max_cost": max_cost
                     },
                     "required": ["op", "file", "instruction"]
                 },
@@ -625,7 +725,10 @@ fn tool_list() -> Value {
                         "no_instructions": no_instructions,
                         "max_tokens": max_tokens,
                         "temperature": temperature,
-                        "profile": profile
+                        "profile": profile,
+                        "provider": provider,
+                        "model": model,
+                        "max_cost": max_cost
                     },
                     "required": ["op", "file"]
                 },
@@ -646,7 +749,10 @@ fn tool_list() -> Value {
                         "include_ignored": include_ignored,
                         "max_tokens": max_tokens,
                         "temperature": temperature,
-                        "profile": profile
+                        "profile": profile,
+                        "provider": provider,
+                        "model": model,
+                        "max_cost": max_cost
                     },
                     "required": ["op", "prompt"]
                 }
@@ -681,10 +787,15 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
+                    "model": {"type": "string", "description": "Optional model ID override for this call."},
+                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
                     "system": {"type": "string", "description": "Optional extra instructions appended to the edit system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
                     "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
+                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
                     "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
@@ -718,9 +829,14 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
+                    "model": {"type": "string", "description": "Optional model ID override for this call."},
+                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
                     "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
+                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
                     "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
@@ -749,6 +865,9 @@ fn tool_list() -> Value {
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
+                    "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
+                    "model": {"type": "string", "description": "Optional model ID override for this call."},
+                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model."}
                 },
                 "required": ["prompt"]
@@ -772,16 +891,33 @@ fn tool_list() -> Value {
                     "verify": {"type": "string", "description": "Shell command run after writing; non-zero exit reverts every written file. Implies write=true."},
                     "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional default sampler profile name for jobs in this batch (overridden by a per-job profile)."},
+                    "provider": {"type": "string", "description": "Optional default provider name (or `auto`) for jobs in this batch (overridden by a per-job provider)."},
+                    "model": {"type": "string", "description": "Optional default model ID override for jobs in this batch (overridden by a per-job model)."},
+                    "max_cost": {"type": "number", "description": "Optional USD spend cap for this batch (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for all jobs in this batch (CLI: --no-instructions)."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
                     "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
                     "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files in this batch after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
+                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing this batch (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
                     "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
                 },
                 "required": ["jobs"]
             },
             "outputSchema": batch_schema
+        },
+        {
+            "name": "mercury_status",
+            "description": "Inspect configured providers, readiness, sampler profiles, token pricing, active routing defaults, spend ceiling, and instruction status offline with all secrets redacted.",
+            "annotations": status_annotations,
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {},
+                "required": []
+            },
+            "outputSchema": status_schema
         },
         {
             "name": "mercury_undo",
@@ -830,6 +966,10 @@ struct EditArgs {
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
@@ -858,6 +998,10 @@ struct FillArgs {
     verify: VerifyOptions,
     #[serde(default)]
     require_clean_git: bool,
+    #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
     #[serde(default)]
     no_undo: bool,
     #[serde(default)]
@@ -901,6 +1045,10 @@ struct BatchArgs {
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
@@ -913,6 +1061,9 @@ struct UndoArgs {
     #[serde(default)]
     dry_run: bool,
 }
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct StatusArgs {}
 
 trait ToolArgs: DeserializeOwned {
     const OWN_KEYS: &'static [&'static str];
@@ -941,6 +1092,8 @@ impl ToolArgs for EditArgs {
         "no_instructions",
         "skip_safety_guards",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
         "dry_run",
     ];
@@ -961,6 +1114,8 @@ impl ToolArgs for FillArgs {
         "system",
         "no_instructions",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
@@ -992,10 +1147,18 @@ impl ToolArgs for BatchArgs {
         "skip_safety_guards",
         "fail_fast",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
         "dry_run",
     ];
     const HAS_VERIFY: bool = true;
+}
+
+impl ToolArgs for StatusArgs {
+    const OWN_KEYS: &'static [&'static str] = &[];
+    const HAS_VERIFY: bool = false;
+    const HAS_OVERRIDES: bool = false;
 }
 
 impl ToolArgs for UndoArgs {
@@ -1340,6 +1503,127 @@ async fn generate_with_progress(
     Ok(Some(r))
 }
 
+fn scope_call_client(
+    client: &Client,
+    overrides: &ExecOverrides,
+) -> std::result::Result<Client, McpError> {
+    client.with_overrides(overrides).map_err(classify_mcp_error)
+}
+
+fn build_status_report(client: &Client, base: &RunOptions) -> Value {
+    let active_chain: Vec<Value> = client
+        .candidates()
+        .iter()
+        .map(|(name, p)| {
+            json!({
+                "provider": name,
+                "model": p.model,
+                "diffusion": p.diffusion,
+            })
+        })
+        .collect();
+    let instructions_active = base
+        .instructions
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let (default, fallback, providers, ready_providers) = if let Some(cfg) = client.config() {
+        let report = cfg.inspect(None, None);
+        let ready: Vec<String> = report
+            .providers
+            .values()
+            .filter(|p| p.ready)
+            .map(|p| p.name.clone())
+            .collect();
+        let rows: Vec<Value> = report
+            .providers
+            .into_values()
+            .map(|p| {
+                let profile_names: Vec<String> = p.profiles.keys().cloned().collect();
+                json!({
+                    "name": p.name,
+                    "base_url": p.base_url,
+                    "model": p.model,
+                    "diffusion": p.diffusion,
+                    "api_key_env": p.api_key_env,
+                    "api_key_set": p.api_key_set,
+                    "ready": p.ready,
+                    "price_in_per_mtok": p.price_in_per_mtok,
+                    "price_out_per_mtok": p.price_out_per_mtok,
+                    "request_usage_cost": p.request_usage_cost,
+                    "timeout_secs": p.timeout_secs,
+                    "profiles": profile_names,
+                    "extra": p.extra,
+                    "profile_params": p.profiles,
+                })
+            })
+            .collect();
+        (report.default, report.fallback, rows, ready)
+    } else {
+        let fallback: Vec<String> = client
+            .candidates()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let default = fallback
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "auto".to_string());
+        let ready: Vec<String> = client
+            .candidates()
+            .iter()
+            .filter(|(_, p)| p.is_ready())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let rows: Vec<Value> = client
+            .candidates()
+            .iter()
+            .map(|(name, p)| {
+                let profile_names: Vec<String> = p.profiles.keys().cloned().collect();
+                let profile_params: std::collections::BTreeMap<
+                    String,
+                    std::collections::BTreeMap<String, Value>,
+                > = p
+                    .profiles
+                    .iter()
+                    .map(|(k, v)| (k.clone(), config::redact_toml_map(v)))
+                    .collect();
+                json!({
+                    "name": name,
+                    "base_url": config::redact_url(&p.base_url),
+                    "model": p.model,
+                    "diffusion": p.diffusion,
+                    "api_key_env": p.api_key_env,
+                    "api_key_set": p.api_key().is_some(),
+                    "ready": p.is_ready(),
+                    "price_in_per_mtok": p.price_in_per_mtok,
+                    "price_out_per_mtok": p.price_out_per_mtok,
+                    "request_usage_cost": p.request_usage_cost,
+                    "timeout_secs": p.timeout_secs,
+                    "profiles": profile_names,
+                    "extra": config::redact_toml_map(&p.extra),
+                    "profile_params": profile_params,
+                })
+            })
+            .collect();
+        (default, fallback, rows, ready)
+    };
+
+    json!({
+        "ok": true,
+        "default": default,
+        "fallback": fallback,
+        "active_chain": active_chain,
+        "active_profile": client.profile(),
+        "max_cost_usd": client.ledger.ceiling_usd(),
+        "concurrency": base.concurrency,
+        "dry_run": base.dry_run,
+        "instructions_active": instructions_active,
+        "ready_providers": ready_providers,
+        "providers": providers,
+    })
+}
+
 struct FileToolExec<'a> {
     llm_permits: Option<&'a Arc<Semaphore>>,
     context_files: &'a [PathBuf],
@@ -1347,8 +1631,21 @@ struct FileToolExec<'a> {
     overrides: &'a ExecOverrides,
     verify: &'a VerifyOptions,
     require_clean_git: bool,
+    auto_commit: Option<bool>,
+    commit_message: Option<String>,
     no_undo: bool,
     dry_run: bool,
+}
+
+fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpError> {
+    if let Some(m) = msg {
+        if m.trim().is_empty() {
+            return Err(McpError::InvalidParams(anyhow::anyhow!(
+                "`commit_message` must not be empty"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn run_file_tool(
@@ -1360,17 +1657,20 @@ async fn run_file_tool(
     task: FileTask,
     ctx: &CallContext,
 ) -> std::result::Result<Option<(Value, bool)>, McpError> {
-    let client = client
-        .with_optional_profile(exec.overrides.profile.as_deref())
-        .map_err(classify_mcp_error)?;
+    validate_commit_message(exec.commit_message.as_deref())?;
+    let client = scope_call_client(client, exec.overrides)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
     let require_clean_git = exec.require_clean_git || base.require_clean_git;
+    let auto_commit = exec
+        .auto_commit
+        .unwrap_or_else(|| exec.commit_message.is_some() || base.auto_commit);
     let record_undo = !exec.no_undo && base.undo;
     let context = ops::read_context_with_options(
         exec.context_files,
         ops::ContextOptions {
             include_ignored: exec.include_ignored,
+            allow_urls: false,
         },
     )
     .await
@@ -1379,7 +1679,7 @@ async fn run_file_tool(
         tokio::select! {
             biased;
             _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
-            g = locks.acquire(exec.verify.verify.is_some(), &files) => g,
+            g = locks.acquire(exec.verify.verify.is_some() || auto_commit, &files) => g,
         }
     } else {
         (None, None)
@@ -1389,9 +1689,9 @@ async fn run_file_tool(
             .await
             .map_err(McpError::ToolExecution)?;
     }
-    let command_kind = match &task {
-        FileTask::Edit { .. } => "edit",
-        FileTask::Fill { .. } => "fill",
+    let (command_kind, commit_detail) = match &task {
+        FileTask::Edit { instruction, .. } => ("edit", Some(instruction.clone())),
+        FileTask::Fill { hint, .. } => ("fill", hint.clone()),
     };
     let jobs: Vec<FileJob> = files
         .into_iter()
@@ -1405,6 +1705,10 @@ async fn run_file_tool(
     opts.context = context;
     opts.progress = ctx.progress_sink();
     opts.cancel = ctx.cancel.clone();
+    opts.auto_commit = write && !dry_run && auto_commit;
+    opts.commit_message = exec.commit_message;
+    opts.commit_command = Some(command_kind.to_string());
+    opts.commit_detail = commit_detail;
     opts.undo_command = (write && !dry_run && record_undo).then(|| command_kind.to_string());
     let report = ops::run_jobs_with_normalized(
         &client,
@@ -1473,6 +1777,8 @@ async fn call_tool(
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
                 require_clean_git: parsed.require_clean_git,
+                auto_commit: parsed.auto_commit,
+                commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
@@ -1544,6 +1850,8 @@ async fn call_tool(
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
                 require_clean_git: parsed.require_clean_git,
+                auto_commit: parsed.auto_commit,
+                commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
@@ -1584,10 +1892,7 @@ async fn call_tool(
                 None => None,
             };
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
-            let client = resolved
-                .client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(classify_mcp_error)?;
+            let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
             let opts = base.with_overrides(&parsed.overrides, None);
@@ -1601,6 +1906,7 @@ async fn call_tool(
                     &parsed.context_files,
                     ops::ContextOptions {
                         include_ignored: parsed.include_ignored,
+                        allow_urls: false,
                     },
                 )
                 .await
@@ -1665,15 +1971,16 @@ async fn call_tool(
                     "`jobs` must list at least one job"
                 )));
             }
+            validate_commit_message(parsed.commit_message.as_deref())?;
             let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
-            let client = resolved
-                .client
-                .with_optional_profile(parsed.overrides.profile.as_deref())
-                .map_err(classify_mcp_error)?;
+            let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
             let require_clean_git = parsed.require_clean_git || base.require_clean_git;
+            let auto_commit = parsed
+                .auto_commit
+                .unwrap_or_else(|| parsed.commit_message.is_some() || base.auto_commit);
             let record_undo = !parsed.no_undo && base.undo;
             let jobs = batch::parse_values(parsed.jobs)
                 .await
@@ -1692,7 +1999,7 @@ async fn call_tool(
                 tokio::select! {
                     biased;
                     _ = ops::wait_cancelled(ctx.cancel.as_ref()) => return Ok(None),
-                    g = locks.acquire(parsed.verify.verify.is_some(), &target_paths) => g,
+                    g = locks.acquire(parsed.verify.verify.is_some() || auto_commit, &target_paths) => g,
                 }
             } else {
                 (None, None)
@@ -1711,6 +2018,9 @@ async fn call_tool(
             opts.fail_fast = base.fail_fast || parsed.fail_fast;
             opts.progress = ctx.progress_sink();
             opts.cancel = ctx.cancel.clone();
+            opts.auto_commit = write && !dry_run && auto_commit;
+            opts.commit_message = parsed.commit_message;
+            opts.commit_command = Some("batch".to_string());
             opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
             let report = batch::run_with_report_and_normalized(
                 &client,
@@ -1728,6 +2038,12 @@ async fn call_tool(
                 .to_json_envelope(dry_run)
                 .map(Some)
                 .map_err(McpError::ToolExecution)
+        }
+        "mercury_status" => {
+            let _parsed: StatusArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
+            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let value = build_status_report(&resolved.client, &resolved.base);
+            Ok(Some((value, true)))
         }
         "mercury_undo" => {
             let parsed: UndoArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -2906,12 +3222,15 @@ mod tests {
     fn mcp_tool_schemas_match_argument_structs() {
         let tools_val = tool_list();
         let tools = tools_val.as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
 
         let overrides = ExecOverrides {
             max_tokens: Some(128),
             temperature: Some(0.25),
             profile: Some("fast".into()),
+            provider: Some("openrouter".into()),
+            model: Some("qwen/qwen3-coder".into()),
+            max_cost: Some(0.05),
         };
         let verify = VerifyOptions {
             write: true,
@@ -2937,6 +3256,8 @@ mod tests {
                 verify: verify.clone(),
                 skip_safety_guards: true,
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom commit".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -2957,6 +3278,8 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom fill".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -3005,6 +3328,8 @@ mod tests {
                 skip_safety_guards: true,
                 fail_fast: true,
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom batch".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -3018,6 +3343,8 @@ mod tests {
                 dry_run: true,
             },
         );
+
+        assert_tool_contract(tools, "mercury_status", &StatusArgs {});
 
         // Verify mercury_batch jobs.items oneOf variants stay in sync with batch.rs allowlists.
         let batch_tool = tools
@@ -4011,6 +4338,116 @@ mod tests {
             allowed["result"]["structuredContent"]["results"][0]["changed"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn mercury_status_reports_redacted_config_and_rejects_extra_args() {
+        let cfg_toml = r#"
+default = "fast"
+fallback = ["fast", "missing"]
+max_cost_usd = 0.50
+
+[providers.fast]
+base_url = "https://alice:top-secret-pass@example.test/v1?api_key=leak-me&ok=1"
+model = "llada-fast"
+diffusion = true
+price_in_per_mtok = 0.14
+price_out_per_mtok = 0.40
+
+[providers.fast.extra]
+auth_token = "extra-secret-val"
+steps = 16
+
+[providers.fast.profiles.quick]
+steps = 8
+api_key = "profile-secret-val"
+
+[providers.missing]
+base_url = "https://missing.example.test/v1"
+model = "fallback-model"
+diffusion = false
+api_key_env = "MERCURY_TEST_MISSING_STATUS_KEY_999"
+"#;
+        let file: crate::config::ConfigFile = toml::from_str(cfg_toml).unwrap();
+        let cfg = crate::config::Config::from_file(file, Vec::new()).unwrap();
+        let candidates = cfg.candidates(Some("fast")).unwrap();
+        let client = Client::new(candidates, Ledger::new(Some(0.25)))
+            .with_config(Arc::new(cfg))
+            .with_optional_profile(Some("quick"))
+            .unwrap();
+        let mut base = default_options(4);
+        base.instructions = Some("Keep diffs minimal.".into());
+
+        let reply = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_status",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reply["result"]["isError"], false, "reply: {reply}");
+        let body = &reply["result"]["structuredContent"];
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["default"], "fast");
+        assert_eq!(body["fallback"], json!(["fast", "missing"]));
+        assert_eq!(body["active_profile"], "quick");
+        assert_eq!(body["max_cost_usd"], 0.25);
+        assert_eq!(body["concurrency"], 4);
+        assert_eq!(body["dry_run"], false);
+        assert_eq!(body["instructions_active"], true);
+        assert_eq!(body["ready_providers"], json!(["fast"]));
+        assert_eq!(body["active_chain"][0]["provider"], "fast");
+        assert_eq!(body["active_chain"][0]["model"], "llada-fast");
+
+        let serialized = serde_json::to_string(&reply).unwrap();
+        for secret in [
+            "top-secret-pass",
+            "leak-me",
+            "extra-secret-val",
+            "profile-secret-val",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "mercury_status leaked secret `{secret}` in: {serialized}"
+            );
+        }
+
+        let providers = body["providers"].as_array().unwrap();
+        let fast = providers.iter().find(|p| p["name"] == "fast").unwrap();
+        assert_eq!(fast["ready"], true);
+        assert_eq!(fast["profiles"], json!(["quick"]));
+        assert_eq!(fast["price_in_per_mtok"], 0.14);
+        assert_eq!(fast["price_out_per_mtok"], 0.40);
+        assert_eq!(fast["extra"]["auth_token"], "[REDACTED]");
+        assert_eq!(fast["profile_params"]["quick"]["api_key"], "[REDACTED]");
+        assert!(fast["base_url"].as_str().unwrap().contains("[REDACTED]"));
+
+        // Passing unknown arguments to mercury_status returns -32602 InvalidParams.
+        let bad = handle(
+            &client,
+            &base,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mercury_status",
+                    "arguments": { "provider": "fast" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad["error"]["code"], -32602);
     }
 
     #[tokio::test]

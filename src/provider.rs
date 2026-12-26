@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::Notify;
 
-use crate::config::Provider;
+use crate::config::{Config, Provider};
+use crate::ops::ExecOverrides;
+use crate::UsageError;
 
 /// Plain-language category for network/connection failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +416,9 @@ pub struct Completion {
     /// Providers that failed before this one answered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fell_back_from: Vec<String>,
+    /// True when this completion was served from the disk response cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 impl Completion {
@@ -459,11 +464,15 @@ pub struct Reservation<'a> {
     ledger: &'a Ledger,
     reserved_micro_usd: u64,
     committed: bool,
+    parent: Option<Box<Reservation<'a>>>,
 }
 
 impl Reservation<'_> {
     pub fn commit(mut self, actual_usd: f64) {
         self.committed = true;
+        if let Some(parent) = self.parent.take() {
+            parent.commit(actual_usd);
+        }
         let actual = usd_to_micro(actual_usd);
         if self.reserved_micro_usd == 0 && actual == 0 {
             return;
@@ -488,6 +497,7 @@ impl Drop for Reservation<'_> {
 pub struct Ledger {
     state: Mutex<LedgerState>,
     pub limit_usd: Option<f64>,
+    parent: Option<Arc<Ledger>>,
 }
 
 impl Ledger {
@@ -495,8 +505,32 @@ impl Ledger {
         Arc::new(Self {
             state: Mutex::new(LedgerState::default()),
             limit_usd,
+            parent: None,
         })
     }
+
+    pub fn with_parent(limit_usd: Option<f64>, parent: Arc<Ledger>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LedgerState::default()),
+            limit_usd,
+            parent: Some(parent),
+        })
+    }
+
+    /// Effective finite spend ceiling across this ledger and any parent ledgers.
+    pub fn ceiling_usd(&self) -> Option<f64> {
+        let own = self
+            .limit_usd
+            .filter(|limit| !(limit.is_infinite() && limit.is_sign_positive()));
+        let parent = self.parent.as_deref().and_then(Self::ceiling_usd);
+        match (own, parent) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn spent(&self) -> f64 {
         self.state
             .lock()
@@ -517,64 +551,73 @@ impl Ledger {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.spent_micro_usd = s.spent_micro_usd.saturating_add(add);
         }
+        if let Some(parent) = &self.parent {
+            parent.record(usd);
+        }
     }
     pub fn check(&self) -> Result<(), ProviderError> {
-        let Some(limit) = self.limit_usd else {
-            return Ok(());
-        };
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if !crate::config::is_valid_positive_usd(limit) {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: None,
-            });
+        if let Some(limit) = self.limit_usd {
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+            if !crate::config::is_valid_positive_usd(limit) {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: None,
+                });
+            }
+            let limit_micro = usd_to_micro(limit);
+            if used >= limit_micro {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: None,
+                });
+            }
         }
-        let limit_micro = usd_to_micro(limit);
-        if used >= limit_micro {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: None,
-            });
+        if let Some(parent) = &self.parent {
+            parent.check()?;
         }
         Ok(())
     }
     pub fn reserve(&self, estimated_usd: f64) -> Result<Reservation<'_>, ProviderError> {
-        let Some(limit) = self.limit_usd else {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
-            });
+        let reserved_micro_usd = if let Some(limit) = self.limit_usd {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+            if !crate::config::is_valid_positive_usd(limit) {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: Some(estimated_usd),
+                });
+            }
+            let limit_micro = usd_to_micro(limit);
+            let est_micro = estimated_to_micro(estimated_usd);
+            if used >= limit_micro
+                || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
+            {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: Some(estimated_usd),
+                });
+            }
+            s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
+            est_micro
+        } else {
+            0
         };
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if !crate::config::is_valid_positive_usd(limit) {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: Some(estimated_usd),
-            });
-        }
-        let limit_micro = usd_to_micro(limit);
-        let est_micro = estimated_to_micro(estimated_usd);
-        if used >= limit_micro
-            || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
-        {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: Some(estimated_usd),
-            });
-        }
-        s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
-        Ok(Reservation {
+        let mut res = Reservation {
             ledger: self,
-            reserved_micro_usd: est_micro,
+            reserved_micro_usd,
             committed: false,
-        })
+            parent: None,
+        };
+        if let Some(parent) = &self.parent {
+            let parent_res = parent.reserve(estimated_usd)?;
+            res.parent = Some(Box::new(parent_res));
+        }
+        Ok(res)
     }
 }
 
@@ -696,6 +739,7 @@ struct CachedCapabilities {
 pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
+    config: Option<Arc<Config>>,
     candidate_keys: Arc<[Option<String>]>,
     candidate_secrets: Arc<[String]>,
     pub ledger: Arc<Ledger>,
@@ -902,14 +946,6 @@ fn apply_provider_auth(
     req
 }
 
-/// Redact a single optional secret (an API key) from `text`.
-pub(crate) fn redact_secret(text: String, secret: Option<&str>) -> String {
-    match secret {
-        Some(k) => redact_secrets(text, &[k.to_string()]),
-        None => text,
-    }
-}
-
 pub(crate) fn redact_secrets(mut text: String, secrets: &[String]) -> String {
     for secret in secrets {
         if secret.len() >= 4 && text.contains(secret.as_str()) {
@@ -927,6 +963,20 @@ const VERBOSE_BODY_MAX_BYTES: usize = 4096;
 /// before emitting a request URL in verbose traces or connection errors.
 fn redact_trace_url(url: &str, secrets: &[String]) -> String {
     redact_secrets(crate::config::redact_url(url), secrets)
+}
+
+/// Redacted raw non-2xx HTTP error body paired with its concise single-line summary.
+struct RedactedHttpBody {
+    raw: String,
+    summary: String,
+}
+
+/// Redact configured provider secrets from a raw non-2xx HTTP error body and produce
+/// its single-line summary.
+fn redact_http_error_body(raw_body: String, secrets: &[String]) -> RedactedHttpBody {
+    let raw = redact_secrets(raw_body, secrets);
+    let summary = summarize_http_body(&raw, secrets);
+    RedactedHttpBody { raw, summary }
 }
 
 /// Redact any echoed API key, secret header values, or secret token patterns from a
@@ -1099,6 +1149,7 @@ impl Client {
         Self {
             http,
             candidates,
+            config: None,
             candidate_keys,
             candidate_secrets,
             ledger,
@@ -1116,6 +1167,17 @@ impl Client {
             capabilities,
             shutdown: None,
         }
+    }
+
+    /// Attach shared configuration to this client for per-call provider resolution and status reporting.
+    pub fn with_config(mut self, config: Arc<Config>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Shared configuration attached to this client, if any.
+    pub fn config(&self) -> Option<&Config> {
+        self.config.as_deref()
     }
 
     /// Attach an append-only JSONL request logger to this client.
@@ -1331,6 +1393,7 @@ impl Client {
         Self {
             http: self.http.clone(),
             candidates: self.candidates.clone(),
+            config: self.config.clone(),
             candidate_keys: self.candidate_keys.clone(),
             candidate_secrets: self.candidate_secrets.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
@@ -1348,6 +1411,142 @@ impl Client {
             capabilities: self.capabilities.clone(),
             shutdown: self.shutdown.clone(),
         }
+    }
+
+    /// Validate a per-call or per-job `max_cost` override against positivity,
+    /// finiteness, and any explicit operator/server spend ceiling.
+    pub fn validate_max_cost(requested: f64, ceiling: Option<f64>) -> anyhow::Result<()> {
+        if !requested.is_finite() || requested <= 0.0 {
+            return Err(
+                UsageError::new("`max_cost` must be a finite number greater than 0").into(),
+            );
+        }
+        if let Some(ceiling) = ceiling {
+            if ceiling.is_finite() && requested > ceiling {
+                return Err(UsageError::new(format!(
+                    "`max_cost` (${requested:.4}) exceeds the configured spend ceiling (${ceiling:.4})"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a scoped client applying optional per-call `provider`, `model`, and
+    /// `max_cost` overrides while reusing the HTTP pool, capability cache,
+    /// response cache, and request logger. When `share_parent_ledger` is true,
+    /// a per-job `max_cost` attaches a child ledger that also rolls spend up
+    /// into `self.ledger`.
+    pub fn with_routing_and_budget(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        max_cost: Option<f64>,
+        share_parent_ledger: bool,
+    ) -> anyhow::Result<Self> {
+        if let Some(limit) = max_cost {
+            Self::validate_max_cost(limit, self.ledger.ceiling_usd())?;
+        }
+        if let Some(m) = model {
+            if m.trim().is_empty() {
+                return Err(UsageError::new("`model` must not be empty").into());
+            }
+        }
+        if provider.is_none() && model.is_none() && max_cost.is_none() {
+            return Ok(self.clone());
+        }
+
+        let (mut candidates, candidate_keys, candidate_secrets, structured_cooldowns) =
+            if let Some(name) = provider {
+                let resolved = if let Some(cfg) = &self.config {
+                    cfg.candidates(Some(name))?
+                } else if name == "auto" {
+                    self.candidates.clone()
+                } else if let Some(found) = self.candidates.iter().find(|(n, _)| n == name) {
+                    vec![found.clone()]
+                } else {
+                    return Err(UsageError::new(format!(
+                        "unknown provider `{name}` (see `mercury providers`)"
+                    ))
+                    .into());
+                };
+                let (keys, secrets) = Self::resolve_candidate_keys(&resolved);
+                let len = resolved.len();
+                (
+                    resolved,
+                    keys,
+                    secrets,
+                    Arc::new(Mutex::new(vec![None; len])),
+                )
+            } else {
+                (
+                    self.candidates.clone(),
+                    self.candidate_keys.clone(),
+                    self.candidate_secrets.clone(),
+                    self.structured_cooldowns.clone(),
+                )
+            };
+
+        if let Some(m) = model {
+            for (_, p) in candidates.iter_mut() {
+                p.apply_model_override(Some(m));
+            }
+        }
+
+        let ledger = match max_cost {
+            Some(limit) if share_parent_ledger => {
+                Ledger::with_parent(Some(limit), Arc::clone(&self.ledger))
+            }
+            Some(limit) => Ledger::new(Some(limit)),
+            None => Arc::clone(&self.ledger),
+        };
+
+        Ok(Self {
+            http: self.http.clone(),
+            candidates,
+            config: self.config.clone(),
+            candidate_keys,
+            candidate_secrets,
+            ledger,
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+            extra: self.extra.clone(),
+            profile: self.profile.clone(),
+            cooldown: self.cooldown,
+            capability_ttl: self.capability_ttl,
+            circuits: self.circuits.clone(),
+            logger: self.logger.clone(),
+            cache: self.cache.clone(),
+            verbose: self.verbose,
+            structured_cooldowns,
+            capabilities: self.capabilities.clone(),
+            shutdown: self.shutdown.clone(),
+        })
+    }
+
+    /// Build a scoped client for a single call applying `provider`, `model`,
+    /// `max_cost`, and `profile` overrides.
+    pub fn with_overrides(&self, overrides: &ExecOverrides) -> anyhow::Result<Self> {
+        self.with_routing_and_budget(
+            overrides.provider.as_deref(),
+            overrides.model.as_deref(),
+            overrides.max_cost,
+            false,
+        )?
+        .with_optional_profile(overrides.profile.as_deref())
+    }
+
+    /// Build a scoped client for a batch job applying `provider`, `model`,
+    /// `max_cost`, and `profile` overrides, rolling any per-job budget spend up
+    /// into the parent batch ledger.
+    pub fn with_job_overrides(&self, overrides: &ExecOverrides) -> anyhow::Result<Self> {
+        self.with_routing_and_budget(
+            overrides.provider.as_deref(),
+            overrides.model.as_deref(),
+            overrides.max_cost,
+            true,
+        )?
+        .with_optional_profile(overrides.profile.as_deref())
     }
 
     fn candidate_secrets(&self) -> &[String] {
@@ -1449,6 +1648,7 @@ impl Client {
             cost_usd: c.usage.cost_usd,
             finish_reason: c.finish_reason.clone(),
             fell_back_from: c.fell_back_from.clone(),
+            cached: c.cached,
             status: crate::logs::LogStatus::Ok,
             error: None,
             error_code: None,
@@ -1483,6 +1683,7 @@ impl Client {
             cost_usd: None,
             finish_reason: None,
             fell_back_from: ctx.fell_back_from,
+            cached: false,
             status: crate::logs::LogStatus::Error,
             error: Some(summary),
             error_code: Some(info.error_code),
@@ -1911,6 +2112,7 @@ impl Client {
                         },
                         latency_ms: 0,
                         fell_back_from: passed_over,
+                        cached: true,
                     };
                     self.log_completion(messages, &completion);
                     return Ok(completion);
@@ -2111,6 +2313,70 @@ impl Client {
         body
     }
 
+    fn map_connect_error(
+        &self,
+        name: &str,
+        provider: &Provider,
+        safe_url: String,
+        secrets: &[String],
+        err: &reqwest::Error,
+    ) -> ProviderError {
+        let err = ProviderError::Connect {
+            provider: name.into(),
+            url: safe_url,
+            model: provider.model.clone(),
+            api_key_env: provider.api_key_env.clone(),
+            kind: ConnectKind::from_reqwest(err),
+        };
+        if self.verbose {
+            let safe_err = redact_secrets(err.to_string(), secrets);
+            self.trace(format_args!("request to `{name}` failed: {safe_err}"));
+        }
+        err
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_http_error(
+        &self,
+        name: &str,
+        provider: &Provider,
+        status: u16,
+        body: RedactedHttpBody,
+        secrets: &[String],
+        structured_output_rejection: bool,
+        retry_after: Option<Duration>,
+    ) -> ProviderError {
+        if self.verbose {
+            let detail = verbose_http_body(&body.raw, secrets);
+            if !detail.is_empty() {
+                self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
+            }
+        }
+        ProviderError::Http {
+            provider: name.into(),
+            status,
+            body: body.summary,
+            base_url: redact_trace_url(&provider.base_url, secrets),
+            model: provider.model.clone(),
+            api_key_env: provider.api_key_env.clone(),
+            structured_output_rejection,
+            retry_after_ms: retry_after.map(|d| d.as_millis() as u64),
+        }
+    }
+
+    fn build_malformed_error(
+        name: &str,
+        provider: &Provider,
+        secrets: &[String],
+        detail: String,
+    ) -> ProviderError {
+        ProviderError::Malformed {
+            provider: name.into(),
+            base_url: redact_trace_url(&provider.base_url, secrets),
+            detail: redact_secrets(detail, secrets),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn chat_one(
         &self,
@@ -2205,17 +2471,7 @@ impl Client {
             let (err, wait) = match result {
                 Err(e) => {
                     let fast_fail = e.is_connect();
-                    let err = ProviderError::Connect {
-                        provider: name.into(),
-                        url: safe_url,
-                        model: provider.model.clone(),
-                        api_key_env: provider.api_key_env.clone(),
-                        kind: ConnectKind::from_reqwest(&e),
-                    };
-                    if self.verbose {
-                        let safe_err = redact_secrets(err.to_string(), &secrets);
-                        self.trace(format_args!("request to `{name}` failed: {safe_err}"));
-                    }
+                    let err = self.map_connect_error(name, provider, safe_url, &secrets, &e);
                     // A refused connection will not heal in a few hundred ms; fail over fast.
                     if fast_fail {
                         return Err(err);
@@ -2233,7 +2489,9 @@ impl Client {
                             .and_then(|v| v.to_str().ok())
                             .is_some_and(|v| v.contains("text/event-stream"));
                         if let (true, Some(sink)) = (is_sse, sink.as_deref_mut()) {
-                            let parsed = self.read_stream(name, provider, resp, sink).await?;
+                            let parsed = self
+                                .read_stream(name, provider, &secrets, resp, sink)
+                                .await?;
                             let latency_ms = started.elapsed().as_millis() as u64;
                             return self.finish(
                                 name,
@@ -2245,14 +2503,16 @@ impl Client {
                             );
                         }
                         let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
-                            ProviderError::Malformed {
-                                provider: name.into(),
-                                base_url: provider.base_url.clone(),
-                                detail: collapse_whitespace(&e.without_url().to_string()),
-                            }
+                            Self::build_malformed_error(
+                                name,
+                                provider,
+                                &secrets,
+                                collapse_whitespace(&e.without_url().to_string()),
+                            )
                         })?;
                         let latency_ms = started.elapsed().as_millis() as u64;
-                        let c = self.parse(name, provider, &bytes, latency_ms, reservation)?;
+                        let c =
+                            self.parse(name, provider, &secrets, &bytes, latency_ms, reservation)?;
                         if let Some(sink) = sink.as_deref_mut() {
                             if !c.text.is_empty() {
                                 sink.push(&c.text);
@@ -2262,11 +2522,10 @@ impl Client {
                     }
                     let wait = retry_after(&resp);
                     let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
-                    let redacted_raw = redact_secrets(text, &secrets);
-                    let error_body = summarize_http_body(&redacted_raw, &secrets);
+                    let err_body = redact_http_error_body(text, &secrets);
                     if status == 400
                         && injected_stream_options
-                        && is_stream_options_http_400(&redacted_raw, &error_body)
+                        && is_stream_options_http_400(&err_body.raw, &err_body.summary)
                     {
                         self.trace(format_args!(
                             "provider `{name}` returned HTTP 400; stripping `stream_options` and retrying"
@@ -2278,8 +2537,8 @@ impl Client {
                         injected_stream_options = false;
                         continue;
                     }
-                    let structured_output_rejection =
-                        status == 400 && is_structured_output_http_400(&redacted_raw, &error_body);
+                    let structured_output_rejection = status == 400
+                        && is_structured_output_http_400(&err_body.raw, &err_body.summary);
                     if structured_output_rejection && rf_stage != RfStage::None {
                         if let Some(obj) = body.as_object_mut() {
                             match rf_stage {
@@ -2306,22 +2565,15 @@ impl Client {
                         self.record_max_rf_stage(cap_key.clone(), rf_stage);
                         continue;
                     }
-                    if self.verbose {
-                        let detail = verbose_http_body(&redacted_raw, &secrets);
-                        if !detail.is_empty() {
-                            self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
-                        }
-                    }
-                    let err = ProviderError::Http {
-                        provider: name.into(),
+                    let err = self.build_http_error(
+                        name,
+                        provider,
                         status,
-                        body: error_body,
-                        base_url: provider.base_url.clone(),
-                        model: provider.model.clone(),
-                        api_key_env: provider.api_key_env.clone(),
+                        err_body,
+                        &secrets,
                         structured_output_rejection,
-                        retry_after_ms: wait.map(|d| d.as_millis() as u64),
-                    };
+                        wait,
+                    );
                     if !(status == 408 || status == 429 || status >= 500) {
                         return Err(err);
                     }
@@ -2368,28 +2620,25 @@ impl Client {
         &self,
         name: &str,
         provider: &Provider,
+        secrets: &[String],
         bytes: &[u8],
         latency_ms: u64,
         reservation: Option<Reservation<'_>>,
     ) -> Result<Completion, ProviderError> {
-        let wire: WireResponse =
-            serde_json::from_slice(bytes).map_err(|e| ProviderError::Malformed {
-                provider: name.into(),
-                base_url: provider.base_url.clone(),
-                detail: format!(
+        let wire: WireResponse = serde_json::from_slice(bytes).map_err(|e| {
+            Self::build_malformed_error(
+                name,
+                provider,
+                secrets,
+                format!(
                     "{e}; body starts: {}",
                     truncate(&collapse_whitespace(&String::from_utf8_lossy(bytes)), 120)
                 ),
-            })?;
-        let choice = wire
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| ProviderError::Malformed {
-                provider: name.into(),
-                base_url: provider.base_url.clone(),
-                detail: "no choices in response".into(),
-            })?;
+            )
+        })?;
+        let choice = wire.choices.into_iter().next().ok_or_else(|| {
+            Self::build_malformed_error(name, provider, secrets, "no choices in response".into())
+        })?;
         let parsed = ParsedResponse {
             text: choice
                 .message
@@ -2408,14 +2657,12 @@ impl Client {
         &self,
         name: &str,
         provider: &Provider,
+        secrets: &[String],
         mut resp: reqwest::Response,
         sink: &mut dyn StreamSink,
     ) -> Result<ParsedResponse, ProviderError> {
-        let malformed = |detail: String| ProviderError::Malformed {
-            provider: name.into(),
-            base_url: provider.base_url.clone(),
-            detail,
-        };
+        let malformed =
+            |detail: String| Self::build_malformed_error(name, provider, secrets, detail);
         let mut buf: Vec<u8> = Vec::new();
         let mut parsed = ParsedResponse::default();
         let mut done = false;
@@ -2548,6 +2795,7 @@ impl Client {
             usage,
             latency_ms,
             fell_back_from: Vec::new(),
+            cached: false,
         })
     }
 
@@ -2575,21 +2823,10 @@ impl Client {
             provider,
             api_key.as_deref(),
         );
-        let resp = match req.send().await {
+        let resp = match self.or_shutdown(req.send()).await? {
             Ok(resp) => resp,
             Err(e) => {
-                let err = ProviderError::Connect {
-                    provider: name.into(),
-                    url: safe_url,
-                    model: provider.model.clone(),
-                    api_key_env: provider.api_key_env.clone(),
-                    kind: ConnectKind::from_reqwest(&e),
-                };
-                if self.verbose {
-                    let safe_err = redact_secrets(err.to_string(), &secrets);
-                    self.trace(format_args!("request to `{name}` failed: {safe_err}"));
-                }
-                return Err(err);
+                return Err(self.map_connect_error(name, provider, safe_url, &secrets, &e));
             }
         };
         let status = resp.status().as_u16();
@@ -2597,37 +2834,28 @@ impl Client {
         self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
         if !resp.status().is_success() {
             let wait = retry_after(&resp);
-            let text = resp.text().await.unwrap_or_default();
-            let redacted_raw = redact_secrets(text, &secrets);
-            let error_body = summarize_http_body(&redacted_raw, &secrets);
-            if self.verbose {
-                let detail = verbose_http_body(&redacted_raw, &secrets);
-                if !detail.is_empty() {
-                    self.trace(format_args!("HTTP {status} body from `{name}`: {detail}"));
-                }
-            }
-            return Err(ProviderError::Http {
-                provider: name.into(),
-                status,
-                body: error_body,
-                base_url: crate::config::redact_url(&provider.base_url),
-                model: provider.model.clone(),
-                api_key_env: provider.api_key_env.clone(),
-                structured_output_rejection: false,
-                retry_after_ms: wait.map(|d| d.as_millis() as u64),
-            });
+            let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
+            let err_body = redact_http_error_body(text, &secrets);
+            return Err(
+                self.build_http_error(name, provider, status, err_body, &secrets, false, wait)
+            );
         }
-        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
-            provider: name.into(),
-            base_url: crate::config::redact_url(&provider.base_url),
-            detail: redact_secrets(collapse_whitespace(&e.without_url().to_string()), &secrets),
+        let bytes = self.or_shutdown(resp.bytes()).await?.map_err(|e| {
+            Self::build_malformed_error(
+                name,
+                provider,
+                &secrets,
+                collapse_whitespace(&e.without_url().to_string()),
+            )
         })?;
-        let parsed: ModelsResponse =
-            serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
-                provider: name.into(),
-                base_url: crate::config::redact_url(&provider.base_url),
-                detail: redact_secrets(format!("invalid /models response: {e}"), &secrets),
-            })?;
+        let parsed: ModelsResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            Self::build_malformed_error(
+                name,
+                provider,
+                &secrets,
+                format!("invalid /models response: {e}"),
+            )
+        })?;
         let mut models: Vec<String> = parsed
             .data
             .into_iter()
@@ -2873,7 +3101,7 @@ mod tests {
         let res = ledger.reserve(0.01).unwrap();
         let client = Client::new(vec![("p".into(), p.clone())], ledger.clone());
         let body = br#"{"choices":[{"message":{"content":"hi"}}]}"#;
-        let err = client.parse("p", &p, body, 10, Some(res)).unwrap_err();
+        let err = client.parse("p", &p, &[], body, 10, Some(res)).unwrap_err();
         assert!(matches!(err, ProviderError::UnpricedBudget { .. }));
         assert!((ledger.reserved() - 0.0).abs() < 1e-9);
         assert!((ledger.spent() - 0.0).abs() < 1e-9);
@@ -4949,6 +5177,114 @@ mod tests {
     }
 
     #[test]
+    fn client_with_overrides_routes_provider_model_and_enforces_max_cost_ceiling() {
+        let cfg_toml = r#"
+default = "fast"
+fallback = ["fast", "cheap"]
+
+[providers.fast]
+base_url = "http://127.0.0.1:9/v1"
+model = "fast-model"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 1.0
+
+[providers.cheap]
+base_url = "http://127.0.0.1:10/v1"
+model = "cheap-model"
+diffusion = false
+price_in_per_mtok = 0.10
+price_out_per_mtok = 0.10
+"#;
+        let file: crate::config::ConfigFile = toml::from_str(cfg_toml).unwrap();
+        let cfg = Config::from_file(file, Vec::new()).unwrap();
+        let candidates = cfg.candidates(Some("fast")).unwrap();
+        let base = Client::new(candidates, Ledger::new(Some(0.50))).with_config(Arc::new(cfg));
+
+        let scoped = base
+            .with_overrides(&ExecOverrides {
+                provider: Some("cheap".into()),
+                model: Some("cheap-v2".into()),
+                max_cost: Some(0.05),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(scoped.candidates().len(), 1);
+        assert_eq!(scoped.candidates()[0].0, "cheap");
+        assert_eq!(scoped.candidates()[0].1.model, "cheap-v2");
+        assert_eq!(scoped.ledger.limit_usd, Some(0.05));
+        // Capability cache is shared across scoped clients.
+        assert!(Arc::ptr_eq(&base.capabilities, &scoped.capabilities));
+        // Shared circuit breaker table is preserved; index-keyed structured cooldowns are decoupled.
+        assert!(Arc::ptr_eq(&base.circuits, &scoped.circuits));
+        assert!(!Arc::ptr_eq(
+            &base.structured_cooldowns,
+            &scoped.structured_cooldowns
+        ));
+        // Base client is unchanged.
+        assert_eq!(base.candidates()[0].0, "fast");
+        assert_eq!(base.ledger.limit_usd, Some(0.50));
+
+        // Reject invalid max_cost values (zero, negative, NaN, inf, above ceiling).
+        for bad in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.51] {
+            let err = base
+                .with_overrides(&ExecOverrides {
+                    max_cost: Some(bad),
+                    ..Default::default()
+                })
+                .err()
+                .expect("expected invalid max_cost error");
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for {bad}, got: {err:#}"
+            );
+        }
+
+        // Reject unknown provider and empty model.
+        assert!(base
+            .with_overrides(&ExecOverrides {
+                provider: Some("unknown".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(base
+            .with_overrides(&ExecOverrides {
+                model: Some("   ".into()),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn ledger_with_parent_enforces_child_and_parent_budgets_and_rolls_up_spend() {
+        let parent = Ledger::new(Some(0.10));
+        let child = Ledger::with_parent(Some(0.06), Arc::clone(&parent));
+        assert_eq!(child.ceiling_usd(), Some(0.06));
+
+        // Exceeds child cap (0.07 > 0.06) even though parent has 0.10.
+        assert!(matches!(
+            child.reserve(0.07),
+            Err(ProviderError::Budget { .. })
+        ));
+        assert_eq!(parent.reserved(), 0.0);
+
+        // Commit 0.05 on child -> rolls up into parent.
+        let r1 = child.reserve(0.05).unwrap();
+        assert!(parent.reserved() > 0.0);
+        r1.commit(0.05);
+        assert!((child.spent() - 0.05).abs() < 1e-6);
+        assert!((parent.spent() - 0.05).abs() < 1e-6);
+
+        // Second child has 0.06 cap, but parent only has 0.05 left -> 0.055 fails parent reserve and rolls back child reservation.
+        let child2 = Ledger::with_parent(Some(0.06), Arc::clone(&parent));
+        assert!(matches!(
+            child2.reserve(0.055),
+            Err(ProviderError::Budget { .. })
+        ));
+        assert_eq!(child2.reserved(), 0.0);
+    }
+
+    #[test]
     fn provider_error_redacts_base_url_credentials_in_404_malformed_and_all_failed() {
         let cred_url =
             "https://alice:topsecret@api.example.com/v1?api_key=sk-query-1234&token=tok-5678&model=llada";
@@ -5428,27 +5764,240 @@ mod tests {
         let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
         assert!(matches!(err_bad, ProviderError::Malformed { .. }));
 
-        let (url_hdr_secret, _) =
-            start_models_server(200, r#"{"data":"x-custom-secret-hdr-9876"}"#);
-        let mut p_hdr = stub_provider(&url_hdr_secret);
+        let (url_header_leak, _) = start_models_server(
+            200,
+            r#"{"data": "leaked gw-secret-token-9999 and bearer-gw-token-8888"}"#,
+        );
+        let mut p_hdr = stub_provider(&url_header_leak);
         p_hdr
             .headers
-            .insert("X-API-Token".into(), "x-custom-secret-hdr-9876".into());
+            .insert("X-Gateway-Token".into(), "gw-secret-token-9999".into());
+        p_hdr.headers.insert(
+            "X-Proxy-Authorization".into(),
+            "Bearer bearer-gw-token-8888".into(),
+        );
         let err_hdr = client.list_models("phdr", &p_hdr).await.unwrap_err();
+        let hdr_msg = err_hdr.to_string();
         assert!(matches!(err_hdr, ProviderError::Malformed { .. }));
-        let err_hdr_msg = err_hdr.to_string();
         assert!(
-            !err_hdr_msg.contains("x-custom-secret-hdr-9876"),
-            "custom secret header leaked in malformed /models error: {err_hdr_msg}"
+            !hdr_msg.contains("gw-secret-token-9999"),
+            "custom header secret leaked in malformed /models error: {hdr_msg}"
         );
         assert!(
-            err_hdr_msg.contains("[REDACTED]"),
-            "expected [REDACTED] marker in malformed /models error: {err_hdr_msg}"
+            !hdr_msg.contains("bearer-gw-token-8888"),
+            "bearer header secret leaked in malformed /models error: {hdr_msg}"
+        );
+        assert!(
+            hdr_msg.contains("[REDACTED]"),
+            "expected [REDACTED] marker in malformed /models error: {hdr_msg}"
         );
         let info = crate::ErrorInfo::from_provider(&err_hdr);
         assert_eq!(info.error_code, "malformed_response");
         assert!(!info.retryable);
         assert_eq!(info.http_status, None);
+    }
+
+    #[tokio::test]
+    async fn chat_one_and_list_models_redact_urls_and_secrets_in_http_and_malformed_errors() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        fn start_raw_server(status: u16, content_type: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    let reason = if status == 200 { "OK" } else { "ERR" };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            url
+        }
+
+        let env_var = "MERCURY_TEST_ERROR_REDACTION_PARITY_KEY";
+        let api_key = "sk-parity-secret-1111";
+        let header_secret = "hdr-parity-secret-2222";
+        let leaked_markers = ["alice", "urlpass", "sk-query-3333", api_key, header_secret];
+
+        let make_provider = |base: &str| {
+            let cred_url = format!(
+                "{}?api_key=sk-query-3333&model=llada",
+                base.replace("http://", "http://alice:urlpass@")
+            );
+            let mut p = stub_provider(&cred_url);
+            p.api_key_env = Some(env_var.into());
+            p.headers
+                .insert("x-api-key".into(), header_secret.to_string());
+            p
+        };
+
+        let assert_redacted = |label: &str, err: &ProviderError| {
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            let (base_url, detail_or_body) = match err {
+                ProviderError::Http { base_url, body, .. } => (base_url.as_str(), body.as_str()),
+                ProviderError::Malformed {
+                    base_url, detail, ..
+                } => (base_url.as_str(), detail.as_str()),
+                other => panic!("{label}: unexpected error variant: {other:?}"),
+            };
+            for marker in leaked_markers {
+                assert!(
+                    !base_url.contains(marker),
+                    "{label}: base_url leaked `{marker}`: {base_url}"
+                );
+                assert!(
+                    !detail_or_body.contains(marker),
+                    "{label}: body/detail leaked `{marker}`: {detail_or_body}"
+                );
+                assert!(
+                    !debug.contains(marker),
+                    "{label}: Debug leaked `{marker}`: {debug}"
+                );
+                assert!(
+                    !display.contains(marker),
+                    "{label}: Display leaked `{marker}`: {display}"
+                );
+            }
+            assert!(
+                base_url.contains("http://[REDACTED]@") && base_url.contains("api_key=[REDACTED]"),
+                "{label}: expected redacted base_url, got: {base_url}"
+            );
+            assert!(
+                detail_or_body.contains("[REDACTED]"),
+                "{label}: expected redacted secret in body/detail, got: {detail_or_body}"
+            );
+        };
+
+        std::env::set_var(env_var, api_key);
+
+        let http_url = start_raw_server(
+            404,
+            "application/json",
+            r#"{"error":{"message":"missing sk-parity-secret-1111 and hdr-parity-secret-2222"}}"#,
+        );
+        let malformed_json_url = start_raw_server(
+            200,
+            "application/json",
+            r#"{"data":"sk-parity-secret-1111 hdr-parity-secret-2222"}"#,
+        );
+        let malformed_sse_url = start_raw_server(
+            200,
+            "text/event-stream",
+            "data: {\"error\":{\"message\":\"sse sk-parity-secret-1111 hdr-parity-secret-2222\"}}\n\n",
+        );
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // 1. chat_one HTTP error
+        let p_chat_http = make_provider(&http_url);
+        let mut c_chat_http =
+            Client::new(vec![("p".into(), p_chat_http.clone())], Ledger::new(None));
+        c_chat_http.max_retries = 0;
+        let err_chat_http = c_chat_http
+            .chat_one(
+                0,
+                false,
+                "p",
+                &p_chat_http,
+                Some(api_key),
+                &msgs,
+                &opts,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        // 2. list_models HTTP error
+        let err_models_http = c_chat_http
+            .list_models("p", &p_chat_http)
+            .await
+            .unwrap_err();
+
+        // 3. chat_one -> parse Malformed error (non-JSON echoing secrets)
+        let malformed_chat_url = start_raw_server(
+            200,
+            "application/json",
+            "not-json sk-parity-secret-1111 hdr-parity-secret-2222",
+        );
+        let p_chat_bad = make_provider(&malformed_chat_url);
+        let err_chat_malformed = c_chat_http
+            .chat_one(
+                0,
+                false,
+                "p",
+                &p_chat_bad,
+                Some(api_key),
+                &msgs,
+                &opts,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        // 4. chat_one -> read_stream Malformed error (SSE error echoing secrets)
+        let p_sse_bad = make_provider(&malformed_sse_url);
+        let mut sink = |_: &str| {};
+        let err_sse_malformed = c_chat_http
+            .chat_one(
+                0,
+                false,
+                "p",
+                &p_sse_bad,
+                Some(api_key),
+                &msgs,
+                &opts,
+                None,
+                Some(&mut sink),
+            )
+            .await
+            .unwrap_err();
+
+        // 5. list_models Malformed error (invalid /models JSON echoing secrets in serde error)
+        let p_models_bad = make_provider(&malformed_json_url);
+        let err_models_malformed = c_chat_http
+            .list_models("p", &p_models_bad)
+            .await
+            .unwrap_err();
+
+        std::env::remove_var(env_var);
+
+        assert!(matches!(
+            err_chat_http,
+            ProviderError::Http { status: 404, .. }
+        ));
+        assert_redacted("chat_one Http", &err_chat_http);
+
+        assert!(matches!(
+            err_models_http,
+            ProviderError::Http { status: 404, .. }
+        ));
+        assert_redacted("list_models Http", &err_models_http);
+
+        assert!(matches!(
+            err_chat_malformed,
+            ProviderError::Malformed { .. }
+        ));
+        assert_redacted("chat_one parse Malformed", &err_chat_malformed);
+
+        assert!(matches!(err_sse_malformed, ProviderError::Malformed { .. }));
+        assert_redacted("chat_one read_stream Malformed", &err_sse_malformed);
+
+        assert!(matches!(
+            err_models_malformed,
+            ProviderError::Malformed { .. }
+        ));
+        assert_redacted("list_models Malformed", &err_models_malformed);
     }
 
     #[tokio::test]
@@ -5609,6 +6158,44 @@ mod tests {
         };
         assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
         assert!(started2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_list_models() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = seen_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let provider = crate::test_support::stub_provider(&format!("http://{addr}/v1"));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let client = Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(rx));
+        let started = Instant::now();
+        let fut = client.list_models("slow", &provider);
+        tokio::pin!(fut);
+        let err = tokio::select! {
+            res = &mut fut => res.unwrap_err(),
+            _ = seen_rx => {
+                let _ = tx.send(Some(130));
+                fut.await.unwrap_err()
+            }
+        };
+
+        assert!(
+            matches!(err, ProviderError::Cancelled { signal: 130 }),
+            "expected Cancelled(130), got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
