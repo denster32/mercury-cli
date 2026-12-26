@@ -19,6 +19,7 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo +1.85 check --locked --all-targets --all-features
+cargo audit
 ```
 
 ## Layout
