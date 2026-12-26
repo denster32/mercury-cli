@@ -8,10 +8,11 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use crate::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
     VerifyReport,
 };
-use crate::provider::Client;
+use crate::provider::{Client, Usage};
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
 use crate::UsageError;
 
@@ -230,6 +231,8 @@ pub struct BatchReport {
     pub undo_saved: bool,
     pub commit: Option<crate::undo::CommitReport>,
     pub error: Option<String>,
+    pub usage: Usage,
+    pub wall_ms: u64,
 }
 
 impl BatchReport {
@@ -241,7 +244,12 @@ impl BatchReport {
                 .results
                 .iter()
                 .all(|r| r["ok"].as_bool().unwrap_or(false));
-        let mut body = json!({ "ok": ok, "results": self.results });
+        let mut body = json!({
+            "ok": ok,
+            "results": self.results,
+            "usage": self.usage,
+            "wall_ms": self.wall_ms,
+        });
         if dry_run {
             body["dry_run"] = json!(true);
         }
@@ -612,6 +620,21 @@ pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions)
         .await
 }
 
+fn dedup_context_entries<'a>(entries: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> {
+    if entries.len() <= 1 {
+        return entries;
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
+    let mut deduped = Vec::with_capacity(entries.len());
+    for (path, body) in entries {
+        let norm = ops::normalize_target_path(Path::new(path));
+        if seen.insert(norm) {
+            deduped.push((path, body));
+        }
+    }
+    deduped
+}
+
 /// Run all jobs with writes deferred, invoke `confirm` on the resulting file
 /// reports (skipped in `--dry-run`), write only the approved files atomically,
 /// and optionally verify + roll back written files if `opts.verify` is set.
@@ -650,6 +673,7 @@ where
     F: for<'a> FnMut(&'a [(&'a Path, &'a FileReport)]) -> futures::future::BoxFuture<'a, Vec<bool>>,
     P: FnMut(ProgressEvent),
 {
+    let started = Instant::now();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let gen_opts = RunOptions {
@@ -677,7 +701,7 @@ where
                 .iter()
                 .filter_map(|outcome| match outcome {
                     JobOutcome::File(file) => Some((file.path.as_path(), &file.report)),
-                    JobOutcome::Json(_) => None,
+                    JobOutcome::Json { .. } => None,
                 })
                 .collect();
             confirm(&readonly).await
@@ -701,6 +725,7 @@ where
                         for entries in &file.extra_context {
                             context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
                         }
+                        context = dedup_context_entries(context);
                     }
                     Some(ops::RepairTarget {
                         path: file.path.as_path(),
@@ -713,7 +738,7 @@ where
                         max_tokens: file.max_tokens,
                     })
                 }
-                JobOutcome::Json(_) => None,
+                JobOutcome::Json { .. } => None,
             })
             .collect();
         ops::commit_and_verify_with_retries(
@@ -728,12 +753,16 @@ where
         .await
     };
 
+    let usage = aggregate_usage(&outcomes);
+
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify: post.verify,
         undo_saved: post.undo_saved,
         commit: post.commit,
         error: post.commit_error,
+        usage,
+        wall_ms: started.elapsed().as_millis() as u64,
     }
 }
 
@@ -786,16 +815,38 @@ struct FileOutcome {
 
 enum JobOutcome {
     File(Box<FileOutcome>),
-    Json(Value),
+    Json { value: Value, usage: Option<Usage> },
 }
 
 impl JobOutcome {
     fn is_ok(&self) -> bool {
         match self {
             JobOutcome::File(file) => file.report.ok,
-            JobOutcome::Json(v) => v["ok"].as_bool().unwrap_or(false),
+            JobOutcome::Json { value, .. } => value["ok"].as_bool().unwrap_or(false),
         }
     }
+}
+
+fn aggregate_usage(outcomes: &[JobOutcome]) -> Usage {
+    let mut usage = Usage::default();
+    for outcome in outcomes {
+        match outcome {
+            JobOutcome::File(file) => {
+                if let Some(m) = &file.report.meta {
+                    usage.add(&m.usage);
+                } else if let Some(p) = &file.report.dry_run {
+                    usage.add(&Usage {
+                        prompt_tokens: p.estimate.prompt_tokens,
+                        completion_tokens: p.estimate.max_completion_tokens,
+                        cost_usd: p.estimate.cost_usd,
+                    });
+                }
+            }
+            JobOutcome::Json { usage: Some(u), .. } => usage.add(u),
+            JobOutcome::Json { usage: None, .. } => {}
+        }
+    }
+    usage
 }
 
 fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
@@ -807,7 +858,7 @@ fn serialize_outcomes(outcomes: Vec<JobOutcome>) -> Vec<Value> {
                 v["id"] = file.id;
                 v
             }
-            JobOutcome::Json(v) => v,
+            JobOutcome::Json { value, .. } => value,
         })
         .collect()
 }
@@ -844,6 +895,7 @@ async fn run_with_report_and_normalized_with_progress<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    let started = Instant::now();
     let concurrency = if opts.dry_run { 1 } else { opts.concurrency };
     let sem = permits.unwrap_or_else(|| Arc::new(Semaphore::new(concurrency.max(1))));
     let mut outcomes = execute_outcomes(
@@ -870,6 +922,7 @@ where
                         for entries in &file.extra_context {
                             context.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
                         }
+                        context = dedup_context_entries(context);
                     }
                     Some(ops::RepairTarget {
                         path: file.path.as_path(),
@@ -882,7 +935,7 @@ where
                         max_tokens: file.max_tokens,
                     })
                 }
-                JobOutcome::Json(_) => None,
+                JobOutcome::Json { .. } => None,
             })
             .collect();
         ops::commit_and_verify_with_retries(
@@ -897,12 +950,16 @@ where
         .await
     };
 
+    let usage = aggregate_usage(&outcomes);
+
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify: post.verify,
         undo_saved: post.undo_saved,
         commit: post.commit,
         error: post.commit_error,
+        usage,
+        wall_ms: started.elapsed().as_millis() as u64,
     }
 }
 
@@ -969,11 +1026,14 @@ where
             let sem = Arc::clone(&sem);
             async move {
                 let outcome = match job {
-                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json(job_error_json(
-                        &id,
-                        dup.map(|e| e.to_string()).unwrap_or_default(),
-                        &crate::ErrorInfo::usage(),
-                    )),
+                    Job::File { id, .. } if dup.is_some() => JobOutcome::Json {
+                        value: job_error_json(
+                            &id,
+                            dup.map(|e| e.to_string()).unwrap_or_default(),
+                            &crate::ErrorInfo::usage(),
+                        ),
+                        usage: None,
+                    },
                     Job::File {
                         id,
                         job,
@@ -997,12 +1057,19 @@ where
                             max_cost,
                         };
                         match client.with_job_overrides(&job_overrides) {
-                            Err(e) => JobOutcome::Json(job_error_json(
-                                &id,
-                                format!("{e:#}"),
-                                &crate::ErrorInfo::from_anyhow(&e),
-                            )),
+                            Err(e) => JobOutcome::Json {
+                                value: job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
+                                usage: None,
+                            },
                             Ok(job_client) => {
+                                let ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                };
                                 let mut ctx =
                                     Vec::with_capacity(opts.context.len() + context.len());
                                 ctx.extend(
@@ -1011,16 +1078,15 @@ where
                                 match push_cached_context(
                                     &mut ctx,
                                     &context,
-                                    ops::ContextOptions {
-                                        include_ignored,
-                                        allow_urls,
-                                    },
+                                    ctx_opts,
                                     context_cache,
                                 ) {
-                                    Err((err, info)) => {
-                                        JobOutcome::Json(job_error_json(&id, err, &info))
-                                    }
+                                    Err((err, info)) => JobOutcome::Json {
+                                        value: job_error_json(&id, err, &info),
+                                        usage: None,
+                                    },
                                     Ok(()) => {
+                                        let ctx = dedup_context_entries(ctx);
                                         let path = job.path.clone();
                                         let eff_temperature = temperature.or(opts.temperature);
                                         let eff_max_tokens = max_tokens.or(opts.max_tokens);
@@ -1037,10 +1103,7 @@ where
                                         let extra_context = if needs_repair_context {
                                             collect_cached_context_arcs(
                                                 &context,
-                                                ops::ContextOptions {
-                                                    include_ignored,
-                                                    allow_urls,
-                                                },
+                                                ctx_opts,
                                                 context_cache,
                                             )
                                         } else {
@@ -1083,12 +1146,19 @@ where
                             max_cost,
                         };
                         match client.with_job_overrides(&job_overrides) {
-                            Err(e) => JobOutcome::Json(job_error_json(
-                                &id,
-                                format!("{e:#}"),
-                                &crate::ErrorInfo::from_anyhow(&e),
-                            )),
+                            Err(e) => JobOutcome::Json {
+                                value: job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
+                                usage: None,
+                            },
                             Ok(job_client) => {
+                                let ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                };
                                 let mut ctx = Vec::with_capacity(
                                     req.context.len() + context.len() + opts.context.len(),
                                 );
@@ -1098,21 +1168,20 @@ where
                                 match push_cached_context(
                                     &mut ctx,
                                     &context,
-                                    ops::ContextOptions {
-                                        include_ignored,
-                                        allow_urls,
-                                    },
+                                    ctx_opts,
                                     context_cache,
                                 ) {
-                                    Err((err, info)) => {
-                                        JobOutcome::Json(job_error_json(&id, err, &info))
-                                    }
+                                    Err((err, info)) => JobOutcome::Json {
+                                        value: job_error_json(&id, err, &info),
+                                        usage: None,
+                                    },
                                     Ok(()) => {
                                         ctx.extend(
                                             opts.context
                                                 .iter()
                                                 .map(|(p, b)| (p.as_str(), b.as_str())),
                                         );
+                                        let ctx = dedup_context_entries(ctx);
                                         if !no_instructions && req.instructions.is_none() {
                                             req.instructions = opts.instructions.clone();
                                         }
@@ -1122,21 +1191,38 @@ where
                                         if req.max_tokens.is_none() {
                                             req.max_tokens = opts.max_tokens;
                                         }
-                                        let v = if opts.dry_run {
+                                        let (value, usage) = if opts.dry_run {
                                             match DryRunPreview::for_gen_with_context(
                                                 &job_client,
                                                 &req,
                                                 &ctx,
                                             ) {
-                                                Ok(preview) => json!({
-                                                    "id": id,
-                                                    "ok": true,
-                                                    "dry_run": preview,
-                                                }),
-                                                Err(e) => job_error_json(
-                                                    &id,
-                                                    format!("{e:#}"),
-                                                    &crate::ErrorInfo::from_anyhow(&e),
+                                                Ok(preview) => {
+                                                    let est = Usage {
+                                                        prompt_tokens: preview
+                                                            .estimate
+                                                            .prompt_tokens,
+                                                        completion_tokens: preview
+                                                            .estimate
+                                                            .max_completion_tokens,
+                                                        cost_usd: preview.estimate.cost_usd,
+                                                    };
+                                                    (
+                                                        json!({
+                                                            "id": id,
+                                                            "ok": true,
+                                                            "dry_run": preview,
+                                                        }),
+                                                        Some(est),
+                                                    )
+                                                }
+                                                Err(e) => (
+                                                    job_error_json(
+                                                        &id,
+                                                        format!("{e:#}"),
+                                                        &crate::ErrorInfo::from_anyhow(&e),
+                                                    ),
+                                                    None,
                                                 ),
                                             }
                                         } else {
@@ -1151,6 +1237,7 @@ where
                                             drop(_permit);
                                             match res {
                                                 Ok(r) => {
+                                                    let usage = r.meta.usage.clone();
                                                     let mut obj = serde_json::Map::new();
                                                     obj.insert("id".into(), json!(id));
                                                     obj.insert("ok".into(), json!(!r.truncated));
@@ -1168,16 +1255,19 @@ where
                                                         crate::ErrorInfo::output_truncated()
                                                             .insert_into(&mut obj);
                                                     }
-                                                    serde_json::Value::Object(obj)
+                                                    (serde_json::Value::Object(obj), Some(usage))
                                                 }
-                                                Err(e) => job_error_json(
-                                                    &id,
-                                                    format!("{e:#}"),
-                                                    &crate::ErrorInfo::from_anyhow(&e),
+                                                Err(e) => (
+                                                    job_error_json(
+                                                        &id,
+                                                        format!("{e:#}"),
+                                                        &crate::ErrorInfo::from_anyhow(&e),
+                                                    ),
+                                                    None,
                                                 ),
                                             }
                                         };
-                                        JobOutcome::Json(v)
+                                        JobOutcome::Json { value, usage }
                                     }
                                 }
                             }
@@ -1190,12 +1280,9 @@ where
                 outcome
             }
         },
-        |(job, _dup)| {
-            JobOutcome::Json(job_error_json(
-                job.id(),
-                fail_fast_reason,
-                &crate::ErrorInfo::cancelled(),
-            ))
+        |(job, _dup)| JobOutcome::Json {
+            value: job_error_json(job.id(), fail_fast_reason, &crate::ErrorInfo::cancelled()),
+            usage: None,
         },
         on_progress.as_mut().map(|cb| {
             move |idx: usize, outcome: &JobOutcome| {
@@ -1260,6 +1347,7 @@ mod tests {
             "op": "gen",
             "prompt": "do it",
             "context": [&missing_first, &missing_second],
+            "include_ignored": true,
             "max_tokens": 512,
             "temperature": 0.25
         })
@@ -1272,12 +1360,17 @@ mod tests {
                 id,
                 req,
                 context,
+                include_ignored,
                 profile,
                 ..
             } => {
                 assert_eq!(id, "g1");
-                assert!(req.context.is_empty());
+                assert!(
+                    req.context.is_empty(),
+                    "gen context loading should be deferred"
+                );
                 assert_eq!(context, &vec![missing_first, missing_second]);
+                assert!(*include_ignored);
                 assert_eq!(req.max_tokens, Some(512));
                 assert_eq!(req.temperature, Some(0.25));
                 assert_eq!(profile.as_deref(), None);
@@ -1418,7 +1511,9 @@ mod tests {
         assert!(matches!(
             &jobs[2],
             Job::Gen { req, context, .. }
-                if req.code_only && req.context.is_empty() && context == std::slice::from_ref(&ctx_path)
+                if req.code_only
+                    && req.context.is_empty()
+                    && context == std::slice::from_ref(&ctx_path)
         ));
     }
 
@@ -2035,7 +2130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_returns_usage_error_for_malformed_input_and_runtime_error_for_missing_context() {
+    async fn parse_returns_usage_error_for_malformed_input_and_defers_missing_context() {
         let usage_cases = [
             "not json at all",
             "{\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"\"}",
@@ -2055,12 +2150,12 @@ mod tests {
             );
         }
 
-        // Missing context file is deferred to run time (runtime failure, not UsageError).
+        // Missing gen context file is deferred to job execution (isolated per job).
         let jobs = parse(
             "{\"op\":\"gen\",\"prompt\":\"p\",\"context\":[\"/nonexistent/mercury_ctx_file.txt\"]}",
         )
         .await
-        .expect("gen context loading is deferred until run");
+        .expect("missing gen context path should be deferred until run");
         assert_eq!(jobs.len(), 1);
     }
 
@@ -2474,11 +2569,21 @@ mod tests {
             undo_saved: false,
             commit: None,
             error: None,
+            usage: Usage {
+                prompt_tokens: 120,
+                completion_tokens: 45,
+                cost_usd: Some(0.0025),
+            },
+            wall_ms: 87,
         };
         let (body, ok) = passing.to_json_envelope(false).unwrap();
         assert!(ok);
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["usage"]["prompt_tokens"], json!(120));
+        assert_eq!(body["usage"]["completion_tokens"], json!(45));
+        assert_eq!(body["usage"]["cost_usd"], json!(0.0025));
+        assert_eq!(body["wall_ms"], json!(87));
         assert!(body.get("dry_run").is_none());
         assert!(body.get("verify").is_none());
 
@@ -2486,6 +2591,8 @@ mod tests {
         assert!(dry_ok);
         assert_eq!(dry_body["ok"], json!(true));
         assert_eq!(dry_body["dry_run"], json!(true));
+        assert_eq!(dry_body["usage"]["prompt_tokens"], json!(120));
+        assert_eq!(dry_body["wall_ms"], json!(87));
         assert!(dry_body.get("verify").is_none());
 
         let with_failure = BatchReport {
@@ -2497,10 +2604,16 @@ mod tests {
             undo_saved: false,
             commit: None,
             error: None,
+            usage: Usage::default(),
+            wall_ms: 15,
         };
         let (fail_body, fail_ok) = with_failure.to_json_envelope(false).unwrap();
         assert!(!fail_ok);
         assert_eq!(fail_body["ok"], json!(false));
+        assert_eq!(fail_body["usage"]["prompt_tokens"], json!(0));
+        assert_eq!(fail_body["usage"]["completion_tokens"], json!(0));
+        assert!(fail_body["usage"].get("cost_usd").is_none());
+        assert_eq!(fail_body["wall_ms"], json!(15));
         assert!(fail_body.get("dry_run").is_none());
         assert!(fail_body.get("verify").is_none());
 
@@ -2520,12 +2633,15 @@ mod tests {
             undo_saved: false,
             commit: None,
             error: None,
+            usage: Usage::default(),
+            wall_ms: 20,
         };
         let (vp_body, vp_ok) = verify_pass.to_json_envelope(false).unwrap();
         assert!(vp_ok);
         assert_eq!(vp_body["ok"], json!(true));
         assert_eq!(vp_body["verify"]["command"], json!("cargo check"));
         assert_eq!(vp_body["verify"]["passed"], json!(true));
+        assert_eq!(vp_body["wall_ms"], json!(20));
         assert!(vp_body.get("dry_run").is_none());
 
         let verify_fail = BatchReport {
@@ -2544,6 +2660,8 @@ mod tests {
             undo_saved: false,
             commit: None,
             error: None,
+            usage: Usage::default(),
+            wall_ms: 40,
         };
         let (vf_body, vf_ok) = verify_fail.to_json_envelope(false).unwrap();
         assert!(!vf_ok);
@@ -2551,6 +2669,7 @@ mod tests {
         assert_eq!(vf_body["verify"]["command"], json!("cargo test"));
         assert_eq!(vf_body["verify"]["passed"], json!(false));
         assert_eq!(vf_body["verify"]["exit_code"], json!(1));
+        assert_eq!(vf_body["wall_ms"], json!(40));
     }
 
     #[tokio::test]
@@ -2764,6 +2883,182 @@ mod tests {
             "expected concurrent execution, got peak={observed_peak}"
         );
         assert_eq!(server.count(), 12);
+    }
+
+    #[test]
+    fn dedup_context_entries_preserves_order_and_deduplicates_normalized_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "const A: i32 = 1;").unwrap();
+        std::fs::write(&b, "const B: i32 = 2;").unwrap();
+        let a_str = a.display().to_string();
+        let a_alias_str = dir.path().join(".").join("a.rs").display().to_string();
+        let b_str = b.display().to_string();
+
+        let entries = vec![
+            (a_str.as_str(), "const A: i32 = 1;"),
+            (a_alias_str.as_str(), "const A: i32 = 1;"),
+            (b_str.as_str(), "const B: i32 = 2;"),
+        ];
+
+        let merged = dedup_context_entries(entries);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].0, a_str);
+        assert_eq!(merged[1].0, b_str);
+    }
+
+    #[tokio::test]
+    async fn run_with_report_aggregates_usage_and_wall_ms_for_normal_and_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_file = dir.path().join("edit.rs");
+        let fill_file = dir.path().join("fill.rs");
+        std::fs::write(&edit_file, "fn old() {}\n").unwrap();
+        std::fs::write(&fill_file, "fn run() {\n    // MERCURY:FILL body\n}\n").unwrap();
+
+        let server = crate::test_support::MockServer::start_concurrent_with_handler(|_n, _body| {
+            (
+                200,
+                json!({
+                    "choices": [{"message": {"content": "```rust\nfn updated() {}\n```"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 25}
+                }),
+            )
+        });
+        let mut provider = crate::test_support::stub_provider(&server.url);
+        provider.price_in_per_mtok = Some(1.0);
+        provider.price_out_per_mtok = Some(2.0);
+        let client = Client::new(
+            vec![("stub".into(), provider)],
+            crate::provider::Ledger::new(None),
+        );
+
+        let input = [
+            json!({ "id": "e1", "op": "edit", "file": edit_file, "instruction": "rename" }),
+            json!({ "id": "f1", "op": "fill", "file": fill_file }),
+            json!({ "id": "g1", "op": "gen", "prompt": "say hi" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        // Dry-run aggregates per-job estimates into top-level usage.
+        let dry_jobs = parse(&input).await.unwrap();
+        let dry_report = run_with_report(
+            &client,
+            dry_jobs,
+            &RunOptions {
+                dry_run: true,
+                concurrency: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(dry_report.results.len(), 3);
+        let expected_dry_prompt: u64 = dry_report
+            .results
+            .iter()
+            .map(|r| r["dry_run"]["prompt_tokens"].as_u64().unwrap())
+            .sum();
+        let expected_dry_comp: u64 = dry_report
+            .results
+            .iter()
+            .map(|r| r["dry_run"]["max_completion_tokens"].as_u64().unwrap())
+            .sum();
+        assert_eq!(dry_report.usage.prompt_tokens, expected_dry_prompt);
+        assert_eq!(dry_report.usage.completion_tokens, expected_dry_comp);
+        assert!(dry_report.usage.cost_usd.unwrap() > 0.0);
+        let (dry_env, dry_ok) = dry_report.to_json_envelope(true).unwrap();
+        assert!(dry_ok);
+        assert_eq!(
+            dry_env["usage"]["prompt_tokens"],
+            json!(expected_dry_prompt)
+        );
+        assert!(dry_env["wall_ms"].is_u64());
+
+        // Normal run aggregates actual meta.usage from edit, fill, and gen jobs.
+        let live_jobs = parse(&input).await.unwrap();
+        let live_report = run_with_report(
+            &client,
+            live_jobs,
+            &RunOptions {
+                concurrency: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(live_report.results.len(), 3);
+        assert_eq!(live_report.usage.prompt_tokens, 300);
+        assert_eq!(live_report.usage.completion_tokens, 75);
+        let cost = live_report.usage.cost_usd.unwrap();
+        // 3 * (100 * 1.0 + 25 * 2.0) / 1_000_000 = 0.00045
+        assert!((cost - 0.00045).abs() < 1e-9, "unexpected cost: {cost}");
+        let (live_env, live_ok) = live_report.to_json_envelope(false).unwrap();
+        assert!(live_ok);
+        assert_eq!(live_env["usage"]["prompt_tokens"], json!(300));
+        assert_eq!(live_env["usage"]["completion_tokens"], json!(75));
+        assert!(live_env["wall_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn run_with_report_isolates_missing_gen_context_and_honors_fail_fast() {
+        let (client, _recorded) = crate::test_support::mock_client("generated ok");
+        let missing = "/nonexistent/mercury_batch_missing_gen_ctx.txt";
+        let input = [
+            json!({ "id": "bad_gen", "op": "gen", "prompt": "p1", "context": [missing] }),
+            json!({ "id": "good_gen", "op": "gen", "prompt": "p2" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        // fail_fast = false: only bad_gen fails; good_gen succeeds; failed_jsonl records bad_gen.
+        let jobs = parse(&input).await.unwrap();
+        let raw_lines: Vec<String> = jobs.iter().map(|j| j.raw_line().to_string()).collect();
+        let report = run_with_report(
+            &client,
+            jobs,
+            &RunOptions {
+                concurrency: 1,
+                fail_fast: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0]["id"], "bad_gen");
+        assert_eq!(report.results[0]["ok"], false);
+        assert!(
+            report.results[0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mercury_batch_missing_gen_ctx.txt"),
+            "got: {}",
+            report.results[0]
+        );
+        assert_eq!(report.results[1]["id"], "good_gen");
+        assert_eq!(report.results[1]["ok"], true);
+        let failed_out = failed_jsonl(&raw_lines, &report.results);
+        assert_eq!(failed_out.lines().count(), 1);
+        assert!(failed_out.contains("bad_gen"));
+
+        // fail_fast = true: bad_gen fails and good_gen is skipped.
+        let jobs = parse(&input).await.unwrap();
+        let report_ff = run_with_report(
+            &client,
+            jobs,
+            &RunOptions {
+                concurrency: 1,
+                fail_fast: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(report_ff.results[0]["ok"], false);
+        assert_eq!(report_ff.results[1]["ok"], false);
+        assert_eq!(report_ff.results[1]["error"], "skipped due to --fail-fast");
     }
 
     #[tokio::test]
