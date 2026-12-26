@@ -511,6 +511,9 @@ pub struct ConfigFile {
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_clean_git: Option<bool>,
+    /// Automatically stage and commit written files after verified writes (default: false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_commit: Option<bool>,
     /// Save pre-write undo snapshots on `--write` runs (default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<bool>,
@@ -559,6 +562,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
     pub require_clean_git: bool,
+    pub auto_commit: bool,
     pub undo: bool,
     /// Whether `mercury gen` keeps conversation history on disk (default: false).
     pub history: bool,
@@ -835,6 +839,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
     if over.require_clean_git.is_some() {
         base.require_clean_git = over.require_clean_git;
+    }
+    if over.auto_commit.is_some() {
+        base.auto_commit = over.auto_commit;
     }
     if over.undo.is_some() {
         base.undo = over.undo;
@@ -1145,6 +1152,9 @@ fn record_layer_sources(
     if file.require_clean_git.is_some() {
         setting_sources.insert("require_clean_git".to_string(), source);
     }
+    if file.auto_commit.is_some() {
+        setting_sources.insert("auto_commit".to_string(), source);
+    }
     if file.undo.is_some() {
         setting_sources.insert("undo".to_string(), source);
     }
@@ -1262,6 +1272,7 @@ impl Config {
             "concurrency",
             "max_cost_usd",
             "require_clean_git",
+            "auto_commit",
             "undo",
             "history",
             "logging.enabled",
@@ -1424,6 +1435,7 @@ impl Config {
             instructions,
             instructions_file: instructions_file.map(|p| p.to_string_lossy().into_owned()),
             require_clean_git: merged.require_clean_git.unwrap_or(false),
+            auto_commit: merged.auto_commit.unwrap_or(false),
             undo: merged.undo.unwrap_or(true),
             history: merged.history.unwrap_or(false),
             providers,
@@ -1567,6 +1579,7 @@ impl Config {
             "concurrency",
             "max_cost_usd",
             "require_clean_git",
+            "auto_commit",
             "undo",
             "history",
         ];
@@ -1652,6 +1665,40 @@ impl Config {
             max_chars: self.logging.max_chars,
             field_sources: logging_field_sources,
         };
+        let mut cache_field_sources: BTreeMap<String, ConfigSource> =
+            ["enabled", "dir", "ttl_secs"]
+                .iter()
+                .map(|field| {
+                    let src = self
+                        .setting_sources
+                        .get(&format!("cache.{field}"))
+                        .copied()
+                        .unwrap_or(ConfigSource::Preset);
+                    ((*field).to_string(), src)
+                })
+                .collect();
+        let mut cache_enabled = self.cache.enabled;
+        if let Some(enabled) = cache_env() {
+            cache_enabled = enabled;
+            cache_field_sources.insert("enabled".to_string(), ConfigSource::Env);
+        }
+        let mut cache_dir = self
+            .resolve_cache_dir()
+            .ok()
+            .flatten()
+            .map(|p| redact_url(&p.display().to_string()));
+        if let Some(d) = cache_dir_env() {
+            if cache_dir.is_none() {
+                cache_dir = Some(redact_url(&d));
+            }
+            cache_field_sources.insert("dir".to_string(), ConfigSource::Env);
+        }
+        let cache = CacheReport {
+            enabled: cache_enabled,
+            dir: cache_dir,
+            ttl_secs: self.cache.ttl_secs,
+            field_sources: cache_field_sources,
+        };
         let instructions_configured =
             self.instructions.is_some() || self.instructions_file.is_some();
         let instructions = InstructionsReport {
@@ -1681,10 +1728,12 @@ impl Config {
             concurrency: self.concurrency,
             max_cost_usd: self.max_cost_usd,
             require_clean_git: self.require_clean_git,
+            auto_commit: self.auto_commit,
             undo: self.undo,
             history: self.history,
             local_configured: self.is_local_configured(),
             logging,
+            cache,
             instructions,
             paths,
             sources,
@@ -1759,6 +1808,14 @@ pub struct LoggingReport {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CacheReport {
+    pub enabled: bool,
+    pub dir: Option<String>,
+    pub ttl_secs: u64,
+    pub field_sources: BTreeMap<String, ConfigSource>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct InstructionsReport {
     pub configured: bool,
     pub file: Option<String>,
@@ -1775,10 +1832,12 @@ pub struct ConfigReport {
     pub concurrency: usize,
     pub max_cost_usd: Option<f64>,
     pub require_clean_git: bool,
+    pub auto_commit: bool,
     pub undo: bool,
     pub history: bool,
     pub local_configured: bool,
     pub logging: LoggingReport,
+    pub cache: CacheReport,
     pub instructions: InstructionsReport,
     pub paths: ConfigPathsReport,
     pub sources: Vec<String>,
@@ -2095,6 +2154,849 @@ concurrency = 8
 # request_usage_cost = true                 # enforces spend caps after each response; add static prices for pre-flight reservation
 # extra = { provider = { sort = "throughput" } }
 "#;
+
+/// Dot-separated configuration key supported by `mercury config get|set|unset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigKey {
+    Default,
+    Fallback,
+    Concurrency,
+    MaxCostUsd,
+    RequireCleanGit,
+    Undo,
+    History,
+    Instructions,
+    InstructionsFile,
+    LoggingEnabled,
+    LoggingPath,
+    LoggingContent,
+    LoggingMaxChars,
+    CacheEnabled,
+    CacheDir,
+    CacheTtlSecs,
+    Provider { name: String, field: ProviderField },
+}
+
+/// Supported fields under `[providers.<name>]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderField {
+    BaseUrl,
+    Model,
+    ApiKeyEnv,
+    Diffusion,
+    PriceInPerMtok,
+    PriceOutPerMtok,
+    TimeoutSecs,
+    RequestUsageCost,
+    AuthHeader,
+    AuthPrefix,
+    Headers,
+    Extra,
+    Profiles,
+}
+
+impl ProviderField {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BaseUrl => "base_url",
+            Self::Model => "model",
+            Self::ApiKeyEnv => "api_key_env",
+            Self::Diffusion => "diffusion",
+            Self::PriceInPerMtok => "price_in_per_mtok",
+            Self::PriceOutPerMtok => "price_out_per_mtok",
+            Self::TimeoutSecs => "timeout_secs",
+            Self::RequestUsageCost => "request_usage_cost",
+            Self::AuthHeader => "auth_header",
+            Self::AuthPrefix => "auth_prefix",
+            Self::Headers => "headers",
+            Self::Extra => "extra",
+            Self::Profiles => "profiles",
+        }
+    }
+
+    fn is_nested_table(self) -> bool {
+        matches!(self, Self::Headers | Self::Extra | Self::Profiles)
+    }
+}
+
+impl ConfigKey {
+    /// Parse a dot-separated config key. Returns [`UsageError`] on unknown or
+    /// secret-like keys.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let key = raw.trim();
+        if key.is_empty() {
+            return Err(UsageError::new("config key cannot be empty").into());
+        }
+        match key {
+            "default" => return Ok(Self::Default),
+            "fallback" => return Ok(Self::Fallback),
+            "concurrency" => return Ok(Self::Concurrency),
+            "max_cost_usd" => return Ok(Self::MaxCostUsd),
+            "require_clean_git" => return Ok(Self::RequireCleanGit),
+            "undo" => return Ok(Self::Undo),
+            "history" => return Ok(Self::History),
+            "instructions" => return Ok(Self::Instructions),
+            "instructions_file" => return Ok(Self::InstructionsFile),
+            "logging.enabled" => return Ok(Self::LoggingEnabled),
+            "logging.path" => return Ok(Self::LoggingPath),
+            "logging.content" => return Ok(Self::LoggingContent),
+            "logging.max_chars" => return Ok(Self::LoggingMaxChars),
+            "cache.enabled" => return Ok(Self::CacheEnabled),
+            "cache.dir" => return Ok(Self::CacheDir),
+            "cache.ttl_secs" => return Ok(Self::CacheTtlSecs),
+            _ => {}
+        }
+
+        if let Some(rest) = key.strip_prefix("providers.") {
+            let parts: Vec<&str> = rest.split('.').collect();
+            if parts.len() < 2 {
+                return Err(UsageError::new(format!(
+                    "invalid provider config key `{key}`: expected `providers.<name>.<field>`"
+                ))
+                .into());
+            }
+            let name = parts[0];
+            if name.is_empty()
+                || name == "auto"
+                || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(UsageError::new(format!(
+                    "invalid provider name `{name}` in config key `{key}`"
+                ))
+                .into());
+            }
+            if parts.len() > 2 && matches!(parts[1], "headers" | "extra" | "profiles") {
+                return Err(UsageError::new(format!(
+                    "nested provider table `{}` cannot be edited with `mercury config`; edit the TOML file directly",
+                    parts[1]
+                ))
+                .into());
+            }
+            if parts.len() != 2 {
+                return Err(UsageError::new(format!(
+                    "unknown config key `{key}`: expected `providers.<name>.<field>`"
+                ))
+                .into());
+            }
+            let field = match parts[1] {
+                "base_url" => ProviderField::BaseUrl,
+                "model" => ProviderField::Model,
+                "api_key_env" => ProviderField::ApiKeyEnv,
+                "diffusion" => ProviderField::Diffusion,
+                "price_in_per_mtok" => ProviderField::PriceInPerMtok,
+                "price_out_per_mtok" => ProviderField::PriceOutPerMtok,
+                "timeout_secs" => ProviderField::TimeoutSecs,
+                "request_usage_cost" => ProviderField::RequestUsageCost,
+                "auth_header" => ProviderField::AuthHeader,
+                "auth_prefix" => ProviderField::AuthPrefix,
+                "headers" => ProviderField::Headers,
+                "extra" => ProviderField::Extra,
+                "profiles" => ProviderField::Profiles,
+                other if is_secret_key(other) => {
+                    return Err(UsageError::new(format!(
+                        "refusing to manage secret key `{key}` in config files; use `mercury keys set {name}` instead"
+                    ))
+                    .into());
+                }
+                other => {
+                    return Err(UsageError::new(format!(
+                        "unknown provider config field `{other}` in `{key}` (supported: base_url, model, api_key_env, diffusion, price_in_per_mtok, price_out_per_mtok, timeout_secs, request_usage_cost, auth_header, auth_prefix)"
+                    ))
+                    .into());
+                }
+            };
+            return Ok(Self::Provider {
+                name: name.to_string(),
+                field,
+            });
+        }
+
+        if is_secret_key(key) {
+            return Err(UsageError::new(format!(
+                "refusing to manage secret key `{key}` in config files; use `mercury keys set <provider>` instead"
+            ))
+            .into());
+        }
+
+        Err(UsageError::new(format!(
+            "unknown config key `{key}` (supported: default, fallback, concurrency, max_cost_usd, require_clean_git, undo, history, instructions, instructions_file, logging.<enabled|path|content|max_chars>, cache.<enabled|dir|ttl_secs>, providers.<name>.<field>)"
+        ))
+        .into())
+    }
+
+    /// Canonical dot-separated name.
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Default => "default".to_string(),
+            Self::Fallback => "fallback".to_string(),
+            Self::Concurrency => "concurrency".to_string(),
+            Self::MaxCostUsd => "max_cost_usd".to_string(),
+            Self::RequireCleanGit => "require_clean_git".to_string(),
+            Self::Undo => "undo".to_string(),
+            Self::History => "history".to_string(),
+            Self::Instructions => "instructions".to_string(),
+            Self::InstructionsFile => "instructions_file".to_string(),
+            Self::LoggingEnabled => "logging.enabled".to_string(),
+            Self::LoggingPath => "logging.path".to_string(),
+            Self::LoggingContent => "logging.content".to_string(),
+            Self::LoggingMaxChars => "logging.max_chars".to_string(),
+            Self::CacheEnabled => "cache.enabled".to_string(),
+            Self::CacheDir => "cache.dir".to_string(),
+            Self::CacheTtlSecs => "cache.ttl_secs".to_string(),
+            Self::Provider { name, field } => format!("providers.{name}.{}", field.as_str()),
+        }
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if let Self::Provider { field, .. } = self {
+            if field.is_nested_table() {
+                return Err(UsageError::new(format!(
+                    "nested provider table `{}` cannot be modified with `mercury config set/unset`; edit the TOML file directly",
+                    self.canonical()
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validated typed value ready to be written to a TOML config file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    StringList(Vec<String>),
+}
+
+impl ConfigValue {
+    /// Parse and validate CLI value argument(s) for `key`.
+    pub fn parse_for_key(key: &ConfigKey, raw_args: &[String]) -> Result<Self> {
+        key.ensure_writable()?;
+        if raw_args.is_empty() {
+            return Err(UsageError::new(format!(
+                "missing value for config key `{}`",
+                key.canonical()
+            ))
+            .into());
+        }
+        if matches!(key, ConfigKey::Fallback) {
+            let mut items = Vec::new();
+            for arg in raw_args {
+                for part in arg.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        return Err(UsageError::new(
+                            "invalid value for `fallback`: provider names cannot be empty",
+                        )
+                        .into());
+                    }
+                    items.push(trimmed.to_string());
+                }
+            }
+            if items.is_empty() {
+                return Err(UsageError::new(
+                    "invalid value for `fallback`: expected one or more provider names",
+                )
+                .into());
+            }
+            return Ok(Self::StringList(items));
+        }
+        if raw_args.len() != 1 {
+            return Err(UsageError::new(format!(
+                "config key `{}` expects a single value (quote strings containing spaces)",
+                key.canonical()
+            ))
+            .into());
+        }
+        let raw = raw_args[0].as_str();
+        match key {
+            ConfigKey::Default => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(UsageError::new("`default` cannot be empty").into());
+                }
+                Ok(Self::String(trimmed.to_string()))
+            }
+            ConfigKey::Fallback => unreachable!(),
+            ConfigKey::Concurrency => {
+                let n = parse_usize_arg("concurrency", raw)?;
+                if n == 0 {
+                    return Err(UsageError::new("`concurrency` must be at least 1").into());
+                }
+                Ok(Self::Int(i64::try_from(n).map_err(|_| {
+                    UsageError::new(format!("`concurrency` value `{raw}` is out of range"))
+                })?))
+            }
+            ConfigKey::MaxCostUsd => {
+                let v = parse_f64_arg("max_cost_usd", raw)?;
+                validate_positive_usd(v, "max_cost_usd")
+                    .map_err(|e| UsageError::new(e.to_string()))?;
+                Ok(Self::Float(v))
+            }
+            ConfigKey::RequireCleanGit
+            | ConfigKey::Undo
+            | ConfigKey::History
+            | ConfigKey::LoggingEnabled
+            | ConfigKey::CacheEnabled => Ok(Self::Bool(parse_bool_arg(&key.canonical(), raw)?)),
+            ConfigKey::Instructions => Ok(Self::String(raw.to_string())),
+            ConfigKey::InstructionsFile | ConfigKey::LoggingPath | ConfigKey::CacheDir => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(UsageError::new(format!(
+                        "`{}` cannot be empty (use `mercury config unset {}` to clear it)",
+                        key.canonical(),
+                        key.canonical()
+                    ))
+                    .into());
+                }
+                Ok(Self::String(trimmed.to_string()))
+            }
+            ConfigKey::LoggingContent => {
+                let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => LogContentMode::None,
+                    "preview" => LogContentMode::Preview,
+                    "full" => LogContentMode::Full,
+                    _ => {
+                        return Err(UsageError::new(format!(
+                            "invalid value `{raw}` for `logging.content`: expected `none`, `preview`, or `full`"
+                        ))
+                        .into());
+                    }
+                };
+                Ok(Self::String(mode.to_string()))
+            }
+            ConfigKey::LoggingMaxChars => {
+                let n = parse_usize_arg("logging.max_chars", raw)?;
+                Ok(Self::Int(i64::try_from(n).map_err(|_| {
+                    UsageError::new(format!("`logging.max_chars` value `{raw}` is out of range"))
+                })?))
+            }
+            ConfigKey::CacheTtlSecs => {
+                let n = parse_u64_arg("cache.ttl_secs", raw)?;
+                Ok(Self::Int(i64::try_from(n).map_err(|_| {
+                    UsageError::new(format!("`cache.ttl_secs` value `{raw}` is out of range"))
+                })?))
+            }
+            ConfigKey::Provider { name, field } => match field {
+                ProviderField::BaseUrl => {
+                    let trimmed = raw.trim();
+                    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                        return Err(UsageError::new(format!(
+                            "invalid `base_url` `{}`: must start with `http://` or `https://`",
+                            redact_url(trimmed)
+                        ))
+                        .into());
+                    }
+                    Ok(Self::String(trimmed.to_string()))
+                }
+                ProviderField::Model => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(UsageError::new(format!(
+                            "`{}` cannot be empty",
+                            key.canonical()
+                        ))
+                        .into());
+                    }
+                    Ok(Self::String(trimmed.to_string()))
+                }
+                ProviderField::ApiKeyEnv => {
+                    let trimmed = raw.trim();
+                    let valid = !trimmed.is_empty()
+                        && trimmed.chars().enumerate().all(|(i, c)| {
+                            if i == 0 {
+                                c.is_ascii_alphabetic() || c == '_'
+                            } else {
+                                c.is_ascii_alphanumeric() || c == '_'
+                            }
+                        });
+                    if !valid {
+                        return Err(UsageError::new(format!(
+                            "invalid `api_key_env` for provider `{name}`: expected an environment variable name (e.g. `OPENAI_API_KEY`), not a raw secret"
+                        ))
+                        .into());
+                    }
+                    Ok(Self::String(trimmed.to_string()))
+                }
+                ProviderField::Diffusion | ProviderField::RequestUsageCost => {
+                    Ok(Self::Bool(parse_bool_arg(&key.canonical(), raw)?))
+                }
+                ProviderField::PriceInPerMtok | ProviderField::PriceOutPerMtok => {
+                    let v = parse_f64_arg(&key.canonical(), raw)?;
+                    validate_non_negative_price(name, field.as_str(), Some(v))
+                        .map_err(|e| UsageError::new(e.to_string()))?;
+                    Ok(Self::Float(v))
+                }
+                ProviderField::TimeoutSecs => {
+                    let n = parse_u64_arg(&key.canonical(), raw)?;
+                    if n == 0 {
+                        return Err(UsageError::new(format!(
+                            "`{}` must be greater than 0",
+                            key.canonical()
+                        ))
+                        .into());
+                    }
+                    Ok(Self::Int(i64::try_from(n).map_err(|_| {
+                        UsageError::new(format!(
+                            "`{}` value `{raw}` is out of range",
+                            key.canonical()
+                        ))
+                    })?))
+                }
+                ProviderField::AuthHeader => {
+                    validate_header_name(name, "auth_header", raw)
+                        .map_err(|e| UsageError::new(e.to_string()))?;
+                    Ok(Self::String(raw.to_string()))
+                }
+                ProviderField::AuthPrefix => {
+                    reqwest::header::HeaderValue::from_str(raw).map_err(|_| {
+                        UsageError::new(format!(
+                            "provider `{name}` has invalid `auth_prefix` (contains invalid HTTP header characters)"
+                        ))
+                    })?;
+                    Ok(Self::String(raw.to_string()))
+                }
+                ProviderField::Headers | ProviderField::Extra | ProviderField::Profiles => {
+                    unreachable!("ensure_writable rejects nested provider tables")
+                }
+            },
+        }
+    }
+
+    fn to_toml_value(&self) -> toml_edit::Value {
+        match self {
+            Self::Bool(b) => toml_edit::Value::from(*b),
+            Self::Int(i) => toml_edit::Value::from(*i),
+            Self::Float(f) => toml_edit::Value::from(*f),
+            Self::String(s) => toml_edit::Value::from(s.as_str()),
+            Self::StringList(list) => {
+                let mut arr = toml_edit::Array::new();
+                for item in list {
+                    arr.push(item.as_str());
+                }
+                toml_edit::Value::Array(arr)
+            }
+        }
+    }
+
+    /// Convert to a JSON value with URL/path credentials redacted when applicable.
+    pub fn to_redacted_json(&self, key: &ConfigKey) -> serde_json::Value {
+        match self {
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+            Self::Int(i) => serde_json::json!(i),
+            Self::Float(f) => serde_json::json!(f),
+            Self::String(s) => {
+                if matches!(
+                    key,
+                    ConfigKey::LoggingPath
+                        | ConfigKey::CacheDir
+                        | ConfigKey::InstructionsFile
+                        | ConfigKey::Provider {
+                            field: ProviderField::BaseUrl,
+                            ..
+                        }
+                ) {
+                    serde_json::Value::String(redact_url(s))
+                } else {
+                    serde_json::Value::String(s.clone())
+                }
+            }
+            Self::StringList(list) => serde_json::json!(list),
+        }
+    }
+
+    /// Format a redacted human-readable value string.
+    pub fn display_redacted(&self, key: &ConfigKey) -> String {
+        match self.to_redacted_json(key) {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            other => other.to_string(),
+        }
+    }
+}
+
+fn parse_bool_arg(key: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(UsageError::new(format!(
+            "invalid boolean value `{raw}` for `{key}`: expected `true` or `false`"
+        ))
+        .into()),
+    }
+}
+
+fn parse_usize_arg(key: &str, raw: &str) -> Result<usize> {
+    raw.trim().parse::<usize>().map_err(|_| {
+        UsageError::new(format!(
+            "invalid integer value `{raw}` for `{key}`: expected a non-negative integer"
+        ))
+        .into()
+    })
+}
+
+fn parse_u64_arg(key: &str, raw: &str) -> Result<u64> {
+    raw.trim().parse::<u64>().map_err(|_| {
+        UsageError::new(format!(
+            "invalid integer value `{raw}` for `{key}`: expected a non-negative integer"
+        ))
+        .into()
+    })
+}
+
+fn parse_f64_arg(key: &str, raw: &str) -> Result<f64> {
+    raw.trim().parse::<f64>().map_err(|_| {
+        UsageError::new(format!(
+            "invalid numeric value `{raw}` for `{key}`: expected a finite number"
+        ))
+        .into()
+    })
+}
+
+/// Result of `mercury config get <key>`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigGetResult {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub source: Option<ConfigSource>,
+}
+
+impl ConfigGetResult {
+    /// Human-readable representation of `value`.
+    pub fn display_value(&self) -> String {
+        match &self.value {
+            serde_json::Value::Null => "none".to_string(),
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl Config {
+    /// Read a single redacted effective setting and its source layer.
+    pub fn get_setting(
+        &self,
+        key: &ConfigKey,
+        explicit: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> Result<ConfigGetResult> {
+        let report = self.inspect(explicit, cwd);
+        let top_src = |k: &str| {
+            report
+                .setting_sources
+                .get(k)
+                .copied()
+                .or(Some(ConfigSource::Preset))
+        };
+        let (value, source) = match key {
+            ConfigKey::Default => (serde_json::json!(report.default), top_src("default")),
+            ConfigKey::Fallback => (serde_json::json!(report.fallback), top_src("fallback")),
+            ConfigKey::Concurrency => (
+                serde_json::json!(report.concurrency),
+                top_src("concurrency"),
+            ),
+            ConfigKey::MaxCostUsd => (
+                serde_json::json!(report.max_cost_usd),
+                top_src("max_cost_usd"),
+            ),
+            ConfigKey::RequireCleanGit => (
+                serde_json::json!(report.require_clean_git),
+                top_src("require_clean_git"),
+            ),
+            ConfigKey::Undo => (serde_json::json!(report.undo), top_src("undo")),
+            ConfigKey::History => (serde_json::json!(report.history), top_src("history")),
+            ConfigKey::Instructions => (
+                serde_json::json!(report.instructions.text),
+                report.instructions.source,
+            ),
+            ConfigKey::InstructionsFile => (
+                serde_json::json!(report.instructions.file),
+                self.setting_sources.get("instructions_file").copied(),
+            ),
+            ConfigKey::LoggingEnabled => (
+                serde_json::json!(report.logging.enabled),
+                report.logging.field_sources.get("enabled").copied(),
+            ),
+            ConfigKey::LoggingPath => (
+                serde_json::json!(report.logging.path),
+                report.logging.field_sources.get("path").copied(),
+            ),
+            ConfigKey::LoggingContent => (
+                serde_json::json!(report.logging.content),
+                report.logging.field_sources.get("content").copied(),
+            ),
+            ConfigKey::LoggingMaxChars => (
+                serde_json::json!(report.logging.max_chars),
+                report.logging.field_sources.get("max_chars").copied(),
+            ),
+            ConfigKey::CacheEnabled => (
+                serde_json::json!(report.cache.enabled),
+                report.cache.field_sources.get("enabled").copied(),
+            ),
+            ConfigKey::CacheDir => (
+                serde_json::json!(report.cache.dir),
+                report.cache.field_sources.get("dir").copied(),
+            ),
+            ConfigKey::CacheTtlSecs => (
+                serde_json::json!(report.cache.ttl_secs),
+                report.cache.field_sources.get("ttl_secs").copied(),
+            ),
+            ConfigKey::Provider { name, field } => {
+                let p = report.providers.get(name).ok_or_else(|| {
+                    UsageError::new(format!(
+                        "unknown provider `{name}` (see `mercury providers`)"
+                    ))
+                })?;
+                let field_src = p
+                    .field_sources
+                    .get(field.as_str())
+                    .copied()
+                    .or(Some(p.source));
+                let val = match field {
+                    ProviderField::BaseUrl => serde_json::json!(p.base_url),
+                    ProviderField::Model => serde_json::json!(p.model),
+                    ProviderField::ApiKeyEnv => serde_json::json!(p.api_key_env),
+                    ProviderField::Diffusion => serde_json::json!(p.diffusion),
+                    ProviderField::PriceInPerMtok => serde_json::json!(p.price_in_per_mtok),
+                    ProviderField::PriceOutPerMtok => serde_json::json!(p.price_out_per_mtok),
+                    ProviderField::TimeoutSecs => serde_json::json!(p.timeout_secs),
+                    ProviderField::RequestUsageCost => serde_json::json!(p.request_usage_cost),
+                    ProviderField::AuthHeader => serde_json::json!(p.auth_header),
+                    ProviderField::AuthPrefix => serde_json::json!(p.auth_prefix),
+                    ProviderField::Headers => serde_json::json!(p.headers),
+                    ProviderField::Extra => serde_json::json!(p.extra),
+                    ProviderField::Profiles => serde_json::json!(p.profiles),
+                };
+                (val, field_src)
+            }
+        };
+        Ok(ConfigGetResult {
+            key: key.canonical(),
+            value,
+            source,
+        })
+    }
+}
+
+/// Resolve the target config file path for `mercury config set` and `unset`.
+///
+/// Precedence: `--config PATH` > `--project` > `MERCURY_CONFIG` > global config path.
+/// Combining `--config` with `--project` is rejected as a [`UsageError`].
+pub fn resolve_edit_target(
+    explicit: Option<&Path>,
+    global: bool,
+    project: bool,
+    cwd: Option<&Path>,
+) -> Result<PathBuf> {
+    if global && project {
+        return Err(UsageError::new("cannot combine `--global` and `--project`").into());
+    }
+    if let Some(path) = explicit {
+        if project {
+            return Err(UsageError::new("cannot combine `--project` with `--config`").into());
+        }
+        return Ok(path.to_path_buf());
+    }
+    if project {
+        let dir = cwd.context("cannot determine current working directory for `--project`")?;
+        return Ok(find_project_config(dir).unwrap_or_else(|| dir.join(PROJECT_CONFIG_NAME)));
+    }
+    if let Some(env_path) = mercury_config_env() {
+        return Ok(env_path);
+    }
+    global_config_path().context("cannot locate a home directory for global config")
+}
+
+fn ensure_table<'a>(
+    parent: &'a mut dyn toml_edit::TableLike,
+    key: &str,
+    implicit: bool,
+) -> Result<&'a mut dyn toml_edit::TableLike> {
+    if !parent.contains_key(key) {
+        let mut tbl = toml_edit::Table::new();
+        tbl.set_implicit(implicit);
+        parent.insert(key, toml_edit::Item::Table(tbl));
+    }
+    parent
+        .get_mut(key)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| anyhow::anyhow!("existing config entry `{key}` is not a TOML table"))
+}
+
+fn set_table_value(table: &mut dyn toml_edit::TableLike, key: &str, mut val: toml_edit::Value) {
+    if let Some(existing_item) = table.get_mut(key) {
+        if let Some(existing_val) = existing_item.as_value() {
+            *val.decor_mut() = existing_val.decor().clone();
+        }
+        *existing_item = toml_edit::Item::Value(val);
+    } else {
+        table.insert(key, toml_edit::Item::Value(val));
+    }
+}
+
+fn validate_rendered_config_file(rendered: &str) -> Result<ConfigFile> {
+    let parsed: ConfigFile =
+        toml::from_str(rendered).context("updated config failed schema validation")?;
+    if let Some(limit) = parsed.max_cost_usd {
+        validate_positive_usd(limit, "config field `max_cost_usd`")?;
+    }
+    Ok(parsed)
+}
+
+/// Apply a typed `config set` edit to `existing_toml` using `toml_edit`,
+/// preserving existing comments and formatting, and validate against [`ConfigFile`].
+pub fn apply_config_set(
+    existing_toml: &str,
+    key: &ConfigKey,
+    value: &ConfigValue,
+) -> Result<String> {
+    key.ensure_writable()?;
+    let mut doc: toml_edit::DocumentMut = existing_toml
+        .parse()
+        .context("parsing existing config file as TOML")?;
+    let toml_val = value.to_toml_value();
+    match key {
+        ConfigKey::Default
+        | ConfigKey::Fallback
+        | ConfigKey::Concurrency
+        | ConfigKey::MaxCostUsd
+        | ConfigKey::RequireCleanGit
+        | ConfigKey::Undo
+        | ConfigKey::History
+        | ConfigKey::Instructions
+        | ConfigKey::InstructionsFile => {
+            set_table_value(doc.as_table_mut(), &key.canonical(), toml_val);
+        }
+        ConfigKey::LoggingEnabled
+        | ConfigKey::LoggingPath
+        | ConfigKey::LoggingContent
+        | ConfigKey::LoggingMaxChars => {
+            let field = key.canonical();
+            let field = field.strip_prefix("logging.").unwrap_or(&field);
+            let tbl = ensure_table(doc.as_table_mut(), "logging", false)?;
+            set_table_value(tbl, field, toml_val);
+        }
+        ConfigKey::CacheEnabled | ConfigKey::CacheDir | ConfigKey::CacheTtlSecs => {
+            let field = key.canonical();
+            let field = field.strip_prefix("cache.").unwrap_or(&field);
+            let tbl = ensure_table(doc.as_table_mut(), "cache", false)?;
+            set_table_value(tbl, field, toml_val);
+        }
+        ConfigKey::Provider { name, field } => {
+            let providers = ensure_table(doc.as_table_mut(), "providers", true)?;
+            let prov_tbl = ensure_table(providers, name, false)?;
+            set_table_value(prov_tbl, field.as_str(), toml_val);
+        }
+    }
+    let rendered = doc.to_string();
+    validate_rendered_config_file(&rendered)?;
+    Ok(rendered)
+}
+
+/// Remove `key` from `existing_toml` using `toml_edit`, cleaning up empty parent
+/// tables and validating the result against [`ConfigFile`].
+/// Returns `(rendered_toml, changed)`.
+pub fn apply_config_unset(existing_toml: &str, key: &ConfigKey) -> Result<(String, bool)> {
+    key.ensure_writable()?;
+    let mut doc: toml_edit::DocumentMut = existing_toml
+        .parse()
+        .context("parsing existing config file as TOML")?;
+    let removed = match key {
+        ConfigKey::Default
+        | ConfigKey::Fallback
+        | ConfigKey::Concurrency
+        | ConfigKey::MaxCostUsd
+        | ConfigKey::RequireCleanGit
+        | ConfigKey::Undo
+        | ConfigKey::History
+        | ConfigKey::Instructions
+        | ConfigKey::InstructionsFile => doc.as_table_mut().remove(&key.canonical()).is_some(),
+        ConfigKey::LoggingEnabled
+        | ConfigKey::LoggingPath
+        | ConfigKey::LoggingContent
+        | ConfigKey::LoggingMaxChars => {
+            let field = key.canonical();
+            let field = field.strip_prefix("logging.").unwrap_or(&field);
+            let mut removed = false;
+            let mut empty = false;
+            if let Some(tbl) = doc
+                .get_mut("logging")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                removed = tbl.remove(field).is_some();
+                empty = tbl.is_empty();
+            }
+            if removed && empty {
+                doc.as_table_mut().remove("logging");
+            }
+            removed
+        }
+        ConfigKey::CacheEnabled | ConfigKey::CacheDir | ConfigKey::CacheTtlSecs => {
+            let field = key.canonical();
+            let field = field.strip_prefix("cache.").unwrap_or(&field);
+            let mut removed = false;
+            let mut empty = false;
+            if let Some(tbl) = doc
+                .get_mut("cache")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                removed = tbl.remove(field).is_some();
+                empty = tbl.is_empty();
+            }
+            if removed && empty {
+                doc.as_table_mut().remove("cache");
+            }
+            removed
+        }
+        ConfigKey::Provider { name, field } => {
+            let mut removed = false;
+            let mut providers_empty = false;
+            if let Some(providers) = doc
+                .get_mut("providers")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                let mut prov_empty = false;
+                if let Some(prov_tbl) = providers
+                    .get_mut(name)
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                {
+                    removed = prov_tbl.remove(field.as_str()).is_some();
+                    prov_empty = prov_tbl.is_empty();
+                }
+                if removed && prov_empty {
+                    providers.remove(name);
+                }
+                providers_empty = providers.is_empty();
+            }
+            if removed && providers_empty {
+                doc.as_table_mut().remove("providers");
+            }
+            removed
+        }
+    };
+    if !removed {
+        return Ok((existing_toml.to_string(), false));
+    }
+    let rendered = doc.to_string();
+    validate_rendered_config_file(&rendered)?;
+    Ok((rendered, true))
+}
 
 #[cfg(test)]
 mod tests {
@@ -3854,6 +4756,259 @@ auth_prefix = "Bearer \n"
         assert!(secrets.contains(&"tok-secret-456".to_string()));
         assert!(!secrets.contains(&"https://mercury.dev".to_string()));
         assert!(!secrets.contains(&"Mercury".to_string()));
+    }
+
+    #[test]
+    fn inspect_includes_cache_report_and_sources() {
+        let global: ConfigFile = toml::from_str(
+            r#"
+history = true
+
+[cache]
+enabled = true
+ttl_secs = 3600
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[cache]
+dir = "/tmp/mercury-test-cache"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (ConfigSource::Global, None, global),
+                (ConfigSource::Project, None, project),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let report = cfg.inspect(None, None);
+        assert!(report.history);
+        assert_eq!(report.setting_sources["history"], ConfigSource::Global);
+        assert!(report.cache.enabled);
+        assert_eq!(report.cache.ttl_secs, 3600);
+        assert_eq!(report.cache.dir.as_deref(), Some("/tmp/mercury-test-cache"));
+        assert_eq!(report.cache.field_sources["enabled"], ConfigSource::Global);
+        assert_eq!(report.cache.field_sources["ttl_secs"], ConfigSource::Global);
+        assert_eq!(report.cache.field_sources["dir"], ConfigSource::Project);
+    }
+
+    #[test]
+    fn config_key_parse_supports_all_fields_and_rejects_unknown_and_secret_keys() {
+        for key in [
+            "default",
+            "fallback",
+            "concurrency",
+            "max_cost_usd",
+            "require_clean_git",
+            "undo",
+            "history",
+            "instructions",
+            "instructions_file",
+            "logging.enabled",
+            "logging.path",
+            "logging.content",
+            "logging.max_chars",
+            "cache.enabled",
+            "cache.dir",
+            "cache.ttl_secs",
+            "providers.zenmux.base_url",
+            "providers.zenmux.model",
+            "providers.zenmux.api_key_env",
+            "providers.zenmux.diffusion",
+            "providers.zenmux.price_in_per_mtok",
+            "providers.zenmux.price_out_per_mtok",
+            "providers.zenmux.timeout_secs",
+            "providers.zenmux.request_usage_cost",
+            "providers.zenmux.auth_header",
+            "providers.zenmux.auth_prefix",
+            "providers.zenmux.headers",
+            "providers.zenmux.extra",
+            "providers.zenmux.profiles",
+        ] {
+            let parsed = ConfigKey::parse(key).unwrap_or_else(|e| panic!("failed on {key}: {e}"));
+            assert_eq!(parsed.canonical(), key);
+        }
+
+        for bad in [
+            "",
+            "unknown_key",
+            "cache.unknown",
+            "logging.level",
+            "providers.zenmux",
+            "providers.auto.model",
+            "providers.zenmux.unknown",
+            "providers.zenmux.headers.X-Test",
+            "api_key",
+            "providers.zenmux.api_key",
+            "providers.zenmux.secret_token",
+        ] {
+            let err = ConfigKey::parse(bad).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for {bad:?}, got: {err:#}"
+            );
+        }
+
+        let secret_err = ConfigKey::parse("providers.zenmux.api_key")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            secret_err.contains("mercury keys set zenmux"),
+            "{secret_err}"
+        );
+    }
+
+    #[test]
+    fn config_value_parse_validates_types_and_domain_invariants() {
+        let bool_val = ConfigValue::parse_for_key(&ConfigKey::History, &["true".into()]).unwrap();
+        assert_eq!(bool_val, ConfigValue::Bool(true));
+
+        let fallback = ConfigValue::parse_for_key(
+            &ConfigKey::Fallback,
+            &["zenmux, openrouter".into(), "local".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            fallback,
+            ConfigValue::StringList(vec!["zenmux".into(), "openrouter".into(), "local".into()])
+        );
+
+        let ttl_zero = ConfigValue::parse_for_key(&ConfigKey::CacheTtlSecs, &["0".into()]).unwrap();
+        assert_eq!(ttl_zero, ConfigValue::Int(0));
+
+        let env_var = ConfigValue::parse_for_key(
+            &ConfigKey::Provider {
+                name: "custom".into(),
+                field: ProviderField::ApiKeyEnv,
+            },
+            &["MY_CUSTOM_API_KEY".into()],
+        )
+        .unwrap();
+        assert_eq!(env_var, ConfigValue::String("MY_CUSTOM_API_KEY".into()));
+
+        for (key, vals) in [
+            ("history", vec!["yes"]),
+            ("concurrency", vec!["0"]),
+            ("concurrency", vec!["abc"]),
+            ("max_cost_usd", vec!["0"]),
+            ("max_cost_usd", vec!["-1.5"]),
+            ("logging.content", vec!["verbose"]),
+            ("fallback", vec!["zenmux,"]),
+            ("providers.custom.base_url", vec!["ftp://example.com"]),
+            ("providers.custom.api_key_env", vec!["sk-live-secret-123"]),
+            ("providers.custom.timeout_secs", vec!["0"]),
+            ("providers.custom.price_in_per_mtok", vec!["-0.1"]),
+            ("providers.custom.auth_header", vec!["Host"]),
+            ("providers.custom.headers", vec!["foo"]),
+        ] {
+            let parsed_key = ConfigKey::parse(key).unwrap();
+            let raw: Vec<String> = vals.into_iter().map(str::to_string).collect();
+            let err = ConfigValue::parse_for_key(&parsed_key, &raw).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for {key}={raw:?}, got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_config_set_and_unset_preserve_comments_and_clean_empty_tables() {
+        let initial = r#"# User config header
+default = "zenmux" # primary provider
+
+[cache]
+# Keep cache off by default
+enabled = false # inline comment
+"#;
+        let updated =
+            apply_config_set(initial, &ConfigKey::CacheEnabled, &ConfigValue::Bool(true)).unwrap();
+        assert!(updated.contains("# User config header"), "{updated}");
+        assert!(updated.contains("# primary provider"), "{updated}");
+        assert!(updated.contains("# Keep cache off by default"), "{updated}");
+        assert!(
+            updated.contains("enabled = true # inline comment"),
+            "{updated}"
+        );
+
+        let with_prov = apply_config_set(
+            &updated,
+            &ConfigKey::Provider {
+                name: "zenmux".into(),
+                field: ProviderField::TimeoutSecs,
+            },
+            &ConfigValue::Int(45),
+        )
+        .unwrap();
+        assert!(with_prov.contains("[providers.zenmux]"), "{with_prov}");
+        assert!(with_prov.contains("timeout_secs = 45"), "{with_prov}");
+
+        // Unsetting the only field in [providers.zenmux] removes both empty tables.
+        let (after_unset_prov, changed) = apply_config_unset(
+            &with_prov,
+            &ConfigKey::Provider {
+                name: "zenmux".into(),
+                field: ProviderField::TimeoutSecs,
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(
+            !after_unset_prov.contains("timeout_secs"),
+            "{after_unset_prov}"
+        );
+        assert!(
+            !after_unset_prov.contains("[providers.zenmux]"),
+            "{after_unset_prov}"
+        );
+        assert!(
+            !after_unset_prov.contains("[providers]"),
+            "{after_unset_prov}"
+        );
+
+        // Unsetting again is an idempotent no-op.
+        let (_, changed_again) = apply_config_unset(
+            &after_unset_prov,
+            &ConfigKey::Provider {
+                name: "zenmux".into(),
+                field: ProviderField::TimeoutSecs,
+            },
+        )
+        .unwrap();
+        assert!(!changed_again);
+    }
+
+    #[test]
+    fn resolve_edit_target_precedence_and_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let explicit = root.path().join("explicit.toml");
+        let project_dir = root.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        // --config takes precedence when --project is not set.
+        let target =
+            resolve_edit_target(Some(&explicit), false, false, Some(&project_dir)).unwrap();
+        assert_eq!(target, explicit);
+
+        // --project resolves to ./.mercury.toml when no ancestor exists.
+        let target = resolve_edit_target(None, false, true, Some(&project_dir)).unwrap();
+        assert_eq!(target, project_dir.join(PROJECT_CONFIG_NAME));
+
+        // --global + --project fails with UsageError.
+        let err = resolve_edit_target(None, true, true, Some(&project_dir)).unwrap_err();
+        assert!(err.chain().any(|c| c.is::<UsageError>()));
+
+        // --config + --project fails with UsageError.
+        let err =
+            resolve_edit_target(Some(&explicit), false, true, Some(&project_dir)).unwrap_err();
+        assert!(err.chain().any(|c| c.is::<UsageError>()));
     }
 
     /// Runs an environment-mutating unit test in an isolated single-threaded child
