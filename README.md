@@ -93,8 +93,8 @@ mercury batch jobs.jsonl --write --fail-fast --failed-out failed.jsonl  # stop d
 # Inspect, benchmark, request logs, and shell completions.
 mercury providers                                                  # pricing, timeouts, key env vars, and profiles (-p/--provider filters to one; -v/--verbose shows extra & profile params; --models queries live /models; --json includes full metadata)
 mercury providers --verbose
-mercury providers --models                                         # append live model summaries for ready providers (default `providers` stays offline)
-mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json)
+mercury providers --models                                         # append live model summaries for ready providers (warns if configured model is absent; exits 0 ok / 4 partial / 1 all failed or unready; default `providers` stays offline)
+mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json with structured ErrorInfo fields on error rows)
 mercury models -p local -q llama                                   # filter models on one provider by case-insensitive substring
 mercury config                                                     # show merged settings, [logging], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
