@@ -11,6 +11,7 @@ use std::fmt;
 pub mod batch;
 pub mod bench;
 pub mod cache;
+pub mod chat;
 pub mod config;
 pub mod conversations;
 pub mod init_wizard;
@@ -45,6 +46,26 @@ impl fmt::Display for UsageError {
 }
 
 impl std::error::Error for UsageError {}
+
+/// Typed error for missing provider credentials / readiness failures.
+/// Surfaced as `error_code: "provider_not_configured"` in CLI `--json` and MCP
+/// `structuredContent` while keeping exit code 1 for non-MCP CLI commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderNotConfiguredError(pub String);
+
+impl ProviderNotConfiguredError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for ProviderNotConfiguredError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProviderNotConfiguredError {}
 
 /// Machine-readable error metadata surfaced across CLI `--json`, `FileReport`,
 /// `batch` JSONL, MCP `structuredContent`, and JSONL request logs.
@@ -85,6 +106,9 @@ impl ErrorInfo {
     }
     pub fn output_truncated() -> Self {
         Self::new("output_truncated", false)
+    }
+    pub fn provider_not_configured() -> Self {
+        Self::new("provider_not_configured", false)
     }
 
     pub fn from_provider(err: &provider::ProviderError) -> Self {
@@ -170,6 +194,9 @@ impl ErrorInfo {
         if err.chain().any(|c| c.is::<UsageError>()) {
             return Self::usage();
         }
+        if err.chain().any(|c| c.is::<ProviderNotConfiguredError>()) {
+            return Self::provider_not_configured();
+        }
         if err.chain().any(|c| {
             c.is::<tasks::TruncatedError>()
                 || c.is::<tasks::TruncatedMessage>()
@@ -246,6 +273,7 @@ mod tests {
             tokens_per_sec: None,
             usage: Default::default(),
             fell_back_from: vec![],
+            cached: false,
         };
         let cut = anyhow::Error::from(tasks::TaskError::truncated("cut off", meta.clone()));
         assert_eq!(ErrorInfo::from_anyhow(&cut).error_code, "output_truncated");
@@ -412,5 +440,23 @@ mod tests {
         }));
         assert_eq!(dirty.error_code, "dirty_git");
         assert!(!dirty.retryable);
+    }
+
+    #[test]
+    fn error_info_classifies_provider_not_configured_error() {
+        let direct = ErrorInfo::from_anyhow(&anyhow::Error::new(ProviderNotConfiguredError::new(
+            "no provider is ready",
+        )));
+        assert_eq!(direct.error_code, "provider_not_configured");
+        assert!(!direct.retryable);
+
+        let wrapped = ErrorInfo::from_anyhow(
+            &anyhow::Error::new(ProviderNotConfiguredError::new(
+                "provider `zenmux` needs key",
+            ))
+            .context("resolving MCP client"),
+        );
+        assert_eq!(wrapped.error_code, "provider_not_configured");
+        assert!(!wrapped.retryable);
     }
 }
