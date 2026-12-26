@@ -73,7 +73,7 @@ struct Global {
     /// Provider name (local, zenmux, openrouter, or one from config). Default: config, else auto.
     #[arg(short, long, global = true, env = "MERCURY_PROVIDER")]
     provider: Option<String>,
-    /// Override the provider's model id.
+    /// Override the provider's model id (or a configured/built-in alias from `[aliases]`).
     #[arg(short, long, global = true, env = "MERCURY_MODEL")]
     model: Option<String>,
     /// Use this config file instead of the global + project config (for `init`, write to this path).
@@ -268,7 +268,7 @@ enum Command {
     },
     /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files/directories to watch when --watch is set, defaulting to `.`).
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`).
         #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -299,7 +299,7 @@ enum Command {
         no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Poll files/directories for saves containing the fill marker and run fills automatically.
+        /// Poll files, directories, or globs for saves containing the fill marker and run fills automatically (incompatible with --confirm).
         #[arg(long)]
         watch: bool,
         /// Polling interval in milliseconds for --watch (default: 400, minimum: 100).
@@ -416,11 +416,20 @@ enum Command {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Restore files modified by the most recent write run in this workspace.
+    /// Restore or inspect files modified by write runs in this workspace.
     Undo {
         /// Overwrite files even if they changed on disk after mercury wrote them.
         #[arg(long)]
         force: bool,
+        /// List all retained undo snapshots for this workspace (newest first).
+        #[arg(long, conflicts_with_all = ["id", "force", "diff"])]
+        list: bool,
+        /// Target a specific retained snapshot by ID (default: most recent).
+        #[arg(long, value_name = "SNAPSHOT_ID")]
+        id: Option<String>,
+        /// Preview the unified revert diff without modifying files or consuming the snapshot.
+        #[arg(long)]
+        diff: bool,
     },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
@@ -518,7 +527,7 @@ struct ApplyArgs {
     /// Write changes to disk (default: print a unified diff).
     #[arg(short, long)]
     write: bool,
-    /// Interactively confirm each changed file's diff before writing (requires a TTY; conflicts with --write and --json).
+    /// Interactively confirm each changed file's diff before writing (requires a TTY; conflicts with --write, --json, and --watch).
     #[arg(long, conflicts_with = "write")]
     confirm: bool,
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write unless --confirm is set.
@@ -673,12 +682,14 @@ fn build_client_with_http(
     http: reqwest::Client,
     extra: serde_json::Map<String, Value>,
 ) -> Result<Client> {
-    let mut candidates = cfg.candidates(g.provider.as_deref())?;
+    let resolved = cfg.resolve_model_target(g.provider.as_deref(), g.model.as_deref());
+    let mut candidates = cfg.candidates(resolved.provider)?;
     for (_, p) in candidates.iter_mut() {
-        p.apply_model_override(g.model.as_deref());
+        p.apply_model_override(resolved.model);
     }
     let ledger = Ledger::new(g.max_cost.or(cfg.max_cost_usd));
     let mut client = Client::new_with_http(http, candidates, ledger)
+        .with_config(Arc::new(cfg.clone()))
         .with_logger(logger_for(cfg, g, source)?)
         .with_cache(response_cache_for(cfg, g)?)
         .with_shutdown(Some(shutdown.clone()));
@@ -1254,6 +1265,9 @@ fn print_report_with_json_mode(
             }
         }
         print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+        if report.undo_saved {
+            ctx.stats("run `mercury undo` to revert");
+        }
         if let Some(c) = &report.commit {
             let short: String = c.hash.chars().take(7).collect();
             ctx.stats(&format!("committed {short} {}", c.message));
@@ -1523,6 +1537,7 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         name: "undo",
         json: true,
         concurrency: true,
+        color: true,
         dry_run: true,
         ..CommandCapabilities::NONE
     },
@@ -1909,11 +1924,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
-        Command::Undo { force } => {
+        Command::Undo {
+            force,
+            list,
+            id,
+            diff,
+        } => {
             return run_undo(
                 force,
+                list,
+                id.as_deref(),
+                diff,
                 cli.global.dry_run,
                 cli.global.json,
+                cli.global.color,
                 cli.global.concurrency.unwrap_or(8).max(1),
             )
             .await;
@@ -2121,6 +2145,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 tasks::generate(&client, &req).await?
             };
             let mut output_meta: Option<(String, bool)> = None;
+            let mut undo_saved = false;
             let record_undo = !no_undo && ctx.cfg.undo;
             if let Some(output_path) = output {
                 let display = output_path.display().to_string();
@@ -2145,7 +2170,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ops::write_atomic(&output_path, &r.output).await?;
                     written = true;
                     if record_undo {
-                        ops::save_single_file_undo_snapshot(
+                        undo_saved = ops::save_single_file_undo_snapshot(
                             "gen",
                             &output_path,
                             original,
@@ -2205,6 +2230,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             } else if let Some((path, written)) = &output_meta {
                 if *written {
                     ctx.stats(&format!("wrote {path}"));
+                    if undo_saved {
+                        ctx.stats("run `mercury undo` to revert");
+                    }
                 }
             } else if !stream {
                 println!("{}", r.output);
@@ -2645,6 +2673,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+                if report.undo_saved {
+                    ctx.stats("run `mercury undo` to revert");
+                }
                 if let Some(c) = &report.commit {
                     let short: String = c.hash.chars().take(7).collect();
                     ctx.stats(&format!("committed {short} {}", c.message));
@@ -3077,10 +3108,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
 }
 
 async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
-    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
-    let mut targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
+    let resolved = ctx
+        .cfg
+        .resolve_model_target(ctx.g.provider.as_deref(), ctx.g.model.as_deref());
+    let explicit_target = matches!(resolved.provider, Some(name) if name != "auto");
+    let mut targets = ctx.cfg.select_providers(resolved.provider)?;
     for (_, p) in &mut targets {
-        p.apply_model_override(ctx.g.model.as_deref());
+        p.apply_model_override(resolved.model);
     }
 
     let results = probe_provider_models(ctx, targets, explicit_target).await;
@@ -3206,15 +3240,108 @@ fn format_string_map(map: &std::collections::BTreeMap<String, String>) -> String
         .join(", ")
 }
 
-async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize) -> Result<u8> {
+#[allow(clippy::too_many_arguments)]
+async fn run_undo(
+    force: bool,
+    list: bool,
+    snapshot_id: Option<&str>,
+    diff: bool,
+    dry_run: bool,
+    json_out: bool,
+    color_choice: ColorChoice,
+    concurrency: usize,
+) -> Result<u8> {
     let undo_dir = config::default_undo_dir()
         .context("cannot resolve undo state directory (set XDG_STATE_HOME or HOME)")?;
     let cwd = std::env::current_dir().context("cannot determine current working directory")?;
     let workspace_root = undo::resolve_workspace_root(&cwd);
-    let report =
-        undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
+
+    if list {
+        let listed = undo::list_snapshots(&undo_dir, &workspace_root).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&listed)?);
+        } else if listed.snapshots.is_empty() {
+            if undo::is_git_workspace(&workspace_root) {
+                println!("no undo snapshots found for workspace {}", listed.workspace);
+            } else {
+                println!(
+                    "no undo snapshots found for workspace {} (outside a git repository, undo snapshots are scoped to the exact working directory where the write ran)",
+                    listed.workspace
+                );
+            }
+        } else {
+            for snap in &listed.snapshots {
+                println!(
+                    "{}  {}  {}  {} file(s)",
+                    snap.timestamp,
+                    snap.id,
+                    snap.command,
+                    snap.files.len()
+                );
+                for path in &snap.files {
+                    println!("  {path}");
+                }
+            }
+        }
+        return Ok(exit::OK);
+    }
+
+    let preview = dry_run || diff;
+    let report = undo::restore_snapshot(
+        &undo_dir,
+        &workspace_root,
+        snapshot_id,
+        force,
+        preview,
+        preview,
+        concurrency,
+    )
+    .await?;
+
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if preview {
+        let color = should_color(
+            color_choice,
+            std::io::stdout().is_terminal(),
+            no_color_env(),
+        );
+        if dry_run {
+            if !report.restored.is_empty() || report.removed.is_empty() {
+                println!(
+                    "dry-run: would restore {} file(s) from {} snapshot {}:",
+                    report.restored.len(),
+                    report.command,
+                    report.snapshot_id
+                );
+                for path in &report.restored {
+                    println!("  {path}");
+                }
+            }
+            if !report.removed.is_empty() {
+                println!(
+                    "dry-run: would remove {} file(s) from {} snapshot {}:",
+                    report.removed.len(),
+                    report.command,
+                    report.snapshot_id
+                );
+                for path in &report.removed {
+                    println!("  {path}");
+                }
+            }
+        }
+        if let Some(diffs) = &report.diffs {
+            for entry in diffs {
+                if entry.diff.is_empty() {
+                    continue;
+                }
+                if color {
+                    print!("{}", tasks::colorize_diff(&entry.diff));
+                } else {
+                    print!("{}", entry.diff);
+                }
+            }
+        }
     } else {
         let prefix = if report.dry_run {
             "dry-run: would "
@@ -3357,6 +3484,7 @@ async fn run_file_jobs(
             )
             .await;
             report.verify = post.verify;
+            report.undo_saved = post.undo_saved;
             report.commit = post.commit;
             report.error = post.commit_error;
             report.ok = ctx.shutdown.borrow().is_none()
@@ -3395,6 +3523,7 @@ async fn run_fill_watch(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
     apply.validate_commit_message()?;
     let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
     let commit_message = apply.commit_message.clone();
@@ -3464,6 +3593,33 @@ async fn run_fill_watch(
             }
             budget_stopped = true;
             break;
+        }
+        if write && !ctx.g.dry_run && require_clean_git {
+            let targets: Vec<PathBuf> = triggered.iter().map(|t| t.path.clone()).collect();
+            if let Err(err) = undo::check_clean_git(&targets).await {
+                let err_msg = err.to_string();
+                let err_info = mercury::ErrorInfo::from_anyhow(&err);
+                let report = RunReport {
+                    ok: false,
+                    dry_run: false,
+                    files: triggered
+                        .iter()
+                        .map(|t| FileReport::failed(&t.path, &err_msg, Some(err_info.clone())))
+                        .collect(),
+                    verify: None,
+                    commit: None,
+                    error: None,
+                    usage: mercury::provider::Usage::default(),
+                    wall_ms: 0,
+                    undo_saved: false,
+                };
+                state.record_report(&triggered, &report);
+                cycles += 1;
+                print_report_with_json_mode(ctx, &report, mode, true);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                continue;
+            }
         }
         let jobs: Vec<FileJob> = triggered
             .iter()
@@ -3750,6 +3906,14 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
         } else {
             println!("\ninstructions:  none");
         }
+        if report.aliases.is_empty() {
+            println!("\naliases:       none");
+        } else {
+            println!("\naliases:");
+            for (name, alias) in &report.aliases {
+                println!("  {:<12} {}  [{}]", name, alias.target, alias.source);
+            }
+        }
         println!("\nproviders:");
         for p in report.providers.values() {
             let status = if p.ready {
@@ -3935,8 +4099,11 @@ async fn run_config_unset(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
-    let targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
+    let resolved = ctx
+        .cfg
+        .resolve_model_target(ctx.g.provider.as_deref(), ctx.g.model.as_deref());
+    let explicit_target = matches!(resolved.provider, Some(name) if name != "auto");
+    let targets = ctx.cfg.select_providers(resolved.provider)?;
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
     let profile = config::normalize_profile(ctx.g.profile.as_deref());
@@ -3973,8 +4140,9 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         ops::run_unordered_in_order(targets, ctx.concurrency(), |(name, mut provider)| {
             let auto = &auto;
             let extra = &extra;
+            let model_override = resolved.model;
             async move {
-                provider.apply_model_override(ctx.g.model.as_deref());
+                provider.apply_model_override(model_override);
                 let mut row = json!({
                     "name": name,
                     "model": provider.model,
@@ -5036,8 +5204,25 @@ fn spawn_shutdown_listener() -> ops::ShutdownRx {
     rx
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Windows gives the main thread a 1 MiB stack, which debug builds of the
+    // clap command tree and the `run` future can overflow (seen in
+    // `mercury completions`). Run everything on a thread with a larger stack.
+    let worker = std::thread::Builder::new()
+        .name("mercury-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to start the tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("failed to spawn the main thread");
+    worker.join().unwrap_or_else(|_| ExitCode::from(101))
+}
+
+async fn async_main() -> ExitCode {
     let matches = match cli_command().try_get_matches() {
         Ok(matches) => matches,
         Err(err) => {

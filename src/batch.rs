@@ -175,6 +175,9 @@ pub enum Job {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         profile: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        max_cost: Option<f64>,
         raw_line: String,
     },
     Gen {
@@ -185,6 +188,9 @@ pub enum Job {
         allow_urls: bool,
         no_instructions: bool,
         profile: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        max_cost: Option<f64>,
         raw_line: String,
     },
 }
@@ -222,6 +228,7 @@ pub fn failed_jsonl(raw_lines: &[String], results: &[Value]) -> String {
 pub struct BatchReport {
     pub results: Vec<Value>,
     pub verify: Option<VerifyReport>,
+    pub undo_saved: bool,
     pub commit: Option<crate::undo::CommitReport>,
     pub error: Option<String>,
     pub usage: Usage,
@@ -292,6 +299,18 @@ async fn parse_job_value(
     validate_raw_job_keys(label, &value)?;
     let raw: RawJob =
         serde_json::from_value(value).map_err(|e| UsageError::new(format!("{label}: {e}")))?;
+    let validate_job_overrides = |overrides: &ExecOverrides| -> Result<()> {
+        if let Some(limit) = overrides.max_cost {
+            Client::validate_max_cost(limit, None)
+                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+        }
+        if let Some(model) = overrides.model.as_deref() {
+            if model.trim().is_empty() {
+                return Err(UsageError::new(format!("{label}: `model` must not be empty")).into());
+            }
+        }
+        Ok(())
+    };
     let default_id = || json!(default_index);
     let job = match raw {
         RawJob::Edit {
@@ -308,6 +327,7 @@ async fn parse_job_value(
             overrides,
             skip_safety_guards,
         } => {
+            validate_job_overrides(&overrides)?;
             if instruction.trim().is_empty() {
                 return Err(UsageError::new(format!("{label}: empty instruction")).into());
             }
@@ -341,6 +361,9 @@ async fn parse_job_value(
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
+                provider: overrides.provider,
+                model: overrides.model,
+                max_cost: overrides.max_cost,
                 raw_line,
             }
         }
@@ -355,6 +378,7 @@ async fn parse_job_value(
             no_instructions,
             overrides,
         } => {
+            validate_job_overrides(&overrides)?;
             if let Some(m) = marker.as_deref() {
                 tasks::validate_fill_marker(m)
                     .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
@@ -384,6 +408,9 @@ async fn parse_job_value(
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
+                provider: overrides.provider,
+                model: overrides.model,
+                max_cost: overrides.max_cost,
                 raw_line,
             }
         }
@@ -398,6 +425,7 @@ async fn parse_job_value(
             include_ignored,
             overrides,
         } => {
+            validate_job_overrides(&overrides)?;
             if prompt.trim().is_empty() {
                 return Err(UsageError::new(format!("{label}: empty prompt")).into());
             }
@@ -441,6 +469,9 @@ async fn parse_job_value(
                 allow_urls,
                 no_instructions,
                 profile: overrides.profile,
+                provider: overrides.provider,
+                model: overrides.model,
+                max_cost: overrides.max_cost,
                 raw_line,
             }
         }
@@ -727,6 +758,7 @@ where
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify: post.verify,
+        undo_saved: post.undo_saved,
         commit: post.commit,
         error: post.commit_error,
         usage,
@@ -923,6 +955,7 @@ where
     BatchReport {
         results: serialize_outcomes(outcomes),
         verify: post.verify,
+        undo_saved: post.undo_saved,
         commit: post.commit,
         error: post.commit_error,
         usage,
@@ -1010,66 +1043,87 @@ where
                         max_tokens,
                         temperature,
                         profile,
+                        provider,
+                        model,
+                        max_cost,
                         ..
-                    } => match client.with_optional_profile(profile.as_deref()) {
-                        Err(e) => JobOutcome::Json {
-                            value: job_error_json(
-                                &id,
-                                format!("{e:#}"),
-                                &crate::ErrorInfo::from_anyhow(&e),
-                            ),
-                            usage: None,
-                        },
-                        Ok(job_client) => {
-                            let ctx_opts = ops::ContextOptions {
-                                include_ignored,
-                                allow_urls,
-                            };
-                            let mut ctx = Vec::with_capacity(opts.context.len() + context.len());
-                            ctx.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                            match push_cached_context(&mut ctx, &context, ctx_opts, context_cache) {
-                                Err((err, info)) => JobOutcome::Json {
-                                    value: job_error_json(&id, err, &info),
-                                    usage: None,
-                                },
-                                Ok(()) => {
-                                    let ctx = dedup_context_entries(ctx);
-                                    let path = job.path.clone();
-                                    let eff_temperature = temperature.or(opts.temperature);
-                                    let eff_max_tokens = max_tokens.or(opts.max_tokens);
-                                    let file = ops::run_one_with_context(
-                                        &job_client,
-                                        &job,
-                                        &ctx,
-                                        opts,
-                                        eff_temperature,
-                                        eff_max_tokens,
-                                        &sem,
-                                    )
-                                    .await;
-                                    let extra_context = if needs_repair_context {
-                                        collect_cached_context_arcs(
-                                            &context,
-                                            ctx_opts,
-                                            context_cache,
+                    } => {
+                        let job_overrides = ExecOverrides {
+                            max_tokens,
+                            temperature,
+                            profile,
+                            provider,
+                            model,
+                            max_cost,
+                        };
+                        match client.with_job_overrides(&job_overrides) {
+                            Err(e) => JobOutcome::Json {
+                                value: job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
+                                usage: None,
+                            },
+                            Ok(job_client) => {
+                                let ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                };
+                                let mut ctx =
+                                    Vec::with_capacity(opts.context.len() + context.len());
+                                ctx.extend(
+                                    opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())),
+                                );
+                                match push_cached_context(
+                                    &mut ctx,
+                                    &context,
+                                    ctx_opts,
+                                    context_cache,
+                                ) {
+                                    Err((err, info)) => JobOutcome::Json {
+                                        value: job_error_json(&id, err, &info),
+                                        usage: None,
+                                    },
+                                    Ok(()) => {
+                                        let ctx = dedup_context_entries(ctx);
+                                        let path = job.path.clone();
+                                        let eff_temperature = temperature.or(opts.temperature);
+                                        let eff_max_tokens = max_tokens.or(opts.max_tokens);
+                                        let file = ops::run_one_with_context(
+                                            &job_client,
+                                            &job,
+                                            &ctx,
+                                            opts,
+                                            eff_temperature,
+                                            eff_max_tokens,
+                                            &sem,
                                         )
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    JobOutcome::File(Box::new(FileOutcome {
-                                        id,
-                                        path,
-                                        task: job.task,
-                                        client: job_client,
-                                        extra_context,
-                                        temperature: eff_temperature,
-                                        max_tokens: eff_max_tokens,
-                                        report: file,
-                                    }))
+                                        .await;
+                                        let extra_context = if needs_repair_context {
+                                            collect_cached_context_arcs(
+                                                &context,
+                                                ctx_opts,
+                                                context_cache,
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        JobOutcome::File(Box::new(FileOutcome {
+                                            id,
+                                            path,
+                                            task: job.task,
+                                            client: job_client,
+                                            extra_context,
+                                            temperature: eff_temperature,
+                                            max_tokens: eff_max_tokens,
+                                            report: file,
+                                        }))
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                     Job::Gen {
                         id,
                         mut req,
@@ -1078,116 +1132,147 @@ where
                         allow_urls,
                         no_instructions,
                         profile,
+                        provider,
+                        model,
+                        max_cost,
                         ..
-                    } => match client.with_optional_profile(profile.as_deref()) {
-                        Err(e) => JobOutcome::Json {
-                            value: job_error_json(
-                                &id,
-                                format!("{e:#}"),
-                                &crate::ErrorInfo::from_anyhow(&e),
-                            ),
-                            usage: None,
-                        },
-                        Ok(job_client) => {
-                            let ctx_opts = ops::ContextOptions {
-                                include_ignored,
-                                allow_urls,
-                            };
-                            let mut ctx = Vec::with_capacity(
-                                req.context.len() + context.len() + opts.context.len(),
-                            );
-                            ctx.extend(req.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                            match push_cached_context(&mut ctx, &context, ctx_opts, context_cache) {
-                                Err((err, info)) => JobOutcome::Json {
-                                    value: job_error_json(&id, err, &info),
-                                    usage: None,
-                                },
-                                Ok(()) => {
-                                    ctx.extend(
-                                        opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())),
-                                    );
-                                    let ctx = dedup_context_entries(ctx);
-                                    if !no_instructions && req.instructions.is_none() {
-                                        req.instructions = opts.instructions.clone();
-                                    }
-                                    if req.temperature.is_none() {
-                                        req.temperature = opts.temperature;
-                                    }
-                                    if req.max_tokens.is_none() {
-                                        req.max_tokens = opts.max_tokens;
-                                    }
-                                    let (value, usage) = if opts.dry_run {
-                                        match DryRunPreview::for_gen_with_context(
-                                            &job_client,
-                                            &req,
-                                            &ctx,
-                                        ) {
-                                            Ok(preview) => {
-                                                let est = Usage {
-                                                    prompt_tokens: preview.estimate.prompt_tokens,
-                                                    completion_tokens: preview
-                                                        .estimate
-                                                        .max_completion_tokens,
-                                                    cost_usd: preview.estimate.cost_usd,
-                                                };
-                                                (
-                                                    json!({
-                                                        "id": id,
-                                                        "ok": true,
-                                                        "dry_run": preview,
-                                                    }),
-                                                    Some(est),
-                                                )
-                                            }
-                                            Err(e) => (
-                                                job_error_json(
-                                                    &id,
-                                                    format!("{e:#}"),
-                                                    &crate::ErrorInfo::from_anyhow(&e),
-                                                ),
-                                                None,
-                                            ),
+                    } => {
+                        let job_overrides = ExecOverrides {
+                            max_tokens: req.max_tokens,
+                            temperature: req.temperature,
+                            profile,
+                            provider,
+                            model,
+                            max_cost,
+                        };
+                        match client.with_job_overrides(&job_overrides) {
+                            Err(e) => JobOutcome::Json {
+                                value: job_error_json(
+                                    &id,
+                                    format!("{e:#}"),
+                                    &crate::ErrorInfo::from_anyhow(&e),
+                                ),
+                                usage: None,
+                            },
+                            Ok(job_client) => {
+                                let ctx_opts = ops::ContextOptions {
+                                    include_ignored,
+                                    allow_urls,
+                                };
+                                let mut ctx = Vec::with_capacity(
+                                    req.context.len() + context.len() + opts.context.len(),
+                                );
+                                ctx.extend(
+                                    req.context.iter().map(|(p, b)| (p.as_str(), b.as_str())),
+                                );
+                                match push_cached_context(
+                                    &mut ctx,
+                                    &context,
+                                    ctx_opts,
+                                    context_cache,
+                                ) {
+                                    Err((err, info)) => JobOutcome::Json {
+                                        value: job_error_json(&id, err, &info),
+                                        usage: None,
+                                    },
+                                    Ok(()) => {
+                                        ctx.extend(
+                                            opts.context
+                                                .iter()
+                                                .map(|(p, b)| (p.as_str(), b.as_str())),
+                                        );
+                                        let ctx = dedup_context_entries(ctx);
+                                        if !no_instructions && req.instructions.is_none() {
+                                            req.instructions = opts.instructions.clone();
                                         }
-                                    } else {
-                                        let _permit = sem.acquire().await.expect("semaphore open");
-                                        let res =
-                                            tasks::generate_with_context(&job_client, &req, &ctx)
-                                                .await;
-                                        drop(_permit);
-                                        match res {
-                                            Ok(r) => {
-                                                let usage = r.meta.usage.clone();
-                                                let mut obj = serde_json::Map::new();
-                                                obj.insert("id".into(), json!(id));
-                                                obj.insert("ok".into(), json!(!r.truncated));
-                                                obj.insert("output".into(), json!(r.output));
-                                                obj.insert("truncated".into(), json!(r.truncated));
-                                                obj.insert("meta".into(), json!(r.meta));
-                                                if r.truncated {
-                                                    obj.insert(
-                                                        "error".into(),
-                                                        json!(crate::OUTPUT_TRUNCATED_MSG),
-                                                    );
-                                                    crate::ErrorInfo::output_truncated()
-                                                        .insert_into(&mut obj);
+                                        if req.temperature.is_none() {
+                                            req.temperature = opts.temperature;
+                                        }
+                                        if req.max_tokens.is_none() {
+                                            req.max_tokens = opts.max_tokens;
+                                        }
+                                        let (value, usage) = if opts.dry_run {
+                                            match DryRunPreview::for_gen_with_context(
+                                                &job_client,
+                                                &req,
+                                                &ctx,
+                                            ) {
+                                                Ok(preview) => {
+                                                    let est = Usage {
+                                                        prompt_tokens: preview
+                                                            .estimate
+                                                            .prompt_tokens,
+                                                        completion_tokens: preview
+                                                            .estimate
+                                                            .max_completion_tokens,
+                                                        cost_usd: preview.estimate.cost_usd,
+                                                    };
+                                                    (
+                                                        json!({
+                                                            "id": id,
+                                                            "ok": true,
+                                                            "dry_run": preview,
+                                                        }),
+                                                        Some(est),
+                                                    )
                                                 }
-                                                (serde_json::Value::Object(obj), Some(usage))
-                                            }
-                                            Err(e) => (
-                                                job_error_json(
-                                                    &id,
-                                                    format!("{e:#}"),
-                                                    &crate::ErrorInfo::from_anyhow(&e),
+                                                Err(e) => (
+                                                    job_error_json(
+                                                        &id,
+                                                        format!("{e:#}"),
+                                                        &crate::ErrorInfo::from_anyhow(&e),
+                                                    ),
+                                                    None,
                                                 ),
-                                                None,
-                                            ),
-                                        }
-                                    };
-                                    JobOutcome::Json { value, usage }
+                                            }
+                                        } else {
+                                            let _permit =
+                                                sem.acquire().await.expect("semaphore open");
+                                            let res = tasks::generate_with_context(
+                                                &job_client,
+                                                &req,
+                                                &ctx,
+                                            )
+                                            .await;
+                                            drop(_permit);
+                                            match res {
+                                                Ok(r) => {
+                                                    let usage = r.meta.usage.clone();
+                                                    let mut obj = serde_json::Map::new();
+                                                    obj.insert("id".into(), json!(id));
+                                                    obj.insert("ok".into(), json!(!r.truncated));
+                                                    obj.insert("output".into(), json!(r.output));
+                                                    obj.insert(
+                                                        "truncated".into(),
+                                                        json!(r.truncated),
+                                                    );
+                                                    obj.insert("meta".into(), json!(r.meta));
+                                                    if r.truncated {
+                                                        obj.insert(
+                                                            "error".into(),
+                                                            json!(crate::OUTPUT_TRUNCATED_MSG),
+                                                        );
+                                                        crate::ErrorInfo::output_truncated()
+                                                            .insert_into(&mut obj);
+                                                    }
+                                                    (serde_json::Value::Object(obj), Some(usage))
+                                                }
+                                                Err(e) => (
+                                                    job_error_json(
+                                                        &id,
+                                                        format!("{e:#}"),
+                                                        &crate::ErrorInfo::from_anyhow(&e),
+                                                    ),
+                                                    None,
+                                                ),
+                                            }
+                                        };
+                                        JobOutcome::Json { value, usage }
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                 };
                 if fail_fast && !outcome.is_ok() {
                     stop.store(true, Ordering::Release);
@@ -1693,6 +1778,9 @@ mod tests {
                 max_tokens: None,
                 temperature: None,
                 profile: None,
+                provider: None,
+                model: None,
+                max_cost: None,
                 raw_line: String::new(),
             });
         }
@@ -1965,6 +2053,9 @@ mod tests {
             max_tokens: Some(64),
             temperature: Some(0.3),
             profile: Some("fast".into()),
+            provider: Some("openrouter".into()),
+            model: Some("qwen/qwen3-coder".into()),
+            max_cost: Some(0.05),
         };
         let samples: [(&str, RawJob, &[&str]); 3] = [
             (
@@ -2475,6 +2566,7 @@ mod tests {
                 json!({ "id": 1, "ok": true }),
             ],
             verify: None,
+            undo_saved: false,
             commit: None,
             error: None,
             usage: Usage {
@@ -2509,6 +2601,7 @@ mod tests {
                 json!({ "id": 1, "ok": false, "error": "boom" }),
             ],
             verify: None,
+            undo_saved: false,
             commit: None,
             error: None,
             usage: Usage::default(),
@@ -2537,6 +2630,7 @@ mod tests {
                 stop_reason: None,
                 repair_errors: vec![],
             }),
+            undo_saved: false,
             commit: None,
             error: None,
             usage: Usage::default(),
@@ -2563,6 +2657,7 @@ mod tests {
                 stop_reason: None,
                 repair_errors: vec![],
             }),
+            undo_saved: false,
             commit: None,
             error: None,
             usage: Usage::default(),
