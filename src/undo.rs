@@ -36,14 +36,18 @@ impl UndoError {
 }
 
 /// One file recorded in a pre-write undo snapshot.
+///
+/// `original` is `Some(text)` when the file existed before the write and `None`
+/// when mercury created a brand-new file (so undo removes it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoFileEntry {
     pub path: PathBuf,
-    pub original: String,
+    #[serde(default)]
+    pub original: Option<String>,
     pub post_write_hash: String,
 }
 
-/// Persisted pre-write snapshot for a single `edit`, `fill`, or `batch` write run.
+/// Persisted pre-write snapshot for a single `edit`, `fill`, `batch`, or `gen` write run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoSnapshot {
     pub version: u32,
@@ -63,6 +67,8 @@ pub struct UndoReport {
     pub command: String,
     pub timestamp: String,
     pub restored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
 }
 
 /// Deterministic 128-bit FNV-1a hash formatted as `fnv1a128:<32-hex>`.
@@ -221,23 +227,41 @@ pub async fn restore_latest(
         }
     }
 
-    let restored: Vec<String> = snapshot
-        .files
-        .iter()
-        .map(|f| f.path.display().to_string())
-        .collect();
+    let mut restored = Vec::new();
+    let mut removed = Vec::new();
+    for entry in &snapshot.files {
+        let display = entry.path.display().to_string();
+        if entry.original.is_some() {
+            restored.push(display);
+        } else {
+            removed.push(display);
+        }
+    }
 
     if !dry_run {
-        let items: Vec<(&Path, &str)> = snapshot
+        let mut errors = Vec::new();
+        let to_restore: Vec<&UndoFileEntry> = snapshot
             .files
             .iter()
-            .map(|f| (f.path.as_path(), f.original.as_str()))
+            .filter(|f| f.original.is_some())
             .collect();
-        let results = ops::write_atomic_many(&items, concurrency).await;
-        let mut errors = Vec::new();
-        for (entry, res) in snapshot.files.iter().zip(results) {
-            if let Err(e) = res {
-                errors.push(format!("{}: {e:#}", entry.path.display()));
+        if !to_restore.is_empty() {
+            let items: Vec<(&Path, &str)> = to_restore
+                .iter()
+                .filter_map(|f| f.original.as_deref().map(|orig| (f.path.as_path(), orig)))
+                .collect();
+            let results = ops::write_atomic_many(&items, concurrency).await;
+            for (entry, res) in to_restore.iter().zip(results) {
+                if let Err(e) = res {
+                    errors.push(format!("{}: {e:#}", entry.path.display()));
+                }
+            }
+        }
+        for entry in snapshot.files.iter().filter(|f| f.original.is_none()) {
+            match tokio::fs::remove_file(&entry.path).await {
+                Ok(()) => {}
+                Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e:#}", entry.path.display())),
             }
         }
         if !errors.is_empty() {
@@ -259,6 +283,7 @@ pub async fn restore_latest(
         command: snapshot.command,
         timestamp: snapshot.timestamp,
         restored,
+        removed,
     })
 }
 
@@ -352,7 +377,7 @@ mod tests {
             "edit",
             vec![UndoFileEntry {
                 path: file.clone(),
-                original: "fn before() {}\n".to_string(),
+                original: Some("fn before() {}\n".to_string()),
                 post_write_hash: content_hash(b"fn after() {}\n"),
             }],
         )
@@ -397,7 +422,7 @@ mod tests {
                 "edit",
                 vec![UndoFileEntry {
                     path: file.clone(),
-                    original: format!("v{i}\n"),
+                    original: Some(format!("v{i}\n")),
                     post_write_hash: content_hash(b"fn before() {}\n"),
                 }],
             )
@@ -407,5 +432,98 @@ mod tests {
         let ws_dir = workspace_undo_dir(state_dir.path(), work_dir.path());
         let remaining = list_snapshot_files(&ws_dir).await.unwrap();
         assert_eq!(remaining.len(), MAX_SNAPSHOTS_PER_WORKSPACE);
+    }
+
+    #[tokio::test]
+    async fn v1_snapshot_deserializes_and_restores_without_regression() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let file = ops::normalize_target_path(&work_dir.path().join("legacy.rs"));
+        std::fs::write(&file, "fn after_v1() {}\n").unwrap();
+
+        let ws_dir = workspace_undo_dir(state_dir.path(), work_dir.path());
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "id": "00000000000000000001-deadbeef",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "workspace": work_dir.path().display().to_string(),
+            "command": "edit",
+            "files": [{
+                "path": file,
+                "original": "fn before_v1() {}\n",
+                "post_write_hash": content_hash(b"fn after_v1() {}\n"),
+            }]
+        });
+        std::fs::write(
+            ws_dir.join("00000000000000000001-deadbeef.json"),
+            serde_json::to_string_pretty(&v1_json).unwrap(),
+        )
+        .unwrap();
+
+        let report = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap();
+        assert_eq!(report.restored, vec![file.display().to_string()]);
+        assert!(report.removed.is_empty());
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert!(
+            serialized.get("removed").is_none(),
+            "empty removed array must be omitted from JSON: {serialized}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "fn before_v1() {}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_file_snapshot_removes_file_and_preserves_parent_dir() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let nested_dir = work_dir.path().join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let file = ops::normalize_target_path(&nested_dir.join("generated.txt"));
+        std::fs::write(&file, "generated content\n").unwrap();
+
+        let snap = save_snapshot(
+            state_dir.path(),
+            work_dir.path(),
+            "gen",
+            vec![UndoFileEntry {
+                path: file.clone(),
+                original: None,
+                post_write_hash: content_hash(b"generated content\n"),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(snap.command, "gen");
+
+        // Dry-run previews removal without deleting the file.
+        let dry = restore_latest(state_dir.path(), work_dir.path(), false, true, 4)
+            .await
+            .unwrap();
+        assert!(dry.restored.is_empty());
+        assert_eq!(dry.removed, vec![file.display().to_string()]);
+        assert!(file.exists());
+
+        // Drift detection refuses removal if the created file changed after gen.
+        std::fs::write(&file, "edited by user\n").unwrap();
+        let drift = restore_latest(state_dir.path(), work_dir.path(), false, false, 4)
+            .await
+            .unwrap_err();
+        let undo_err = drift.downcast_ref::<UndoError>().expect("UndoError::Drift");
+        assert_eq!(undo_err.error_code(), "undo_drift");
+        assert!(file.exists());
+
+        // --force removes the file while preserving its parent directory.
+        let forced = restore_latest(state_dir.path(), work_dir.path(), true, false, 4)
+            .await
+            .unwrap();
+        assert!(forced.restored.is_empty());
+        assert_eq!(forced.removed, vec![file.display().to_string()]);
+        assert!(!file.exists());
+        assert!(nested_dir.is_dir());
     }
 }
