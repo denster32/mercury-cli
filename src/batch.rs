@@ -170,6 +170,7 @@ pub enum Job {
         job: FileJob,
         context: Vec<PathBuf>,
         include_ignored: bool,
+        allow_urls: bool,
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         profile: Option<String>,
@@ -180,6 +181,7 @@ pub enum Job {
         req: GenRequest,
         context: Vec<PathBuf>,
         include_ignored: bool,
+        allow_urls: bool,
         no_instructions: bool,
         profile: Option<String>,
         raw_line: String,
@@ -277,6 +279,7 @@ async fn parse_job_value(
     default_index: usize,
     raw_line: String,
     schema_cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
+    allow_urls: bool,
 ) -> Result<Job> {
     validate_raw_job_keys(label, &value)?;
     let raw: RawJob =
@@ -302,8 +305,14 @@ async fn parse_job_value(
             }
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())
                 .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
-            ops::validate_context_globs(&context, include_ignored)
-                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            ops::validate_context_globs(
+                &context,
+                ops::ContextOptions {
+                    include_ignored,
+                    allow_urls,
+                },
+            )
+            .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
             Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -320,6 +329,7 @@ async fn parse_job_value(
                 },
                 context,
                 include_ignored,
+                allow_urls,
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
@@ -341,8 +351,14 @@ async fn parse_job_value(
                 tasks::validate_fill_marker(m)
                     .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
             }
-            ops::validate_context_globs(&context, include_ignored)
-                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            ops::validate_context_globs(
+                &context,
+                ops::ContextOptions {
+                    include_ignored,
+                    allow_urls,
+                },
+            )
+            .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
             Job::File {
                 id: id.unwrap_or_else(default_id),
                 job: FileJob {
@@ -356,6 +372,7 @@ async fn parse_job_value(
                 },
                 context,
                 include_ignored,
+                allow_urls,
                 max_tokens: overrides.max_tokens,
                 temperature: overrides.temperature,
                 profile: overrides.profile,
@@ -390,8 +407,14 @@ async fn parse_job_value(
                 ),
                 None => None,
             };
-            ops::validate_context_globs(&context, include_ignored)
-                .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
+            ops::validate_context_globs(
+                &context,
+                ops::ContextOptions {
+                    include_ignored,
+                    allow_urls,
+                },
+            )
+            .map_err(|e| UsageError::new(format!("{label}: {e:#}")))?;
             Job::Gen {
                 id: id.unwrap_or_else(default_id),
                 req: GenRequest {
@@ -407,6 +430,7 @@ async fn parse_job_value(
                 },
                 context,
                 include_ignored,
+                allow_urls,
                 no_instructions,
                 profile: overrides.profile,
                 raw_line,
@@ -433,6 +457,7 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
             jobs.len(),
             line.to_string(),
             &mut schema_cache,
+            true,
         )
         .await?;
         jobs.push(job);
@@ -445,14 +470,17 @@ pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
     let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
     for (idx, value) in values.into_iter().enumerate() {
         let label = format!("jobs[{idx}]");
-        let job = parse_job_value(&label, value, idx, String::new(), &mut schema_cache).await?;
+        let job =
+            parse_job_value(&label, value, idx, String::new(), &mut schema_cache, false).await?;
         jobs.push(job);
     }
     Ok(jobs)
 }
 
-type ContextCache =
-    HashMap<(PathBuf, bool), Result<Arc<[(String, String)]>, (String, crate::ErrorInfo)>>;
+type ContextCache = HashMap<
+    (PathBuf, ops::ContextOptions),
+    Result<Arc<[(String, String)]>, (String, crate::ErrorInfo)>,
+>;
 
 async fn load_context_cache<F, Fut>(
     jobs: &[Job],
@@ -460,30 +488,44 @@ async fn load_context_cache<F, Fut>(
     mut read_entry: F,
 ) -> ContextCache
 where
-    F: FnMut(PathBuf, bool) -> Fut,
+    F: FnMut(PathBuf, ops::ContextOptions) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<(String, String)>>>,
 {
     let mut cache: ContextCache = HashMap::new();
     for (job, dup) in jobs.iter().zip(dups) {
-        let (paths, include_ignored) = match job {
+        let (paths, ctx_opts) = match job {
             Job::File {
                 context,
                 include_ignored,
+                allow_urls,
                 ..
-            } if dup.is_none() => (context, *include_ignored),
+            } if dup.is_none() => (
+                context,
+                ops::ContextOptions {
+                    include_ignored: *include_ignored,
+                    allow_urls: *allow_urls,
+                },
+            ),
             Job::File { .. } => continue,
             Job::Gen {
                 context,
                 include_ignored,
+                allow_urls,
                 ..
-            } => (context, *include_ignored),
+            } => (
+                context,
+                ops::ContextOptions {
+                    include_ignored: *include_ignored,
+                    allow_urls: *allow_urls,
+                },
+            ),
         };
         for path in paths {
-            let key = (path.clone(), include_ignored);
+            let key = (path.clone(), ctx_opts);
             if cache.contains_key(&key) {
                 continue;
             }
-            let entry = read_entry(path.clone(), include_ignored)
+            let entry = read_entry(path.clone(), ctx_opts)
                 .await
                 .map(Arc::<[(String, String)]>::from)
                 .map_err(|e| (format!("{e:#}"), crate::ErrorInfo::from_anyhow(&e)));
@@ -496,11 +538,11 @@ where
 fn push_cached_context<'a>(
     out: &mut Vec<(&'a str, &'a str)>,
     paths: &[PathBuf],
-    include_ignored: bool,
+    ctx_opts: ops::ContextOptions,
     cache: &'a ContextCache,
 ) -> Result<(), (String, crate::ErrorInfo)> {
     for path in paths {
-        match cache.get(&(path.clone(), include_ignored)) {
+        match cache.get(&(path.clone(), ctx_opts)) {
             Some(Ok(entries)) => {
                 out.extend(entries.iter().map(|(p, b)| (p.as_str(), b.as_str())));
             }
@@ -521,12 +563,12 @@ fn push_cached_context<'a>(
 
 fn collect_cached_context_arcs(
     paths: &[PathBuf],
-    include_ignored: bool,
+    ctx_opts: ops::ContextOptions,
     cache: &ContextCache,
 ) -> Vec<Arc<[(String, String)]>> {
     paths
         .iter()
-        .filter_map(|path| match cache.get(&(path.clone(), include_ignored)) {
+        .filter_map(|path| match cache.get(&(path.clone(), ctx_opts)) {
             Some(Ok(entries)) => Some(Arc::clone(entries)),
             _ => None,
         })
@@ -827,8 +869,8 @@ where
             Job::Gen { .. } => None,
         })
         .collect();
-    let context_cache = load_context_cache(&jobs, &dups, |path, include_ignored| async move {
-        ops::read_context_with_options(&[path], ops::ContextOptions { include_ignored }).await
+    let context_cache = load_context_cache(&jobs, &dups, |path, ctx_opts| async move {
+        ops::read_context_with_options(&[path], ctx_opts).await
     })
     .await;
     let context_cache = &context_cache;
@@ -860,6 +902,7 @@ where
                         job,
                         context,
                         include_ignored,
+                        allow_urls,
                         max_tokens,
                         temperature,
                         profile,
@@ -871,14 +914,13 @@ where
                             &crate::ErrorInfo::from_anyhow(&e),
                         )),
                         Ok(job_client) => {
+                            let ctx_opts = ops::ContextOptions {
+                                include_ignored,
+                                allow_urls,
+                            };
                             let mut ctx = Vec::with_capacity(opts.context.len() + context.len());
                             ctx.extend(opts.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                            match push_cached_context(
-                                &mut ctx,
-                                &context,
-                                include_ignored,
-                                context_cache,
-                            ) {
+                            match push_cached_context(&mut ctx, &context, ctx_opts, context_cache) {
                                 Err((err, info)) => {
                                     JobOutcome::Json(job_error_json(&id, err, &info))
                                 }
@@ -899,7 +941,7 @@ where
                                     let extra_context = if needs_repair_context {
                                         collect_cached_context_arcs(
                                             &context,
-                                            include_ignored,
+                                            ctx_opts,
                                             context_cache,
                                         )
                                     } else {
@@ -924,6 +966,7 @@ where
                         mut req,
                         context,
                         include_ignored,
+                        allow_urls,
                         no_instructions,
                         profile,
                         ..
@@ -934,16 +977,15 @@ where
                             &crate::ErrorInfo::from_anyhow(&e),
                         )),
                         Ok(job_client) => {
+                            let ctx_opts = ops::ContextOptions {
+                                include_ignored,
+                                allow_urls,
+                            };
                             let mut ctx = Vec::with_capacity(
                                 req.context.len() + context.len() + opts.context.len(),
                             );
                             ctx.extend(req.context.iter().map(|(p, b)| (p.as_str(), b.as_str())));
-                            match push_cached_context(
-                                &mut ctx,
-                                &context,
-                                include_ignored,
-                                context_cache,
-                            ) {
+                            match push_cached_context(&mut ctx, &context, ctx_opts, context_cache) {
                                 Err((err, info)) => {
                                     JobOutcome::Json(job_error_json(&id, err, &info))
                                 }
@@ -1341,20 +1383,19 @@ mod tests {
             None,
             None,
         ];
-        let mut read_counts: HashMap<(PathBuf, bool), usize> = HashMap::new();
-        let cache = load_context_cache(&jobs_for_cache, &dups, |path, include_ignored| {
-            *read_counts
-                .entry((path.clone(), include_ignored))
-                .or_insert(0) += 1;
-            async move {
-                ops::read_context_with_options(&[path], ops::ContextOptions { include_ignored })
-                    .await
-            }
+        let mut read_counts: HashMap<(PathBuf, ops::ContextOptions), usize> = HashMap::new();
+        let cache = load_context_cache(&jobs_for_cache, &dups, |path, ctx_opts| {
+            *read_counts.entry((path.clone(), ctx_opts)).or_insert(0) += 1;
+            async move { ops::read_context_with_options(&[path], ctx_opts).await }
         })
         .await;
-        assert_eq!(read_counts.get(&(ctx_a.clone(), false)), Some(&1));
-        assert_eq!(read_counts.get(&(ctx_b.clone(), false)), Some(&1));
-        assert_eq!(read_counts.get(&(dup_only_ctx.clone(), false)), None);
+        let expected_opts = ops::ContextOptions::with_urls(false);
+        assert_eq!(read_counts.get(&(ctx_a.clone(), expected_opts)), Some(&1));
+        assert_eq!(read_counts.get(&(ctx_b.clone(), expected_opts)), Some(&1));
+        assert_eq!(
+            read_counts.get(&(dup_only_ctx.clone(), expected_opts)),
+            None
+        );
         assert_eq!(cache.len(), 2);
 
         // Verify end-to-end prompts preserve exact context ordering for edit, fill, and gen.
@@ -1510,6 +1551,7 @@ mod tests {
                 },
                 context: Vec::new(),
                 include_ignored: false,
+                allow_urls: false,
                 max_tokens: None,
                 temperature: None,
                 profile: None,

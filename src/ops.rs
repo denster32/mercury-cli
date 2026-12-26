@@ -2539,13 +2539,25 @@ fn compile_non_dot_segment(chars: &[char], re: &mut String) {
 
 const MAX_DIAGNOSTIC_PROBE_ENTRIES: usize = 256;
 
-/// Options controlling how [`read_context_with_options`] expands directories and globs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Options controlling how [`read_context_with_options`] expands directories, globs, and URLs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContextOptions {
     /// When true, include `.gitignore`-ignored and hidden files when expanding
     /// directories and globs (VCS/build noise directories in `is_skipped_dir`
     /// and the file/byte caps still apply).
     pub include_ignored: bool,
+    /// When true, fetch `http://` and `https://` entries asynchronously.
+    /// Disabled by default (e.g. for MCP tools).
+    pub allow_urls: bool,
+}
+
+impl ContextOptions {
+    pub fn with_urls(include_ignored: bool) -> Self {
+        Self {
+            include_ignored,
+            allow_urls: true,
+        }
+    }
 }
 
 /// Options controlling how [`expand_targets`] expands target directories and globs.
@@ -3048,7 +3060,10 @@ fn check_zero_match<C: PathExpansionCollector>(
             );
         }
     }
-    let ctx_opts = ContextOptions { include_ignored };
+    let ctx_opts = ContextOptions {
+        include_ignored,
+        ..Default::default()
+    };
     let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
     bail!(
         "{}",
@@ -3242,14 +3257,292 @@ fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(Str
     Ok(collector.entries)
 }
 
-/// Validate glob syntax for any context paths containing glob metacharacters
-/// without reading file contents from disk.
-pub(crate) fn validate_context_globs(paths: &[PathBuf], include_ignored: bool) -> Result<()> {
+const CONTEXT_URL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONTEXT_URL_REDIRECTS: usize = 5;
+
+fn is_context_url(path: &Path) -> Option<&str> {
+    let s = path.to_str()?;
+    let b = s.as_bytes();
+    let http = b
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
+    let https = b
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+    (http || https).then_some(s)
+}
+
+fn is_allowed_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    let ok_v4 = |v4: std::net::Ipv4Addr| {
+        if v4.is_loopback() {
+            return allow_loopback;
+        }
+        let [a, b, c, _] = v4.octets();
+        let bad = v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast();
+        let reserved = v4.is_documentation() || a == 0 || a >= 240;
+        let special = (a == 100 && (b & 0xc0) == 64)
+            || (a == 192 && b == 0 && c == 0)
+            || (a == 198 && (b & 0xfe) == 18);
+        !(bad || reserved || special)
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => ok_v4(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || {
+                let s = v6.segments();
+                (v6.is_loopback() && allow_loopback)
+                    || ((s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8))
+            },
+            ok_v4,
+        ),
+    }
+}
+
+async fn resolve_and_validate_url(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+) -> Result<(String, Option<Vec<std::net::SocketAddr>>)> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("unsupported context URL scheme in {url}");
+    }
+    let host = url.host_str().context("context URL missing host")?;
+    let port = url
+        .port_or_known_default()
+        .context("context URL missing port")?;
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if !is_allowed_ip(ip, allow_loopback) {
+            bail!("context URL {url} blocked by SSRF guard: non-global IP {ip}");
+        }
+        return Ok((host.to_string(), None));
+    }
+    let addrs: Vec<_> = tokio::net::lookup_host((clean, port)).await?.collect();
+    if addrs.is_empty() {
+        bail!("resolving {host}: no addresses returned");
+    }
+    if let Some(bad) = addrs
+        .iter()
+        .find(|a| !is_allowed_ip(a.ip(), allow_loopback))
+    {
+        bail!(
+            "context URL {url} blocked by SSRF guard: {host} resolved to {}",
+            bad.ip()
+        );
+    }
+    Ok((host.to_string(), Some(addrs)))
+}
+
+fn is_text_media_type(mime: &str) -> bool {
+    const SUBS: &str = "json xml xhtml+xml javascript ecmascript yaml x-yaml toml sql graphql x-sh x-www-form-urlencoded";
+    mime.starts_with("text/")
+        || mime.strip_prefix("application/").is_some_and(|sub| {
+            sub.ends_with("+json") || sub.ends_with("+xml") || SUBS.split(' ').any(|s| s == sub)
+        })
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    const BLOCKS: &str = "p div br li tr h1 h2 h3 h4 h5 h6 section article header footer nav main pre blockquote hr dt dd table ul ol title";
+    let (mut raw, b, mut i) = (
+        String::with_capacity(html.len().min(4096)),
+        html.as_bytes(),
+        0,
+    );
+    while i < b.len() {
+        if b[i..].starts_with(b"<!--") {
+            i = html[i + 4..].find("-->").map_or(b.len(), |p| i + p + 7);
+        } else if b[i] == b'<' {
+            let (mut j, mut q) = (i + 1, None);
+            while j < b.len() && (q.is_some() || b[j] != b'>') {
+                q = match (q, b[j]) {
+                    (Some(c), x) if c == x => None,
+                    (None, x @ (b'"' | b'\'')) => Some(x),
+                    (cur, _) => cur,
+                };
+                j += 1;
+            }
+            let tag = html[i + 1..j].trim_start();
+            let name = tag
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            i = (j + 1).min(b.len());
+            if !tag.starts_with('/') && matches!(name.as_str(), "script" | "style" | "noscript") {
+                let end = format!("</{name}");
+                i = html[i..]
+                    .to_ascii_lowercase()
+                    .find(&end)
+                    .map_or(b.len(), |p| {
+                        let a = i + p + end.len();
+                        html[a..].find('>').map_or(b.len(), |k| a + k + 1)
+                    });
+                raw.push('\n');
+            } else {
+                raw.push(if BLOCKS.split(' ').any(|t| t == name) {
+                    '\n'
+                } else {
+                    ' '
+                });
+            }
+        } else {
+            let ch = html[i..].chars().next().unwrap();
+            raw.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let decoded = [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ]
+    .into_iter()
+    .fold(raw, |s, (from, to)| s.replace(from, to));
+    decoded
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn fetch_context_url(raw_url: &str) -> Result<String> {
+    // Test-only escape hatch for the SSRF guard: ignored in release builds so
+    // an inherited environment variable can't open loopback to context fetches.
+    let allow_loopback = cfg!(debug_assertions)
+        && std::env::var("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let timeout = std::env::var("MERCURY_TEST_CONTEXT_URL_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok().filter(|&ms| ms > 0))
+        .map_or(CONTEXT_URL_TIMEOUT, Duration::from_millis);
+    let fetch = async {
+        let mut cur = reqwest::Url::parse(raw_url)
+            .with_context(|| format!("invalid context URL {raw_url}"))?;
+        let mut resp = None;
+        for hop in 0..=MAX_CONTEXT_URL_REDIRECTS {
+            let (host, pinned) = resolve_and_validate_url(&cur, allow_loopback).await?;
+            let mut b = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(timeout);
+            if let Some(addrs) = pinned {
+                b = b.resolve_to_addrs(&host, &addrs);
+            }
+            let r = b
+                .build()?
+                .get(cur.clone())
+                .send()
+                .await
+                .with_context(|| format!("fetching {cur}"))?;
+            if r.status().is_redirection() {
+                if hop == MAX_CONTEXT_URL_REDIRECTS {
+                    bail!(
+                        "context URL {raw_url} exceeded max {MAX_CONTEXT_URL_REDIRECTS} redirects"
+                    );
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .context("redirect missing Location")?;
+                cur = cur
+                    .join(loc)
+                    .with_context(|| format!("invalid redirect {loc:?}"))?;
+                continue;
+            }
+            resp = Some(r);
+            break;
+        }
+        let mut resp = resp.context("context URL produced no response")?;
+        if !resp.status().is_success() {
+            bail!(
+                "fetching context URL {cur} failed with HTTP {}",
+                resp.status()
+            );
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        if mime.as_deref().is_some_and(|m| !is_text_media_type(m)) {
+            bail!(
+                "context URL {cur} returned unsupported content-type '{}'",
+                mime.as_deref().unwrap_or("")
+            );
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_CONTEXT_BYTES as u64)
+        {
+            bail!(
+                "context URL {cur} exceeds {} KiB ({MAX_CONTEXT_BYTES} bytes)",
+                MAX_CONTEXT_BYTES / 1024
+            );
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .with_context(|| format!("reading {cur}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_CONTEXT_BYTES {
+                bail!(
+                    "context URL {cur} exceeds {} KiB ({MAX_CONTEXT_BYTES} bytes)",
+                    MAX_CONTEXT_BYTES / 1024
+                );
+            }
+            if chunk.contains(&0) {
+                bail!("context URL {cur} returned binary payload");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|_| anyhow::anyhow!("context URL {cur} returned non-UTF-8 payload"))?;
+        Ok(
+            if matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml")) {
+                strip_html_to_text(&text)
+            } else {
+                text
+            },
+        )
+    };
+    tokio::time::timeout(timeout, fetch).await.map_err(|_| {
+        anyhow::anyhow!(
+            "fetching context URL {raw_url} timed out after {:.1}s",
+            timeout.as_secs_f64()
+        )
+    })?
+}
+
+/// Validate glob syntax and URL policy for context paths without reading
+/// file contents from disk or fetching remote URLs.
+pub(crate) fn validate_context_globs(paths: &[PathBuf], opts: ContextOptions) -> Result<()> {
     for p in paths {
+        if let Some(url) = is_context_url(p) {
+            if !opts.allow_urls {
+                return Err(UsageError::new(format!(
+                    "remote context URLs are disabled by policy: {url}"
+                ))
+                .into());
+            }
+            continue;
+        }
         if has_glob_meta(&p.to_string_lossy()) {
             let (_root, _synthesized_dot, rel_glob) = split_glob_path(p);
             if let Err(err) =
-                GlobPlan::compile_with_dot_wildcards(&rel_glob, p, include_ignored, "context")
+                GlobPlan::compile_with_dot_wildcards(&rel_glob, p, opts.include_ignored, "context")
             {
                 // Only treat as an invalid glob if it is not an existing literal file/dir.
                 if std::fs::metadata(p).is_err() {
@@ -3261,12 +3554,12 @@ pub(crate) fn validate_context_globs(paths: &[PathBuf], include_ignored: bool) -
     Ok(())
 }
 
-/// Read `--context` files, directories, or glob patterns as `(path, body)` pairs.
+/// Read `--context` files, directories, glob patterns, or HTTP(S) URLs as `(source, body)` pairs.
 pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
     read_context_with_options(paths, ContextOptions::default()).await
 }
 
-/// Read `--context` files, directories, or glob patterns with explicit filter options.
+/// Read `--context` files, directories, glob patterns, or HTTP(S) URLs with explicit options.
 pub async fn read_context_with_options(
     paths: &[PathBuf],
     opts: ContextOptions,
@@ -3274,10 +3567,45 @@ pub async fn read_context_with_options(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let paths = paths.to_vec();
-    tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
-        .await
-        .context("context reader task panicked")?
+    if !paths.iter().any(|p| is_context_url(p).is_some()) {
+        let paths = paths.to_vec();
+        return tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
+            .await
+            .context("context reader task panicked")?;
+    }
+    if !opts.allow_urls {
+        let url = paths
+            .iter()
+            .find_map(|p| is_context_url(p))
+            .unwrap_or_default();
+        return Err(
+            UsageError::new(format!("remote context URLs are disabled by policy: {url}")).into(),
+        );
+    }
+    let (mut collector, mut seen_urls, mut local) =
+        (ContextCollector::default(), HashSet::new(), Vec::new());
+    for path in paths.iter().map(Some).chain(std::iter::once(None)) {
+        let url = path.and_then(|p| is_context_url(p));
+        if (url.is_some() || path.is_none()) && !local.is_empty() {
+            let batch = std::mem::take(&mut local);
+            let inc = opts.include_ignored;
+            collector = tokio::task::spawn_blocking(move || {
+                expand_paths_sync(&mut collector, &batch, inc)?;
+                Ok::<_, anyhow::Error>(collector)
+            })
+            .await
+            .context("context reader task panicked")??;
+        }
+        if let Some(u) = url {
+            if seen_urls.insert(u.to_string()) {
+                let body = fetch_context_url(u).await?;
+                collector.entries.push((u.to_string(), body));
+            }
+        } else if let Some(p) = path {
+            local.push(p.clone());
+        }
+    }
+    Ok(collector.entries)
 }
 
 /// Incremental UTF-8 validator across chunk boundaries using a 3-byte trailing carry.
@@ -5083,6 +5411,7 @@ mod tests {
             &[filtered],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5140,6 +5469,7 @@ mod tests {
             std::slice::from_ref(&gen_dir),
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5151,6 +5481,7 @@ mod tests {
             &[gen_dir.join("*.rs")],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5181,6 +5512,7 @@ mod tests {
             std::slice::from_ref(&hidden_dir),
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5192,6 +5524,7 @@ mod tests {
             &[hidden_dir.join("*")],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5219,6 +5552,7 @@ mod tests {
             &[root.to_path_buf()],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5240,6 +5574,7 @@ mod tests {
             &[many],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -6872,5 +7207,85 @@ fn demo() {
             .as_deref()
             .is_some_and(|e| e.contains("SIGTERM")));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn context_url_ssrf_ip_classification() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Public global IPs allowed regardless of loopback override
+        assert!(is_allowed_ip(ip("93.184.216.34"), false));
+        assert!(is_allowed_ip(ip("1.1.1.1"), false));
+        assert!(is_allowed_ip(
+            ip("2606:2800:220:1:248:1893:25c8:1946"),
+            false
+        ));
+        // Loopback blocked by default, allowed only with explicit override
+        assert!(!is_allowed_ip(ip("127.0.0.1"), false));
+        assert!(is_allowed_ip(ip("127.0.0.1"), true));
+        assert!(!is_allowed_ip(ip("::1"), false));
+        assert!(is_allowed_ip(ip("::1"), true));
+        assert!(!is_allowed_ip(ip("::ffff:127.0.0.1"), false));
+        assert!(is_allowed_ip(ip("::ffff:127.0.0.1"), true));
+        // Private, link-local, unspecified, CGNAT, documentation, multicast always blocked
+        for blocked in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(
+                !is_allowed_ip(ip(blocked), false),
+                "{blocked} must be blocked"
+            );
+            assert!(
+                !is_allowed_ip(ip(blocked), true),
+                "{blocked} must stay blocked even with loopback override"
+            );
+        }
+    }
+
+    #[test]
+    fn context_url_html_stripping_and_media_types() {
+        let html = "<!doctype html><html><head><title>Spec</title><style>body { color: red; }</style><script>const x = 1 < 2;</script></head><body><!-- secret --><h1>Hello &amp; Welcome</h1><p>Use <code>mercury</code> &nbsp; &lt;now&gt;.</p></body></html>";
+        let stripped = strip_html_to_text(html);
+        assert!(stripped.contains("Spec"), "{stripped}");
+        assert!(stripped.contains("Hello & Welcome"), "{stripped}");
+        assert!(stripped.contains("Use mercury <now>."), "{stripped}");
+        assert!(!stripped.contains("color: red"), "{stripped}");
+        assert!(!stripped.contains("const x"), "{stripped}");
+        assert!(!stripped.contains("secret"), "{stripped}");
+        assert!(!stripped.contains("<h1>"), "{stripped}");
+
+        assert!(is_text_media_type("text/plain"));
+        assert!(is_text_media_type("text/html"));
+        assert!(is_text_media_type("application/json"));
+        assert!(is_text_media_type("application/vnd.api+json"));
+        assert!(is_text_media_type("application/atom+xml"));
+        assert!(!is_text_media_type("application/octet-stream"));
+        assert!(!is_text_media_type("image/png"));
+        assert!(!is_text_media_type("application/pdf"));
+    }
+
+    #[tokio::test]
+    async fn read_context_rejects_urls_when_policy_disallows() {
+        let err = read_context(&[PathBuf::from("https://example.com/spec.md")])
+            .await
+            .unwrap_err();
+        assert!(err.chain().any(|c| c.is::<UsageError>()));
+        assert!(format!("{err:#}").contains("disabled by policy"));
     }
 }
