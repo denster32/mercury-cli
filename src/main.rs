@@ -673,6 +673,7 @@ fn build_client_with_http(
     }
     let ledger = Ledger::new(g.max_cost.or(cfg.max_cost_usd));
     let mut client = Client::new_with_http(http, candidates, ledger)
+        .with_config(Arc::new(cfg.clone()))
         .with_logger(logger_for(cfg, g, source)?)
         .with_cache(response_cache_for(cfg, g)?)
         .with_shutdown(Some(shutdown.clone()));

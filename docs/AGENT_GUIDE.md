@@ -202,6 +202,9 @@ Apply one instruction to one or more files in parallel.
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `provider` | `string` | no | — | Optional provider name (or `auto`) to route this call to (CLI: `-p` / `--provider`). |
+| `model` | `string` | no | — | Optional model ID override for this call (CLI: `-m` / `--model`). |
+| `max_cost` | `number` | no | — | Optional USD spend cap for this call (must be positive and cannot exceed the server's `--max-cost` / `max_cost_usd` ceiling). |
 | `system` | `string` | no | — | Optional extra instructions appended to the edit system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions (CLI: `--no-edit-guards`). |
@@ -230,6 +233,9 @@ Infill one or more lines containing the marker (default `MERCURY:FILL`) across o
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `provider` | `string` | no | — | Optional provider name (or `auto`) to route this call to (CLI: `-p` / `--provider`). |
+| `model` | `string` | no | — | Optional model ID override for this call (CLI: `-m` / `--model`). |
+| `max_cost` | `number` | no | — | Optional USD spend cap for this call (must be positive and cannot exceed the server's `--max-cost` / `max_cost_usd` ceiling). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
 | `system` | `string` | no | — | Optional extra instructions appended to the fill system prompt (CLI: `--system`). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for this call (CLI: `--no-instructions`). |
@@ -256,6 +262,9 @@ Generate free-form text or code. When the `tools/call` request includes `_meta.p
 | `max_tokens` | `integer` | no | — | Maximum completion tokens. |
 | `temperature` | `number` | no | — | Optional sampling temperature override (defaults to server `-t` / `--temperature`). |
 | `profile` | `string` | no | — | Optional sampler profile name defined under `[providers.NAME.profiles.PROFILE]`. |
+| `provider` | `string` | no | — | Optional provider name (or `auto`) to route this call to (CLI: `-p` / `--provider`). |
+| `model` | `string` | no | — | Optional model ID override for this call (CLI: `-m` / `--model`). |
+| `max_cost` | `number` | no | — | Optional USD spend cap for this call (must be positive and cannot exceed the server's `--max-cost` / `max_cost_usd` ceiling). |
 | `dry_run` | `boolean` | no | `false` | Preview assembled prompt and estimated worst-case USD cost without calling a model (CLI: `--dry-run`). |
 
 #### `mercury_batch`
@@ -264,13 +273,16 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `jobs` | `object[]` | yes | — | Discriminated `oneOf` job objects: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `id`, `lines`/`regex`/`symbol` (`edit`), `marker`/`hint` (`fill`), `code`/`code_only`/`schema` (`gen`), `context`/`context_files`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, `profile`, and `skip_safety_guards` (`edit`). |
+| `jobs` | `object[]` | yes | — | Discriminated `oneOf` job objects: `{"op":"edit","file":"a.rs","instruction":"..."}`, `{"op":"fill","file":"b.rs"}`, or `{"op":"gen","prompt":"..."}`. Supports per-job `id`, `lines`/`regex`/`symbol` (`edit`), `marker`/`hint` (`fill`), `code`/`code_only`/`schema` (`gen`), `context`/`context_files`, `include_ignored`, `system`, `no_instructions`, `max_tokens`, `temperature`, `profile`, `provider`, `model`, `max_cost`, and `skip_safety_guards` (`edit`). |
 | `max_tokens` | `integer` | no | — | Optional default maximum completion tokens for jobs in this batch (overridden by per-job `max_tokens`). |
 | `temperature` | `number` | no | — | Optional default sampling temperature for jobs in this batch (overridden by per-job `temperature`). |
 | `write` | `boolean` | no | `false` | Write changes to disk; otherwise returns preview diffs only. |
 | `verify` | `string` | no | — | Shell command run after writing; non-zero exit reverts every written file. Implies `write=true`. |
 | `verify_timeout` | `integer` | no | `600` | Seconds before `verify` is killed (defaults to server `--verify-timeout`, `600`s). |
 | `profile` | `string` | no | — | Optional default sampler profile name for jobs in this batch (overridden by a per-job `profile`). |
+| `provider` | `string` | no | — | Optional default provider name (or `auto`) for jobs in this batch (overridden by a per-job `provider`). |
+| `model` | `string` | no | — | Optional default model ID override for jobs in this batch (overridden by a per-job `model`). |
+| `max_cost` | `number` | no | — | Optional USD spend cap for this batch (must be positive and cannot exceed the server's `--max-cost` / `max_cost_usd` ceiling). |
 | `no_instructions` | `boolean` | no | `false` | Skip project and global config instructions for all jobs in this batch (CLI: `--no-instructions`). |
 | `skip_safety_guards` | `boolean` | no | `false` | Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: `--no-edit-guards`). |
 | `fail_fast` | `boolean` | no | `false` | Stop launching new queued jobs after the first failure or truncation; in-flight jobs finish and unstarted jobs report `skipped due to fail_fast` (CLI: `--fail-fast`). |
@@ -279,6 +291,10 @@ Run many independent `edit`, `fill`, or `gen` jobs concurrently. `tools/list` ex
 | `commit_message` | `string` | no | — | Custom git commit message when auto-committing this batch; implies `auto_commit=true` unless `auto_commit=false` (CLI: `--commit-message`). |
 | `no_undo` | `boolean` | no | `false` | Skip saving a pre-write undo snapshot for this batch; snapshots are enabled by default when `undo = true` in `.mercury.toml` (CLI: `--no-undo`). |
 | `dry_run` | `boolean` | no | `false` | Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running `verify` (CLI: `--dry-run`). |
+
+#### `mercury_status`
+
+Read-only offline inspection tool that takes no parameters (`{}`) and returns a secret-redacted JSON report of configured providers, readiness, sampler profile names, token pricing, default/fallback chains, active server routing defaults (`active_chain`, `active_profile`), active spend ceiling (`max_cost_usd`), concurrency, `dry_run` mode, and whether project/global instructions are active (`instructions_active`).
 
 #### `mercury_undo`
 

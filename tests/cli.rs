@@ -944,6 +944,7 @@ fn mcp_server_lists_and_calls_tools() {
             "mercury_fill",
             "mercury_generate",
             "mercury_batch",
+            "mercury_status",
             "mercury_undo"
         ]
     );
@@ -3752,7 +3753,7 @@ fn mcp_tools_list_declares_additional_properties_false() {
         .clone();
     let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     for tool in tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],
@@ -4778,10 +4779,13 @@ fn mcp_profiles_switch_without_leaking_and_reject_unknown() {
             .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
     };
 
-    // All four model-calling tools expose `profile` in inputSchema.properties.
+    // All four model-calling tools expose `profile` in inputSchema.properties; `mercury_status` and `mercury_undo` do not.
     let tools = by_id(2)["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
-    for tool in tools.iter().filter(|t| t["name"] != "mercury_undo") {
+    assert_eq!(tools.len(), 6);
+    for tool in tools
+        .iter()
+        .filter(|t| t["name"] != "mercury_status" && t["name"] != "mercury_undo")
+    {
         assert_eq!(
             tool["inputSchema"]["properties"]["profile"]["type"], "string",
             "tool {} missing string profile property",
@@ -5389,9 +5393,22 @@ fn mcp_tools_declare_annotations_and_output_schemas_that_match_results() {
         tool("mercury_generate")["annotations"]["readOnlyHint"],
         true
     );
+    assert_eq!(tool("mercury_status")["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        tool("mercury_status")["annotations"]["destructiveHint"],
+        false
+    );
+    assert_eq!(
+        tool("mercury_status")["annotations"]["idempotentHint"],
+        true
+    );
+    assert_eq!(
+        tool("mercury_status")["annotations"]["openWorldHint"],
+        false
+    );
     for t in tools {
         assert_eq!(t["outputSchema"]["type"], "object", "{}", t["name"]);
-        let expected_open_world = t["name"] != "mercury_undo";
+        let expected_open_world = t["name"] != "mercury_status" && t["name"] != "mercury_undo";
         assert_eq!(
             t["annotations"]["openWorldHint"], expected_open_world,
             "{}",
@@ -14816,6 +14833,447 @@ fn logs_fail_open_on_unwritable_path_and_concurrent_batch_integrity() {
         .map(|l| serde_json::from_str::<Value>(l).expect("intact JSONL line"))
         .collect();
     assert_eq!(lines.len(), 12);
+}
+
+#[test]
+fn mcp_status_reports_redacted_config_profiles_pricing_ceiling_and_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        r#"
+default = "fast"
+fallback = ["fast", "unready"]
+instructions = "Keep changes minimal."
+
+[providers.fast]
+base_url = "https://user:secret-url-pass@127.0.0.1:9/v1?api_key=secret-query-val"
+model = "llada-fast"
+diffusion = true
+price_in_per_mtok = 0.14
+price_out_per_mtok = 0.40
+
+[providers.fast.extra]
+auth_token = "secret-extra-token"
+steps = 16
+
+[providers.fast.profiles.quick]
+steps = 8
+api_key = "secret-profile-key"
+
+[providers.unready]
+base_url = "https://unready.example.test/v1"
+model = "unready-model"
+diffusion = false
+api_key_env = "MERCURY_TEST_UNSET_KEY_STATUS_CLI"
+"#,
+    )
+    .unwrap();
+
+    let input = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "mercury_status", "arguments": {} }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "--profile", "quick", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let stdout_text = String::from_utf8(out.stdout).unwrap();
+    for secret in [
+        "secret-url-pass",
+        "secret-query-val",
+        "secret-extra-token",
+        "secret-profile-key",
+    ] {
+        assert!(
+            !stdout_text.contains(secret),
+            "mercury_status leaked secret `{secret}`: {stdout_text}"
+        );
+    }
+
+    let replies: Vec<Value> = stdout_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply {id}: {replies:?}"))
+    };
+
+    let tools = by_id(1)["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+    let status_tool = tools
+        .iter()
+        .find(|t| t["name"] == "mercury_status")
+        .unwrap();
+    assert_eq!(status_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(status_tool["annotations"]["destructiveHint"], false);
+    assert_eq!(status_tool["annotations"]["openWorldHint"], false);
+    for exec_name in [
+        "mercury_edit",
+        "mercury_fill",
+        "mercury_generate",
+        "mercury_batch",
+    ] {
+        let t = tools.iter().find(|t| t["name"] == exec_name).unwrap();
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(props["provider"]["type"], "string", "{exec_name}");
+        assert_eq!(props["model"]["type"], "string", "{exec_name}");
+        assert_eq!(props["max_cost"]["type"], "number", "{exec_name}");
+    }
+
+    let status_res = &by_id(2)["result"];
+    assert_eq!(status_res["isError"], false, "status failed: {status_res}");
+    let sc = &status_res["structuredContent"];
+    assert_matches_schema(sc, &status_tool["outputSchema"], "mercury_status");
+    assert_eq!(sc["ok"], true);
+    assert_eq!(sc["default"], "fast");
+    assert_eq!(sc["fallback"], json!(["fast", "unready"]));
+    assert_eq!(sc["active_profile"], "quick");
+    assert_eq!(sc["max_cost_usd"], 0.5);
+    assert_eq!(sc["instructions_active"], true);
+    assert_eq!(sc["ready_providers"], json!(["fast"]));
+    assert_eq!(sc["active_chain"][0]["provider"], "fast");
+    assert_eq!(sc["active_chain"][0]["model"], "llada-fast");
+}
+
+#[test]
+fn mcp_per_call_routing_and_budget_overrides_enforce_server_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast_stub = Stub::start_concurrent(|req, _| {
+        let payload = json!({ "stub": "fast", "model": req["model"] }).to_string();
+        (200, reply(&payload))
+    });
+    let cheap_stub = Stub::start_concurrent(|req, _| {
+        let payload = json!({ "stub": "cheap", "model": req["model"] }).to_string();
+        let mut resp = reply(&payload);
+        resp["usage"]["cost"] = json!(0.001);
+        (200, resp)
+    });
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+default = "fast"
+fallback = ["fast", "cheap"]
+
+[providers.fast]
+base_url = "{}"
+model = "fast-default"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 1.0
+
+[providers.cheap]
+base_url = "{}"
+model = "cheap-default"
+diffusion = false
+price_in_per_mtok = 0.10
+price_out_per_mtok = 0.10
+request_usage_cost = true
+"#,
+            fast_stub.url, cheap_stub.url
+        ),
+    )
+    .unwrap();
+
+    let input = [
+        // 1. Route single call to cheap provider with custom model and tighter max_cost.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "hello",
+                    "provider": "cheap",
+                    "model": "cheap-custom",
+                    "max_cost": 0.05
+                }
+            }
+        }),
+        // 2. Subsequent call without overrides uses default fast provider.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "hello again" }
+            }
+        }),
+        // 3. Per-call max_cost above server --max-cost 0.50 ceiling -> -32602 InvalidParams.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "too expensive", "max_cost": 2.0 }
+            }
+        }),
+        // 4. Negative max_cost -> -32602 InvalidParams.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "negative", "max_cost": -0.5 }
+            }
+        }),
+        // 5. Unknown provider -> -32602 InvalidParams.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": { "prompt": "ghost", "provider": "nonexistent" }
+            }
+        }),
+        // 6. Tight max_cost smaller than pre-flight estimate -> ToolExecution budget error, no HTTP call.
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_generate",
+                "arguments": {
+                    "prompt": "exceeds tiny cap",
+                    "provider": "fast",
+                    "max_tokens": 10000,
+                    "max_cost": 0.000001
+                }
+            }
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "mcp"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: i64| {
+        replies
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply {id}: {replies:?}"))
+    };
+
+    let r1 = &by_id(1)["result"];
+    assert_eq!(r1["isError"], false, "call 1 failed: {r1}");
+    let p1: Value =
+        serde_json::from_str(r1["structuredContent"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(p1["stub"], "cheap");
+    assert_eq!(p1["model"], "cheap-custom");
+
+    let r2 = &by_id(2)["result"];
+    assert_eq!(r2["isError"], false, "call 2 failed: {r2}");
+    let p2: Value =
+        serde_json::from_str(r2["structuredContent"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["stub"], "fast");
+    assert_eq!(p2["model"], "fast-default");
+
+    assert_eq!(by_id(3)["error"]["code"], -32602);
+    assert!(by_id(3)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("ceiling"));
+
+    assert_eq!(by_id(4)["error"]["code"], -32602);
+    assert_eq!(by_id(5)["error"]["code"], -32602);
+    assert!(by_id(5)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("unknown provider"));
+
+    let r6 = &by_id(6)["result"];
+    assert_eq!(r6["isError"], true);
+    assert!(r6["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("spend limit"));
+
+    // Only calls 1 and 2 reached upstream stubs; calls 3, 4, 5, 6 sent zero HTTP requests.
+    assert_eq!(cheap_stub.count(), 1);
+    assert_eq!(fast_stub.count(), 1);
+}
+
+#[test]
+fn batch_and_mcp_batch_support_per_job_provider_model_and_max_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast_stub = Stub::start_concurrent(|req, _| {
+        let payload = json!({ "stub": "fast", "model": req["model"] }).to_string();
+        let mut resp = reply(&payload);
+        resp["usage"]["cost"] = json!(0.002);
+        (200, resp)
+    });
+    let cheap_stub = Stub::start_concurrent(|req, _| {
+        let payload = json!({ "stub": "cheap", "model": req["model"] }).to_string();
+        let mut resp = reply(&payload);
+        resp["usage"]["cost"] = json!(0.001);
+        (200, resp)
+    });
+    let cfg = dir.path().join("mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+default = "fast"
+fallback = ["fast", "cheap"]
+
+[providers.fast]
+base_url = "{}"
+model = "fast-default"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 1.0
+request_usage_cost = true
+
+[providers.cheap]
+base_url = "{}"
+model = "cheap-default"
+diffusion = false
+price_in_per_mtok = 0.10
+price_out_per_mtok = 0.10
+request_usage_cost = true
+"#,
+            fast_stub.url, cheap_stub.url
+        ),
+    )
+    .unwrap();
+
+    // 1. CLI batch with per-job provider, model, max_cost, ceiling violation, and unknown provider.
+    let jsonl = [
+        json!({"id": "j-cheap", "op": "gen", "prompt": "p1", "provider": "cheap", "model": "cheap-v2", "max_cost": 0.05}),
+        json!({"id": "j-default", "op": "gen", "prompt": "p2"}),
+        json!({"id": "j-over-ceiling", "op": "gen", "prompt": "p3", "max_cost": 1.5}),
+        json!({"id": "j-unknown", "op": "gen", "prompt": "p4", "provider": "ghost"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "batch"])
+        .write_stdin(jsonl)
+        .assert()
+        .code(4)
+        .get_output()
+        .stdout
+        .clone();
+
+    let results: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+
+    assert_eq!(results[0]["id"], "j-cheap");
+    assert_eq!(results[0]["ok"], true);
+    let r0: Value = serde_json::from_str(results[0]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(r0["stub"], "cheap");
+    assert_eq!(r0["model"], "cheap-v2");
+
+    assert_eq!(results[1]["id"], "j-default");
+    assert_eq!(results[1]["ok"], true);
+    let r1: Value = serde_json::from_str(results[1]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(r1["stub"], "fast");
+    assert_eq!(r1["model"], "fast-default");
+
+    assert_eq!(results[2]["id"], "j-over-ceiling");
+    assert_eq!(results[2]["ok"], false);
+    assert!(results[2]["error"].as_str().unwrap().contains("ceiling"));
+
+    assert_eq!(results[3]["id"], "j-unknown");
+    assert_eq!(results[3]["ok"], false);
+    assert!(results[3]["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown provider"));
+
+    assert_eq!(cheap_stub.count(), 1);
+    assert_eq!(fast_stub.count(), 1);
+
+    // 2. Negative max_cost in batch JSONL fails at parse time with exit code 2.
+    mercury(dir.path(), &cfg)
+        .arg("batch")
+        .write_stdin("{\"op\":\"gen\",\"prompt\":\"hi\",\"max_cost\":-0.1}\n")
+        .assert()
+        .code(2);
+
+    // 3. MCP mercury_batch with batch-level provider + per-job override.
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mercury_batch",
+            "arguments": {
+                "provider": "cheap",
+                "max_cost": 0.25,
+                "jobs": [
+                    {"id": "b1", "op": "gen", "prompt": "from batch default"},
+                    {"id": "b2", "op": "gen", "prompt": "override to fast", "provider": "fast", "model": "fast-v3", "max_cost": 0.10}
+                ]
+            }
+        }
+    });
+    let mcp_out = mercury(dir.path(), &cfg)
+        .args(["--max-cost", "0.50", "mcp"])
+        .write_stdin(format!("{mcp_req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let mcp_reply: Value = serde_json::from_slice(&mcp_out).unwrap();
+    assert_eq!(mcp_reply["result"]["isError"], false, "reply: {mcp_reply}");
+    let batch_res = mcp_reply["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    let b1: Value = serde_json::from_str(batch_res[0]["output"].as_str().unwrap()).unwrap();
+    let b2: Value = serde_json::from_str(batch_res[1]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(b1["stub"], "cheap");
+    assert_eq!(b1["model"], "cheap-default");
+    assert_eq!(b2["stub"], "fast");
+    assert_eq!(b2["model"], "fast-v3");
 }
 
 #[test]
