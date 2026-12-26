@@ -6,11 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::sync::OnceCell;
 
 use crate::config::Provider;
 use crate::ops;
@@ -66,11 +68,16 @@ pub struct ClearReport {
 pub struct ResponseCache {
     dir: PathBuf,
     ttl_secs: u64,
+    dir_ready: Arc<OnceCell<()>>,
 }
 
 impl ResponseCache {
     pub fn new(dir: PathBuf, ttl_secs: u64) -> Self {
-        Self { dir, ttl_secs }
+        Self {
+            dir,
+            ttl_secs,
+            dir_ready: Arc::new(OnceCell::new()),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -98,6 +105,30 @@ impl ResponseCache {
         compute_cache_key(
             provider_name,
             provider,
+            messages,
+            opts,
+            profile,
+            client_extra,
+        )
+    }
+
+    /// Compute the deterministic SHA-256 hex cache key using a pre-resolved
+    /// API key snapshot instead of querying the environment or key store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn key_for_with_api_key(
+        &self,
+        provider_name: &str,
+        provider: &Provider,
+        api_key: Option<&str>,
+        messages: &[Message],
+        opts: &ChatOptions,
+        profile: Option<&str>,
+        client_extra: &Map<String, Value>,
+    ) -> String {
+        compute_cache_key_with_api_key(
+            provider_name,
+            provider,
+            api_key,
             messages,
             opts,
             profile,
@@ -134,7 +165,9 @@ impl ResponseCache {
         if completion.text.is_empty() || completion.truncated() {
             return Ok(());
         }
-        ensure_private_dir(&self.dir)?;
+        self.dir_ready
+            .get_or_try_init(|| ensure_private_dir_async(&self.dir))
+            .await?;
         let entry = CacheEntry {
             version: CACHE_VERSION,
             created_at_secs: now_secs(),
@@ -148,8 +181,14 @@ impl ResponseCache {
         let mut rendered = serde_json::to_string(&entry)?;
         rendered.push('\n');
         let path = self.entry_path(key);
-        ops::write_atomic_private(&path, &rendered).await?;
-        Ok(())
+        match ops::write_atomic_private_in_existing_dir(&path, &rendered).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_found_error(&err) => {
+                ensure_private_dir_async(&self.dir).await?;
+                ops::write_atomic_private_in_existing_dir(&path, &rendered).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Inspect cache directory contents and return entry counts and disk usage.
@@ -261,7 +300,35 @@ pub fn compute_cache_key(
     profile: Option<&str>,
     client_extra: &Map<String, Value>,
 ) -> String {
-    let secrets = provider.secret_values();
+    let api_key = provider.api_key();
+    compute_cache_key_with_api_key(
+        provider_name,
+        provider,
+        api_key.as_deref(),
+        messages,
+        opts,
+        profile,
+        client_extra,
+    )
+}
+
+/// Compute the canonical SHA-256 hex digest for a chat request using a
+/// caller-supplied API key snapshot to redact secrets from `base_url`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cache_key_with_api_key(
+    provider_name: &str,
+    provider: &Provider,
+    api_key: Option<&str>,
+    messages: &[Message],
+    opts: &ChatOptions,
+    profile: Option<&str>,
+    client_extra: &Map<String, Value>,
+) -> String {
+    let mut secrets = Vec::new();
+    if let Some(key) = api_key {
+        secrets.push(key.to_string());
+    }
+    secrets.extend(provider.header_secret_values());
     let base_url = redact_secrets(
         crate::config::redact_url(provider.base_url.trim_end_matches('/')),
         &secrets,
@@ -325,23 +392,28 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(dir)
-            .with_context(|| format!("creating cache directory {}", dir.display()))?;
-    }
+fn is_not_found_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+async fn ensure_private_dir_async(dir: &Path) -> Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(dir)
+        .await
+        .with_context(|| format!("creating cache directory {}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .await
             .with_context(|| format!("setting 0700 permissions on {}", dir.display()))?;
     }
     Ok(())
@@ -702,5 +774,111 @@ mod tests {
         assert!(cleared.cleared);
         assert_eq!(cleared.removed_entries, 2);
         assert_eq!(cache.stats(true).unwrap().entries, 0);
+    }
+
+    #[test]
+    fn compute_cache_key_with_api_key_matches_default_and_redacts_embedded_secret() {
+        let mut p1 = stub_provider("https://example.com/v1/sk-secret-alpha/");
+        p1.model = "llada-2".into();
+        let mut p2 = stub_provider("https://example.com/v1/sk-secret-beta");
+        p2.model = "llada-2".into();
+        let mut p_plain = stub_provider("https://example.com/v1");
+        p_plain.model = "llada-2".into();
+
+        let msgs = [Message::user("hello")];
+        let opts = ChatOptions::default();
+
+        // Explicit None matches default compute_cache_key when provider has no api_key_env.
+        let default_plain = compute_cache_key("stub", &p_plain, &msgs, &opts, None, &Map::new());
+        let explicit_plain =
+            compute_cache_key_with_api_key("stub", &p_plain, None, &msgs, &opts, None, &Map::new());
+        assert_eq!(default_plain, explicit_plain);
+
+        let cache = ResponseCache::new(PathBuf::from("/tmp/unused-cache"), 60);
+        assert_eq!(
+            cache.key_for_with_api_key("stub", &p_plain, None, &msgs, &opts, None, &Map::new()),
+            default_plain
+        );
+
+        // Passing each provider's embedded secret redacts it identically.
+        let k1 = compute_cache_key_with_api_key(
+            "stub",
+            &p1,
+            Some("sk-secret-alpha"),
+            &msgs,
+            &opts,
+            None,
+            &Map::new(),
+        );
+        let k2 = compute_cache_key_with_api_key(
+            "stub",
+            &p2,
+            Some("sk-secret-beta"),
+            &msgs,
+            &opts,
+            None,
+            &Map::new(),
+        );
+        let unredacted =
+            compute_cache_key_with_api_key("stub", &p1, None, &msgs, &opts, None, &Map::new());
+        assert_eq!(
+            k1, k2,
+            "redacting distinct embedded secrets should yield identical cache keys"
+        );
+        assert_ne!(
+            k1, unredacted,
+            "passing the embedded secret must redact it from base_url"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_put_recreates_deleted_directory_with_private_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("responses");
+        let cache = ResponseCache::new(dir.clone(), 60);
+
+        let completion = Completion {
+            text: "first answer".into(),
+            finish_reason: Some("stop".into()),
+            provider: "stub".into(),
+            model: "m1".into(),
+            diffusion: false,
+            usage: Usage {
+                prompt_tokens: 4,
+                completion_tokens: 2,
+                cost_usd: Some(0.0),
+            },
+            latency_ms: 10,
+            fell_back_from: vec![],
+        };
+
+        let k1 = sha256_hex(b"before-delete");
+        cache.put(&k1, &completion).await.unwrap();
+        assert!(cache.get(&k1).await.is_some());
+
+        // Simulate external deletion of the cache directory after OnceCell init.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!dir.exists());
+
+        let k2 = sha256_hex(b"after-delete");
+        cache.put(&k2, &completion).await.unwrap();
+        let hit = cache
+            .get(&k2)
+            .await
+            .expect("expected cache hit after directory recreation");
+        assert_eq!(hit.text, "first answer");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "recreated cache dir must be 0700");
+            let file_mode = std::fs::metadata(dir.join(format!("{k2}.json")))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "cache file must be 0600");
+        }
     }
 }
