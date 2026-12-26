@@ -2108,9 +2108,14 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     None
                 }
             });
-            let initial_context =
-                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
-                    .await?;
+            let initial_context = ops::read_context_with_options(
+                &context,
+                ops::ContextOptions {
+                    include_ignored,
+                    allow_urls: true,
+                },
+            )
+            .await?;
             let secrets: Vec<String> = ctx
                 .cfg
                 .providers

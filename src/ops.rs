@@ -3411,8 +3411,11 @@ fn strip_html_to_text(html: &str) -> String {
 }
 
 async fn fetch_context_url(raw_url: &str) -> Result<String> {
-    let allow_loopback = std::env::var("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    // Test-only escape hatch for the SSRF guard: ignored in release builds so
+    // an inherited environment variable can't open loopback to context fetches.
+    let allow_loopback = cfg!(debug_assertions)
+        && std::env::var("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let timeout = std::env::var("MERCURY_TEST_CONTEXT_URL_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok().filter(|&ms| ms > 0))
