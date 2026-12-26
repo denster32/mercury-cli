@@ -323,7 +323,7 @@ enum Command {
         #[arg(long = "query", value_name = "TERM")]
         query: Vec<String>,
     },
-    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    /// Inspect and update resolved config paths, merged settings, and effective sources offline.
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
@@ -432,12 +432,42 @@ enum CacheAction {
     Path,
 }
 
-#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
 enum ConfigCommand {
     /// Show merged settings, effective sources, and redacted provider config (default).
     Show,
     /// Show resolved config file paths and whether they exist.
     Path,
+    /// Get the effective value and source layer for a setting key.
+    Get {
+        /// Dot-separated setting key (e.g. history, cache.enabled, logging.content, providers.zenmux.model).
+        key: String,
+    },
+    /// Validate and set a config setting in the global, project, or explicit config file.
+    Set {
+        /// Dot-separated setting key (e.g. history, cache.enabled, concurrency, providers.zenmux.timeout_secs).
+        key: String,
+        /// Value to set (for `fallback`, pass a comma-separated list or multiple provider names).
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
+        value: Vec<String>,
+        /// Write to the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Write to the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
+    /// Remove a config setting from the global, project, or explicit config file.
+    Unset {
+        /// Dot-separated setting key to remove.
+        key: String,
+        /// Edit the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Edit the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -469,6 +499,15 @@ struct ApplyArgs {
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
+    /// Automatically stage and commit written files after verified writes.
+    #[arg(long, conflicts_with = "no_auto_commit")]
+    auto_commit: bool,
+    /// Disable git auto-commit for this run (overrides `auto_commit = true` in config).
+    #[arg(long, conflicts_with = "auto_commit")]
+    no_auto_commit: bool,
+    /// Custom git commit message when auto-committing (implies --auto-commit unless --no-auto-commit is set).
+    #[arg(long, value_name = "MSG")]
+    commit_message: Option<String>,
     /// Skip saving a pre-write undo snapshot for this run.
     #[arg(long)]
     no_undo: bool,
@@ -477,6 +516,25 @@ struct ApplyArgs {
 }
 
 impl ApplyArgs {
+    fn effective_auto_commit(&self, cfg_default: bool) -> bool {
+        if self.no_auto_commit {
+            false
+        } else if self.auto_commit || self.commit_message.is_some() {
+            true
+        } else {
+            cfg_default
+        }
+    }
+
+    fn validate_commit_message(&self) -> Result<()> {
+        if let Some(msg) = self.commit_message.as_deref() {
+            if msg.trim().is_empty() {
+                return Err(UsageError::new("--commit-message must not be empty").into());
+            }
+        }
+        Ok(())
+    }
+
     fn into_verify_options(self) -> VerifyOptions {
         VerifyOptions {
             write: self.write,
@@ -606,6 +664,7 @@ fn build_mcp_options(
     base.temperature = g.temperature;
     base.verify_timeout = verify_timeout;
     base.require_clean_git = cfg.require_clean_git;
+    base.auto_commit = cfg.auto_commit;
     base.undo = cfg.undo;
     base.shutdown = Some(shutdown.clone());
     base
@@ -1102,6 +1161,13 @@ fn print_report_with_json_mode(
             }
         }
         print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+        if let Some(c) = &report.commit {
+            let short: String = c.hash.chars().take(7).collect();
+            ctx.stats(&format!("committed {short} {}", c.message));
+        }
+        if let Some(err) = &report.error {
+            eprintln!("mercury: error: {err}");
+        }
     }
     if report.dry_run {
         if let Some(p) = report.files.iter().find_map(|f| f.dry_run.as_ref()) {
@@ -1144,6 +1210,9 @@ fn print_report_with_json_mode(
             f.error.as_deref(),
         )
     });
+    if report.verify.as_ref().is_none_or(|v| v.passed) && report.error.is_some() {
+        return exit::ERROR;
+    }
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
@@ -1695,6 +1764,42 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Config {
+            action:
+                Some(ConfigCommand::Set {
+                    key,
+                    value,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_set(
+                &key,
+                &value,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
+        Command::Config {
+            action:
+                Some(ConfigCommand::Unset {
+                    key,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_unset(
+                &key,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
@@ -2201,8 +2306,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             } else {
                 Vec::new()
             };
+            apply.validate_commit_message()?;
             let confirm = apply.confirm;
             let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+            let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+            let commit_message = apply.commit_message.clone();
             let record_undo = !apply.no_undo && ctx.cfg.undo;
             let verify = apply.into_verify_options();
             if (verify.effective_write() || confirm) && !ctx.g.dry_run && require_clean_git {
@@ -2225,6 +2333,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                auto_commit,
+                commit_message,
+                commit_command: Some("batch".to_string()),
                 undo_command: record_undo.then(|| "batch".to_string()),
                 shutdown: Some(ctx.shutdown.clone()),
                 ..Default::default()
@@ -2298,6 +2409,13 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+                if let Some(c) = &report.commit {
+                    let short: String = c.hash.chars().take(7).collect();
+                    ctx.stats(&format!("committed {short} {}", c.message));
+                }
+                if let Some(err) = &report.error {
+                    eprintln!("mercury: error: {err}");
+                }
                 write_failed_out(
                     failed_out.as_deref(),
                     ctx.g.dry_run,
@@ -2327,6 +2445,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 if !ctx.g.json {
                     eprintln!("mercury: error: {err:#}");
                 }
+                return Ok(exit::ERROR);
+            }
+            if report.verify.as_ref().is_none_or(|v| v.passed) && report.error.is_some() {
                 return Ok(exit::ERROR);
             }
             let any_ok = report
@@ -2370,7 +2491,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
-            ConfigCommand::Path => unreachable!("handled before config load"),
+            ConfigCommand::Get { key } => run_config_get(&ctx, &key),
+            ConfigCommand::Path | ConfigCommand::Set { .. } | ConfigCommand::Unset { .. } => {
+                unreachable!("handled before config load")
+            }
         },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
@@ -2924,8 +3048,15 @@ async fn run_file_jobs(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    apply.validate_commit_message()?;
     let confirm = apply.confirm;
     let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+    let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+    let commit_message = apply.commit_message.clone();
+    let commit_detail = jobs.first().and_then(|j| match &j.task {
+        FileTask::Edit { instruction, .. } => Some(instruction.clone()),
+        FileTask::Fill { hint, .. } => hint.clone(),
+    });
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
@@ -2942,6 +3073,10 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        auto_commit,
+        commit_message,
+        commit_command: Some(command_kind.to_string()),
+        commit_detail,
         undo_command: record_undo.then(|| command_kind.to_string()),
         shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
@@ -2978,10 +3113,13 @@ async fn run_file_jobs(
                 .map(|j| j.path.as_path())
                 .zip(report.files.iter_mut())
                 .collect();
-            report.verify =
-                ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            let post = ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            report.verify = post.verify;
+            report.commit = post.commit;
+            report.error = post.commit_error;
             report.ok = report.files.iter().all(|f| f.ok)
-                && report.verify.as_ref().is_none_or(|v| v.passed);
+                && report.verify.as_ref().is_none_or(|v| v.passed)
+                && report.error.is_none();
         }
         report
     } else {
@@ -3014,6 +3152,13 @@ async fn run_fill_watch(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    apply.validate_commit_message()?;
+    let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+    let commit_message = apply.commit_message.clone();
+    let commit_detail = match &task {
+        FileTask::Edit { instruction, .. } => Some(instruction.clone()),
+        FileTask::Fill { hint, .. } => hint.clone(),
+    };
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
@@ -3023,7 +3168,11 @@ async fn run_fill_watch(
         OutputMode::Diff
     };
     let client = ctx.client()?;
-    let opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let mut opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    opts.auto_commit = auto_commit;
+    opts.commit_message = commit_message;
+    opts.commit_command = Some("fill".to_string());
+    opts.commit_detail = commit_detail;
     let mut stop_rx = ctx.shutdown.clone();
     ctx.stats(&format!(
         "watching {} file(s) every {}ms (Ctrl+C to stop)",
@@ -3152,6 +3301,30 @@ struct ConfigShowJson<'a> {
     report: &'a config::ConfigReport,
 }
 
+#[derive(Serialize)]
+struct ConfigGetJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    result: &'a config::ConfigGetResult,
+}
+
+#[derive(Serialize)]
+struct ConfigSetJson {
+    ok: bool,
+    key: String,
+    value: Value,
+    path: String,
+    changed: bool,
+}
+
+#[derive(Serialize)]
+struct ConfigUnsetJson {
+    ok: bool,
+    key: String,
+    path: String,
+    changed: bool,
+}
+
 fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
     if entry.active {
         "active"
@@ -3248,7 +3421,13 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             report.require_clean_git,
             src("require_clean_git")
         );
+        println!(
+            "auto_commit:   {}  [{}]",
+            report.auto_commit,
+            src("auto_commit")
+        );
         println!("undo:          {}  [{}]", report.undo, src("undo"));
+        println!("history:       {}  [{}]", report.history, src("history"));
         let log_src = |k: &str| {
             report
                 .logging
@@ -3277,6 +3456,30 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             "  max_chars:   {}  [{}]",
             report.logging.max_chars,
             log_src("max_chars")
+        );
+        let cache_src = |k: &str| {
+            report
+                .cache
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\ncache:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.cache.enabled,
+            cache_src("enabled")
+        );
+        println!(
+            "  dir:         {}  [{}]",
+            report.cache.dir.as_deref().unwrap_or("(unavailable)"),
+            cache_src("dir")
+        );
+        println!(
+            "  ttl_secs:    {}  [{}]",
+            report.cache.ttl_secs,
+            cache_src("ttl_secs")
         );
         if report.instructions.configured {
             let source_tag = report
@@ -3369,6 +3572,121 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
                 println!("    profiles: {}", profiles.join(", "));
             }
         }
+    }
+    Ok(exit::OK)
+}
+
+fn run_config_get(ctx: &Ctx, raw_key: &str) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let result = ctx
+        .cfg
+        .get_setting(&key, ctx.g.config.as_deref(), cwd.as_deref())?;
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigGetJson {
+                ok: true,
+                result: &result,
+            })?
+        );
+    } else if let Some(source) = result.source {
+        println!("{}  [{source}]", result.display_value());
+    } else {
+        println!("{}", result.display_value());
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_set(
+    raw_key: &str,
+    raw_values: &[String],
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let value = config::ConfigValue::parse_for_key(&key, raw_values)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let existing = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let rendered = config::apply_config_set(&existing, &key, &value)?;
+    let changed = rendered != existing || !target.exists();
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigSetJson {
+                ok: true,
+                key: key.canonical(),
+                value: value.to_redacted_json(&key),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else {
+        println!(
+            "Set {} = {} in {}",
+            key.canonical(),
+            value.display_redacted(&key),
+            path_str
+        );
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_unset(
+    raw_key: &str,
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let (existing, existed) = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => (content, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let (rendered, changed) = if existed {
+        config::apply_config_unset(&existing, &key)?
+    } else {
+        // Still validate that the key is writable (e.g. reject nested provider tables).
+        let _ = config::apply_config_unset("", &key)?;
+        (String::new(), false)
+    };
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigUnsetJson {
+                ok: true,
+                key: key.canonical(),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else if changed {
+        println!("Unset {} in {}", key.canonical(), path_str);
+    } else {
+        println!("{} is not set in {}", key.canonical(), path_str);
     }
     Ok(exit::OK)
 }
@@ -4525,6 +4843,9 @@ mod tests {
             verify: None,
             verify_retries: 0,
             require_clean_git: false,
+            auto_commit: false,
+            no_auto_commit: false,
+            commit_message: None,
             no_undo: false,
             timeout: VerifyTimeoutArgs {
                 verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -6564,6 +6885,9 @@ mod tests {
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
                 require_clean_git: false,
+                auto_commit: false,
+                no_auto_commit: false,
+                commit_message: None,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
                     verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -6591,6 +6915,9 @@ mod tests {
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
                 require_clean_git: false,
+                auto_commit: false,
+                no_auto_commit: false,
+                commit_message: None,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
                     verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,

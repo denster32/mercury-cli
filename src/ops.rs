@@ -287,6 +287,10 @@ pub struct RunOptions {
     pub skip_safety_guards: bool,
     pub fail_fast: bool,
     pub require_clean_git: bool,
+    pub auto_commit: bool,
+    pub commit_message: Option<String>,
+    pub commit_command: Option<String>,
+    pub commit_detail: Option<String>,
     pub undo: bool,
     pub undo_command: Option<String>,
     pub shutdown: Option<ShutdownRx>,
@@ -420,8 +424,20 @@ pub struct RunReport {
     pub files: Vec<FileReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<crate::undo::CommitReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub usage: Usage,
     pub wall_ms: u64,
+}
+
+/// Outcome of post-generation atomic writes, verification, undo snapshot, and optional auto-commit.
+#[derive(Debug, Clone, Default)]
+pub struct PostWriteOutcome {
+    pub verify: Option<VerifyReport>,
+    pub commit: Option<crate::undo::CommitReport>,
+    pub commit_error: Option<String>,
 }
 
 impl RunReport {
@@ -1554,7 +1570,7 @@ async fn verify_and_rollback(
 async fn commit_staged_writes(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
-) -> Option<VerifyReport> {
+) -> PostWriteOutcome {
     commit_staged_writes_with(entries, opts, None, |path, content| {
         Box::pin(write_atomic(path, content))
     })
@@ -1568,7 +1584,7 @@ pub async fn commit_selected_writes(
     entries: &mut [(&Path, &mut FileReport)],
     selected: &[bool],
     opts: &RunOptions,
-) -> Option<VerifyReport> {
+) -> PostWriteOutcome {
     let mut commit_opts = opts.clone();
     commit_opts.write = true;
     commit_staged_writes_with(entries, &commit_opts, Some(selected), |path, content| {
@@ -1643,6 +1659,53 @@ async fn save_undo_snapshot_if_enabled(
         });
     }
     save_undo_snapshot_entries(command, snapshot_entries).await;
+}
+
+async fn auto_commit_if_enabled(
+    entries: &[(&Path, &FileReport)],
+    opts: &RunOptions,
+    verify_report: Option<&VerifyReport>,
+) -> Result<Option<crate::undo::CommitReport>> {
+    if !opts.auto_commit
+        || !opts.write
+        || opts.dry_run
+        || shutdown_signal(opts.shutdown.as_ref()).is_some()
+    {
+        return Ok(None);
+    }
+    if verify_report.is_some_and(|v| !v.passed) {
+        return Ok(None);
+    }
+    if entries.iter().any(|(_, r)| !r.ok) {
+        return Ok(None);
+    }
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut written_paths: Vec<PathBuf> = Vec::new();
+    for (path, report) in entries {
+        if !report.written {
+            continue;
+        }
+        let canonical = normalize_target_path(path);
+        if seen_paths.insert(canonical) {
+            written_paths.push(path.to_path_buf());
+        }
+    }
+    if written_paths.is_empty() {
+        return Ok(None);
+    }
+    let message = match opts.commit_message.as_deref() {
+        Some(msg) => msg.to_string(),
+        None => {
+            let command = opts.commit_command.as_deref().unwrap_or("edit");
+            crate::undo::build_commit_message(
+                command,
+                opts.commit_detail.as_deref(),
+                written_paths.len(),
+            )
+        }
+    };
+    let report = crate::undo::auto_commit_files(&written_paths, &message).await?;
+    Ok(Some(report))
 }
 
 /// Target file and task metadata needed to re-run a repair pass after a failed `--verify`.
@@ -1723,12 +1786,12 @@ pub(crate) async fn commit_and_verify_with_retries<F>(
     permits: &Arc<Semaphore>,
     mut total_usage: Option<&mut Usage>,
     mut writer: F,
-) -> Option<VerifyReport>
+) -> PostWriteOutcome
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
     if !opts.write || opts.dry_run {
-        return None;
+        return PostWriteOutcome::default();
     }
 
     if opts.verify_retries == 0 || opts.verify.is_none() {
@@ -1739,7 +1802,9 @@ where
         return commit_staged_writes_with(&mut entries, opts, None, writer).await;
     }
 
-    let cmd = opts.verify.as_deref()?;
+    let Some(cmd) = opts.verify.as_deref() else {
+        return PostWriteOutcome::default();
+    };
 
     let to_write: Vec<usize> = targets
         .iter()
@@ -1753,7 +1818,7 @@ where
             targets[i].report.ok = false;
             targets[i].report.error = Some(msg.clone());
         }
-        return None;
+        return PostWriteOutcome::default();
     }
     let write_results = {
         let items: Vec<(&Path, &str)> = to_write
@@ -1794,7 +1859,7 @@ where
         })
         .collect();
     if touched.is_empty() {
-        return None;
+        return PostWriteOutcome::default();
     }
 
     let mut verify_report =
@@ -1939,6 +2004,8 @@ where
             run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
     }
 
+    let mut commit = None;
+    let mut commit_error = None;
     if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
@@ -1970,9 +2037,17 @@ where
         let snapshot_entries: Vec<(&Path, &FileReport)> =
             targets.iter().map(|t| (t.path, &*t.report)).collect();
         save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+        match auto_commit_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await {
+            Ok(c) => commit = c,
+            Err(e) => commit_error = Some(format!("{e:#}")),
+        }
     }
 
-    Some(verify_report)
+    PostWriteOutcome {
+        verify: Some(verify_report),
+        commit,
+        commit_error,
+    }
 }
 
 async fn commit_staged_writes_with<F>(
@@ -1980,12 +2055,12 @@ async fn commit_staged_writes_with<F>(
     opts: &RunOptions,
     selected: Option<&[bool]>,
     writer: F,
-) -> Option<VerifyReport>
+) -> PostWriteOutcome
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
 {
     if !opts.write || opts.dry_run {
-        return None;
+        return PostWriteOutcome::default();
     }
 
     let to_write: Vec<usize> = entries
@@ -2005,7 +2080,7 @@ where
             report.ok = false;
             report.error = Some(msg.clone());
         }
-        return None;
+        return PostWriteOutcome::default();
     }
     let write_results = {
         let items: Vec<(&Path, &str)> = to_write
@@ -2069,8 +2144,17 @@ where
     let snapshot_entries: Vec<(&Path, &FileReport)> =
         entries.iter().map(|(p, r)| (*p, &**r)).collect();
     save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
+    let (commit, commit_error) =
+        match auto_commit_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await {
+            Ok(c) => (c, None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
 
-    verify_report
+    PostWriteOutcome {
+        verify: verify_report,
+        commit,
+        commit_error,
+    }
 }
 
 /// Run a single job against in-memory content (e.g. stdin filter mode) without
@@ -2107,6 +2191,8 @@ pub async fn run_in_memory_job(
         dry_run: opts.dry_run,
         files: vec![file],
         verify: None,
+        commit: None,
+        error: None,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
     }
@@ -2256,7 +2342,7 @@ where
         }
     }
 
-    let verify = {
+    let post = {
         let needs_repair_context =
             opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
         let opts_context: Vec<(&str, &str)> = if needs_repair_context {
@@ -2286,12 +2372,15 @@ where
 
     let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
         && files.iter().all(|f| f.ok)
-        && verify.as_ref().is_none_or(|v| v.passed);
+        && post.verify.as_ref().is_none_or(|v| v.passed)
+        && post.commit_error.is_none();
     RunReport {
         ok,
         dry_run: opts.dry_run,
         files,
-        verify,
+        verify: post.verify,
+        commit: post.commit,
+        error: post.commit_error,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
     }
@@ -4126,6 +4215,7 @@ mod tests {
                 })
             })
             .await
+            .verify
             .is_none()
         );
         let dry_run = RunOptions {
@@ -4144,6 +4234,7 @@ mod tests {
                 })
             })
             .await
+            .verify
             .is_none()
         );
         assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -4181,6 +4272,7 @@ mod tests {
                 })
             })
             .await
+            .verify
             .expect("verify should run")
         };
 
@@ -6040,7 +6132,9 @@ mod order_tests {
             verify_timeout: Duration::from_secs(10),
             ..Default::default()
         };
-        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify).await;
+        let verify = commit_selected_writes(&mut entries, &[false, false], &opts_fail_verify)
+            .await
+            .verify;
         assert!(verify.is_none(), "verify must not run when nothing written");
         assert!(!ra.written && !ra.reverted);
         assert!(!rb.written && !rb.reverted);
@@ -6063,6 +6157,7 @@ mod order_tests {
         assert!(
             commit_selected_writes(&mut entries, &[true, false, true], &opts_no_verify)
                 .await
+                .verify
                 .is_none()
         );
         assert!(ra.written && !rb.written && rc.written);
@@ -6085,6 +6180,7 @@ mod order_tests {
         ];
         let verify = commit_selected_writes(&mut entries, &[true, false, true], &opts_fail_verify)
             .await
+            .verify
             .expect("verify report");
         assert!(!verify.passed);
         assert!(!ra.written && ra.reverted);
@@ -6767,7 +6863,7 @@ fn demo() {
             original: Some("original\n".into()),
         };
         let mut entries = [(target.as_path(), &mut report)];
-        let verify = commit_staged_writes(&mut entries, &opts).await;
+        let verify = commit_staged_writes(&mut entries, &opts).await.verify;
         assert!(verify.is_none());
         assert!(!report.ok);
         assert!(!report.written);

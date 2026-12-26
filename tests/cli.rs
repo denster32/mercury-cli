@@ -23813,6 +23813,313 @@ api_key_env = "TEST_STUB_API_KEY"
 }
 
 #[test]
+fn config_show_displays_history_and_cache_in_text_and_json_with_env_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let global_path = root.path().join("global.toml");
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path = project_dir.join(".mercury.toml");
+    let cache_dir = root.path().join("custom-cache");
+    let env_cache_dir = root.path().join("env-cache");
+
+    std::fs::write(
+        &global_path,
+        r#"
+history = true
+
+[cache]
+enabled = false
+ttl_secs = 7200
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        format!(
+            "[cache]\nenabled = true\ndir = {:?}\n",
+            cache_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str], env_cache: Option<&str>, env_dir: Option<&Path>| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(&project_dir)
+            .env("MERCURY_CONFIG", &global_path)
+            .env_remove("MERCURY_CACHE")
+            .env_remove("MERCURY_CACHE_DIR")
+            .args(args);
+        if let Some(v) = env_cache {
+            cmd.env("MERCURY_CACHE", v);
+        }
+        if let Some(d) = env_dir {
+            cmd.env("MERCURY_CACHE_DIR", d);
+        }
+        cmd.assert().success().get_output().clone()
+    };
+
+    let plain = String::from_utf8(run(&["config", "show"], None, None).stdout).unwrap();
+    assert!(plain.contains("history:       true  [global]"), "{plain}");
+    assert!(plain.contains("\ncache:\n"), "{plain}");
+    assert!(plain.contains("  enabled:     true  [project]"), "{plain}");
+    assert!(
+        plain.contains(&format!(
+            "  dir:         {}  [project]",
+            cache_dir.display()
+        )),
+        "{plain}"
+    );
+    assert!(plain.contains("  ttl_secs:    7200  [global]"), "{plain}");
+
+    let json_out = run(&["config", "show", "--json"], None, None);
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["history"], true);
+    assert_eq!(v["setting_sources"]["history"], "global");
+    assert_eq!(v["cache"]["enabled"], true);
+    assert_eq!(v["cache"]["dir"], cache_dir.display().to_string());
+    assert_eq!(v["cache"]["ttl_secs"], 7200);
+    assert_eq!(v["cache"]["field_sources"]["enabled"], "project");
+    assert_eq!(v["cache"]["field_sources"]["dir"], "project");
+    assert_eq!(v["cache"]["field_sources"]["ttl_secs"], "global");
+
+    // Env overrides win and are attributed to `env`.
+    let env_json = run(
+        &["config", "show", "--json"],
+        Some("0"),
+        Some(&env_cache_dir),
+    );
+    let ev: Value = serde_json::from_slice(&env_json.stdout).unwrap();
+    assert_eq!(ev["cache"]["enabled"], false);
+    assert_eq!(ev["cache"]["dir"], env_cache_dir.display().to_string());
+    assert_eq!(ev["cache"]["field_sources"]["enabled"], "env");
+    assert_eq!(ev["cache"]["field_sources"]["dir"], "env");
+}
+
+#[test]
+fn config_get_returns_values_sources_json_redacts_urls_and_rejects_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+history = true
+max_cost_usd = 1.25
+
+[cache]
+enabled = true
+ttl_secs = 600
+
+[providers.custom]
+base_url = "https://alice:topsecret@127.0.0.1:9999/v1?api_key=querysecret"
+model = "custom-model"
+timeout_secs = 45
+"#,
+    )
+    .unwrap();
+
+    // Text mode prints effective value and source layer.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "config",
+            "get",
+            "cache.enabled",
+        ])
+        .env_remove("MERCURY_CACHE")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.trim(), "true  [explicit]");
+
+    // JSON mode emits structured value and source.
+    let json_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "config",
+            "get",
+            "max_cost_usd",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["key"], "max_cost_usd");
+    assert_eq!(v["value"], 1.25);
+    assert_eq!(v["source"], "explicit");
+
+    // Provider base_url is redacted.
+    let url_out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "config",
+            "get",
+            "providers.custom.base_url",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let uv: Value = serde_json::from_slice(&url_out.stdout).unwrap();
+    let redacted = uv["value"].as_str().unwrap();
+    assert!(!redacted.contains("topsecret"), "{redacted}");
+    assert!(!redacted.contains("querysecret"), "{redacted}");
+    assert!(redacted.contains("[REDACTED]"), "{redacted}");
+
+    // Unknown key exits 2 with JSON error envelope.
+    let bad = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--json",
+            "config",
+            "get",
+            "does_not_exist",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let bv: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bv["ok"], false);
+    assert!(bv["error"].as_str().unwrap().contains("unknown config key"));
+}
+
+#[test]
+fn config_set_and_unset_preserve_comments_create_dirs_respect_scopes_and_reject_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    let global_path = root.path().join("nested").join("dir").join("global.toml");
+    let project_dir = {
+        let dir = root.path().join("workspace");
+        std::fs::create_dir_all(&dir).unwrap();
+        // On macOS (/var -> /private/var) or any symlinked TMPDIR, the child
+        // process's std::env::current_dir() returns the canonical path. Avoid
+        // canonicalize on Windows, where it adds a `\\?\` verbatim prefix that
+        // std::env::current_dir() does not emit.
+        #[cfg(unix)]
+        {
+            std::fs::canonicalize(&dir).unwrap()
+        }
+        #[cfg(not(unix))]
+        {
+            dir
+        }
+    };
+    let project_path = project_dir.join(".mercury.toml");
+
+    // `config set` creates missing parent directories for default global (MERCURY_CONFIG) target.
+    let out = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["config", "set", "cache.enabled", "true"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("cache.enabled = true"), "{stdout}");
+    assert!(
+        stdout.contains(&global_path.display().to_string()),
+        "{stdout}"
+    );
+    assert!(global_path.is_file());
+
+    // Pre-populate project config with comments and update it with `--project --json`.
+    let commented = "# Project settings\nconcurrency = 4 # keep low\n";
+    std::fs::write(&project_path, commented).unwrap();
+    let set_json = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["--json", "config", "set", "--project", "history", "true"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let sv: Value = serde_json::from_slice(&set_json.stdout).unwrap();
+    assert_eq!(sv["ok"], true);
+    assert_eq!(sv["key"], "history");
+    assert_eq!(sv["value"], true);
+    assert_eq!(sv["path"], project_path.display().to_string());
+    assert_eq!(sv["changed"], true);
+
+    let after_set = std::fs::read_to_string(&project_path).unwrap();
+    assert!(after_set.contains("# Project settings"), "{after_set}");
+    assert!(after_set.contains("# keep low"), "{after_set}");
+    assert!(after_set.contains("history = true"), "{after_set}");
+
+    // Invalid key or invalid typed value exits 2 and leaves the file untouched.
+    for bad_args in [
+        &["config", "set", "--project", "bogus_key", "true"][..],
+        &["config", "set", "--project", "concurrency", "0"][..],
+        &["config", "set", "--project", "max_cost_usd", "-5"][..],
+        &[
+            "config",
+            "set",
+            "--project",
+            "providers.zenmux.api_key",
+            "sk-secret",
+        ][..],
+        &["config", "set", "--global", "--project", "history", "false"][..],
+    ] {
+        assert_cmd::cargo::cargo_bin_cmd!("mercury")
+            .current_dir(&project_dir)
+            .env("MERCURY_CONFIG", &global_path)
+            .args(bad_args)
+            .assert()
+            .code(2);
+    }
+    assert_eq!(std::fs::read_to_string(&project_path).unwrap(), after_set);
+
+    // `config unset --project --json` removes the key; unsetting a missing key is an idempotent no-op.
+    let unset_json = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["--json", "config", "unset", "--project", "history"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let uv: Value = serde_json::from_slice(&unset_json.stdout).unwrap();
+    assert_eq!(uv["ok"], true);
+    assert_eq!(uv["key"], "history");
+    assert_eq!(uv["changed"], true);
+    assert!(!std::fs::read_to_string(&project_path)
+        .unwrap()
+        .contains("history"));
+
+    let unset_again = assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["--json", "config", "unset", "--project", "history"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let uv2: Value = serde_json::from_slice(&unset_again.stdout).unwrap();
+    assert_eq!(uv2["ok"], true);
+    assert_eq!(uv2["changed"], false);
+
+    // `config unset` on `[cache]` cleans up the empty `[cache]` table in global config.
+    assert_cmd::cargo::cargo_bin_cmd!("mercury")
+        .current_dir(&project_dir)
+        .env("MERCURY_CONFIG", &global_path)
+        .args(["config", "unset", "cache.enabled"])
+        .assert()
+        .success();
+    let global_after = std::fs::read_to_string(&global_path).unwrap();
+    assert!(!global_after.contains("[cache]"), "{global_after}");
+}
+
+#[test]
 fn gen_lazily_migrates_legacy_monolithic_conversations_file() {
     let dir = tempfile::tempdir().unwrap();
     let stub = Stub::start(|_, _| (200, reply("Migrated follow-up")));
@@ -24756,4 +25063,507 @@ fn gen_output_overwrite_and_create_undo_cli_and_mcp() {
     assert!(sc["restored"].as_array().unwrap().is_empty());
     assert_eq!(sc["removed"].as_array().unwrap().len(), 1);
     assert!(!mcp_created.exists());
+}
+
+#[test]
+fn auto_commit_chained_edits_custom_message_isolation_and_config_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Mercury Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+
+    let target = dir.path().join("target.rs");
+    let staged = dir.path().join("staged.rs");
+    let unstaged = dir.path().join("unstaged.rs");
+    std::fs::write(&target, "fn val() -> i32 { 0 }\n").unwrap();
+    std::fs::write(&staged, "fn s() -> i32 { 0 }\n").unwrap();
+    std::fs::write(&unstaged, "fn u() -> i32 { 0 }\n").unwrap();
+    run_git(&["add", "target.rs", "staged.rs", "unstaged.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // Leave unrelated staged and unstaged changes in the repo.
+    std::fs::write(&staged, "fn s() -> i32 { 99 }\n").unwrap();
+    run_git(&["add", "staged.rs"]);
+    std::fs::write(&unstaged, "fn u() -> i32 { 88 }\n").unwrap();
+
+    let stub = Stub::start(|_req, n| {
+        (
+            200,
+            reply(&format!("```rust\nfn val() -> i32 {{ {} }}\n```", n + 1)),
+        )
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Preview mode and --dry-run never commit even with --auto-commit.
+    let head0 = run_git(&["rev-parse", "HEAD"]);
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["edit", "target.rs", "-i", "preview only", "--auto-commit"])
+        .assert()
+        .success();
+    assert_eq!(run_git(&["rev-parse", "HEAD"]), head0);
+
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--dry-run",
+            "edit",
+            "target.rs",
+            "-i",
+            "dry run",
+            "--write",
+            "--auto-commit",
+        ])
+        .assert()
+        .success();
+    assert_eq!(run_git(&["rev-parse", "HEAD"]), head0);
+
+    // 2. Chained runs with --write --require-clean-git --auto-commit succeed back-to-back.
+    let out1 = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "edit",
+            "target.rs",
+            "-i",
+            "bump value once",
+            "--write",
+            "--require-clean-git",
+            "--auto-commit",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let head1 = run_git(&["rev-parse", "HEAD"]);
+    assert_ne!(head1, head0);
+    assert_eq!(json1["ok"], true);
+    assert_eq!(json1["commit"]["hash"], head1);
+    assert_eq!(json1["commit"]["message"], "mercury edit: bump value once");
+
+    // Verify only target.rs was committed and unrelated files remain intact.
+    let show1 = run_git(&["show", "--name-only", "--format=%s", "HEAD"]);
+    assert!(show1.contains("mercury edit: bump value once"), "{show1}");
+    assert!(show1.contains("target.rs"), "{show1}");
+    assert!(!show1.contains("staged.rs"), "{show1}");
+    assert!(!show1.contains("unstaged.rs"), "{show1}");
+    let status1 = run_git(&["status", "--porcelain"]);
+    assert!(status1.contains("M  staged.rs"), "status: {status1}");
+    assert!(status1.contains(" M unstaged.rs"), "status: {status1}");
+    assert!(!status1.contains("target.rs"), "status: {status1}");
+
+    // Second consecutive run on the same file with --require-clean-git and --commit-message.
+    let out2 = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "edit",
+            "target.rs",
+            "-i",
+            "bump value twice",
+            "--write",
+            "--require-clean-git",
+            "--commit-message",
+            "custom msg",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    let head2 = run_git(&["rev-parse", "HEAD"]);
+    assert_ne!(head2, head1);
+    assert_eq!(json2["commit"]["hash"], head2);
+    assert_eq!(json2["commit"]["message"], "custom msg");
+    assert_eq!(run_git(&["log", "-1", "--format=%s"]), "custom msg");
+
+    // 3. Config `auto_commit = true` enables commits by default, and `--no-auto-commit` disables it.
+    let cfg_auto = dir.path().join("auto.toml");
+    std::fs::write(
+        &cfg_auto,
+        format!(
+            "auto_commit = true\n{}",
+            std::fs::read_to_string(&cfg).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // `mercury config show` surfaces `auto_commit`.
+    let show_cfg = mercury(dir.path(), &cfg_auto)
+        .args(["config", "show"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_cfg_str = String::from_utf8(show_cfg.stdout).unwrap();
+    assert!(
+        show_cfg_str.contains("auto_commit:   true"),
+        "config show: {show_cfg_str}"
+    );
+
+    let out3 = mercury(dir.path(), &cfg_auto)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "edit",
+            "target.rs",
+            "-i",
+            "from config",
+            "--write",
+            "--require-clean-git",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    let head3 = run_git(&["rev-parse", "HEAD"]);
+    assert_ne!(head3, head2);
+    assert_eq!(json3["commit"]["hash"], head3);
+    assert_eq!(json3["commit"]["message"], "mercury edit: from config");
+
+    // `--no-auto-commit` skips committing and omits `commit` from `--json`.
+    let out4 = mercury(dir.path(), &cfg_auto)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "--json",
+            "edit",
+            "target.rs",
+            "-i",
+            "skip commit",
+            "--write",
+            "--no-auto-commit",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let json4: Value = serde_json::from_slice(&out4.stdout).unwrap();
+    assert_eq!(json4["ok"], true);
+    assert!(json4.get("commit").is_none());
+    assert_eq!(run_git(&["rev-parse", "HEAD"]), head3);
+}
+
+#[test]
+fn auto_commit_skips_on_verify_failure_and_preserves_files_on_git_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must be installed");
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Mercury Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    let f = dir.path().join("app.rs");
+    std::fs::write(&f, "fn app() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "app.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+    let head0 = run_git(&["rev-parse", "HEAD"]);
+
+    let stub = Stub::start(|_req, _n| (200, reply("```rust\nfn app() -> i32 { 2 }\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. Failing --verify rolls back files, exits with code 3, and leaves HEAD unchanged.
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "app.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "exit 1",
+            "--auto-commit",
+        ])
+        .assert()
+        .code(3);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap().replace("\r\n", "\n"),
+        "fn app() -> i32 { 1 }\n"
+    );
+    assert_eq!(run_git(&["rev-parse", "HEAD"]), head0);
+
+    // 2. Empty --commit-message exits with code 2 before calling model.
+    let before_calls = stub.count();
+    mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args([
+            "edit",
+            "app.rs",
+            "-i",
+            "return 2",
+            "--write",
+            "--commit-message",
+            "   ",
+        ])
+        .assert()
+        .code(2);
+    assert_eq!(stub.count(), before_calls);
+
+    // 3. Outside a git repo, auto-commit failure preserves written file & undo snapshot and exits 1.
+    let non_git = tempfile::tempdir().unwrap();
+    let ng_state = tempfile::tempdir().unwrap();
+    let ng_file = non_git.path().join("x.rs");
+    std::fs::write(&ng_file, "fn app() -> i32 { 1 }\n").unwrap();
+    let ng_cfg = stub_config(non_git.path(), &stub.url);
+
+    let err_out = mercury(non_git.path(), &ng_cfg)
+        .env("XDG_STATE_HOME", ng_state.path())
+        .args(["edit", "x.rs", "-i", "return 2", "--write", "--auto-commit"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(
+        stderr.contains("auto-commit failed"),
+        "expected actionable git error on stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ng_file)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "fn app() -> i32 { 2 }\n",
+        "verified file must be preserved on disk after git failure"
+    );
+    // Undo snapshot was preserved and can restore the file cleanly.
+    mercury(non_git.path(), &ng_cfg)
+        .env("XDG_STATE_HOME", ng_state.path())
+        .arg("undo")
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(&ng_file)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "fn app() -> i32 { 1 }\n"
+    );
+}
+
+#[test]
+fn auto_commit_batch_and_mcp_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Mercury Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Mercury Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must be installed");
+        assert!(out.status.success(), "git {:?} failed", args);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Mercury Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+
+    std::fs::write(dir.path().join("a.rs"), "fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(
+        dir.path().join("b.rs"),
+        "fn b() -> i32 {\n    // MERCURY:FILL return 2\n}\n",
+    )
+    .unwrap();
+    run_git(&["add", "a.rs", "b.rs"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let stub = Stub::start(|req, n| {
+        let text = req.to_string();
+        if text.contains("MERCURY:FILL") {
+            (200, reply("```rust\n    2\n```"))
+        } else {
+            (
+                200,
+                reply(&format!("```rust\nfn a() -> i32 {{ {} }}\n```", n + 10)),
+            )
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. CLI `batch --write --auto-commit --json` commits and returns `commit`.
+    let jobs_file = dir.path().join("jobs.jsonl");
+    std::fs::write(
+        &jobs_file,
+        "{\"id\":\"j1\",\"op\":\"edit\",\"file\":\"a.rs\",\"instruction\":\"update a\"}\n",
+    )
+    .unwrap();
+    let batch_out = mercury(dir.path(), &cfg)
+        .env("XDG_STATE_HOME", state_dir.path())
+        .args(["--json", "batch", "jobs.jsonl", "--write", "--auto-commit"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let batch_json: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    let head_batch = run_git(&["rev-parse", "HEAD"]);
+    assert_eq!(batch_json["ok"], true);
+    assert_eq!(batch_json["commit"]["hash"], head_batch);
+    assert_eq!(
+        batch_json["commit"]["message"],
+        "mercury batch: update 1 file"
+    );
+
+    // 2. MCP `mercury_edit`, `mercury_fill`, and `mercury_batch` support `auto_commit` and `commit_message`.
+    let call_mcp = |cfg_path: &Path, req: Value| -> Value {
+        let out = mercury(dir.path(), cfg_path)
+            .env("XDG_STATE_HOME", state_dir.path())
+            .arg("mcp")
+            .write_stdin(format!("{req}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap()
+    };
+
+    // MCP mercury_edit with auto_commit + custom commit_message
+    let resp = call_mcp(
+        &cfg,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["a.rs"],
+                    "instruction": "mcp update",
+                    "write": true,
+                    "auto_commit": true,
+                    "commit_message": "mcp custom edit"
+                }
+            }
+        }),
+    );
+    let head_edit = run_git(&["rev-parse", "HEAD"]);
+    assert_eq!(resp["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        resp["result"]["structuredContent"]["commit"]["hash"],
+        head_edit
+    );
+    assert_eq!(
+        resp["result"]["structuredContent"]["commit"]["message"],
+        "mcp custom edit"
+    );
+
+    // MCP mercury_fill with auto_commit
+    let resp_fill = call_mcp(
+        &cfg,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_fill",
+                "arguments": {
+                    "file": "b.rs",
+                    "hint": "return two",
+                    "write": true,
+                    "auto_commit": true
+                }
+            }
+        }),
+    );
+    let head_fill = run_git(&["rev-parse", "HEAD"]);
+    assert_ne!(head_fill, head_edit);
+    assert_eq!(resp_fill["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        resp_fill["result"]["structuredContent"]["commit"]["hash"],
+        head_fill
+    );
+    assert_eq!(
+        resp_fill["result"]["structuredContent"]["commit"]["message"],
+        "mercury fill: return two"
+    );
+
+    // MCP with config `auto_commit = true` and per-call `auto_commit: false` skips commit.
+    let cfg_auto = dir.path().join("mcp_auto.toml");
+    std::fs::write(
+        &cfg_auto,
+        format!(
+            "auto_commit = true\n{}",
+            std::fs::read_to_string(&cfg).unwrap()
+        ),
+    )
+    .unwrap();
+    let resp_skip = call_mcp(
+        &cfg_auto,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_batch",
+                "arguments": {
+                    "jobs": [{"op": "edit", "file": "a.rs", "instruction": "no commit"}],
+                    "write": true,
+                    "auto_commit": false
+                }
+            }
+        }),
+    );
+    assert_eq!(resp_skip["result"]["structuredContent"]["ok"], true);
+    assert!(resp_skip["result"]["structuredContent"]
+        .get("commit")
+        .is_none());
+    assert_eq!(run_git(&["rev-parse", "HEAD"]), head_fill);
+
+    // MCP empty commit_message returns JSON-RPC -32602.
+    let resp_bad = call_mcp(
+        &cfg,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "mercury_edit",
+                "arguments": {
+                    "files": ["a.rs"],
+                    "instruction": "bad msg",
+                    "write": true,
+                    "commit_message": "   "
+                }
+            }
+        }),
+    );
+    assert_eq!(resp_bad["error"]["code"], -32602);
 }

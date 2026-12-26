@@ -219,12 +219,15 @@ pub fn failed_jsonl(raw_lines: &[String], results: &[Value]) -> String {
 pub struct BatchReport {
     pub results: Vec<Value>,
     pub verify: Option<VerifyReport>,
+    pub commit: Option<crate::undo::CommitReport>,
+    pub error: Option<String>,
 }
 
 impl BatchReport {
     pub fn to_json_envelope(&self, dry_run: bool) -> Result<(Value, bool)> {
         let verify_ok = self.verify.as_ref().is_none_or(|v| v.passed);
         let ok = verify_ok
+            && self.error.is_none()
             && self
                 .results
                 .iter()
@@ -235,6 +238,12 @@ impl BatchReport {
         }
         if let Some(v) = &self.verify {
             body["verify"] = serde_json::to_value(v)?;
+        }
+        if let Some(c) = &self.commit {
+            body["commit"] = serde_json::to_value(c)?;
+        }
+        if let Some(err) = &self.error {
+            body["error"] = json!(err);
         }
         Ok((body, ok))
     }
@@ -585,8 +594,8 @@ where
     )
     .await;
 
-    let verify = if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
-        None
+    let post = if opts.dry_run || ops::shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        ops::PostWriteOutcome::default()
     } else {
         let selected = {
             let readonly: Vec<(&Path, &FileReport)> = outcomes
@@ -610,7 +619,9 @@ where
 
     BatchReport {
         results: serialize_outcomes(outcomes),
-        verify,
+        verify: post.verify,
+        commit: post.commit,
+        error: post.commit_error,
     }
 }
 
@@ -734,7 +745,7 @@ where
     )
     .await;
 
-    let verify = {
+    let post = {
         let needs_repair_context =
             opts.write && !opts.dry_run && opts.verify.is_some() && opts.verify_retries > 0;
         let mut targets: Vec<ops::RepairTarget<'_>> = outcomes
@@ -770,7 +781,9 @@ where
 
     BatchReport {
         results: serialize_outcomes(outcomes),
-        verify,
+        verify: post.verify,
+        commit: post.commit,
+        error: post.commit_error,
     }
 }
 
@@ -2282,6 +2295,8 @@ mod tests {
                 json!({ "id": 1, "ok": true }),
             ],
             verify: None,
+            commit: None,
+            error: None,
         };
         let (body, ok) = passing.to_json_envelope(false).unwrap();
         assert!(ok);
@@ -2302,6 +2317,8 @@ mod tests {
                 json!({ "id": 1, "ok": false, "error": "boom" }),
             ],
             verify: None,
+            commit: None,
+            error: None,
         };
         let (fail_body, fail_ok) = with_failure.to_json_envelope(false).unwrap();
         assert!(!fail_ok);
@@ -2319,6 +2336,8 @@ mod tests {
                 output_tail: String::new(),
                 revert_errors: vec![],
             }),
+            commit: None,
+            error: None,
         };
         let (vp_body, vp_ok) = verify_pass.to_json_envelope(false).unwrap();
         assert!(vp_ok);
@@ -2337,6 +2356,8 @@ mod tests {
                 output_tail: "failed".into(),
                 revert_errors: vec![],
             }),
+            commit: None,
+            error: None,
         };
         let (vf_body, vf_ok) = verify_fail.to_json_envelope(false).unwrap();
         assert!(!vf_ok);
