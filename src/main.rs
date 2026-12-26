@@ -73,7 +73,7 @@ struct Global {
     /// Provider name (local, zenmux, openrouter, or one from config). Default: config, else auto.
     #[arg(short, long, global = true, env = "MERCURY_PROVIDER")]
     provider: Option<String>,
-    /// Override the provider's model id.
+    /// Override the provider's model id (or a configured/built-in alias from `[aliases]`).
     #[arg(short, long, global = true, env = "MERCURY_MODEL")]
     model: Option<String>,
     /// Use this config file instead of the global + project config (for `init`, write to this path).
@@ -667,9 +667,10 @@ fn build_client_with_http(
     http: reqwest::Client,
     extra: serde_json::Map<String, Value>,
 ) -> Result<Client> {
-    let mut candidates = cfg.candidates(g.provider.as_deref())?;
+    let resolved = cfg.resolve_model_target(g.provider.as_deref(), g.model.as_deref());
+    let mut candidates = cfg.candidates(resolved.provider)?;
     for (_, p) in candidates.iter_mut() {
-        p.apply_model_override(g.model.as_deref());
+        p.apply_model_override(resolved.model);
     }
     let ledger = Ledger::new(g.max_cost.or(cfg.max_cost_usd));
     let mut client = Client::new_with_http(http, candidates, ledger)
@@ -3064,10 +3065,13 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
 }
 
 async fn run_models(ctx: &Ctx, queries: &[String]) -> Result<u8> {
-    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
-    let mut targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
+    let resolved = ctx
+        .cfg
+        .resolve_model_target(ctx.g.provider.as_deref(), ctx.g.model.as_deref());
+    let explicit_target = matches!(resolved.provider, Some(name) if name != "auto");
+    let mut targets = ctx.cfg.select_providers(resolved.provider)?;
     for (_, p) in &mut targets {
-        p.apply_model_override(ctx.g.model.as_deref());
+        p.apply_model_override(resolved.model);
     }
 
     let results = probe_provider_models(ctx, targets, explicit_target).await;
@@ -3764,6 +3768,14 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
         } else {
             println!("\ninstructions:  none");
         }
+        if report.aliases.is_empty() {
+            println!("\naliases:       none");
+        } else {
+            println!("\naliases:");
+            for (name, alias) in &report.aliases {
+                println!("  {:<12} {}  [{}]", name, alias.target, alias.source);
+            }
+        }
         println!("\nproviders:");
         for p in report.providers.values() {
             let status = if p.ready {
@@ -3949,8 +3961,11 @@ async fn run_config_unset(
 }
 
 async fn doctor(ctx: &Ctx) -> Result<u8> {
-    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
-    let targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
+    let resolved = ctx
+        .cfg
+        .resolve_model_target(ctx.g.provider.as_deref(), ctx.g.model.as_deref());
+    let explicit_target = matches!(resolved.provider, Some(name) if name != "auto");
+    let targets = ctx.cfg.select_providers(resolved.provider)?;
     // Bad --extra or --profile values fail before any probe is sent.
     let extra = parse_extra(&ctx.g.extra)?;
     let profile = config::normalize_profile(ctx.g.profile.as_deref());
@@ -3987,8 +4002,9 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         ops::run_unordered_in_order(targets, ctx.concurrency(), |(name, mut provider)| {
             let auto = &auto;
             let extra = &extra;
+            let model_override = resolved.model;
             async move {
-                provider.apply_model_override(ctx.g.model.as_deref());
+                provider.apply_model_override(model_override);
                 let mut row = json!({
                     "name": name,
                     "model": provider.model,
