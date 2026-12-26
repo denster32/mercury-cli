@@ -410,11 +410,20 @@ enum Command {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Restore files modified by the most recent write run in this workspace.
+    /// Restore or inspect files modified by write runs in this workspace.
     Undo {
         /// Overwrite files even if they changed on disk after mercury wrote them.
         #[arg(long)]
         force: bool,
+        /// List all retained undo snapshots for this workspace (newest first).
+        #[arg(long, conflicts_with_all = ["id", "force", "diff"])]
+        list: bool,
+        /// Target a specific retained snapshot by ID (default: most recent).
+        #[arg(long, value_name = "SNAPSHOT_ID")]
+        id: Option<String>,
+        /// Preview the unified revert diff without modifying files or consuming the snapshot.
+        #[arg(long)]
+        diff: bool,
     },
     /// Generate shell completion scripts.
     #[command(alias = "completion")]
@@ -1250,6 +1259,9 @@ fn print_report_with_json_mode(
             }
         }
         print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+        if report.undo_saved {
+            ctx.stats("run `mercury undo` to revert");
+        }
         if let Some(c) = &report.commit {
             let short: String = c.hash.chars().take(7).collect();
             ctx.stats(&format!("committed {short} {}", c.message));
@@ -1519,6 +1531,7 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         name: "undo",
         json: true,
         concurrency: true,
+        color: true,
         dry_run: true,
         ..CommandCapabilities::NONE
     },
@@ -1905,11 +1918,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
-        Command::Undo { force } => {
+        Command::Undo {
+            force,
+            list,
+            id,
+            diff,
+        } => {
             return run_undo(
                 force,
+                list,
+                id.as_deref(),
+                diff,
                 cli.global.dry_run,
                 cli.global.json,
+                cli.global.color,
                 cli.global.concurrency.unwrap_or(8).max(1),
             )
             .await;
@@ -2117,6 +2139,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 tasks::generate(&client, &req).await?
             };
             let mut output_meta: Option<(String, bool)> = None;
+            let mut undo_saved = false;
             let record_undo = !no_undo && ctx.cfg.undo;
             if let Some(output_path) = output {
                 let display = output_path.display().to_string();
@@ -2141,7 +2164,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ops::write_atomic(&output_path, &r.output).await?;
                     written = true;
                     if record_undo {
-                        ops::save_single_file_undo_snapshot(
+                        undo_saved = ops::save_single_file_undo_snapshot(
                             "gen",
                             &output_path,
                             original,
@@ -2201,6 +2224,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             } else if let Some((path, written)) = &output_meta {
                 if *written {
                     ctx.stats(&format!("wrote {path}"));
+                    if undo_saved {
+                        ctx.stats("run `mercury undo` to revert");
+                    }
                 }
             } else if !stream {
                 println!("{}", r.output);
@@ -2633,6 +2659,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     println!("{r}");
                 }
                 print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+                if report.undo_saved {
+                    ctx.stats("run `mercury undo` to revert");
+                }
                 if let Some(c) = &report.commit {
                     let short: String = c.hash.chars().take(7).collect();
                     ctx.stats(&format!("committed {short} {}", c.message));
@@ -3197,15 +3226,108 @@ fn format_string_map(map: &std::collections::BTreeMap<String, String>) -> String
         .join(", ")
 }
 
-async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize) -> Result<u8> {
+#[allow(clippy::too_many_arguments)]
+async fn run_undo(
+    force: bool,
+    list: bool,
+    snapshot_id: Option<&str>,
+    diff: bool,
+    dry_run: bool,
+    json_out: bool,
+    color_choice: ColorChoice,
+    concurrency: usize,
+) -> Result<u8> {
     let undo_dir = config::default_undo_dir()
         .context("cannot resolve undo state directory (set XDG_STATE_HOME or HOME)")?;
     let cwd = std::env::current_dir().context("cannot determine current working directory")?;
     let workspace_root = undo::resolve_workspace_root(&cwd);
-    let report =
-        undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
+
+    if list {
+        let listed = undo::list_snapshots(&undo_dir, &workspace_root).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&listed)?);
+        } else if listed.snapshots.is_empty() {
+            if undo::is_git_workspace(&workspace_root) {
+                println!("no undo snapshots found for workspace {}", listed.workspace);
+            } else {
+                println!(
+                    "no undo snapshots found for workspace {} (outside a git repository, undo snapshots are scoped to the exact working directory where the write ran)",
+                    listed.workspace
+                );
+            }
+        } else {
+            for snap in &listed.snapshots {
+                println!(
+                    "{}  {}  {}  {} file(s)",
+                    snap.timestamp,
+                    snap.id,
+                    snap.command,
+                    snap.files.len()
+                );
+                for path in &snap.files {
+                    println!("  {path}");
+                }
+            }
+        }
+        return Ok(exit::OK);
+    }
+
+    let preview = dry_run || diff;
+    let report = undo::restore_snapshot(
+        &undo_dir,
+        &workspace_root,
+        snapshot_id,
+        force,
+        preview,
+        preview,
+        concurrency,
+    )
+    .await?;
+
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if preview {
+        let color = should_color(
+            color_choice,
+            std::io::stdout().is_terminal(),
+            no_color_env(),
+        );
+        if dry_run {
+            if !report.restored.is_empty() || report.removed.is_empty() {
+                println!(
+                    "dry-run: would restore {} file(s) from {} snapshot {}:",
+                    report.restored.len(),
+                    report.command,
+                    report.snapshot_id
+                );
+                for path in &report.restored {
+                    println!("  {path}");
+                }
+            }
+            if !report.removed.is_empty() {
+                println!(
+                    "dry-run: would remove {} file(s) from {} snapshot {}:",
+                    report.removed.len(),
+                    report.command,
+                    report.snapshot_id
+                );
+                for path in &report.removed {
+                    println!("  {path}");
+                }
+            }
+        }
+        if let Some(diffs) = &report.diffs {
+            for entry in diffs {
+                if entry.diff.is_empty() {
+                    continue;
+                }
+                if color {
+                    print!("{}", tasks::colorize_diff(&entry.diff));
+                } else {
+                    print!("{}", entry.diff);
+                }
+            }
+        }
     } else {
         let prefix = if report.dry_run {
             "dry-run: would "
@@ -3348,6 +3470,7 @@ async fn run_file_jobs(
             )
             .await;
             report.verify = post.verify;
+            report.undo_saved = post.undo_saved;
             report.commit = post.commit;
             report.error = post.commit_error;
             report.ok = ctx.shutdown.borrow().is_none()
@@ -3474,6 +3597,7 @@ async fn run_fill_watch(
                     error: None,
                     usage: mercury::provider::Usage::default(),
                     wall_ms: 0,
+                    undo_saved: false,
                 };
                 state.record_report(&triggered, &report);
                 cycles += 1;

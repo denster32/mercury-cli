@@ -4,9 +4,12 @@
 mercury chat -c src/main.rs --system "Be concise"                  # attaches `--context` once on the first turn (`--include-ignored`, `--no-instructions`, `--max-tokens`, `--no-stream`)
 mercury chat --continue                                            # resume the latest saved conversation (or `--cid <ID>` / `--conversation <ID>`); persists turns when `history = true` and `--no-log` is unset
 
-# Undo: restore overwritten files or remove newly created files from the most recent write run in this workspace (edit/fill/batch/gen --output).
+# Undo: inspect, restore overwritten files, or remove newly created files from write runs in this workspace (edit/fill/batch/gen --output).
 mercury undo                                                       # restores/removes files atomically; refuses if files changed on disk since mercury wrote them
-mercury undo --dry-run --json                                      # preview paths that would be restored or removed without touching disk
+mercury undo --list                                                # list retained snapshots (up to 20 per workspace, newest first) with ID, timestamp, command, and files
+mercury undo --diff                                                # preview unified revert diffs without modifying disk or consuming the snapshot (respects --color)
+mercury undo --dry-run --json                                      # preview paths (restored/removed) and revert diffs without touching disk
+mercury undo --id <SNAPSHOT_ID>                                    # restore a specific retained snapshot by ID
 mercury undo --force                                               # override post-write drift checks and restore/remove anyway
 
 **A fast, cheap code worker that other AI agents call.**
@@ -83,7 +86,7 @@ mercury fill --watch --write --interval-ms 400 "src/**/*.rs"        # poll files
 cat src/lib.rs | mercury fill - --filename src/lib.rs                      # stdin filter mode: writes filled code to stdout
 
 # Gen: free-form generation (prompt from the argument, --prompt-file, or stdin).
-mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; honors --require-clean-git and --no-undo)
+mercury gen --schema user_fixtures.schema.json -o fixtures.json "20 realistic JSON user fixtures with name, email, signup_date"  # structured JSON written atomically (-o/--output; honors --require-clean-git and --no-undo; records an undo snapshot by default)
 mercury gen --prompt-file prompt.txt --system-file system.txt              # load prompt and system prompt from UTF-8 files (still appends piped stdin)
 git diff | mercury gen "write a conventional commit message for this diff"
 mercury gen --code "a Rust fn that parses ISO-8601 durations" -c src/time.rs --no-instructions

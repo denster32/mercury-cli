@@ -51,7 +51,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
+pub fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -464,6 +464,8 @@ pub struct RunReport {
     pub error: Option<String>,
     pub usage: Usage,
     pub wall_ms: u64,
+    #[serde(skip)]
+    pub undo_saved: bool,
 }
 
 /// Placeholder confirm callback type for calls that pass no repair confirm.
@@ -476,6 +478,7 @@ pub struct PostWriteOutcome {
     pub verify: Option<VerifyReport>,
     pub commit: Option<crate::undo::CommitReport>,
     pub commit_error: Option<String>,
+    pub undo_saved: bool,
 }
 
 impl RunReport {
@@ -1652,19 +1655,23 @@ pub async fn commit_selected_writes(
 async fn save_undo_snapshot_entries(
     command: &str,
     snapshot_entries: Vec<crate::undo::UndoFileEntry>,
-) {
+) -> bool {
     if snapshot_entries.is_empty() {
-        return;
+        return false;
     }
     if let (Some(undo_dir), Ok(cwd)) = (crate::config::default_undo_dir(), std::env::current_dir())
     {
         let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-        if let Err(err) =
-            crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries).await
+        match crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
+            .await
         {
-            eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            Ok(_) => return true,
+            Err(err) => {
+                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            }
         }
     }
+    false
 }
 
 /// Record a single-file undo snapshot (e.g. for `mercury gen --output`).
@@ -1673,26 +1680,26 @@ pub async fn save_single_file_undo_snapshot(
     path: &Path,
     original: Option<String>,
     new_content: &str,
-) {
+) -> bool {
     let entry = crate::undo::UndoFileEntry {
         path: normalize_target_path(path),
         original,
         post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
     };
-    save_undo_snapshot_entries(command, vec![entry]).await;
+    save_undo_snapshot_entries(command, vec![entry]).await
 }
 
 async fn save_undo_snapshot_if_enabled(
     entries: &[(&Path, &FileReport)],
     opts: &RunOptions,
     verify_report: Option<&VerifyReport>,
-) {
+) -> bool {
     let Some(command) = opts.undo_command.as_deref() else {
-        return;
+        return false;
     };
     let verify_passed = verify_report.is_none_or(|v| v.passed);
     if !verify_passed {
-        return;
+        return false;
     }
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
@@ -1714,7 +1721,7 @@ async fn save_undo_snapshot_if_enabled(
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
         });
     }
-    save_undo_snapshot_entries(command, snapshot_entries).await;
+    save_undo_snapshot_entries(command, snapshot_entries).await
 }
 
 async fn auto_commit_if_enabled(
@@ -2254,7 +2261,7 @@ where
     verify_report.stop_reason = stop_reason;
     verify_report.repair_errors = repair_errors;
 
-    if !verify_report.passed {
+    let undo_saved = if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
             .filter_map(|&idx| {
@@ -2281,23 +2288,28 @@ where
                 }
             }
         }
+        false
     } else {
         let snapshot_entries: Vec<(&Path, &FileReport)> =
             targets.iter().map(|t| (t.path, &*t.report)).collect();
-        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+        let saved =
+            save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
         match auto_commit_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await {
             Ok(c) => commit = c,
             Err(e) => commit_error = Some(format!("{e:#}")),
         }
-    }
+        saved
+    };
 
     PostWriteOutcome {
         verify: Some(verify_report),
         commit,
         commit_error,
+        undo_saved,
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn commit_staged_writes_with<F>(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
@@ -2391,7 +2403,8 @@ where
 
     let snapshot_entries: Vec<(&Path, &FileReport)> =
         entries.iter().map(|(p, r)| (*p, &**r)).collect();
-    save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
+    let undo_saved =
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
     let (commit, commit_error) =
         match auto_commit_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await {
             Ok(c) => (c, None),
@@ -2402,6 +2415,7 @@ where
         verify: verify_report,
         commit,
         commit_error,
+        undo_saved,
     }
 }
 
@@ -2443,6 +2457,7 @@ pub async fn run_in_memory_job(
         error: None,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved: false,
     }
 }
 
@@ -2640,6 +2655,7 @@ where
         error: post.commit_error,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved: post.undo_saved,
     }
 }
 
