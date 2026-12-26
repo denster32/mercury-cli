@@ -5190,8 +5190,25 @@ fn spawn_shutdown_listener() -> ops::ShutdownRx {
     rx
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Windows gives the main thread a 1 MiB stack, which debug builds of the
+    // clap command tree and the `run` future can overflow (seen in
+    // `mercury completions`). Run everything on a thread with a larger stack.
+    let worker = std::thread::Builder::new()
+        .name("mercury-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to start the tokio runtime")
+                .block_on(async_main())
+        })
+        .expect("failed to spawn the main thread");
+    worker.join().unwrap_or_else(|_| ExitCode::from(101))
+}
+
+async fn async_main() -> ExitCode {
     let matches = match cli_command().try_get_matches() {
         Ok(matches) => matches,
         Err(err) => {
