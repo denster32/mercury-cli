@@ -521,6 +521,10 @@ pub struct ConfigFile {
     /// `--cid` (default: false; nothing is saved unless this is turned on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<bool>,
+    /// Model aliases mapping short names to `provider:model` or bare `model` targets.
+    /// An empty string value unsets a lower-layer or built-in alias.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -566,6 +570,9 @@ pub struct Config {
     pub undo: bool,
     /// Whether `mercury gen` keeps conversation history on disk (default: false).
     pub history: bool,
+    /// Effective model aliases (`name` -> `provider:model` or bare `model`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     pub providers: BTreeMap<String, Provider>,
     #[serde(skip)]
     pub sources: Vec<PathBuf>,
@@ -717,6 +724,73 @@ fn validate_provider(name: &str, provider: &Provider) -> Result<()> {
     Ok(())
 }
 
+const DEFAULT_LOCAL_MODEL: &str = "inclusionAI/LLaDA2.1-mini";
+const DEFAULT_ZENMUX_MODEL: &str = "inclusionai/llada2.1-flash";
+const DEFAULT_OPENROUTER_MODEL: &str = "deepseek/deepseek-v4-flash";
+
+/// Built-in model aliases derived from the built-in provider presets.
+pub fn preset_aliases() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("mini".to_string(), format!("local:{DEFAULT_LOCAL_MODEL}")),
+        (
+            "flash".to_string(),
+            format!("zenmux:{DEFAULT_ZENMUX_MODEL}"),
+        ),
+        (
+            "deepseek".to_string(),
+            format!("openrouter:{DEFAULT_OPENROUTER_MODEL}"),
+        ),
+    ])
+}
+
+/// Parse an alias target into `(optional_provider, model)`, validating that any
+/// `provider:model` prefix refers to a configured provider and has a non-empty model.
+fn parse_alias_target<'a>(
+    providers: &BTreeMap<String, Provider>,
+    alias: &str,
+    target: &'a str,
+) -> Result<(Option<&'a str>, &'a str)> {
+    if let Some((prefix, rest)) = target.split_once(':') {
+        if providers.contains_key(prefix) {
+            if rest.trim().is_empty() || rest != rest.trim() {
+                return Err(UsageError::new(format!(
+                    "config alias `{alias}` has invalid target `{target}`: model id after `{prefix}:` cannot be empty or have surrounding whitespace"
+                ))
+                .into());
+            }
+            return Ok((Some(prefix), rest));
+        }
+        if prefix.is_empty() {
+            return Err(UsageError::new(format!(
+                "config alias `{alias}` has invalid target `{target}`: provider prefix before `:` cannot be empty"
+            ))
+            .into());
+        }
+        if !prefix.contains('/') {
+            return Err(UsageError::new(format!(
+                "config alias `{alias}` references unknown provider `{prefix}` (see `mercury providers`)"
+            ))
+            .into());
+        }
+    }
+    Ok((None, target))
+}
+
+fn validate_layer_aliases(aliases: &BTreeMap<String, String>) -> Result<()> {
+    for (name, target) in aliases {
+        if name.trim().is_empty() {
+            return Err(UsageError::new("config `[aliases]` contains an empty alias name").into());
+        }
+        if !target.is_empty() && target.trim().is_empty() {
+            return Err(UsageError::new(format!(
+                "config alias `{name}` has whitespace-only target (use \"\" to unset an alias)"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Built-in providers. Diffusion backends come first: they are why this tool exists.
 pub fn presets() -> BTreeMap<String, Provider> {
     let local_url = local_url_env();
@@ -737,7 +811,7 @@ fn presets_with_env(
     // (`http://127.0.0.1:11434/v1`) with an autoregressive model.
     let local_model = local_model
         .map(str::to_string)
-        .unwrap_or_else(|| "inclusionAI/LLaDA2.1-mini".to_string());
+        .unwrap_or_else(|| DEFAULT_LOCAL_MODEL.to_string());
     map.insert(
         "local".to_string(),
         Provider {
@@ -763,7 +837,7 @@ fn presets_with_env(
         "zenmux".to_string(),
         Provider {
             base_url: "https://zenmux.ai/api/v1".to_string(),
-            model: "inclusionai/llada2.1-flash".to_string(),
+            model: DEFAULT_ZENMUX_MODEL.to_string(),
             api_key_env: Some("ZENMUX_API_KEY".to_string()),
             diffusion: true,
             price_in_per_mtok: Some(0.28),
@@ -782,7 +856,7 @@ fn presets_with_env(
         "openrouter".to_string(),
         Provider {
             base_url: "https://openrouter.ai/api/v1".to_string(),
-            model: "deepseek/deepseek-v4-flash".to_string(),
+            model: DEFAULT_OPENROUTER_MODEL.to_string(),
             api_key_env: Some("OPENROUTER_API_KEY".to_string()),
             diffusion: false,
             price_in_per_mtok: Some(0.09),
@@ -848,6 +922,9 @@ fn merge(base: &mut ConfigFile, over: ConfigFile) {
     }
     if over.history.is_some() {
         base.history = over.history;
+    }
+    for (name, target) in over.aliases {
+        base.aliases.insert(name, target);
     }
     for (name, override_cfg) in over.providers {
         match base.providers.entry(name) {
@@ -1161,6 +1238,14 @@ fn record_layer_sources(
     if file.history.is_some() {
         setting_sources.insert("history".to_string(), source);
     }
+    for (name, target) in &file.aliases {
+        let key = format!("aliases.{name}");
+        if target.is_empty() {
+            setting_sources.remove(&key);
+        } else {
+            setting_sources.insert(key, source);
+        }
+    }
     for (name, p) in &file.providers {
         setting_sources.insert(format!("providers.{name}"), source);
         let fields = [
@@ -1311,9 +1396,15 @@ impl Config {
             setting_sources.insert("providers.local.diffusion".to_string(), ConfigSource::Env);
         }
 
+        let mut aliases = preset_aliases();
+        for name in aliases.keys() {
+            setting_sources.insert(format!("aliases.{name}"), ConfigSource::Preset);
+        }
+
         let mut merged = ConfigFile::default();
         let mut sources = Vec::new();
         for (layer_source, path, mut layer_file) in layers {
+            validate_layer_aliases(&layer_file.aliases)?;
             // Resolve tilde and relative paths (`instructions_file`, `[logging].path`)
             // against the config file that declares them.
             resolve_layer_paths(&mut layer_file, path.as_deref().and_then(Path::parent))?;
@@ -1339,6 +1430,15 @@ impl Config {
         }
         for (name, provider) in &providers {
             validate_provider(name, provider)?;
+        }
+        for (name, target) in merged.aliases {
+            if target.is_empty() {
+                aliases.remove(&name);
+            } else {
+                let trimmed = target.trim();
+                parse_alias_target(&providers, &name, trimmed)?;
+                aliases.insert(name, trimmed.to_string());
+            }
         }
 
         let default = if let Some(p) = env_provider.filter(|s| !s.is_empty()) {
@@ -1438,6 +1538,7 @@ impl Config {
             auto_commit: merged.auto_commit.unwrap_or(false),
             undo: merged.undo.unwrap_or(true),
             history: merged.history.unwrap_or(false),
+            aliases,
             providers,
             sources,
             local_configured,
@@ -1563,6 +1664,40 @@ impl Config {
             .into());
         }
         Ok(list)
+    }
+
+    /// Resolve a CLI/env `--provider` and `--model` pair against `[aliases]`
+    /// using a single-step lookup (no recursive chaining). An explicit
+    /// `requested_provider` always takes precedence over any provider prefix
+    /// inside an alias target while still expanding the model id. Unmatched
+    /// `--model` values pass through verbatim.
+    pub fn resolve_model_target<'a>(
+        &'a self,
+        requested_provider: Option<&'a str>,
+        requested_model: Option<&'a str>,
+    ) -> ResolvedModelTarget<'a> {
+        let explicit_provider = requested_provider.filter(|p| !p.is_empty());
+        let Some(raw_model) = requested_model else {
+            return ResolvedModelTarget {
+                provider: explicit_provider,
+                model: None,
+                alias: None,
+            };
+        };
+        let Some(target) = self.aliases.get(raw_model) else {
+            return ResolvedModelTarget {
+                provider: explicit_provider,
+                model: Some(raw_model),
+                alias: None,
+            };
+        };
+        let (alias_provider, alias_model) = parse_alias_target(&self.providers, raw_model, target)
+            .unwrap_or((None, target.as_str()));
+        ResolvedModelTarget {
+            provider: explicit_provider.or(alias_provider),
+            model: Some(alias_model),
+            alias: Some(raw_model),
+        }
     }
 
     /// Build a redacted, offline inspection report of the merged configuration.
@@ -1722,6 +1857,25 @@ impl Config {
                 None
             },
         };
+        let aliases = self
+            .aliases
+            .iter()
+            .map(|(name, target)| {
+                let (provider, model) = parse_alias_target(&self.providers, name, target)
+                    .unwrap_or((None, target.as_str()));
+                let report = AliasReport {
+                    target: target.clone(),
+                    provider: provider.map(str::to_string),
+                    model: model.to_string(),
+                    source: self
+                        .setting_sources
+                        .get(&format!("aliases.{name}"))
+                        .copied()
+                        .unwrap_or(ConfigSource::Preset),
+                };
+                (name.clone(), report)
+            })
+            .collect();
         ConfigReport {
             default: self.default.clone(),
             fallback: self.fallback.clone(),
@@ -1738,6 +1892,7 @@ impl Config {
             paths,
             sources,
             setting_sources,
+            aliases,
             providers,
         }
     }
@@ -1825,6 +1980,23 @@ pub struct InstructionsReport {
     pub source: Option<ConfigSource>,
 }
 
+/// Resolved provider and model override after single-step `[aliases]` lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModelTarget<'a> {
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub alias: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AliasReport {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub model: String,
+    pub source: ConfigSource,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigReport {
     pub default: String,
@@ -1842,6 +2014,7 @@ pub struct ConfigReport {
     pub paths: ConfigPathsReport,
     pub sources: Vec<String>,
     pub setting_sources: BTreeMap<String, ConfigSource>,
+    pub aliases: BTreeMap<String, AliasReport>,
     pub providers: BTreeMap<String, ProviderReport>,
 }
 
@@ -4759,6 +4932,205 @@ auth_prefix = "Bearer \n"
     }
 
     #[test]
+    fn aliases_include_builtin_presets_and_merge_across_layers_with_sources() {
+        let global: ConfigFile = toml::from_str(
+            r#"
+[aliases]
+fast = "openrouter:qwen/qwen3-coder"
+flash = "openrouter:custom-flash"
+mini = ""
+"#,
+        )
+        .unwrap();
+        let project: ConfigFile = toml::from_str(
+            r#"
+[aliases]
+fast = "zenmux:inclusionai/llada2.1-flash"
+review = "deepseek/deepseek-v4-flash:free"
+deepseek = ""
+"#,
+        )
+        .unwrap();
+        let explicit: ConfigFile = toml::from_str(
+            r#"
+[aliases]
+mini = "local:qwen2.5-coder:7b"
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_layers_with_env(
+            vec![
+                (ConfigSource::Global, None, global),
+                (ConfigSource::Project, None, project),
+                (ConfigSource::Explicit, None, explicit),
+            ],
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // `deepseek` was unset in project; `mini` was unset in global then re-set in explicit.
+        assert!(!cfg.aliases.contains_key("deepseek"));
+        assert_eq!(cfg.aliases["mini"], "local:qwen2.5-coder:7b");
+        assert_eq!(cfg.aliases["flash"], "openrouter:custom-flash");
+        assert_eq!(cfg.aliases["fast"], "zenmux:inclusionai/llada2.1-flash");
+        assert_eq!(cfg.aliases["review"], "deepseek/deepseek-v4-flash:free");
+
+        // Provenance in setting_sources and Config::inspect
+        assert!(!cfg.setting_sources.contains_key("aliases.deepseek"));
+        assert_eq!(cfg.setting_sources["aliases.mini"], ConfigSource::Explicit);
+        assert_eq!(cfg.setting_sources["aliases.flash"], ConfigSource::Global);
+        assert_eq!(cfg.setting_sources["aliases.fast"], ConfigSource::Project);
+        assert_eq!(cfg.setting_sources["aliases.review"], ConfigSource::Project);
+
+        let report = cfg.inspect(None, None);
+        assert!(!report.aliases.contains_key("deepseek"));
+        assert_eq!(report.aliases["mini"].provider.as_deref(), Some("local"));
+        assert_eq!(report.aliases["mini"].model, "qwen2.5-coder:7b");
+        assert_eq!(report.aliases["mini"].source, ConfigSource::Explicit);
+        assert_eq!(report.aliases["review"].provider, None);
+        assert_eq!(
+            report.aliases["review"].model,
+            "deepseek/deepseek-v4-flash:free"
+        );
+        assert_eq!(report.aliases["review"].source, ConfigSource::Project);
+    }
+
+    #[test]
+    fn resolve_model_target_handles_presets_explicit_provider_non_recursive_and_passthrough() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+[aliases]
+chain = "flash"
+bare = "qwen/qwen3-coder"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::from_file(file, vec![]).unwrap();
+
+        // Built-in alias resolves both provider and model when --provider is absent.
+        assert_eq!(
+            cfg.resolve_model_target(None, Some("flash")),
+            ResolvedModelTarget {
+                provider: Some("zenmux"),
+                model: Some("inclusionai/llada2.1-flash"),
+                alias: Some("flash"),
+            }
+        );
+        assert_eq!(
+            cfg.resolve_model_target(None, Some("mini")),
+            ResolvedModelTarget {
+                provider: Some("local"),
+                model: Some("inclusionAI/LLaDA2.1-mini"),
+                alias: Some("mini"),
+            }
+        );
+        assert_eq!(
+            cfg.resolve_model_target(None, Some("deepseek")),
+            ResolvedModelTarget {
+                provider: Some("openrouter"),
+                model: Some("deepseek/deepseek-v4-flash"),
+                alias: Some("deepseek"),
+            }
+        );
+
+        // Explicit --provider keeps precedence while model still expands.
+        assert_eq!(
+            cfg.resolve_model_target(Some("openrouter"), Some("flash")),
+            ResolvedModelTarget {
+                provider: Some("openrouter"),
+                model: Some("inclusionai/llada2.1-flash"),
+                alias: Some("flash"),
+            }
+        );
+
+        // Bare alias leaves provider untouched.
+        assert_eq!(
+            cfg.resolve_model_target(None, Some("bare")),
+            ResolvedModelTarget {
+                provider: None,
+                model: Some("qwen/qwen3-coder"),
+                alias: Some("bare"),
+            }
+        );
+
+        // Single-step lookup: `chain` -> `"flash"` does NOT recursively expand `flash`.
+        assert_eq!(
+            cfg.resolve_model_target(None, Some("chain")),
+            ResolvedModelTarget {
+                provider: None,
+                model: Some("flash"),
+                alias: Some("chain"),
+            }
+        );
+
+        // Unmatched model passes through verbatim.
+        assert_eq!(
+            cfg.resolve_model_target(Some("openrouter"), Some("openai/gpt-4o-mini")),
+            ResolvedModelTarget {
+                provider: Some("openrouter"),
+                model: Some("openai/gpt-4o-mini"),
+                alias: None,
+            }
+        );
+    }
+
+    #[test]
+    fn alias_validation_rejects_empty_names_whitespace_targets_and_unknown_providers() {
+        let load = |toml_str: &str| -> Result<Config> {
+            let file: ConfigFile = toml::from_str(toml_str)?;
+            Config::from_file(file, vec![])
+        };
+
+        for (case, snippet, expected) in [
+            (
+                "empty key",
+                "[aliases]\n\"\" = \"openrouter:foo\"\n",
+                "empty alias name",
+            ),
+            (
+                "whitespace key",
+                "[aliases]\n\"   \" = \"openrouter:foo\"\n",
+                "empty alias name",
+            ),
+            (
+                "whitespace target",
+                "[aliases]\nfast = \"   \"\n",
+                "whitespace-only target",
+            ),
+            (
+                "unknown provider",
+                "[aliases]\nfast = \"bogus:model-x\"\n",
+                "unknown provider `bogus`",
+            ),
+            (
+                "empty provider prefix",
+                "[aliases]\nfast = \":model-x\"\n",
+                "provider prefix before `:` cannot be empty",
+            ),
+            (
+                "empty model after colon",
+                "[aliases]\nfast = \"openrouter:\"\n",
+                "model id after `openrouter:` cannot be empty",
+            ),
+        ] {
+            let err = load(snippet).unwrap_err();
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "case `{case}` should return UsageError, got: {err:#}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "case `{case}` expected `{expected}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn inspect_includes_cache_report_and_sources() {
         let global: ConfigFile = toml::from_str(
             r#"
@@ -5010,7 +5382,6 @@ enabled = false # inline comment
             resolve_edit_target(Some(&explicit), false, true, Some(&project_dir)).unwrap_err();
         assert!(err.chain().any(|c| c.is::<UsageError>()));
     }
-
     /// Runs an environment-mutating unit test in an isolated single-threaded child
     /// process so setting/removing `MERCURY_*`, `XDG_*`, `HOME`, or `USERPROFILE`
     /// cannot race with other parallel `config::tests` tests.
