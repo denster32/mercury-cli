@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,10 +9,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::cache::ResponseCache;
+use mercury::chat::{self, ChatConfig};
 use mercury::config::{self, Config};
 use mercury::conversations::{self, ConversationTurn, MAX_CONVERSATIONS};
 use mercury::init_wizard;
@@ -173,6 +175,33 @@ enum Command {
         /// Resume a saved `mercury gen` conversation by ID (needs `history = true` in config).
         #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
         cid: Option<String>,
+    },
+    /// Start an interactive multi-turn chat REPL (slash commands: /help, /reset, /multi, /exit, /quit).
+    Chat {
+        /// Context file, directory, or glob pattern to include on the first turn (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
+        /// System prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this session.
+        #[arg(long)]
+        no_instructions: bool,
+        /// Maximum completion tokens per turn.
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// Continue the most recent saved conversation (needs `history = true` in config).
+        #[arg(long = "continue", conflicts_with = "cid")]
+        continue_last: bool,
+        /// Resume a saved conversation by ID (needs `history = true` in config).
+        #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
+        cid: Option<String>,
+        /// Disable token streaming and print each reply only after completion.
+        #[arg(long)]
+        no_stream: bool,
     },
     /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
@@ -819,16 +848,20 @@ struct ConfirmCandidate<'a> {
     diff: &'a str,
 }
 
-fn confirm_candidates(
+async fn confirm_candidates(
     entries: &[ConfirmCandidate<'_>],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let mut selected = vec![false; entries.len()];
     let mut approve_all = false;
     let mut line = String::new();
     for (idx, item) in entries.iter().enumerate() {
+        if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+            return vec![false; entries.len()];
+        }
         if !item.ok || !item.changed {
             continue;
         }
@@ -846,6 +879,9 @@ fn confirm_candidates(
         }
         let (added, removed) = tasks::diff_stats(item.diff);
         loop {
+            if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+                return vec![false; entries.len()];
+            }
             let _ = write!(
                 err,
                 "Apply changes to {} (+{added}/-{removed})? [y/N/a/q] ",
@@ -853,7 +889,12 @@ fn confirm_candidates(
             );
             let _ = err.flush();
             line.clear();
-            match input.read_line(&mut line) {
+            let read = tokio::select! {
+                biased;
+                _ = ops::wait_for_shutdown(shutdown) => return vec![false; entries.len()],
+                res = input.read_line(&mut line) => res,
+            };
+            match read {
                 Ok(0) | Err(_) => return selected,
                 Ok(_) => match parse_confirm_reply(&line) {
                     Some(ConfirmAction::Yes) => {
@@ -877,11 +918,12 @@ fn confirm_candidates(
     selected
 }
 
-fn confirm_file_changes(
+async fn confirm_file_changes(
     entries: &[(&Path, &FileReport)],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let candidates: Vec<ConfirmCandidate<'_>> = entries
         .iter()
@@ -892,7 +934,7 @@ fn confirm_file_changes(
             diff: &report.diff,
         })
         .collect();
-    confirm_candidates(&candidates, color, input, err)
+    confirm_candidates(&candidates, color, input, err, shutdown).await
 }
 
 const MAX_PROGRESS_LABEL_CHARS: usize = 40;
@@ -1241,6 +1283,15 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         ..CommandCapabilities::ALL
     },
     CommandCapabilities {
+        name: "chat",
+        dry_run: false,
+        json: false,
+        concurrency: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
+    },
+    CommandCapabilities {
         name: "edit",
         ..CommandCapabilities::ALL
     },
@@ -1353,6 +1404,7 @@ impl Command {
     fn subcommand_name(&self) -> &'static str {
         match self {
             Command::Gen { .. } => "gen",
+            Command::Chat { .. } => "chat",
             Command::Edit { .. } => "edit",
             Command::Fill { .. } => "fill",
             Command::Batch { .. } => "batch",
@@ -1605,6 +1657,58 @@ async fn run_init(
     Ok(exit::OK)
 }
 
+struct ResolvedConversationState {
+    save_history: bool,
+    conversations_path: Option<PathBuf>,
+    resume_cid: Option<String>,
+    history: Vec<Message>,
+    prior_system: Option<String>,
+}
+
+async fn resolve_conversation_state(
+    ctx: &Ctx,
+    continue_last: bool,
+    cid: Option<&str>,
+) -> Result<ResolvedConversationState> {
+    // Conversation history is opt-in (`history = true` in config) and
+    // never written when request logging is turned off with --no-log.
+    let history_on = ctx.cfg.history;
+    let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
+    if (continue_last || cid.is_some()) && !history_on {
+        return Err(UsageError::new(
+            "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
+        )
+        .into());
+    }
+    let conversations_path = if history_on {
+        config::resolve_conversations_path()?
+    } else {
+        None
+    };
+    let resolved_conv = if continue_last || cid.is_some() {
+        let Some(conv_path) = conversations_path.as_deref() else {
+            return Err(UsageError::new(
+                "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
+            )
+            .into());
+        };
+        conversations::resolve_history(conv_path, continue_last, cid).await?
+    } else {
+        None
+    };
+    let (resume_cid, history, prior_system) = match resolved_conv {
+        Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
+        None => (None, Vec::new(), None),
+    };
+    Ok(ResolvedConversationState {
+        save_history,
+        conversations_path,
+        resume_cid,
+        history,
+        prior_system,
+    })
+}
+
 async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
     match cli.command {
         Command::Init {
@@ -1732,36 +1836,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     undo::check_clean_git(std::slice::from_ref(output_path)).await?;
                 }
             }
-            // Conversation history is opt-in (`history = true` in config) and
-            // never written when request logging is turned off with --no-log.
-            let history_on = ctx.cfg.history;
-            let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
-            if (continue_last || cid.is_some()) && !history_on {
-                return Err(UsageError::new(
-                    "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
-                )
-                .into());
-            }
-            let conversations_path = if history_on {
-                config::resolve_conversations_path()?
-            } else {
-                None
-            };
-            let resolved_conv = if continue_last || cid.is_some() {
-                let Some(conv_path) = conversations_path.as_deref() else {
-                    return Err(UsageError::new(
-                        "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
-                    )
-                    .into());
-                };
-                conversations::resolve_history(conv_path, continue_last, cid.as_deref()).await?
-            } else {
-                None
-            };
-            let (resume_cid, history, prior_system) = match resolved_conv {
-                Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
-                None => (None, Vec::new(), None),
-            };
+            let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
+            let (resume_cid, history, prior_system) =
+                (conv.resume_cid, conv.history, conv.prior_system);
+            let save_history = conv.save_history;
+            let conversations_path = conv.conversations_path;
             let instructions = (!no_instructions)
                 .then(|| ctx.cfg.instructions.clone())
                 .flatten();
@@ -1941,6 +2020,67 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
+        }
+        Command::Chat {
+            context,
+            include_ignored,
+            system,
+            no_instructions,
+            max_tokens,
+            continue_last,
+            cid,
+            no_stream,
+        } => {
+            let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
+            let instructions = (!no_instructions)
+                .then(|| ctx.cfg.instructions.clone())
+                .flatten();
+            let initial_system = system.clone().or_else(|| {
+                if !no_instructions && instructions.is_none() {
+                    conv.prior_system
+                } else {
+                    None
+                }
+            });
+            let initial_context =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            let secrets: Vec<String> = ctx
+                .cfg
+                .providers
+                .values()
+                .filter_map(|p| p.api_key())
+                .collect();
+            let client = ctx.client()?;
+            let cfg = ChatConfig {
+                base_system: system,
+                initial_system,
+                instructions,
+                initial_context,
+                max_tokens,
+                temperature: ctx.g.temperature,
+                stream: !no_stream,
+                quiet: ctx.g.quiet,
+                history: conv.history,
+                conversation_id: conv.resume_cid,
+                conversations_path: conv
+                    .save_history
+                    .then_some(conv.conversations_path)
+                    .flatten(),
+                secrets,
+            };
+            let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            chat::run_repl(
+                &client,
+                cfg,
+                &mut reader,
+                &mut stdout,
+                &mut stderr,
+                Some(ctx.shutdown.clone()),
+            )
+            .await
         }
         Command::Edit {
             files,
@@ -2146,9 +2286,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &opts,
                     |entries| {
                         progress.borrow_mut().finish();
-                        let stdin = std::io::stdin();
-                        let stderr = std::io::stderr();
-                        confirm_file_changes(entries, color, &mut stdin.lock(), &mut stderr.lock())
+                        let shutdown = ctx.shutdown.clone();
+                        Box::pin(async move {
+                            let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                            let mut stderr = std::io::stderr();
+                            let mut shutdown = Some(shutdown);
+                            confirm_file_changes(
+                                entries,
+                                color,
+                                &mut stdin,
+                                &mut stderr,
+                                &mut shutdown,
+                            )
+                            .await
+                        })
                     },
                     Some(|event: ProgressEvent| {
                         progress.borrow_mut().update(&event);
@@ -2349,7 +2500,8 @@ async fn probe_provider_models(
     targets: Vec<(String, config::Provider)>,
     explicit_target: bool,
 ) -> Vec<(String, config::Provider, ProviderModelsStatus)> {
-    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    let mut client =
+        Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(ctx.shutdown.clone()));
     client.verbose = ctx.g.verbose;
     let probes = targets.into_iter().map(|(name, provider)| {
         let client = &client;
@@ -2881,9 +3033,10 @@ async fn run_file_jobs(
                     .map(|j| j.path.as_path())
                     .zip(report.files.iter())
                     .collect();
-                let stdin = std::io::stdin();
-                let stderr = std::io::stderr();
-                confirm_file_changes(&readonly, color, &mut stdin.lock(), &mut stderr.lock())
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut stderr = std::io::stderr();
+                let mut shutdown = Some(ctx.shutdown.clone());
+                confirm_file_changes(&readonly, color, &mut stdin, &mut stderr, &mut shutdown).await
             };
             let commit_opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
             let mut entries: Vec<(&Path, &mut FileReport)> = jobs
@@ -3449,6 +3602,7 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         runs,
         verbose: ctx.g.verbose,
         concurrency: ctx.concurrency(),
+        shutdown: Some(ctx.shutdown.clone()),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
     let (probed, passed, completed) = bench::summarize(&report.providers);
@@ -4065,6 +4219,10 @@ fn check_usage(
             ),
             Command::Completions { .. } => (
                 "completions prints a shell script; it cannot be combined with --json",
+                true,
+            ),
+            Command::Chat { .. } => (
+                "chat is interactive; it cannot be combined with --json",
                 true,
             ),
             _ => ("--json is not supported for this command", true),
@@ -6012,8 +6170,8 @@ mod tests {
         assert_eq!(parse_confirm_reply("maybe"), None);
     }
 
-    #[test]
-    fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
+    #[tokio::test]
+    async fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
         let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let entries = [
             ConfirmCandidate {
@@ -6055,9 +6213,9 @@ mod tests {
         ];
 
         // Invalid input retries, Enter skips b.rs, `a` approves c.rs and d.rs without prompting d.rs.
-        let mut input = std::io::Cursor::new("x\ny\n\na\n");
+        let mut input = std::io::Cursor::new(b"x\ny\n\na\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, true, true]);
         let prompt_out = String::from_utf8(err).unwrap();
         assert!(prompt_out.contains("Apply changes to a.rs (+1/-1)? [y/N/a/q] "));
@@ -6069,19 +6227,69 @@ mod tests {
         assert!(!prompt_out.contains("failed.rs"));
 
         // `q` stops prompting remaining files.
-        let mut input = std::io::Cursor::new("y\nq\n");
+        let mut input = std::io::Cursor::new(b"y\nq\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, true, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, true, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, false, false]);
         let colored_out = String::from_utf8(err).unwrap();
         assert!(colored_out.contains("\x1b["));
         assert!(!colored_out.contains("Apply changes to c.rs"));
 
         // EOF immediately leaves remaining files unselected.
-        let mut input = std::io::Cursor::new("");
+        let mut input = std::io::Cursor::new(b"".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![false; 6]);
+    }
+
+    #[tokio::test]
+    async fn confirm_candidates_returns_all_false_on_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let entries = [
+            ConfirmCandidate {
+                path: "a.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "b.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+        ];
+
+        // Approve file 1, then fire SIGINT while blocked on file 2: all selections must be false.
+        let (mut writer_end, reader_end) = tokio::io::duplex(64);
+        writer_end.write_all(b"y\n").await.unwrap();
+        let mut input = tokio::io::BufReader::new(reader_end);
+        let mut err = Vec::new();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(Some(exit::SIGINT));
+        });
+        let started = std::time::Instant::now();
+        let selected =
+            confirm_candidates(&entries, false, &mut input, &mut err, &mut Some(rx)).await;
+        assert_eq!(selected, vec![false, false]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let prompt_out = String::from_utf8(err).unwrap();
+        assert!(prompt_out.contains("Apply changes to a.rs"));
+        assert!(prompt_out.contains("Apply changes to b.rs"));
+
+        // Pre-signaled shutdown returns all false immediately without prompting.
+        let (_writer2, reader2) = tokio::io::duplex(64);
+        let mut input2 = tokio::io::BufReader::new(reader2);
+        let mut err2 = Vec::new();
+        let (_tx2, rx2) = tokio::sync::watch::channel(Some(exit::SIGTERM));
+        let selected2 =
+            confirm_candidates(&entries, false, &mut input2, &mut err2, &mut Some(rx2)).await;
+        assert_eq!(selected2, vec![false, false]);
+        assert!(err2.is_empty());
     }
 
     #[test]

@@ -17722,6 +17722,132 @@ mod signal_shutdown_tests {
             "config file should not be written when init is interrupted"
         );
     }
+
+    #[test]
+    fn sigint_during_edit_confirm_in_pty_exits_130_without_writing_files() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, "orig-a\n").unwrap();
+        std::fs::write(&file_b, "orig-b\n").unwrap();
+        let stub = Stub::start(|_, _| (200, reply("```\nmodified\n```")));
+        let cfg = stub_config(dir.path(), &stub.url);
+        let (master, slave) = open_pty_pair();
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["edit", "a.txt", "b.txt", "-i", "update", "--confirm"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+
+        wait_for_pty_output(master.as_raw_fd(), "Apply changes to a.txt");
+        let yes = b"y\n";
+        // SAFETY: writing a small literal buffer to open master PTY fd.
+        assert_eq!(
+            unsafe { libc::write(master.as_raw_fd(), yes.as_ptr().cast(), yes.len()) },
+            yes.len() as isize
+        );
+        wait_for_pty_output(master.as_raw_fd(), "Apply changes to b.txt");
+
+        let t0 = Instant::now();
+        // SAFETY: sending SIGINT to the spawned mercury edit --confirm child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "edit --confirm took {:?} to exit after SIGINT",
+            t0.elapsed()
+        );
+        assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "orig-a\n");
+        assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "orig-b\n");
+        assert_no_mercury_tmp_files(dir.path());
+    }
+
+    #[test]
+    fn sigint_during_bench_aborts_slow_http_under_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        let stub = Stub::start_concurrent(move |_, _| {
+            let _ = hit_tx.lock().unwrap().send(());
+            thread::sleep(Duration::from_secs(30));
+            (
+                200,
+                reply("```rust\npub fn sum_pair(a: i32, b: i32) -> i32 { a + b }\n```"),
+            )
+        });
+        let cfg = stub_config(dir.path(), &stub.url);
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["bench", "--runs", "2"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        hit_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let t0 = Instant::now();
+        // SAFETY: sending SIGINT to the spawned mercury bench child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "bench took {:?} to exit after SIGINT",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn sigint_during_models_aborts_slow_http_under_one_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        let stub = Stub::start_concurrent(move |_, _| {
+            let _ = hit_tx.lock().unwrap().send(());
+            thread::sleep(Duration::from_secs(30));
+            (
+                200,
+                json!({"object": "list", "data": [{"id": "stub-model"}]}),
+            )
+        });
+        let cfg = stub_config(dir.path(), &stub.url);
+
+        let mut child = mercury_std(dir.path(), &cfg)
+            .args(["models"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        hit_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let t0 = Instant::now();
+        // SAFETY: sending SIGINT to the spawned mercury models child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "models took {:?} to exit after SIGINT",
+            t0.elapsed()
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -23736,6 +23862,299 @@ fn gen_lazily_migrates_legacy_monolithic_conversations_file() {
             {"role": "user", "content": "Follow-up after upgrade"}
         ])
     );
+}
+
+#[test]
+fn chat_multiturn_streams_passes_history_attaches_context_once_and_exits_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx_file = dir.path().join("notes.txt");
+    std::fs::write(&ctx_file, "ctx-payload-unique\n").unwrap();
+
+    let stub = Stub::start(|req, n| {
+        if req["stream"] == json!(true) {
+            (
+                200,
+                json!({
+                    "__sse": [
+                        json!({"model": "stub-dllm", "choices": [{"delta": {"content": format!("reply-{n} ")}}]}),
+                        json!({"model": "stub-dllm", "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 12, "completion_tokens": 4}})
+                    ]
+                }),
+            )
+        } else {
+            (200, reply(&format!("nonstream-{n}")))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // Default streaming mode with --context and /exit.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "chat",
+            "-c",
+            ctx_file.to_str().unwrap(),
+            "--system",
+            "Be brief",
+        ])
+        .write_stdin("First question\nSecond question\n/exit\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stdout.contains("reply-1 done"), "got stdout: {stdout}");
+    assert!(stdout.contains("reply-2 done"), "got stdout: {stdout}");
+    assert!(
+        stderr.contains("out tok"),
+        "expected stats on stderr: {stderr}"
+    );
+
+    {
+        let reqs = stub.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["stream"], json!(true));
+        assert_eq!(reqs[1]["stream"], json!(true));
+        assert_eq!(reqs[0]["messages"][0]["role"], "system");
+        assert_eq!(reqs[0]["messages"][0]["content"], "Be brief");
+        let first_user = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        assert!(first_user.contains("ctx-payload-unique"));
+        assert!(first_user.contains("First question"));
+
+        // Second turn carries history and does not duplicate context on the new user message.
+        assert_eq!(reqs[1]["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(reqs[1]["messages"][1]["content"], first_user);
+        assert_eq!(reqs[1]["messages"][2]["role"], "assistant");
+        assert_eq!(reqs[1]["messages"][2]["content"], "reply-1 done");
+        assert_eq!(reqs[1]["messages"][3]["role"], "user");
+        assert_eq!(reqs[1]["messages"][3]["content"], "Second question");
+    }
+
+    // --no-stream + --quiet + /quit and EOF exit cleanly with code 0.
+    let out_ns = mercury(dir.path(), &cfg)
+        .args(["--quiet", "chat", "--no-stream"])
+        .write_stdin("Third question\n/quit\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(String::from_utf8(out_ns.stdout)
+        .unwrap()
+        .contains("nonstream-3"));
+    assert!(
+        !String::from_utf8(out_ns.stderr)
+            .unwrap()
+            .contains("out tok"),
+        "--quiet should suppress per-turn stats"
+    );
+
+    // EOF exits cleanly with code 0.
+    mercury(dir.path(), &cfg)
+        .args(["chat", "--no-stream"])
+        .write_stdin("Fourth question\n")
+        .assert()
+        .success();
+}
+
+/// Read every saved conversation turn from the per-conversation store that
+/// sits beside `conv_file`, oldest conversation first, turns in file order.
+fn stored_conversation_turns(conv_file: &Path) -> Vec<Value> {
+    let dir = conv_file.with_extension("");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut convs: Vec<Vec<Value>> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .collect();
+    convs.sort_by(|a: &Vec<Value>, b: &Vec<Value>| {
+        let ts = |c: &Vec<Value>| {
+            c.first()
+                .and_then(|t| t["timestamp"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        ts(a).cmp(&ts(b))
+    });
+    convs.into_iter().flatten().collect()
+}
+
+#[test]
+fn chat_multiline_slash_and_triple_quotes_and_reset_and_help() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, n| (200, reply(&format!("ans-{n}"))));
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+
+    let input = concat!(
+        "/help\n",
+        "/multi\n",
+        "line one\n",
+        "line two\n",
+        "/end\n",
+        "\"\"\"\n",
+        "alpha\n",
+        "beta\n",
+        "\"\"\"\n",
+        "/reset\n",
+        "fresh turn\n",
+        "/exit\n",
+    );
+
+    let out = mercury(dir.path(), &cfg)
+        .args(["chat", "--no-stream"])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("/help"), "got stderr: {stderr}");
+    assert!(
+        stderr.contains("conversation reset"),
+        "got stderr: {stderr}"
+    );
+
+    let reqs = stub.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(
+        reqs[0]["messages"],
+        json!([{"role": "user", "content": "line one\nline two"}])
+    );
+    assert_eq!(
+        reqs[1]["messages"],
+        json!([
+            {"role": "user", "content": "line one\nline two"},
+            {"role": "assistant", "content": "ans-1"},
+            {"role": "user", "content": "alpha\nbeta"}
+        ])
+    );
+    // After /reset, in-memory history is cleared.
+    assert_eq!(
+        reqs[2]["messages"],
+        json!([{"role": "user", "content": "fresh turn"}])
+    );
+
+    // Persisted conversations should have a new conversation_id after /reset.
+    let turns: Vec<Value> = stored_conversation_turns(&conv_file);
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0]["conversation_id"], turns[1]["conversation_id"]);
+    assert_ne!(turns[1]["conversation_id"], turns[2]["conversation_id"]);
+}
+
+#[test]
+fn chat_continue_and_cid_resume_and_persist_with_history_and_skip_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let conv_file = dir.path().join(".mercury-test-conversations.jsonl");
+    let stub = Stub::start(|req, n| {
+        let prompt = user_prompt(req);
+        if prompt.contains("truncate-me") {
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "cut-off" },
+                        "finish_reason": "length"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 4 }
+                }),
+            )
+        } else {
+            (200, reply(&format!("turn-{n}")))
+        }
+    });
+
+    // History off: --continue and --cid fail with exit code 2.
+    let cfg_off = stub_config(dir.path(), &stub.url);
+    for args in [vec!["chat", "--continue"], vec!["chat", "--cid", "abc123"]] {
+        mercury(dir.path(), &cfg_off)
+            .args(&args)
+            .write_stdin("/exit\n")
+            .assert()
+            .code(2);
+    }
+
+    // History on: seed a conversation via `mercury gen`, then resume via `mercury chat --continue`.
+    let cfg = stub_config_with_history(dir.path(), &stub.url);
+    let gen_out = mercury(dir.path(), &cfg)
+        .args(["--json", "gen", "Initial gen prompt"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let gen_json: Value = serde_json::from_slice(&gen_out.stdout).unwrap();
+    let cid = gen_json["conversation_id"].as_str().unwrap().to_string();
+
+    // Resume via --continue and send one normal turn + one truncated turn.
+    let chat_out = mercury(dir.path(), &cfg)
+        .args(["chat", "--no-stream", "--continue"])
+        .write_stdin("Chat follow-up\ntruncate-me\n/exit\n")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let chat_stderr = String::from_utf8(chat_out.stderr).unwrap();
+    assert!(chat_stderr.contains("cut off"), "got stderr: {chat_stderr}");
+
+    // Only the initial gen turn and the non-truncated chat turn should be saved.
+    let turns: Vec<Value> = stored_conversation_turns(&conv_file);
+    assert_eq!(
+        turns.len(),
+        2,
+        "truncated output must not be saved: {turns:?}"
+    );
+    assert_eq!(turns[0]["conversation_id"], cid);
+    assert_eq!(turns[1]["conversation_id"], cid);
+    assert_eq!(turns[1]["user"], "Chat follow-up");
+
+    // Resume explicitly via --cid with --no-log (reads history, does not save new turn).
+    mercury(dir.path(), &cfg)
+        .args(["--no-log", "chat", "--no-stream", "--cid", &cid])
+        .write_stdin("No-log follow-up\n/exit\n")
+        .assert()
+        .success();
+
+    let turns_after: Vec<Value> = stored_conversation_turns(&conv_file);
+    assert_eq!(turns_after.len(), 2, "--no-log must not persist chat turns");
+
+    let reqs = stub.requests.lock().unwrap();
+    let last_msgs = reqs.last().unwrap()["messages"].as_array().unwrap();
+    assert_eq!(last_msgs.len(), 5);
+    assert_eq!(last_msgs[0]["content"], "Initial gen prompt");
+    assert_eq!(last_msgs[2]["content"], "Chat follow-up");
+    assert_eq!(last_msgs[4]["content"], "No-log follow-up");
+}
+
+#[test]
+fn chat_rejects_json_and_dry_run_with_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = stub_config(dir.path(), "http://127.0.0.1:1/v1");
+
+    let json_out = mercury(dir.path(), &cfg)
+        .args(["chat", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error_code"], "usage_error");
+    assert_eq!(v["retryable"], false);
+    assert!(v["error"].as_str().unwrap().contains("--json"));
+
+    mercury(dir.path(), &cfg)
+        .args(["chat", "--dry-run"])
+        .assert()
+        .code(2);
 }
 
 #[test]

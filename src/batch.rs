@@ -546,12 +546,22 @@ pub async fn run_with_confirm<F>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
-    confirm: F,
+    mut confirm: F,
 ) -> BatchReport
 where
     F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
 {
-    run_with_confirm_with_progress(client, jobs, opts, confirm, None::<fn(ProgressEvent)>).await
+    run_with_confirm_with_progress(
+        client,
+        jobs,
+        opts,
+        |entries| {
+            let selected = confirm(entries);
+            Box::pin(async move { selected })
+        },
+        None::<fn(ProgressEvent)>,
+    )
+    .await
 }
 
 /// Like [`run_with_confirm`], invoking `on_progress` as each job resolves
@@ -564,7 +574,7 @@ pub async fn run_with_confirm_with_progress<F, P>(
     on_progress: Option<P>,
 ) -> BatchReport
 where
-    F: FnMut(&[(&Path, &FileReport)]) -> Vec<bool>,
+    F: for<'a> FnMut(&'a [(&'a Path, &'a FileReport)]) -> futures::future::BoxFuture<'a, Vec<bool>>,
     P: FnMut(ProgressEvent),
 {
     let gen_opts = RunOptions {
@@ -595,7 +605,7 @@ where
                     JobOutcome::Json(_) => None,
                 })
                 .collect();
-            confirm(&readonly)
+            confirm(&readonly).await
         };
         let mut entries: Vec<(&Path, &mut FileReport)> = outcomes
             .iter_mut()
