@@ -8,9 +8,9 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -53,6 +53,211 @@ fn classify_mcp_error(e: anyhow::Error) -> McpError {
         McpError::InvalidParams(e)
     } else {
         McpError::ToolExecution(e)
+    }
+}
+
+/// Resolved per-call provider `Client` and config-derived `RunOptions` snapshot.
+#[derive(Clone)]
+pub struct ResolvedClient {
+    pub client: Client,
+    pub base: RunOptions,
+}
+
+/// Resolves a provider-backed `Client` and `RunOptions` snapshot on demand for
+/// provider-backed MCP `tools/call` requests.
+pub trait ClientResolver: Send + Sync {
+    fn resolve(&self) -> Result<ResolvedClient>;
+}
+
+/// Static resolver that always returns the same prebuilt `Client` (with a fresh
+/// per-call spend ledger) and `RunOptions`.
+pub struct StaticClientResolver {
+    client: Client,
+    base: RunOptions,
+}
+
+impl StaticClientResolver {
+    pub fn new(client: Client, base: RunOptions) -> Self {
+        Self { client, base }
+    }
+}
+
+impl ClientResolver for StaticClientResolver {
+    fn resolve(&self) -> Result<ResolvedClient> {
+        Ok(ResolvedClient {
+            client: self.client.with_fresh_ledger(),
+            base: self.base.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                let (ino, dev) = {
+                    use std::os::unix::fs::MetadataExt;
+                    (meta.ino(), meta.dev())
+                };
+                Self {
+                    exists: true,
+                    len: meta.len(),
+                    modified: meta.modified().ok(),
+                    #[cfg(unix)]
+                    ino,
+                    #[cfg(unix)]
+                    dev,
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                len: 0,
+                modified: None,
+                #[cfg(unix)]
+                ino: 0,
+                #[cfg(unix)]
+                dev: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigFingerprint {
+    entries: Vec<(PathBuf, FileStamp)>,
+}
+
+impl ConfigFingerprint {
+    fn capture(explicit: Option<&Path>, instructions_file: Option<&Path>) -> Self {
+        let mut paths = Vec::with_capacity(4);
+        if let Some(p) = explicit {
+            paths.push(p.to_path_buf());
+        } else {
+            if let Some(global) = crate::config::global_config_path() {
+                paths.push(global);
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                if let Some(project) = crate::config::find_project_config(&cwd) {
+                    paths.push(project);
+                } else {
+                    paths.push(cwd.join(crate::config::PROJECT_CONFIG_NAME));
+                }
+            }
+        }
+        if let Some(instr) = instructions_file {
+            paths.push(instr.to_path_buf());
+        }
+        if let Some(keys_path) = crate::keys::default_keys_path() {
+            paths.push(keys_path);
+        }
+        let entries = paths
+            .into_iter()
+            .map(|p| {
+                let stamp = FileStamp::of(&p);
+                (p, stamp)
+            })
+            .collect();
+        Self { entries }
+    }
+}
+
+type ClientBuilder =
+    Box<dyn Fn(&crate::config::Config, reqwest::Client) -> Result<ResolvedClient> + Send + Sync>;
+
+struct CachedClient {
+    fingerprint: ConfigFingerprint,
+    instructions_file: Option<PathBuf>,
+    resolved: ResolvedClient,
+}
+
+/// Lazy, metadata-checked client resolver for `mercury mcp`.
+///
+/// Defers `Client` construction until a provider-backed tool is called, checks
+/// lightweight `std::fs::metadata` fingerprints of active config paths and
+/// `keys.json` on each call, and reloads `Config::load` only when uncached or
+/// when file metadata changes. Shares a single `reqwest::Client` across reloads
+/// to preserve HTTP connection pooling.
+pub struct ReloadingClientResolver {
+    explicit_config: Option<PathBuf>,
+    http: reqwest::Client,
+    builder: ClientBuilder,
+    state: StdMutex<Option<CachedClient>>,
+}
+
+impl ReloadingClientResolver {
+    pub fn new<F>(explicit_config: Option<PathBuf>, http: reqwest::Client, builder: F) -> Self
+    where
+        F: Fn(&crate::config::Config, reqwest::Client) -> Result<ResolvedClient>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            explicit_config,
+            http,
+            builder: Box::new(builder),
+            state: StdMutex::new(None),
+        }
+    }
+}
+
+impl ClientResolver for ReloadingClientResolver {
+    fn resolve(&self) -> Result<ResolvedClient> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            let current = ConfigFingerprint::capture(
+                self.explicit_config.as_deref(),
+                cached.instructions_file.as_deref(),
+            );
+            if current == cached.fingerprint {
+                return Ok(ResolvedClient {
+                    client: cached.resolved.client.with_fresh_ledger(),
+                    base: cached.resolved.base.clone(),
+                });
+            }
+        }
+
+        let cfg = match crate::config::Config::load(self.explicit_config.as_deref()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                *guard = None;
+                return Err(err);
+            }
+        };
+        let instructions_file = cfg.instructions_file.as_ref().map(PathBuf::from);
+        let resolved = match (self.builder)(&cfg, self.http.clone()) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                *guard = None;
+                return Err(err);
+            }
+        };
+        let fingerprint = ConfigFingerprint::capture(
+            self.explicit_config.as_deref(),
+            instructions_file.as_deref(),
+        );
+        let snapshot = ResolvedClient {
+            client: resolved.client.with_fresh_ledger(),
+            base: resolved.base.clone(),
+        };
+        *guard = Some(CachedClient {
+            fingerprint,
+            instructions_file,
+            resolved,
+        });
+        Ok(snapshot)
     }
 }
 
@@ -262,6 +467,14 @@ fn tool_list() -> Value {
         },
         "required": ["path", "ok", "changed", "written"]
     });
+    let commit_schema = json!({
+        "type": "object",
+        "properties": {
+            "hash": {"type": "string"},
+            "message": {"type": "string"}
+        },
+        "required": ["hash", "message"]
+    });
     let run_report_schema = json!({
         "type": "object",
         "properties": {
@@ -269,6 +482,8 @@ fn tool_list() -> Value {
             "dry_run": {"type": "boolean"},
             "files": {"type": "array", "items": file_report_schema},
             "verify": verify_schema,
+            "commit": commit_schema,
+            "error": {"type": "string"},
             "usage": usage_schema,
             "wall_ms": {"type": "integer"}
         },
@@ -328,7 +543,9 @@ fn tool_list() -> Value {
                     "required": ["id", "ok"]
                 }
             },
-            "verify": verify_schema
+            "verify": verify_schema,
+            "commit": commit_schema,
+            "error": {"type": "string"}
         },
         "required": ["ok", "results"]
     });
@@ -340,7 +557,8 @@ fn tool_list() -> Value {
             "snapshot_id": {"type": "string"},
             "command": {"type": "string"},
             "timestamp": {"type": "string"},
-            "restored": {"type": "array", "items": {"type": "string"}}
+            "restored": {"type": "array", "items": {"type": "string"}},
+            "removed": {"type": "array", "items": {"type": "string"}}
         },
         "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
     });
@@ -476,6 +694,8 @@ fn tool_list() -> Value {
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards (placeholder markers, severe truncation, dropped imports) for intentional large deletions."},
                     "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
+                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
                     "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
@@ -512,6 +732,8 @@ fn tool_list() -> Value {
                     "system": {"type": "string", "description": "Optional extra instructions appended to the fill system prompt."},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
+                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
                     "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this call (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved marker lines, assembled prompts, and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
@@ -567,6 +789,8 @@ fn tool_list() -> Value {
                     "skip_safety_guards": {"type": "boolean", "default": false, "description": "Bypass post-merge edit safety guards for all edit jobs in this batch (CLI: --no-edit-guards)."},
                     "fail_fast": {"type": "boolean", "default": false, "description": "Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish; CLI: --fail-fast)."},
                     "require_clean_git": {"type": "boolean", "default": false, "description": "Refuse to write if any target file in this batch has uncommitted or untracked git changes (CLI: --require-clean-git)."},
+                    "auto_commit": {"type": "boolean", "description": "Stage and commit only the written files in this batch after verified writes (defaults to `.mercury.toml` `auto_commit`, false; CLI: --auto-commit / --no-auto-commit)."},
+                    "commit_message": {"type": "string", "minLength": 1, "description": "Custom git commit message when auto-committing this batch (implies auto_commit=true unless auto_commit=false; CLI: --commit-message)."},
                     "no_undo": {"type": "boolean", "default": false, "description": "Skip saving a pre-write undo snapshot for this batch (CLI: --no-undo)."},
                     "dry_run": {"type": "boolean", "default": false, "description": "Preview resolved targets, assembled prompts, and estimated worst-case USD cost for all jobs without calling a model, writing files, or running verify."}
                 },
@@ -576,10 +800,10 @@ fn tool_list() -> Value {
         },
         {
             "name": "mercury_undo",
-            "description": "Restore files modified by the most recent unconsumed mercury write run \
-    (edit, fill, or batch) in this workspace from the local undo snapshot. Fails safely if any \
+            "description": "Restore files modified or remove files created by the most recent unconsumed mercury write run \
+    (edit, fill, batch, or gen --output) in this workspace from the local undo snapshot. Fails safely if any \
     file changed on disk since mercury wrote it unless force=true. Set dry_run=true to preview \
-    restored paths and validate drift without modifying disk or consuming the snapshot.",
+    restored/removed paths and validate drift without modifying disk or consuming the snapshot.",
             "annotations": undo_annotations,
             "inputSchema": {
                 "type": "object",
@@ -621,6 +845,10 @@ struct EditArgs {
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
@@ -649,6 +877,10 @@ struct FillArgs {
     verify: VerifyOptions,
     #[serde(default)]
     require_clean_git: bool,
+    #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
     #[serde(default)]
     no_undo: bool,
     #[serde(default)]
@@ -692,6 +924,10 @@ struct BatchArgs {
     #[serde(default)]
     require_clean_git: bool,
     #[serde(default)]
+    auto_commit: Option<bool>,
+    #[serde(default)]
+    commit_message: Option<String>,
+    #[serde(default)]
     no_undo: bool,
     #[serde(default)]
     dry_run: bool,
@@ -732,6 +968,8 @@ impl ToolArgs for EditArgs {
         "no_instructions",
         "skip_safety_guards",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
         "dry_run",
     ];
@@ -752,6 +990,8 @@ impl ToolArgs for FillArgs {
         "system",
         "no_instructions",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] = &[("context_files", "context")];
@@ -783,6 +1023,8 @@ impl ToolArgs for BatchArgs {
         "skip_safety_guards",
         "fail_fast",
         "require_clean_git",
+        "auto_commit",
+        "commit_message",
         "no_undo",
         "dry_run",
     ];
@@ -1054,8 +1296,21 @@ struct FileToolExec<'a> {
     overrides: &'a ExecOverrides,
     verify: &'a VerifyOptions,
     require_clean_git: bool,
+    auto_commit: Option<bool>,
+    commit_message: Option<String>,
     no_undo: bool,
     dry_run: bool,
+}
+
+fn validate_commit_message(msg: Option<&str>) -> std::result::Result<(), McpError> {
+    if let Some(m) = msg {
+        if m.trim().is_empty() {
+            return Err(McpError::InvalidParams(anyhow::anyhow!(
+                "`commit_message` must not be empty"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn run_file_tool(
@@ -1067,12 +1322,16 @@ async fn run_file_tool(
     exec: FileToolExec<'_>,
     task: FileTask,
 ) -> std::result::Result<(Value, bool), McpError> {
+    validate_commit_message(exec.commit_message.as_deref())?;
     let client = client
         .with_optional_profile(exec.overrides.profile.as_deref())
         .map_err(classify_mcp_error)?;
     let dry_run = base.dry_run || exec.dry_run;
     let write = exec.verify.effective_write();
     let require_clean_git = exec.require_clean_git || base.require_clean_git;
+    let auto_commit = exec
+        .auto_commit
+        .unwrap_or_else(|| exec.commit_message.is_some() || base.auto_commit);
     let record_undo = !exec.no_undo && base.undo;
     let context = ops::read_context_with_options(
         exec.context_files,
@@ -1083,7 +1342,9 @@ async fn run_file_tool(
     .await
     .map_err(classify_mcp_error)?;
     let (_guard, normalized_paths) = if write && !dry_run {
-        locks.acquire(exec.verify.verify.is_some(), &files).await
+        locks
+            .acquire(exec.verify.verify.is_some() || auto_commit, &files)
+            .await
     } else {
         (None, None)
     };
@@ -1092,9 +1353,9 @@ async fn run_file_tool(
             .await
             .map_err(McpError::ToolExecution)?;
     }
-    let command_kind = match &task {
-        FileTask::Edit { .. } => "edit",
-        FileTask::Fill { .. } => "fill",
+    let (command_kind, commit_detail) = match &task {
+        FileTask::Edit { instruction, .. } => ("edit", Some(instruction.clone())),
+        FileTask::Fill { hint, .. } => ("fill", hint.clone()),
     };
     let jobs: Vec<FileJob> = files
         .into_iter()
@@ -1106,6 +1367,10 @@ async fn run_file_tool(
     let mut opts = base.with_overrides(exec.overrides, Some(exec.verify));
     opts.dry_run = dry_run;
     opts.context = context;
+    opts.auto_commit = write && !dry_run && auto_commit;
+    opts.commit_message = exec.commit_message;
+    opts.commit_command = Some(command_kind.to_string());
+    opts.commit_detail = commit_detail;
     opts.undo_command = (write && !dry_run && record_undo).then(|| command_kind.to_string());
     let report = ops::run_jobs_with_normalized(
         &client,
@@ -1120,7 +1385,7 @@ async fn run_file_tool(
 }
 
 async fn call_tool(
-    client: &Client,
+    resolver: &dyn ClientResolver,
     base: &RunOptions,
     locks: &WorkspaceLocks,
     llm_permits: Option<&Arc<Semaphore>>,
@@ -1160,12 +1425,15 @@ async fn call_tool(
             .map_err(classify_mcp_error)?;
             tasks::validate_lines_target_count(parsed.lines.as_deref(), files.len())
                 .map_err(McpError::InvalidParams)?;
+            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
                 require_clean_git: parsed.require_clean_git,
+                auto_commit: parsed.auto_commit,
+                commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
@@ -1178,7 +1446,16 @@ async fn call_tool(
                 no_instructions: parsed.no_instructions,
                 skip_safety_guards: parsed.skip_safety_guards,
             };
-            run_file_tool(client, base, locks, llm_permits, files, exec, task).await
+            run_file_tool(
+                &resolved.client,
+                &resolved.base,
+                locks,
+                llm_permits,
+                files,
+                exec,
+                task,
+            )
+            .await
         }
         "mercury_fill" => {
             let parsed: FillArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -1220,12 +1497,15 @@ async fn call_tool(
             )
             .await
             .map_err(classify_mcp_error)?;
+            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
             let exec = FileToolExec {
                 context_files: &parsed.context_files,
                 include_ignored: parsed.include_ignored,
                 overrides: &parsed.overrides,
                 verify: &parsed.verify,
                 require_clean_git: parsed.require_clean_git,
+                auto_commit: parsed.auto_commit,
+                commit_message: parsed.commit_message,
                 no_undo: parsed.no_undo,
                 dry_run: parsed.dry_run,
             };
@@ -1235,7 +1515,16 @@ async fn call_tool(
                 system: parsed.system,
                 no_instructions: parsed.no_instructions,
             };
-            run_file_tool(client, base, locks, llm_permits, files, exec, task).await
+            run_file_tool(
+                &resolved.client,
+                &resolved.base,
+                locks,
+                llm_permits,
+                files,
+                exec,
+                task,
+            )
+            .await
         }
         "mercury_generate" => {
             let parsed: GenerateArgs = parse_args(name, args).map_err(McpError::InvalidParams)?;
@@ -1256,9 +1545,12 @@ async fn call_tool(
                 ),
                 None => None,
             };
-            let client = client
+            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let client = resolved
+                .client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
                 .map_err(classify_mcp_error)?;
+            let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
             let opts = base.with_overrides(&parsed.overrides, None);
             let req = GenRequest {
@@ -1318,12 +1610,19 @@ async fn call_tool(
                     "`jobs` must list at least one job"
                 )));
             }
-            let client = client
+            validate_commit_message(parsed.commit_message.as_deref())?;
+            let resolved = resolver.resolve().map_err(McpError::ToolExecution)?;
+            let client = resolved
+                .client
                 .with_optional_profile(parsed.overrides.profile.as_deref())
                 .map_err(classify_mcp_error)?;
+            let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
             let write = parsed.verify.effective_write();
             let require_clean_git = parsed.require_clean_git || base.require_clean_git;
+            let auto_commit = parsed
+                .auto_commit
+                .unwrap_or_else(|| parsed.commit_message.is_some() || base.auto_commit);
             let record_undo = !parsed.no_undo && base.undo;
             let jobs = batch::parse_values(parsed.jobs)
                 .await
@@ -1340,7 +1639,7 @@ async fn call_tool(
             };
             let (_guard, normalized_paths) = if write && !dry_run {
                 locks
-                    .acquire(parsed.verify.verify.is_some(), &target_paths)
+                    .acquire(parsed.verify.verify.is_some() || auto_commit, &target_paths)
                     .await
             } else {
                 (None, None)
@@ -1357,6 +1656,9 @@ async fn call_tool(
             }
             opts.skip_safety_guards = parsed.skip_safety_guards;
             opts.fail_fast = base.fail_fast || parsed.fail_fast;
+            opts.auto_commit = write && !dry_run && auto_commit;
+            opts.commit_message = parsed.commit_message;
+            opts.commit_command = Some("batch".to_string());
             opts.undo_command = (write && !dry_run && record_undo).then(|| "batch".to_string());
             let report = batch::run_with_report_and_normalized(
                 &client,
@@ -1414,12 +1716,34 @@ fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
 }
 
 pub async fn handle(client: &Client, base: &RunOptions, msg: &Value) -> Option<Value> {
-    let locks = WorkspaceLocks::default();
-    handle_with_locks(client, base, &locks, None, None, msg).await
+    let resolver = StaticClientResolver::new(client.clone(), base.clone());
+    handle_with_resolver(&resolver, base, msg).await
 }
 
+pub async fn handle_with_resolver(
+    resolver: &dyn ClientResolver,
+    base: &RunOptions,
+    msg: &Value,
+) -> Option<Value> {
+    let locks = WorkspaceLocks::default();
+    handle_with_resolver_and_locks(resolver, base, &locks, None, None, msg).await
+}
+
+#[cfg(test)]
 async fn handle_with_locks(
     client: &Client,
+    base: &RunOptions,
+    locks: &WorkspaceLocks,
+    llm_permits: Option<&Arc<Semaphore>>,
+    stdout: Option<&StdoutWriter>,
+    msg: &Value,
+) -> Option<Value> {
+    let resolver = StaticClientResolver::new(client.clone(), base.clone());
+    handle_with_resolver_and_locks(&resolver, base, locks, llm_permits, stdout, msg).await
+}
+
+async fn handle_with_resolver_and_locks(
+    resolver: &dyn ClientResolver,
     base: &RunOptions,
     locks: &WorkspaceLocks,
     llm_permits: Option<&Arc<Semaphore>>,
@@ -1465,19 +1789,9 @@ async fn handle_with_locks(
                     stdout: out.clone(),
                 })
             });
-            let call_client = client.with_fresh_ledger();
             let outcome = match (name_res, args_res) {
                 (Ok(name), Ok(args)) => {
-                    call_tool(
-                        &call_client,
-                        base,
-                        locks,
-                        llm_permits,
-                        progress,
-                        name,
-                        &args,
-                    )
-                    .await
+                    call_tool(resolver, base, locks, llm_permits, progress, name, &args).await
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             };
@@ -1513,10 +1827,9 @@ async fn write_reply(stdout: &StdoutWriter, reply: &Value) -> Result<()> {
     stdout.write_value(reply).await
 }
 
-pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
+pub async fn serve(resolver: Arc<dyn ClientResolver>, base: RunOptions) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (stdout, writer_handle) = StdoutWriter::spawn();
-    let client = Arc::new(client);
     let mut shutdown = base.shutdown.clone();
     let base = Arc::new(base);
     let locks = Arc::new(WorkspaceLocks::default());
@@ -1543,7 +1856,7 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
             Ok(msg) => {
                 let is_tool_call = msg.get("method").and_then(Value::as_str) == Some("tools/call")
                     && msg.get("id").is_some();
-                let client = Arc::clone(&client);
+                let resolver = Arc::clone(&resolver);
                 let base = Arc::clone(&base);
                 let locks = Arc::clone(&locks);
                 let stdout = stdout.clone();
@@ -1563,8 +1876,8 @@ pub async fn serve(client: Client, base: RunOptions) -> Result<()> {
                     if ops::shutdown_signal(base.shutdown.as_ref()).is_some() {
                         return Ok(());
                     }
-                    if let Some(reply) = handle_with_locks(
-                        &client,
+                    if let Some(reply) = handle_with_resolver_and_locks(
+                        resolver.as_ref(),
                         &base,
                         &locks,
                         Some(&llm_sem),
@@ -2474,6 +2787,8 @@ mod tests {
                 verify: verify.clone(),
                 skip_safety_guards: true,
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom commit".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -2494,6 +2809,8 @@ mod tests {
                 overrides: overrides.clone(),
                 verify: verify.clone(),
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom fill".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -2542,6 +2859,8 @@ mod tests {
                 skip_safety_guards: true,
                 fail_fast: true,
                 require_clean_git: true,
+                auto_commit: Some(true),
+                commit_message: Some("custom batch".into()),
                 no_undo: true,
                 dry_run: true,
             },
@@ -3094,7 +3413,11 @@ mod tests {
         let text = batch_io_err["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("");
-        assert!(text.contains("jobs[0]"), "got: {text}");
+        assert!(
+            text.contains("reading context file")
+                && text.contains("/nonexistent/mercury_mcp_missing_ctx.txt"),
+            "got: {text}"
+        );
         assert!(!text.contains("batch line"), "got: {text}");
     }
 
@@ -4262,5 +4585,199 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reply["id"], 2);
+    }
+
+    #[tokio::test]
+    async fn provider_free_methods_and_undo_succeed_without_ready_provider() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct UnconfiguredResolver {
+            calls: AtomicUsize,
+        }
+        impl ClientResolver for UnconfiguredResolver {
+            fn resolve(&self) -> Result<ResolvedClient> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(crate::ProviderNotConfiguredError::new(
+                    "no provider is ready. Run `mercury keys set zenmux`",
+                )
+                .into())
+            }
+        }
+
+        let resolver = UnconfiguredResolver {
+            calls: AtomicUsize::new(0),
+        };
+        let base = default_options(1);
+
+        let init = handle_with_resolver(
+            &resolver,
+            &base,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "mercury");
+
+        let ping = handle_with_resolver(
+            &resolver,
+            &base,
+            &json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        let list = handle_with_resolver(
+            &resolver,
+            &base,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        )
+        .await
+        .unwrap();
+        assert!(list["result"]["tools"].as_array().unwrap().len() >= 5);
+
+        // Provider-free tool must not touch resolver.
+        let undo = handle_with_resolver(
+            &resolver,
+            &base,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"tools/call",
+                "params":{"name":"mercury_undo","arguments":{"dry_run":true}}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(undo["id"], 4);
+        assert_eq!(
+            resolver.calls.load(Ordering::SeqCst),
+            0,
+            "initialize, ping, tools/list, and mercury_undo must not invoke ClientResolver"
+        );
+
+        // Provider-backed tool returns structured provider_not_configured error.
+        let gen = handle_with_resolver(
+            &resolver,
+            &base,
+            &json!({
+                "jsonrpc":"2.0",
+                "id":5,
+                "method":"tools/call",
+                "params":{"name":"mercury_generate","arguments":{"prompt":"hi"}}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gen["result"]["isError"], true);
+        assert_eq!(
+            gen["result"]["structuredContent"]["error_code"],
+            "provider_not_configured"
+        );
+        assert_eq!(gen["result"]["structuredContent"]["retryable"], false);
+        assert!(gen["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("mercury keys set"));
+    }
+
+    #[test]
+    fn reloading_resolver_caches_reloads_recovers_and_deduplicates_concurrent_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let instr_path = dir.path().join("instructions.md");
+        std::fs::write(&instr_path, "rules v1\n").unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "default = \"stub\"\nfallback = [\"stub\"]\ninstructions_file = \"{}\"\n\n[providers.stub]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-v1\"\n",
+                instr_path.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let builds = Arc::new(AtomicUsize::new(0));
+        let builds_clone = Arc::clone(&builds);
+        let resolver = Arc::new(ReloadingClientResolver::new(
+            Some(cfg_path.clone()),
+            Client::default_http_client(),
+            move |cfg, http| {
+                builds_clone.fetch_add(1, Ordering::SeqCst);
+                let candidates = cfg.candidates(None)?;
+                let client =
+                    Client::new_with_http(http, candidates, crate::provider::Ledger::new(None));
+                let mut base = default_options(cfg.concurrency);
+                base.instructions = cfg.instructions.clone();
+                Ok(ResolvedClient { client, base })
+            },
+        ));
+
+        // Concurrent initial calls synchronize and build only once.
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let r = Arc::clone(&resolver);
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    r.resolve().unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            let resolved = h.join().unwrap();
+            assert_eq!(resolved.client.candidates()[0].1.model, "model-v1");
+            assert_eq!(resolved.base.instructions.as_deref(), Some("rules v1"));
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Subsequent unchanged call hits cache.
+        let cached = resolver.resolve().unwrap();
+        assert_eq!(cached.client.candidates()[0].1.model, "model-v1");
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Editing instructions_file changes fingerprint and triggers reload.
+        std::fs::write(&instr_path, "rules v2 updated\n").unwrap();
+        let reloaded_instr = resolver.resolve().unwrap();
+        assert_eq!(
+            reloaded_instr.base.instructions.as_deref(),
+            Some("rules v2 updated")
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Editing config file changes model and triggers reload.
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "default = \"stub\"\nfallback = [\"stub\"]\ninstructions_file = \"{}\"\n\n[providers.stub]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-v2-longer\"\n",
+                instr_path.display().to_string().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let reloaded_cfg = resolver.resolve().unwrap();
+        assert_eq!(
+            reloaded_cfg.client.candidates()[0].1.model,
+            "model-v2-longer"
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+
+        // Writing invalid TOML clears cache and returns an error.
+        std::fs::write(&cfg_path, "[[broken = ").unwrap();
+        assert!(resolver.resolve().is_err());
+
+        // Fixing config restores normal execution.
+        std::fs::write(
+            &cfg_path,
+            "default = \"stub\"\nfallback = [\"stub\"]\ninstructions = \"recovered\"\n\n[providers.stub]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"model-v3\"\n",
+        )
+        .unwrap();
+        let recovered = resolver.resolve().unwrap();
+        assert_eq!(recovered.client.candidates()[0].1.model, "model-v3");
+        assert_eq!(recovered.base.instructions.as_deref(), Some("recovered"));
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
     }
 }
