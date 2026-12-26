@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 use crate::config::Provider;
 
@@ -424,7 +425,7 @@ impl Completion {
     }
     pub fn tokens_per_sec(&self) -> Option<f64> {
         (self.latency_ms > 0 && self.usage.completion_tokens > 0)
-            .then(|| self.usage.completion_tokens as f64 * 1000.0 / self.latency_ms as f64)
+            .then_some(self.usage.completion_tokens as f64 * 1000.0 / self.latency_ms as f64)
     }
 }
 
@@ -580,8 +581,87 @@ impl Ledger {
     }
 }
 
-/// Default duration to skip a provider after a transport failure.
+/// Default duration to keep a provider circuit open after transport failures.
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Consecutive transport failures required to trip a `Closed` circuit to `Open`
+/// when a healthy fallback candidate is available.
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 2;
+
+#[derive(Debug, Clone, Copy)]
+enum CircuitState {
+    Closed { consecutive_failures: u32 },
+    Open { until: Instant },
+    HalfOpen { probe_in_flight: bool },
+}
+
+struct CircuitTable {
+    states: Mutex<Vec<CircuitState>>,
+    notify: Vec<Notify>,
+}
+
+impl CircuitTable {
+    fn new(len: usize) -> Self {
+        Self {
+            states: Mutex::new(vec![
+                CircuitState::Closed {
+                    consecutive_failures: 0
+                };
+                len
+            ]),
+            notify: (0..len).map(|_| Notify::new()).collect(),
+        }
+    }
+}
+
+/// RAII guard for a `HalfOpen` recovery probe permit.
+///
+/// Clearing `probe_in_flight` on drop guarantees that cancelled or dropped
+/// futures never strand a provider in `HalfOpen`.
+struct ProbeGuard {
+    circuits: Option<Arc<CircuitTable>>,
+    idx: usize,
+}
+
+impl ProbeGuard {
+    fn none() -> Self {
+        Self {
+            circuits: None,
+            idx: 0,
+        }
+    }
+
+    fn probe(circuits: Arc<CircuitTable>, idx: usize) -> Self {
+        Self {
+            circuits: Some(circuits),
+            idx,
+        }
+    }
+
+    fn is_probe(&self) -> bool {
+        self.circuits.is_some()
+    }
+
+    fn disarm(&mut self) {
+        self.circuits = None;
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(circuits) = self.circuits.take() {
+            let mut states = circuits.states.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(CircuitState::HalfOpen { probe_in_flight }) = states.get_mut(self.idx) {
+                *probe_in_flight = false;
+            }
+        }
+    }
+}
+
+enum AcquireOutcome {
+    Skip,
+    Attempt(ProbeGuard),
+}
 
 /// Default duration to retain learned provider capability downgrades.
 pub const DEFAULT_CAPABILITY_TTL: Duration = Duration::from_secs(300);
@@ -628,7 +708,7 @@ pub struct Client {
     profile: Option<String>,
     pub cooldown: Duration,
     pub capability_ttl: Duration,
-    cooldowns: Arc<Mutex<Vec<Option<Instant>>>>,
+    circuits: Arc<CircuitTable>,
     logger: Option<Arc<crate::logs::RequestLogger>>,
     cache: Option<Arc<crate::cache::ResponseCache>>,
     pub verbose: bool,
@@ -996,14 +1076,27 @@ impl Client {
         (Arc::from(keys), Arc::from(secrets))
     }
 
-    pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
-        let http = reqwest::Client::builder()
+    /// Build the default pooled HTTP client used by [`Client::new`].
+    pub fn default_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .user_agent(concat!("mercury-cli/", env!("CARGO_PKG_VERSION")))
             .build()
-            .expect("building HTTP client");
+            .expect("building HTTP client")
+    }
+
+    pub fn new(candidates: Vec<(String, Provider)>, ledger: Arc<Ledger>) -> Self {
+        Self::new_with_http(Self::default_http_client(), candidates, ledger)
+    }
+
+    /// Build a client reusing an existing pooled `reqwest::Client`.
+    pub fn new_with_http(
+        http: reqwest::Client,
+        candidates: Vec<(String, Provider)>,
+        ledger: Arc<Ledger>,
+    ) -> Self {
         let (candidate_keys, candidate_secrets) = Self::resolve_candidate_keys(&candidates);
-        let cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
+        let circuits = Arc::new(CircuitTable::new(candidates.len()));
         let structured_cooldowns = Arc::new(Mutex::new(vec![None; candidates.len()]));
         let capabilities = Arc::new(Mutex::new(HashMap::new()));
         Self {
@@ -1018,7 +1111,7 @@ impl Client {
             profile: None,
             cooldown: DEFAULT_COOLDOWN,
             capability_ttl: DEFAULT_CAPABILITY_TTL,
-            cooldowns,
+            circuits,
             logger: None,
             cache: None,
             verbose: false,
@@ -1250,7 +1343,7 @@ impl Client {
             profile: self.profile.clone(),
             cooldown: self.cooldown,
             capability_ttl: self.capability_ttl,
-            cooldowns: self.cooldowns.clone(),
+            circuits: self.circuits.clone(),
             logger: self.logger.clone(),
             cache: self.cache.clone(),
             verbose: self.verbose,
@@ -1462,48 +1555,253 @@ impl Client {
         );
     }
 
-    fn cooldown_skip_mask(&self, structured: bool) -> Vec<bool> {
-        if self.candidates.len() <= 1 {
+    fn structured_cooling_flags(&self, structured: bool, now: Instant) -> Vec<bool> {
+        if !structured {
             return vec![false; self.candidates.len()];
         }
+        let slots = self
+            .structured_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .map(|until| until.is_some_and(|t| t > now))
+            .collect()
+    }
+
+    fn is_available(state: CircuitState, now: Instant) -> bool {
+        match state {
+            CircuitState::Closed { .. } => true,
+            CircuitState::Open { until } => until <= now,
+            CircuitState::HalfOpen { probe_in_flight } => !probe_in_flight,
+        }
+    }
+
+    fn is_available_for(state: CircuitState, structured_cooling: bool, now: Instant) -> bool {
+        !structured_cooling && Self::is_available(state, now)
+    }
+
+    fn has_healthy_fallback(states: &[CircuitState], exclude_idx: usize, now: Instant) -> bool {
+        states
+            .iter()
+            .enumerate()
+            .any(|(j, &st)| j != exclude_idx && Self::is_available(st, now))
+    }
+
+    fn has_healthy_fallback_for(
+        states: &[CircuitState],
+        structured_cooling: &[bool],
+        exclude_idx: usize,
+        now: Instant,
+    ) -> bool {
+        states.iter().enumerate().any(|(j, &st)| {
+            j != exclude_idx
+                && Self::is_available_for(
+                    st,
+                    structured_cooling.get(j).copied().unwrap_or(false),
+                    now,
+                )
+        })
+    }
+
+    fn has_healthy_after_for(
+        states: &[CircuitState],
+        structured_cooling: &[bool],
+        idx: usize,
+        now: Instant,
+    ) -> bool {
+        states.get(idx + 1..).is_some_and(|rest| {
+            rest.iter().enumerate().any(|(offset, &st)| {
+                Self::is_available_for(
+                    st,
+                    structured_cooling
+                        .get(idx + 1 + offset)
+                        .copied()
+                        .unwrap_or(false),
+                    now,
+                )
+            })
+        })
+    }
+
+    fn next_fallback_candidate(&self, idx: usize, structured: bool) -> Option<&str> {
         let now = Instant::now();
-        let mut flags: Vec<bool> = {
-            let slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-            slots
-                .iter()
-                .map(|until| until.is_some_and(|t| t > now))
-                .collect()
+        let structured_cooling = self.structured_cooling_flags(structured, now);
+        let states = self
+            .circuits
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.candidates[idx + 1..]
+            .iter()
+            .enumerate()
+            .find(|(offset, _)| {
+                let next_idx = idx + 1 + offset;
+                let sc = structured_cooling.get(next_idx).copied().unwrap_or(false);
+                states.get(next_idx).is_none_or(|&st| {
+                    Self::is_available_for(st, sc, now)
+                        || !Self::has_healthy_fallback_for(
+                            &states,
+                            &structured_cooling,
+                            next_idx,
+                            now,
+                        )
+                })
+            })
+            .map(|(_, (n, _))| n.as_str())
+    }
+
+    fn acquire_candidate(
+        &self,
+        idx: usize,
+        has_attempted: bool,
+        structured: bool,
+    ) -> AcquireOutcome {
+        if self.candidates.len() <= 1 {
+            return AcquireOutcome::Attempt(ProbeGuard::none());
+        }
+        let now = Instant::now();
+        let structured_cooling = self.structured_cooling_flags(structured, now);
+        let mut states = self
+            .circuits
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(&state) = states.get(idx) else {
+            return AcquireOutcome::Attempt(ProbeGuard::none());
         };
-        if structured {
-            let slots = self
-                .structured_cooldowns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (flag, until) in flags.iter_mut().zip(slots.iter()) {
-                if until.is_some_and(|t| t > now) {
-                    *flag = true;
+        if structured_cooling.get(idx).copied().unwrap_or(false) {
+            let can_skip = Self::has_healthy_fallback_for(&states, &structured_cooling, idx, now)
+                && (Self::has_healthy_after_for(&states, &structured_cooling, idx, now)
+                    || has_attempted);
+            return if can_skip {
+                AcquireOutcome::Skip
+            } else {
+                AcquireOutcome::Attempt(ProbeGuard::none())
+            };
+        }
+        match state {
+            CircuitState::Closed { .. } => AcquireOutcome::Attempt(ProbeGuard::none()),
+            CircuitState::Open { until } if until <= now => {
+                states[idx] = CircuitState::HalfOpen {
+                    probe_in_flight: true,
+                };
+                AcquireOutcome::Attempt(ProbeGuard::probe(self.circuits.clone(), idx))
+            }
+            CircuitState::HalfOpen {
+                probe_in_flight: false,
+            } => {
+                states[idx] = CircuitState::HalfOpen {
+                    probe_in_flight: true,
+                };
+                AcquireOutcome::Attempt(ProbeGuard::probe(self.circuits.clone(), idx))
+            }
+            CircuitState::Open { .. }
+            | CircuitState::HalfOpen {
+                probe_in_flight: true,
+            } => {
+                let can_skip =
+                    Self::has_healthy_fallback_for(&states, &structured_cooling, idx, now)
+                        && (Self::has_healthy_after_for(&states, &structured_cooling, idx, now)
+                            || has_attempted);
+                if can_skip {
+                    AcquireOutcome::Skip
+                } else {
+                    AcquireOutcome::Attempt(ProbeGuard::none())
                 }
             }
         }
-        if flags.iter().all(|&s| s) {
-            vec![false; self.candidates.len()]
-        } else {
-            flags
+    }
+
+    fn should_abort_retry(&self, idx: usize) -> bool {
+        if self.candidates.len() <= 1 {
+            return false;
+        }
+        let now = Instant::now();
+        let states = self
+            .circuits
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let is_open = matches!(states.get(idx), Some(CircuitState::Open { until }) if *until > now);
+        is_open && Self::has_healthy_fallback(&states, idx, now)
+    }
+
+    fn record_attempt_failure(&self, idx: usize) {
+        if self.candidates.len() <= 1 {
+            return;
+        }
+        let now = Instant::now();
+        let should_notify = {
+            let mut states = self
+                .circuits
+                .states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let has_fallback = Self::has_healthy_fallback(&states, idx, now);
+            match states.get_mut(idx) {
+                Some(CircuitState::Closed {
+                    consecutive_failures,
+                }) => {
+                    *consecutive_failures = consecutive_failures.saturating_add(1);
+                    if *consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD && has_fallback {
+                        states[idx] = CircuitState::Open {
+                            until: now + self.cooldown,
+                        };
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        if should_notify {
+            if let Some(notify) = self.circuits.notify.get(idx) {
+                notify.notify_waiters();
+            }
         }
     }
 
-    fn record_cooldown(&self, idx: usize) {
-        let until = Instant::now() + self.cooldown;
-        let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.get_mut(idx) {
-            *slot = Some(until);
+    fn open_circuit(&self, idx: usize) {
+        if self.candidates.len() <= 1 {
+            return;
+        }
+        let now = Instant::now();
+        let should_notify = {
+            let mut states = self
+                .circuits
+                .states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match states.get(idx).copied() {
+                Some(CircuitState::Open { until }) if until > now => false,
+                Some(_) => {
+                    states[idx] = CircuitState::Open {
+                        until: now + self.cooldown,
+                    };
+                    true
+                }
+                None => false,
+            }
+        };
+        if should_notify {
+            if let Some(notify) = self.circuits.notify.get(idx) {
+                notify.notify_waiters();
+            }
         }
     }
 
-    fn clear_cooldown(&self, idx: usize) {
-        let mut slots = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.get_mut(idx) {
-            *slot = None;
+    fn record_success(&self, idx: usize) {
+        let mut states = self
+            .circuits
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = states.get_mut(idx) {
+            *slot = CircuitState::Closed {
+                consecutive_failures: 0,
+            };
         }
     }
 
@@ -1561,22 +1859,27 @@ impl Client {
         let started = Instant::now();
         self.check_shutdown()?;
         let structured = opts.response_format.is_some();
-        let skip = self.cooldown_skip_mask(structured);
         let mut passed_over: Vec<String> = Vec::new();
         let mut failed: Vec<(String, ProviderError)> = Vec::new();
         let mut last_attempt: Option<(String, String, bool)> = None;
         for (idx, (name, provider)) in self.candidates.iter().enumerate() {
             self.check_shutdown()?;
-            if skip[idx] {
-                self.trace(format_args!("skipping provider `{name}` (cooling down)"));
-                passed_over.push(name.clone());
-                continue;
-            }
+            let mut guard = match self.acquire_candidate(idx, !failed.is_empty(), structured) {
+                AcquireOutcome::Skip => {
+                    self.trace(format_args!("skipping provider `{name}` (cooling down)"));
+                    passed_over.push(name.clone());
+                    continue;
+                }
+                AcquireOutcome::Attempt(g) => g,
+            };
+            let is_probe = guard.is_probe();
             last_attempt = Some((name.clone(), provider.model.clone(), provider.diffusion));
+            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let cache_key = self.cache.as_ref().map(|cache| {
-                cache.key_for(
+                cache.key_for_with_api_key(
                     name,
                     provider,
+                    api_key,
                     messages,
                     opts,
                     self.profile.as_deref(),
@@ -1595,7 +1898,8 @@ impl Client {
                         entry.model,
                         &key[..12.min(key.len())]
                     ));
-                    self.clear_cooldown(idx);
+                    guard.disarm();
+                    self.record_success(idx);
                     if structured {
                         self.clear_structured_cooldown(idx);
                     }
@@ -1639,7 +1943,6 @@ impl Client {
                     continue;
                 }
             };
-            let api_key = self.candidate_keys.get(idx).and_then(Option::as_deref);
             let mut emitted = false;
             let result = match sink.as_deref_mut() {
                 Some(outer) => {
@@ -1663,6 +1966,8 @@ impl Client {
                         emitted: &mut emitted,
                     };
                     self.chat_one(
+                        idx,
+                        is_probe,
                         name,
                         provider,
                         api_key,
@@ -1674,13 +1979,24 @@ impl Client {
                     .await
                 }
                 None => {
-                    self.chat_one(name, provider, api_key, messages, opts, reservation, None)
-                        .await
+                    self.chat_one(
+                        idx,
+                        is_probe,
+                        name,
+                        provider,
+                        api_key,
+                        messages,
+                        opts,
+                        reservation,
+                        None,
+                    )
+                    .await
                 }
             };
             match result {
                 Ok(mut c) => {
-                    self.clear_cooldown(idx);
+                    guard.disarm();
+                    self.record_success(idx);
                     if structured {
                         self.clear_structured_cooldown(idx);
                     }
@@ -1705,16 +2021,13 @@ impl Client {
                         outer.reset();
                     }
                     if e.is_transport() {
-                        self.record_cooldown(idx);
+                        guard.disarm();
+                        self.open_circuit(idx);
                     } else if structured && e.is_structured_output_rejection() {
                         self.record_structured_cooldown(idx);
                     }
                     if self.verbose {
-                        let next = self.candidates[idx + 1..]
-                            .iter()
-                            .enumerate()
-                            .find(|(offset, _)| !skip[idx + 1 + offset])
-                            .map(|(_, (n, _))| n.as_str());
+                        let next = self.next_fallback_candidate(idx, structured);
                         let reason =
                             redact_secrets(e.to_string(), &provider_secrets(api_key, provider));
                         match next {
@@ -1746,7 +2059,7 @@ impl Client {
             }
         }
         let err = match failed.len() {
-            0 => unreachable!("at least one candidate provider is always attempted"),
+            0 => ProviderError::AllFailed { attempts: vec![] },
             1 => failed.pop().expect("one failure").1,
             _ => ProviderError::AllFailed { attempts: failed },
         };
@@ -1807,6 +2120,8 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     async fn chat_one(
         &self,
+        idx: usize,
+        is_probe: bool,
         name: &str,
         provider: &Provider,
         api_key: Option<&str>,
@@ -2019,20 +2334,39 @@ impl Client {
                     (err, wait)
                 }
             };
-            if attempt >= self.max_retries {
+            if is_probe {
+                return Err(err);
+            }
+            self.record_attempt_failure(idx);
+            if attempt >= self.max_retries || self.should_abort_retry(idx) {
                 return Err(err);
             }
             attempt += 1;
             let backoff = self.base_backoff_ms * 2u64.pow(attempt - 1);
             let jitter = rand::random_range(0..=backoff / 2 + 1);
             let delay = wait.unwrap_or(Duration::from_millis(backoff + jitter));
+            let notified = self.circuits.notify[idx].notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.should_abort_retry(idx) {
+                return Err(err);
+            }
             self.trace(format_args!(
                 "retrying `{name}` (attempt {attempt}/{}) after {}ms{}",
                 self.max_retries,
                 delay.as_millis(),
                 if wait.is_some() { " (Retry-After)" } else { "" }
             ));
-            self.or_shutdown(tokio::time::sleep(delay)).await?;
+            self.or_shutdown(async {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = &mut notified => {}
+                }
+            })
+            .await?;
+            if self.should_abort_retry(idx) {
+                return Err(err);
+            }
         }
     }
 
@@ -2293,16 +2627,13 @@ impl Client {
         let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
             provider: name.into(),
             base_url: crate::config::redact_url(&provider.base_url),
-            detail: redact_secret(
-                collapse_whitespace(&e.without_url().to_string()),
-                api_key.as_deref(),
-            ),
+            detail: redact_secrets(collapse_whitespace(&e.without_url().to_string()), &secrets),
         })?;
         let parsed: ModelsResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
                 provider: name.into(),
                 base_url: crate::config::redact_url(&provider.base_url),
-                detail: redact_secret(format!("invalid /models response: {e}"), api_key.as_deref()),
+                detail: redact_secrets(format!("invalid /models response: {e}"), &secrets),
             })?;
         let mut models: Vec<String> = parsed
             .data
@@ -2337,6 +2668,7 @@ struct ModelEntry {
 mod tests {
     use super::*;
     use crate::test_support::{ok_completion_body, stub_provider, MockServer};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn provider() -> Provider {
         let mut p = stub_provider("http://x/v1");
@@ -2869,6 +3201,361 @@ mod tests {
         assert_eq!(c.provider, "primary");
         assert!(c.fell_back_from.is_empty());
         assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 0);
+    }
+
+    struct ConcurrentStub {
+        url: String,
+        hits: Arc<AtomicU64>,
+    }
+
+    impl ConcurrentStub {
+        fn start_raw(
+            handler: impl Fn(u64) -> (u16, &'static str, String) + Send + Sync + 'static,
+        ) -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let hits = Arc::new(AtomicU64::new(0));
+            let hits_bg = hits.clone();
+            let handler = Arc::new(handler);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let hits_conn = hits_bg.clone();
+                    let handler_conn = handler.clone();
+                    std::thread::spawn(move || {
+                        let Ok(cloned) = stream.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        let mut len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        let _ = reader.read_exact(&mut body);
+                        let n = hits_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (status, content_type, text) = handler_conn(n);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                            text.len()
+                        );
+                    });
+                }
+            });
+            Self { url, hits }
+        }
+
+        fn start(handler: impl Fn(u64) -> (u16, Value) + Send + Sync + 'static) -> Self {
+            Self::start_raw(move |n| {
+                let (status, val) = handler(n);
+                (status, "application/json", val.to_string())
+            })
+        }
+
+        fn count(&self) -> u64 {
+            self.hits.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_chat_failover_bounds_primary_hits_and_aborts_backoff() {
+        let primary = ConcurrentStub::start(|_| (503, json!({"error": "unavailable"})));
+        let secondary = ConcurrentStub::start(|_| (200, ok_completion_body("from secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 2;
+        client.base_backoff_ms = 500;
+        client.cooldown = Duration::from_secs(30);
+
+        let started = Instant::now();
+        let tasks = (0..8).map(|_| {
+            let c = client.with_fresh_ledger();
+            async move {
+                c.chat(&[Message::user("hi")], &ChatOptions::default())
+                    .await
+                    .unwrap()
+            }
+        });
+        let results = futures::future::join_all(tasks).await;
+        let elapsed = started.elapsed();
+
+        for r in results {
+            assert_eq!(r.provider, "secondary");
+            assert_eq!(r.fell_back_from, vec!["primary"]);
+        }
+        assert!(
+            primary.count() >= 2 && primary.count() <= 8,
+            "expected 2..=8 primary hits, got {}",
+            primary.count()
+        );
+        assert_eq!(secondary.count(), 8);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected sleeping retries to abort immediately, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_chat_stream_failover_bounds_primary_hits_without_duplicate_deltas() {
+        let primary = ConcurrentStub::start(|_| (503, json!({"error": "unavailable"})));
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let secondary =
+            ConcurrentStub::start_raw(move |_| (200, "text/event-stream", sse_body.to_string()));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 2;
+        client.base_backoff_ms = 500;
+        client.cooldown = Duration::from_secs(30);
+
+        let started = Instant::now();
+        let tasks = (0..8).map(|_| {
+            let c = client.with_fresh_ledger();
+            async move {
+                let mut streamed = String::new();
+                let mut sink = |d: &str| streamed.push_str(d);
+                let comp = c
+                    .chat_stream(&[Message::user("hi")], &ChatOptions::default(), &mut sink)
+                    .await
+                    .unwrap();
+                (comp, streamed)
+            }
+        });
+        let results = futures::future::join_all(tasks).await;
+        let elapsed = started.elapsed();
+
+        for (comp, streamed) in results {
+            assert_eq!(comp.provider, "secondary");
+            assert_eq!(comp.fell_back_from, vec!["primary"]);
+            assert_eq!(comp.text, "hello world");
+            assert_eq!(streamed, "hello world");
+        }
+        assert!(
+            primary.count() >= 2 && primary.count() <= 8,
+            "expected 2..=8 primary hits, got {}",
+            primary.count()
+        );
+        assert_eq!(secondary.count(), 8);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected streaming retries to abort immediately, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_cooldown_expiry_sends_single_half_open_probe_at_concurrency_8() {
+        let primary = ConcurrentStub::start(|n| match n {
+            1 | 2 => (503, json!({"error": "down"})),
+            3 => {
+                // Hold the single HalfOpen probe briefly so all 7 siblings arrive concurrently.
+                std::thread::sleep(Duration::from_millis(40));
+                (503, json!({"error": "still down"}))
+            }
+            _ => (200, ok_completion_body("recovered")),
+        });
+        let secondary = ConcurrentStub::start(|_| (200, ok_completion_body("from secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 2;
+        client.base_backoff_ms = 5;
+        client.cooldown = Duration::from_millis(60);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // Trip primary circuit open with 2 consecutive failures.
+        let c1 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c1.provider, "secondary");
+        assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 1);
+
+        // Wait for cooldown expiry, then fire 8 concurrent requests.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let wave2 = futures::future::join_all((0..8).map(|_| {
+            let c = client.with_fresh_ledger();
+            async move {
+                c.chat(&[Message::user("hi")], &ChatOptions::default())
+                    .await
+                    .unwrap()
+            }
+        }))
+        .await;
+        for r in wave2 {
+            assert_eq!(r.provider, "secondary");
+            assert_eq!(r.fell_back_from, vec!["primary"]);
+        }
+        // Exactly 1 probe hit primary; the other 7 siblings routed directly to secondary.
+        assert_eq!(primary.count(), 3);
+        assert_eq!(secondary.count(), 9);
+
+        // After the re-opened cooldown expires, a successful probe closes the circuit.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let c3 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c3.provider, "primary");
+        assert!(c3.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 4);
+
+        let c4 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c4.provider, "primary");
+        assert!(c4.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 5);
+    }
+
+    #[tokio::test]
+    async fn cancelled_half_open_probe_releases_permit_for_subsequent_probe() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let primary = ConcurrentStub::start(move |n| match n {
+            1 => (503, json!({"error": "down"})),
+            2 => {
+                if let Some(sender) = tx.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                (503, json!({"error": "slow"}))
+            }
+            _ => (200, ok_completion_body("recovered")),
+        });
+        let secondary = ConcurrentStub::start(|_| (200, ok_completion_body("from secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 0;
+        client.cooldown = Duration::from_millis(40);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // Open primary circuit.
+        let c1 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c1.provider, "secondary");
+        assert_eq!(primary.count(), 1);
+
+        // Wait for cooldown to expire, then start a HalfOpen probe and cancel it mid-flight.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let probe_client = client.clone();
+        let probe_task = tokio::spawn(async move {
+            probe_client
+                .chat(&[Message::user("hi")], &ChatOptions::default())
+                .await
+        });
+        rx.await.unwrap();
+        assert_eq!(primary.count(), 2);
+
+        // While the probe is active, another caller skips primary and uses secondary.
+        let sibling = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(sibling.provider, "secondary");
+        assert_eq!(primary.count(), 2);
+
+        // Cancel the in-flight probe; its RAII guard must release the HalfOpen permit.
+        probe_task.abort();
+        let _ = probe_task.await;
+
+        // A subsequent call can now probe primary and recover it.
+        let recovered = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(recovered.provider, "primary");
+        assert!(recovered.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn single_provider_runs_all_max_retries() {
+        let primary = ConcurrentStub::start(|_| (503, json!({"error": "unavailable"})));
+
+        let mut client = Client::new(
+            vec![("primary".into(), cooldown_provider(&primary.url))],
+            Ledger::new(None),
+        );
+        client.max_retries = 2;
+        client.base_backoff_ms = 5;
+
+        let err = client
+            .chat(&[Message::user("hi")], &ChatOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Http { status: 503, .. }));
+        assert_eq!(primary.count(), 3);
+    }
+
+    #[tokio::test]
+    async fn single_transient_failure_retries_primary_without_opening_circuit() {
+        let primary = ConcurrentStub::start(|n| {
+            if n == 1 {
+                (503, json!({"error": "transient"}))
+            } else {
+                (200, ok_completion_body("from primary"))
+            }
+        });
+        let secondary = ConcurrentStub::start(|_| (200, ok_completion_body("from secondary")));
+
+        let mut client = Client::new(
+            vec![
+                ("primary".into(), cooldown_provider(&primary.url)),
+                ("secondary".into(), cooldown_provider(&secondary.url)),
+            ],
+            Ledger::new(None),
+        );
+        client.max_retries = 2;
+        client.base_backoff_ms = 5;
+        client.cooldown = Duration::from_secs(30);
+
+        let msgs = [Message::user("hi")];
+        let opts = ChatOptions::default();
+
+        // Single 503 stays below threshold=2, retries once on primary, and succeeds.
+        let c1 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c1.provider, "primary");
+        assert!(c1.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 2);
+        assert_eq!(secondary.count(), 0);
+
+        // Next call still uses primary directly (circuit was never opened).
+        let c2 = client.chat(&msgs, &opts).await.unwrap();
+        assert_eq!(c2.provider, "primary");
+        assert!(c2.fell_back_from.is_empty());
+        assert_eq!(primary.count(), 3);
         assert_eq!(secondary.count(), 0);
     }
 
@@ -4747,6 +5434,28 @@ mod tests {
         let pbad = stub_provider(&url_bad);
         let err_bad = client.list_models("pbad", &pbad).await.unwrap_err();
         assert!(matches!(err_bad, ProviderError::Malformed { .. }));
+
+        let (url_hdr_secret, _) =
+            start_models_server(200, r#"{"data":"x-custom-secret-hdr-9876"}"#);
+        let mut p_hdr = stub_provider(&url_hdr_secret);
+        p_hdr
+            .headers
+            .insert("X-API-Token".into(), "x-custom-secret-hdr-9876".into());
+        let err_hdr = client.list_models("phdr", &p_hdr).await.unwrap_err();
+        assert!(matches!(err_hdr, ProviderError::Malformed { .. }));
+        let err_hdr_msg = err_hdr.to_string();
+        assert!(
+            !err_hdr_msg.contains("x-custom-secret-hdr-9876"),
+            "custom secret header leaked in malformed /models error: {err_hdr_msg}"
+        );
+        assert!(
+            err_hdr_msg.contains("[REDACTED]"),
+            "expected [REDACTED] marker in malformed /models error: {err_hdr_msg}"
+        );
+        let info = crate::ErrorInfo::from_provider(&err_hdr);
+        assert_eq!(info.error_code, "malformed_response");
+        assert!(!info.retryable);
+        assert_eq!(info.http_status, None);
     }
 
     #[tokio::test]
@@ -4816,7 +5525,12 @@ mod tests {
         assert_eq!(slow_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(fallback_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
-            !client.cooldown_skip_mask(false)[0],
+            matches!(
+                client.circuits.states.lock().unwrap()[0],
+                CircuitState::Closed {
+                    consecutive_failures: 0
+                }
+            ),
             "cancellation must not record a provider cooldown"
         );
     }
@@ -4902,5 +5616,19 @@ mod tests {
         };
         assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
         assert!(started2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn chat_inner_with_empty_candidates_returns_all_failed_without_panicking() {
+        let client = Client::new(vec![], Ledger::new(None));
+        let msgs = vec![Message::user("hello")];
+        let err = client
+            .chat(&msgs, &ChatOptions::default())
+            .await
+            .expect_err("empty candidate list must return an error");
+        match err {
+            ProviderError::AllFailed { attempts } => assert!(attempts.is_empty()),
+            other => panic!("expected ProviderError::AllFailed with empty attempts, got {other:?}"),
+        }
     }
 }

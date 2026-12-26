@@ -1137,11 +1137,39 @@ fn for_each_line_forward<R: Read>(
     Ok(())
 }
 
+fn scan_forward_matching_with_parser<R, T, P, F, S>(
+    reader: R,
+    path: &Path,
+    mut parse: P,
+    mut matches: F,
+    mut on_match: S,
+) -> Result<ScanCounts>
+where
+    R: Read,
+    P: FnMut(&str) -> serde_json::Result<T>,
+    F: FnMut(&T) -> bool,
+    S: FnMut(T),
+{
+    let mut scan = ScanCounts::default();
+    for_each_line_forward(reader, path, |trimmed| match parse(trimmed) {
+        Ok(item) => {
+            scan.valid_entries += 1;
+            if matches(&item) {
+                on_match(item);
+            }
+        }
+        Err(_) => {
+            scan.skipped_lines += 1;
+        }
+    })?;
+    Ok(scan)
+}
+
 fn scan_forward_matching<R, T, F, S>(
     reader: R,
     path: &Path,
-    mut matches: F,
-    mut on_match: S,
+    matches: F,
+    on_match: S,
 ) -> Result<ScanCounts>
 where
     R: Read,
@@ -1149,21 +1177,13 @@ where
     F: FnMut(&T) -> bool,
     S: FnMut(T),
 {
-    let mut scan = ScanCounts::default();
-    for_each_line_forward(reader, path, |trimmed| {
-        match serde_json::from_str::<T>(trimmed) {
-            Ok(item) => {
-                scan.valid_entries += 1;
-                if matches(&item) {
-                    on_match(item);
-                }
-            }
-            Err(_) => {
-                scan.skipped_lines += 1;
-            }
-        }
-    })?;
-    Ok(scan)
+    scan_forward_matching_with_parser(
+        reader,
+        path,
+        |trimmed| serde_json::from_str::<T>(trimmed),
+        matches,
+        on_match,
+    )
 }
 
 /// Read lines backward from `file_len` in 64 KiB chunks.
@@ -1307,6 +1327,124 @@ where
     Ok(read_reverse_matching_seekable_with_counts(reader, file_len, path, filter, |_| true)?.0)
 }
 
+struct HeaderFields<'a> {
+    timestamp: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    status: LogStatus,
+    source: LogSource,
+}
+
+enum HeaderDecision {
+    Match,
+    Skip,
+    Stop,
+}
+
+struct ReverseHeaderMatcher<'a, 'b> {
+    filter: &'a LogFilter<'b>,
+    stop_cutoff: Option<i64>,
+    consecutive_old: usize,
+}
+
+impl<'a, 'b> ReverseHeaderMatcher<'a, 'b> {
+    fn new(filter: &'a LogFilter<'b>) -> Self {
+        Self {
+            filter,
+            stop_cutoff: filter
+                .since_ms
+                .map(|ms| ms.saturating_sub(OUT_OF_ORDER_GRACE_MS)),
+            consecutive_old: 0,
+        }
+    }
+
+    fn evaluate(&mut self, fields: HeaderFields<'_>) -> HeaderDecision {
+        let parsed_ts = if self.filter.since_ms.is_some() {
+            parse_utc_timestamp_ms(fields.timestamp)
+        } else {
+            None
+        };
+        if let (Some(stop_ms), Some(ts)) = (self.stop_cutoff, parsed_ts) {
+            if ts < stop_ms {
+                self.consecutive_old += 1;
+                if self.consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
+                    return HeaderDecision::Stop;
+                }
+            } else {
+                self.consecutive_old = 0;
+            }
+        }
+        if self.filter.matches_header_with_parsed_ts(
+            fields.provider,
+            fields.model,
+            fields.status,
+            fields.source,
+            parsed_ts,
+        ) {
+            HeaderDecision::Match
+        } else {
+            HeaderDecision::Skip
+        }
+    }
+}
+
+enum ReverseLineOutcome {
+    Skipped,
+    ValidNoMatch,
+    ValidMatch,
+    ValidStop,
+}
+
+fn scan_reverse_seekable<R, F>(
+    reader: &mut R,
+    file_len: u64,
+    path: &Path,
+    filter: &LogFilter<'_>,
+    mut on_line: F,
+) -> Result<ScanCounts>
+where
+    R: Read + Seek,
+    F: FnMut(&str, &mut ReverseHeaderMatcher<'_, '_>) -> ReverseLineOutcome,
+{
+    let mut scan = ScanCounts::default();
+    if filter.limit == Some(0) || file_len == 0 {
+        return Ok(scan);
+    }
+    let mut header_matcher = ReverseHeaderMatcher::new(filter);
+    let mut matched = 0usize;
+    for_each_line_reverse(reader, file_len, path, |line_bytes| {
+        let line = std::str::from_utf8(line_bytes)
+            .with_context(|| format!("reading line from {}", path.display()))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        match on_line(trimmed, &mut header_matcher) {
+            ReverseLineOutcome::Skipped => {
+                scan.skipped_lines += 1;
+            }
+            ReverseLineOutcome::ValidNoMatch => {
+                scan.valid_entries += 1;
+            }
+            ReverseLineOutcome::ValidMatch => {
+                scan.valid_entries += 1;
+                matched += 1;
+                if let Some(limit) = filter.limit {
+                    if matched >= limit {
+                        return Ok(false);
+                    }
+                }
+            }
+            ReverseLineOutcome::ValidStop => {
+                scan.valid_entries += 1;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(scan)
+}
+
 fn read_reverse_matching_seekable_with_counts<R, T, F>(
     reader: &mut R,
     file_len: u64,
@@ -1319,75 +1457,37 @@ where
     T: serde::de::DeserializeOwned,
     F: Fn(&T) -> bool,
 {
-    let mut scan = ScanCounts::default();
-    if filter.limit == Some(0) || file_len == 0 {
-        return Ok((Vec::new(), scan));
-    }
-    let stop_cutoff = filter
-        .since_ms
-        .map(|ms| ms.saturating_sub(OUT_OF_ORDER_GRACE_MS));
     let use_header_prefilter = filter.has_header_filter();
-    let mut consecutive_old = 0usize;
     let mut collected = match filter.limit {
-        Some(limit) => Vec::with_capacity(limit.min(1024)),
-        None => Vec::new(),
+        Some(0) => Vec::new(),
+        Some(limit) if file_len > 0 => Vec::with_capacity(limit.min(1024)),
+        _ => Vec::new(),
     };
-    for_each_line_reverse(reader, file_len, path, |line_bytes| {
-        let line = std::str::from_utf8(line_bytes)
-            .with_context(|| format!("reading line from {}", path.display()))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
+    let scan = scan_reverse_seekable(reader, file_len, path, filter, |trimmed, header_matcher| {
         if use_header_prefilter {
             let Ok(header) = parse_log_line_header(trimmed) else {
-                scan.skipped_lines += 1;
-                return Ok(true);
+                return ReverseLineOutcome::Skipped;
             };
-            let parsed_ts = if filter.since_ms.is_some() {
-                parse_utc_timestamp_ms(header.timestamp.as_ref())
-            } else {
-                None
-            };
-            if let (Some(stop_ms), Some(ts)) = (stop_cutoff, parsed_ts) {
-                if ts < stop_ms {
-                    consecutive_old += 1;
-                    if consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
-                        scan.valid_entries += 1;
-                        return Ok(false);
-                    }
-                } else {
-                    consecutive_old = 0;
-                }
-            }
-            if !filter.matches_header_with_parsed_ts(
-                header.provider.as_ref(),
-                header.model.as_ref(),
-                header.status,
-                header.source,
-                parsed_ts,
-            ) {
-                scan.valid_entries += 1;
-                return Ok(true);
+            match header_matcher.evaluate(HeaderFields {
+                timestamp: header.timestamp.as_ref(),
+                provider: header.provider.as_ref(),
+                model: header.model.as_ref(),
+                status: header.status,
+                source: header.source,
+            }) {
+                HeaderDecision::Stop => return ReverseLineOutcome::ValidStop,
+                HeaderDecision::Skip => return ReverseLineOutcome::ValidNoMatch,
+                HeaderDecision::Match => {}
             }
         }
         match serde_json::from_str::<T>(trimmed) {
-            Ok(item) => {
-                scan.valid_entries += 1;
-                if matches(&item) {
-                    collected.push(item);
-                    if let Some(limit) = filter.limit {
-                        if collected.len() >= limit {
-                            return Ok(false);
-                        }
-                    }
-                }
+            Ok(item) if matches(&item) => {
+                collected.push(item);
+                ReverseLineOutcome::ValidMatch
             }
-            Err(_) => {
-                scan.skipped_lines += 1;
-            }
+            Ok(_) => ReverseLineOutcome::ValidNoMatch,
+            Err(_) => ReverseLineOutcome::Skipped,
         }
-        Ok(true)
     })?;
     collected.reverse();
     Ok((collected, scan))
@@ -1403,58 +1503,24 @@ where
     R: Read + Seek,
 {
     let mut collector = StatsCollector::default();
-    let mut scan = ScanCounts::default();
-    if filter.limit == Some(0) || file_len == 0 {
-        return Ok((collector.finish(), scan));
-    }
-    let stop_cutoff = filter
-        .since_ms
-        .map(|ms| ms.saturating_sub(OUT_OF_ORDER_GRACE_MS));
-    let mut consecutive_old = 0usize;
-    let mut matched = 0usize;
-    for_each_line_reverse(reader, file_len, path, |line_bytes| {
-        let line = std::str::from_utf8(line_bytes)
-            .with_context(|| format!("reading line from {}", path.display()))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
+    let scan = scan_reverse_seekable(reader, file_len, path, filter, |trimmed, header_matcher| {
         let Ok(row) = parse_stats_row(trimmed) else {
-            scan.skipped_lines += 1;
-            return Ok(true);
+            return ReverseLineOutcome::Skipped;
         };
-        scan.valid_entries += 1;
-        let parsed_ts = if filter.since_ms.is_some() {
-            parse_utc_timestamp_ms(&row.timestamp)
-        } else {
-            None
-        };
-        if let (Some(stop_ms), Some(ts)) = (stop_cutoff, parsed_ts) {
-            if ts < stop_ms {
-                consecutive_old += 1;
-                if consecutive_old >= CONSECUTIVE_OLD_STOP_THRESHOLD {
-                    return Ok(false);
-                }
-            } else {
-                consecutive_old = 0;
+        match header_matcher.evaluate(HeaderFields {
+            timestamp: &row.timestamp,
+            provider: &row.provider,
+            model: &row.model,
+            status: row.status,
+            source: row.source,
+        }) {
+            HeaderDecision::Stop => ReverseLineOutcome::ValidStop,
+            HeaderDecision::Skip => ReverseLineOutcome::ValidNoMatch,
+            HeaderDecision::Match => {
+                collector.add_row(&row);
+                ReverseLineOutcome::ValidMatch
             }
         }
-        if filter.matches_header_with_parsed_ts(
-            &row.provider,
-            &row.model,
-            row.status,
-            row.source,
-            parsed_ts,
-        ) {
-            collector.add_row(&row);
-            matched += 1;
-            if let Some(limit) = filter.limit {
-                if matched >= limit {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
     })?;
     Ok((collector.finish(), scan))
 }
@@ -1558,81 +1624,51 @@ pub fn query_stats_with_diagnostics(
     }
 
     let Some(mut file) = open_log_file_optional(path)? else {
-        return Ok(LogQueryResult {
-            data: StatsCollector::default().finish(),
-            exists: false,
-            total_entries: 0,
-            skipped_lines: 0,
-        });
+        return Ok(LogQueryResult::missing(StatsCollector::default().finish()));
     };
     if filter.limit == Some(0) {
-        return Ok(LogQueryResult {
-            data: StatsCollector::default().finish(),
-            exists: true,
-            total_entries: 0,
-            skipped_lines: 0,
-        });
+        return Ok(LogQueryResult::from_scan(
+            StatsCollector::default().finish(),
+            ScanCounts::default(),
+        ));
     }
     if filter.limit.is_some() || filter.since_ms.is_some() {
         if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
             let (data, scan) =
                 read_reverse_stats_seekable_with_counts(&mut file, file_len, path, filter)?;
-            return Ok(LogQueryResult {
-                data,
-                exists: true,
-                total_entries: scan.valid_entries,
-                skipped_lines: scan.skipped_lines,
-            });
+            return Ok(LogQueryResult::from_scan(data, scan));
         }
         // Fallback for non-seekable paths (e.g. FIFOs/streams) with a row cap.
         if let Some(limit) = filter.limit {
-            let mut scan = ScanCounts::default();
             let mut ring: VecDeque<StatsRow> = VecDeque::with_capacity(limit.min(1024));
-            for_each_line_forward(file, path, |trimmed| match parse_stats_row(trimmed) {
-                Ok(row) => {
-                    scan.valid_entries += 1;
-                    if filter.matches_stats_row(&row) {
-                        if ring.len() == limit {
-                            ring.pop_front();
-                        }
-                        ring.push_back(row);
+            let scan = scan_forward_matching_with_parser(
+                file,
+                path,
+                parse_stats_row,
+                |row| filter.matches_stats_row(row),
+                |row| {
+                    if ring.len() == limit {
+                        ring.pop_front();
                     }
-                }
-                Err(_) => {
-                    scan.skipped_lines += 1;
-                }
-            })?;
+                    ring.push_back(row);
+                },
+            )?;
             let mut collector = StatsCollector::default();
             for row in &ring {
                 collector.add_row(row);
             }
-            return Ok(LogQueryResult {
-                data: collector.finish(),
-                exists: true,
-                total_entries: scan.valid_entries,
-                skipped_lines: scan.skipped_lines,
-            });
+            return Ok(LogQueryResult::from_scan(collector.finish(), scan));
         }
     }
     let mut collector = StatsCollector::default();
-    let mut scan = ScanCounts::default();
-    for_each_line_forward(file, path, |trimmed| match parse_stats_row(trimmed) {
-        Ok(row) => {
-            scan.valid_entries += 1;
-            if filter.matches_stats_row(&row) {
-                collector.add_row(&row);
-            }
-        }
-        Err(_) => {
-            scan.skipped_lines += 1;
-        }
-    })?;
-    Ok(LogQueryResult {
-        data: collector.finish(),
-        exists: true,
-        total_entries: scan.valid_entries,
-        skipped_lines: scan.skipped_lines,
-    })
+    let scan = scan_forward_matching_with_parser(
+        file,
+        path,
+        parse_stats_row,
+        |row| filter.matches_stats_row(row),
+        |row| collector.add_row(&row),
+    )?;
+    Ok(LogQueryResult::from_scan(collector.finish(), scan))
 }
 
 /// Stream and aggregate log statistics directly from `path` without materializing
