@@ -1364,11 +1364,7 @@ pub struct ProgressEvent {
 /// Poll futures with `buffer_unordered` up to `concurrency.max(1)` in-flight
 /// slots and restore results to their exact input order before returning.
 /// Unlike `buffered`, a slow early job doesn't stop later slots from refilling.
-pub(crate) async fn run_unordered_in_order<I, T, Fut, F>(
-    items: I,
-    concurrency: usize,
-    f: F,
-) -> Vec<T>
+pub async fn run_unordered_in_order<I, T, Fut, F>(items: I, concurrency: usize, f: F) -> Vec<T>
 where
     I: IntoIterator,
     F: FnMut(I::Item) -> Fut,
