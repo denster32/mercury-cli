@@ -249,6 +249,7 @@ pub async fn run_repl<R: AsyncBufRead + Unpin, WOut: Write + Send, WErr: Write>(
                     provider: r.meta.provider.clone(),
                     model: r.meta.model.clone(),
                     system: sent_system,
+                    user_system: active_system.clone(),
                     user: sent_user,
                     assistant: r.output.clone(),
                 };

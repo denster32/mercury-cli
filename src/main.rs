@@ -371,6 +371,14 @@ enum Command {
         #[arg(short = 'y', long, visible_alias = "yes")]
         non_interactive: bool,
     },
+    /// Inspect, delete, locate, or clear saved `mercury gen` conversations.
+    Conversations {
+        #[command(subcommand)]
+        action: Option<ConversationsAction>,
+        /// Maximum number of most recent conversations to show (default: 20).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
     /// Inspect, filter, summarize, or clear the JSONL request log.
     Logs {
         #[command(subcommand)]
@@ -448,6 +456,30 @@ enum KeysAction {
         name: String,
     },
     /// Print the resolved key store file path and whether it exists.
+    Path,
+}
+
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
+enum ConversationsAction {
+    /// List saved `mercury gen` conversations newest first (default).
+    List {
+        /// Maximum number of most recent conversations to show (default: 20).
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+    /// Show all turns in a saved conversation thread.
+    Show {
+        /// Conversation ID to inspect.
+        id: String,
+    },
+    /// Delete all turns for a saved conversation thread.
+    Delete {
+        /// Conversation ID to delete.
+        id: String,
+    },
+    /// Remove the conversations store file.
+    Clear,
+    /// Print the resolved conversations store file path and whether it exists.
     Path,
 }
 
@@ -1507,6 +1539,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         ..CommandCapabilities::NONE
     },
     CommandCapabilities {
+        name: "conversations",
+        json: true,
+        ..CommandCapabilities::NONE
+    },
+    CommandCapabilities {
         name: "logs",
         provider: true,
         model: true,
@@ -1560,6 +1597,7 @@ impl Command {
             Command::Models { .. } => "models",
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
+            Command::Conversations { .. } => "conversations",
             Command::Logs { .. } => "logs",
             Command::Keys { .. } => "keys",
             Command::Cache { .. } => "cache",
@@ -1808,6 +1846,7 @@ struct ResolvedConversationState {
     resume_cid: Option<String>,
     history: Vec<Message>,
     prior_system: Option<String>,
+    prior_user_system: Option<String>,
 }
 
 async fn resolve_conversation_state(
@@ -1841,9 +1880,14 @@ async fn resolve_conversation_state(
     } else {
         None
     };
-    let (resume_cid, history, prior_system) = match resolved_conv {
-        Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
-        None => (None, Vec::new(), None),
+    let (resume_cid, history, prior_system, prior_user_system) = match resolved_conv {
+        Some(conv) => (
+            Some(conv.conversation_id),
+            conv.history,
+            conv.last_system,
+            conv.last_user_system,
+        ),
+        None => (None, Vec::new(), None, None),
     };
     Ok(ResolvedConversationState {
         save_history,
@@ -1851,6 +1895,7 @@ async fn resolve_conversation_state(
         resume_cid,
         history,
         prior_system,
+        prior_user_system,
     })
 }
 
@@ -1918,6 +1963,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
+        Command::Conversations { action, limit } => {
+            return run_conversations(action, limit, cli.global.json).await;
+        }
         Command::Undo {
             force,
             list,
@@ -2072,20 +2120,27 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 }
             }
             let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
-            let (resume_cid, history, prior_system) =
-                (conv.resume_cid, conv.history, conv.prior_system);
+            let (resume_cid, history, prior_system, prior_user_system) = (
+                conv.resume_cid,
+                conv.history,
+                conv.prior_system,
+                conv.prior_user_system,
+            );
             let save_history = conv.save_history;
             let conversations_path = conv.conversations_path;
             let instructions = (!no_instructions)
                 .then(|| ctx.cfg.instructions.clone())
                 .flatten();
             let effective_system_arg = system.or_else(|| {
-                if !no_instructions && instructions.is_none() {
-                    prior_system
-                } else {
-                    None
-                }
+                prior_user_system.or_else(|| {
+                    if !no_instructions && instructions.is_none() {
+                        prior_system
+                    } else {
+                        None
+                    }
+                })
             });
+            let saved_user_system = effective_system_arg.clone();
             let client = ctx.client()?;
             let req = GenRequest {
                 prompt,
@@ -2177,18 +2232,21 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             }
             let saved_cid = if save_history && !r.truncated && !r.output.trim().is_empty() {
                 if let Some(conv_path) = conversations_path.as_deref() {
-                    let secrets: Vec<String> = ctx
-                        .cfg
-                        .providers
-                        .values()
-                        .flat_map(|p| p.secret_values())
-                        .collect();
+                    let mut secrets: Vec<String> = Vec::new();
+                    for p in ctx.cfg.providers.values() {
+                        for secret in p.secret_values() {
+                            if !secrets.contains(&secret) {
+                                secrets.push(secret);
+                            }
+                        }
+                    }
                     let turn = ConversationTurn {
                         conversation_id: resume_cid.unwrap_or_default(),
                         timestamp: logs::now_utc_iso(),
                         provider: r.meta.provider.clone(),
                         model: r.meta.model.clone(),
                         system: sent_system,
+                        user_system: saved_user_system,
                         user: sent_user,
                         assistant: r.output.clone(),
                     };
@@ -2276,11 +2334,13 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 .then(|| ctx.cfg.instructions.clone())
                 .flatten();
             let initial_system = system.clone().or_else(|| {
-                if !no_instructions && instructions.is_none() {
-                    conv.prior_system
-                } else {
-                    None
-                }
+                conv.prior_user_system.or_else(|| {
+                    if !no_instructions && instructions.is_none() {
+                        conv.prior_system
+                    } else {
+                        None
+                    }
+                })
             });
             let initial_context = ops::read_context_with_options(
                 &context,
@@ -2777,7 +2837,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         ),
         Command::Keys { action } => run_keys(&ctx, action).await,
         Command::Cache { action } => run_cache(&ctx, action),
-        Command::Init { .. } | Command::Undo { .. } | Command::Completions { .. } => {
+        Command::Init { .. }
+        | Command::Conversations { .. }
+        | Command::Undo { .. }
+        | Command::Completions { .. } => {
             unreachable!("handled before config load")
         }
     }
@@ -4269,6 +4332,157 @@ struct LogsRunArgs<'a> {
     stats: bool,
 }
 
+async fn run_conversations(
+    action: Option<ConversationsAction>,
+    top_limit: Option<usize>,
+    json_out: bool,
+) -> Result<u8> {
+    let path = config::resolve_conversations_path()?.context(
+        "cannot resolve conversation store path (set MERCURY_CONVERSATIONS_FILE, XDG_STATE_HOME, or HOME)",
+    )?;
+    let store_path = conversations::store_dir(&path);
+    let action = action.unwrap_or(ConversationsAction::List { limit: None });
+    match action {
+        ConversationsAction::Path => {
+            let exists = conversations::store_exists(&path);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": store_path.display().to_string(),
+                        "exists": exists,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{}  ({})",
+                    store_path.display(),
+                    if exists { "exists" } else { "missing" }
+                );
+            }
+        }
+        ConversationsAction::Clear => {
+            let cleared = conversations::clear_conversations(&path).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": store_path.display().to_string(),
+                        "cleared": cleared,
+                    }))?
+                );
+            } else if cleared {
+                println!("cleared {}", store_path.display());
+            } else {
+                println!("no conversations store at {}", store_path.display());
+            }
+        }
+        ConversationsAction::List { limit } => {
+            let effective_limit = limit
+                .or(top_limit)
+                .unwrap_or(conversations::DEFAULT_LIST_LIMIT);
+            let exists = conversations::store_exists(&path);
+            let turns = conversations::load_turns(&path)?;
+            let (total_conversations, summaries) =
+                conversations::summarize_conversations(&turns, effective_limit);
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": store_path.display().to_string(),
+                        "exists": exists,
+                        "total_conversations": total_conversations,
+                        "conversations": summaries,
+                    }))?
+                );
+            } else if summaries.is_empty() {
+                println!("no saved conversations ({})", store_path.display());
+            } else {
+                let id_w = summaries
+                    .iter()
+                    .map(|s| s.conversation_id.len())
+                    .max()
+                    .unwrap_or(8)
+                    .max(8);
+                let pm_w = summaries
+                    .iter()
+                    .map(|s| s.provider.len() + 1 + s.model.len())
+                    .max()
+                    .unwrap_or(10);
+                for s in &summaries {
+                    let turns_label = if s.turns == 1 {
+                        "1 turn".to_string()
+                    } else {
+                        format!("{} turns", s.turns)
+                    };
+                    let pm = format!("{}/{}", s.provider, s.model);
+                    println!(
+                        "{:<id_w$}  {:>8}  {}  {:<pm_w$}  {}",
+                        s.conversation_id, turns_label, s.timestamp, pm, s.preview
+                    );
+                }
+            }
+        }
+        ConversationsAction::Show { id } => {
+            let (cid, turns) = conversations::get_conversation_turns(&path, &id)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": store_path.display().to_string(),
+                        "conversation_id": cid,
+                        "turns": turns,
+                    }))?
+                );
+            } else {
+                for (idx, turn) in turns.iter().enumerate() {
+                    if idx > 0 {
+                        println!();
+                    }
+                    println!(
+                        "=== Turn {} · {} · {}/{} ===",
+                        idx + 1,
+                        turn.timestamp,
+                        turn.provider,
+                        turn.model
+                    );
+                    if let Some(sys) = turn.system.as_deref().or(turn.user_system.as_deref()) {
+                        println!("System:\n{sys}\n");
+                    }
+                    println!("User:\n{}\n", turn.user);
+                    println!("Assistant:\n{}", turn.assistant);
+                }
+            }
+        }
+        ConversationsAction::Delete { id } => {
+            let (cid, removed_turns) = conversations::delete_conversation(&path, &id).await?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "path": store_path.display().to_string(),
+                        "conversation_id": cid,
+                        "deleted": true,
+                        "removed_turns": removed_turns,
+                    }))?
+                );
+            } else {
+                let unit = if removed_turns == 1 { "turn" } else { "turns" };
+                println!(
+                    "deleted conversation {cid} ({removed_turns} {unit}) from {}",
+                    store_path.display()
+                );
+            }
+        }
+    }
+    Ok(exit::OK)
+}
+
 fn run_logs(ctx: &Ctx, args: LogsRunArgs<'_>) -> Result<u8> {
     let LogsRunArgs {
         action,
@@ -5051,6 +5265,18 @@ fn check_usage(
             "batch needs a JSONL file or jobs on stdin"
         }
         Command::Bench { runs: 0 } => "--runs must be at least 1",
+        Command::Conversations {
+            action: Some(action),
+            limit: Some(_),
+        } if !matches!(action, ConversationsAction::List { .. }) => match action {
+            ConversationsAction::Show { .. } => "conversations show cannot be combined with --limit",
+            ConversationsAction::Delete { .. } => {
+                "conversations delete cannot be combined with --limit"
+            }
+            ConversationsAction::Clear => "conversations clear cannot be combined with --limit",
+            ConversationsAction::Path => "conversations path cannot be combined with --limit",
+            ConversationsAction::List { .. } => unreachable!(),
+        },
         Command::Logs {
             action: Some(action),
             limit,

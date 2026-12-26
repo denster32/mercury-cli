@@ -22,6 +22,11 @@ pub const MAX_CONVERSATIONS: usize = 50;
 const INDEX_FILE: &str = "index.json";
 const LOCK_FILE: &str = ".lock";
 
+/// Default maximum number of conversations returned by `mercury conversations list`.
+pub const DEFAULT_LIST_LIMIT: usize = 20;
+
+const PREVIEW_MAX_CHARS: usize = 72;
+
 /// One persisted turn in a `mercury gen` conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationTurn {
@@ -31,8 +36,21 @@ pub struct ConversationTurn {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_system: Option<String>,
     pub user: String,
     pub assistant: String,
+}
+
+/// Summary row for a saved conversation thread returned by `conversations list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub conversation_id: String,
+    pub turns: usize,
+    pub timestamp: String,
+    pub provider: String,
+    pub model: String,
+    pub preview: String,
 }
 
 /// Resolved prior conversation history for `--continue` or `--cid`.
@@ -41,6 +59,7 @@ pub struct ResolvedConversation {
     pub conversation_id: String,
     pub history: Vec<Message>,
     pub last_system: Option<String>,
+    pub last_user_system: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -225,9 +244,13 @@ fn migrate_legacy_sync(path: &Path, dir: &Path) -> Result<Option<(Vec<String>, S
 fn build_resolved(target_id: String, turns: Vec<ConversationTurn>) -> Option<ResolvedConversation> {
     let mut history = Vec::new();
     let mut last_system = None;
+    let mut last_user_system = None;
     for turn in turns.into_iter().filter(|t| t.conversation_id == target_id) {
         if turn.system.is_some() {
             last_system = turn.system;
+        }
+        if turn.user_system.is_some() {
+            last_user_system = turn.user_system;
         }
         history.push(Message::user(turn.user));
         history.push(Message::assistant(turn.assistant));
@@ -236,6 +259,7 @@ fn build_resolved(target_id: String, turns: Vec<ConversationTurn>) -> Option<Res
         conversation_id: target_id,
         history,
         last_system,
+        last_user_system,
     })
 }
 
@@ -517,6 +541,10 @@ pub async fn save_turn(
         .system
         .map(|s| logs::redact_text(&s, secrets))
         .filter(|s| !s.trim().is_empty());
+    turn.user_system = turn
+        .user_system
+        .map(|s| logs::redact_text(&s, secrets))
+        .filter(|s| !s.trim().is_empty());
     turn.user = logs::redact_text(&turn.user, secrets);
     turn.assistant = logs::redact_text(&turn.assistant, secrets);
 
@@ -583,6 +611,207 @@ pub async fn save_turn(
     Ok(saved_turn)
 }
 
+/// Return `true` if either the per-conversation store directory or a legacy
+/// monolithic `conversations.jsonl` file exists on disk.
+pub fn store_exists(path: &Path) -> bool {
+    let dir = store_dir(path);
+    dir.is_dir() || (dir != path && path.is_file())
+}
+
+/// Collapse whitespace to single spaces and truncate to at most `max_chars` characters.
+pub fn format_preview(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let truncated: String = prefix.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{truncated}...")
+    } else {
+        prefix
+    }
+}
+
+/// Summarize distinct conversations in newest-first order (by latest turn),
+/// returning `(total_conversations, limited_summaries)`.
+pub fn summarize_conversations(
+    turns: &[ConversationTurn],
+    limit: usize,
+) -> (usize, Vec<ConversationSummary>) {
+    let mut by_id: HashMap<&str, (usize, ConversationSummary)> = HashMap::new();
+    for (idx, turn) in turns.iter().enumerate() {
+        by_id
+            .entry(turn.conversation_id.as_str())
+            .and_modify(|(last_idx, summary)| {
+                *last_idx = idx;
+                summary.turns += 1;
+                summary.timestamp = turn.timestamp.clone();
+                summary.provider = turn.provider.clone();
+                summary.model = turn.model.clone();
+            })
+            .or_insert_with(|| {
+                (
+                    idx,
+                    ConversationSummary {
+                        conversation_id: turn.conversation_id.clone(),
+                        turns: 1,
+                        timestamp: turn.timestamp.clone(),
+                        provider: turn.provider.clone(),
+                        model: turn.model.clone(),
+                        preview: format_preview(&turn.user, PREVIEW_MAX_CHARS),
+                    },
+                )
+            });
+    }
+    let total = by_id.len();
+    let mut rows: Vec<(usize, ConversationSummary)> = by_id.into_values().collect();
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let summaries = rows.into_iter().take(limit).map(|(_, s)| s).collect();
+    (total, summaries)
+}
+
+/// Return all turns for `id` in chronological order, or a [`UsageError`] if
+/// `id` is blank or does not exist.
+pub fn get_conversation_turns(path: &Path, id: &str) -> Result<(String, Vec<ConversationTurn>)> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(UsageError::new("conversation id cannot be empty").into());
+    }
+    let turns: Vec<ConversationTurn> = load_turns(path)?
+        .into_iter()
+        .filter(|t| t.conversation_id == trimmed)
+        .collect();
+    if turns.is_empty() {
+        return Err(UsageError::new(format!("unknown conversation id `{trimmed}`")).into());
+    }
+    Ok((trimmed.to_string(), turns))
+}
+
+/// Remove all turns for `id` from the conversation store and atomically update
+/// `index.json` with `0o600` permissions. Returns `(trimmed_id, removed_turns)`
+/// or a [`UsageError`] if `id` is blank or does not exist.
+pub async fn delete_conversation(path: &Path, id: &str) -> Result<(String, usize)> {
+    let trimmed = id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(UsageError::new("conversation id cannot be empty").into());
+    }
+    if !store_exists(path) {
+        return Err(UsageError::new(format!("unknown conversation id `{trimmed}`")).into());
+    }
+    let store = store_dir(path);
+    let _lock = acquire_store_lock(&store).await?;
+
+    let path_buf = path.to_path_buf();
+    let target = trimmed.clone();
+    let (removed, dir, index_json, migrated) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let dir = store_dir(&path_buf);
+        let migrated = migrate_legacy_sync(&path_buf, &dir)?;
+        let (mut order, did_migrate) = match migrated {
+            Some((o, _)) => (o, true),
+            None => (load_index(&dir)?.0, false),
+        };
+        let file_path = dir.join(conversation_file_name(&target));
+        let existing = read_turns_file(&file_path)?;
+        let before = existing.len();
+        let remaining: Vec<ConversationTurn> = existing
+            .into_iter()
+            .filter(|t| t.conversation_id != target)
+            .collect();
+        let removed = before - remaining.len();
+        if removed == 0 {
+            return Err(UsageError::new(format!("unknown conversation id `{target}`")).into());
+        }
+        if remaining.is_empty() {
+            match fs::remove_file(&file_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("removing conversation file {}", file_path.display())
+                    });
+                }
+            }
+        } else {
+            let mut file = open_private_file(&file_path, false)?;
+            for entry in &remaining {
+                writeln!(file, "{}", serde_json::to_string(entry)?)?;
+            }
+            file.flush()?;
+        }
+        order.retain(|cid| cid != &target);
+        let index_json = serde_json::to_string(&ConversationIndex { order })?;
+        Ok((removed, dir, index_json, did_migrate))
+    })
+    .await
+    .context("conversation delete task failed")??;
+
+    ops::write_atomic_private(&dir.join(INDEX_FILE), &index_json)
+        .await
+        .with_context(|| format!("writing conversation index in {}", dir.display()))?;
+    if migrated {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok((trimmed, removed))
+}
+
+/// Remove the entire conversation store (per-conversation directory and any
+/// legacy monolithic `conversations.jsonl` file). Returns `true` if anything
+/// was removed.
+pub async fn clear_conversations(path: &Path) -> Result<bool> {
+    let dir = store_dir(path);
+    let legacy_exists = dir != path && path.is_file();
+    let dir_exists = dir.is_dir();
+    if !dir_exists && !legacy_exists {
+        return Ok(false);
+    }
+    if dir_exists {
+        let lock = acquire_store_lock(&dir).await?;
+        let dir_clone = dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if let Ok(entries) = fs::read_dir(&dir_clone) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.file_name().and_then(|n| n.to_str()) == Some(LOCK_FILE) {
+                        continue;
+                    }
+                    if p.is_file() {
+                        fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .context("conversation clear task failed")??;
+        drop(lock);
+        let dir_clone = dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            match fs::remove_dir_all(&dir_clone) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).with_context(|| {
+                    format!("removing conversations directory {}", dir_clone.display())
+                }),
+            }
+        })
+        .await
+        .context("conversation clear directory task failed")??;
+    }
+    if legacy_exists {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("removing conversations file {}", path.display()));
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +823,7 @@ mod tests {
             provider: "stub".into(),
             model: "stub-dllm".into(),
             system: None,
+            user_system: None,
             user: user.into(),
             assistant: assistant.into(),
         }
@@ -721,6 +951,7 @@ mod tests {
             "Echoed sk-or-v1-abcdefghijklmno and super-secret-provider-key-12345",
         );
         turn.system = Some("System super-secret-provider-key-12345".into());
+        turn.user_system = Some("UserSystem super-secret-provider-key-12345".into());
 
         save_turn(
             &path,
@@ -761,6 +992,121 @@ mod tests {
                 & 0o777;
             assert_eq!(lock_mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_turns_without_user_system_deserialize_and_resolve_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.jsonl");
+        let legacy_line = serde_json::json!({
+            "conversation_id": "legacy01",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "provider": "stub",
+            "model": "stub-dllm",
+            "system": "Legacy system prompt",
+            "user": "Hi",
+            "assistant": "Hello"
+        });
+        fs::write(&path, format!("{legacy_line}\n")).unwrap();
+
+        let loaded = load_turns(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].user_system, None);
+        assert_eq!(loaded[0].system.as_deref(), Some("Legacy system prompt"));
+
+        let resolved = resolve_history(&path, false, Some("legacy01"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved.last_system.as_deref(),
+            Some("Legacy system prompt")
+        );
+        assert_eq!(resolved.last_user_system, None);
+    }
+
+    #[tokio::test]
+    async fn summarize_show_and_delete_conversations_work_and_enforce_usage_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversations.jsonl");
+
+        let mut t1 = sample_turn("c1", "First\n   prompt   with   spaces", "a1");
+        t1.user_system = Some("Be terse".into());
+        save_turn(&path, t1, &[], MAX_CONVERSATIONS).await.unwrap();
+        save_turn(
+            &path,
+            sample_turn("c2", "Second thread", "a2"),
+            &[],
+            MAX_CONVERSATIONS,
+        )
+        .await
+        .unwrap();
+        save_turn(
+            &path,
+            sample_turn("c1", "Follow-up on c1", "a1b"),
+            &[],
+            MAX_CONVERSATIONS,
+        )
+        .await
+        .unwrap();
+
+        let turns = load_turns(&path).unwrap();
+        let (total, summaries) = summarize_conversations(&turns, 1);
+        assert_eq!(total, 2);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].conversation_id, "c1");
+        assert_eq!(summaries[0].turns, 2);
+        assert_eq!(summaries[0].preview, "First prompt with spaces");
+
+        let (_, all_summaries) = summarize_conversations(&turns, DEFAULT_LIST_LIMIT);
+        assert_eq!(all_summaries.len(), 2);
+        assert_eq!(all_summaries[0].conversation_id, "c1");
+        assert_eq!(all_summaries[1].conversation_id, "c2");
+
+        let (cid, c1_turns) = get_conversation_turns(&path, " c1 ").unwrap();
+        assert_eq!(cid, "c1");
+        assert_eq!(c1_turns.len(), 2);
+        assert_eq!(c1_turns[0].user_system.as_deref(), Some("Be terse"));
+        assert_eq!(c1_turns[1].user, "Follow-up on c1");
+
+        assert!(get_conversation_turns(&path, "   ")
+            .unwrap_err()
+            .is::<UsageError>());
+        assert!(get_conversation_turns(&path, "missing")
+            .unwrap_err()
+            .is::<UsageError>());
+
+        assert!(delete_conversation(&path, "   ")
+            .await
+            .unwrap_err()
+            .is::<UsageError>());
+        assert!(delete_conversation(&path, "missing")
+            .await
+            .unwrap_err()
+            .is::<UsageError>());
+
+        let (del_id, removed) = delete_conversation(&path, "c1").await.unwrap();
+        assert_eq!(del_id, "c1");
+        assert_eq!(removed, 2);
+        assert!(!conversation_file_path(&path, "c1").exists());
+        let remaining = load_turns(&path).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].conversation_id, "c2");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let index_mode = fs::metadata(store_dir(&path).join(INDEX_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(index_mode, 0o600);
+        }
+
+        assert!(clear_conversations(&path).await.unwrap());
+        assert!(!store_exists(&path));
+        assert!(!clear_conversations(&path).await.unwrap());
     }
 
     #[tokio::test]

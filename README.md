@@ -112,6 +112,7 @@ mercury config set cache.enabled true                              # validate an
 mercury config unset --project max_cost_usd                        # remove a setting from the target config file and clean up empty tables (--global, --project, or --config; supports --json)
 mercury bench --runs 3                                             # probe latency, throughput, cost, and quality
 mercury logs -n 10                                                 # inspect recent JSONL request logs (--since 24h, --status ok|error, --source cli|mcp, --query TEXT, -r/--response, -x/--extract, --stats, --json, path, clear)
+mercury conversations list -n 10                                   # list, show, delete, locate, or clear saved `mercury gen` conversations (list, show <ID>, delete <ID>, clear, path; supports --json)
 mercury keys set zenmux                                            # save an API key in 0o600 ~/.config/mercury/keys.json (hidden prompt or piped stdin; also list, remove, path)
 mercury cache stats                                                # inspect, prune expired/invalid entries, or clear the opt-in disk response cache (stats, prune, clear, path; supports --json)
 mercury completions zsh                                            # generate shell completions (bash, zsh, fish, powershell, elvish)
