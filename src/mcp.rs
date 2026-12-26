@@ -545,7 +545,8 @@ fn tool_list() -> Value {
             "snapshot_id": {"type": "string"},
             "command": {"type": "string"},
             "timestamp": {"type": "string"},
-            "restored": {"type": "array", "items": {"type": "string"}}
+            "restored": {"type": "array", "items": {"type": "string"}},
+            "removed": {"type": "array", "items": {"type": "string"}}
         },
         "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
     });
@@ -781,10 +782,10 @@ fn tool_list() -> Value {
         },
         {
             "name": "mercury_undo",
-            "description": "Restore files modified by the most recent unconsumed mercury write run \
-    (edit, fill, or batch) in this workspace from the local undo snapshot. Fails safely if any \
+            "description": "Restore files modified or remove files created by the most recent unconsumed mercury write run \
+    (edit, fill, batch, or gen --output) in this workspace from the local undo snapshot. Fails safely if any \
     file changed on disk since mercury wrote it unless force=true. Set dry_run=true to preview \
-    restored paths and validate drift without modifying disk or consuming the snapshot.",
+    restored/removed paths and validate drift without modifying disk or consuming the snapshot.",
             "annotations": undo_annotations,
             "inputSchema": {
                 "type": "object",
