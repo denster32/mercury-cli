@@ -19,7 +19,7 @@ A small, fast worker CLI that *other* agents call to do well-specified code edit
   - Writes are atomic.
 - **Keep docs in sync.** Any PR that adds or changes a CLI subcommand, flag, batch JSONL field, or MCP tool parameter must update `README.md`, `docs/AGENT_GUIDE.md`, and `skills/mercury/SKILL.md` in the same PR. Drift-guard tests in `tests/cli.rs` enforce this in CI.
 - **Tests:** every behavior change comes with a test in `tests/cli.rs` (it runs the real binary against a stub server, so no API keys are needed) or a unit test.
-- Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo test` before pushing.
+- Run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo audit` before pushing.
 
 ## Finding unclaimed work
 
