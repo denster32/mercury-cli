@@ -271,7 +271,7 @@ type PathNormalizer = Arc<dyn Fn(&std::path::Path) -> PathBuf + Send + Sync>;
 ///   model call, write, verify, and rollback.
 /// - Mutating calls without `verify` hold a shared workspace read lock plus
 ///   per-path mutexes acquired in sorted canonical path order.
-/// - Read-only calls (`mercury_generate`, dry-run edits/fills/batches) bypass
+/// - Read-only calls (`mercury_generate` without writes, dry-run calls) bypass
 ///   these locks entirely.
 #[derive(Default)]
 struct WorkspaceLocks {
@@ -497,6 +497,9 @@ fn tool_list() -> Value {
             "ok": {"type": "boolean"},
             "dry_run": {"type": "boolean"},
             "output": {"type": "string"},
+            "output_path": {"type": "string"},
+            "written": {"type": "boolean"},
+            "reverted": {"type": "boolean"},
             "truncated": {"type": "boolean"},
             "error": {"type": "string"},
             "error_code": {"type": "string"},
@@ -504,6 +507,7 @@ fn tool_list() -> Value {
             "retry_after_ms": {"type": "integer"},
             "http_status": {"type": "integer"},
             "meta": meta_schema,
+            "verify": verify_schema,
             "provider": {"type": "string"},
             "model": {"type": "string"},
             "diffusion": {"type": "boolean"},
@@ -527,6 +531,7 @@ fn tool_list() -> Value {
                         "id": {},
                         "ok": {"type": "boolean"},
                         "path": {"type": "string"},
+                        "output_path": {"type": "string"},
                         "changed": {"type": "boolean"},
                         "written": {"type": "boolean"},
                         "reverted": {"type": "boolean"},
@@ -637,17 +642,11 @@ fn tool_list() -> Value {
         },
         "required": ["ok", "dry_run", "snapshot_id", "command", "timestamp", "restored"]
     });
-    // Edits, fills and batches may write files; generation only reads context;
-    // status is purely local and read-only; undo restores local files.
+    // Edits, fills, generates, and batches may write files; status is purely local
+    // and read-only; undo restores local files.
     let write_annotations = json!({
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": true
-    });
-    let read_annotations = json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
         "idempotentHint": false,
         "openWorldHint": true
     });
@@ -736,6 +735,7 @@ fn tool_list() -> Value {
                         "op": {"type": "string", "const": "gen"},
                         "id": id,
                         "prompt": {"type": "string", "description": "Generation prompt."},
+                        "output": {"type": "string", "description": "Optional file path to write the generated output atomically when write=true or verify is set."},
                         "system": system,
                         "no_instructions": no_instructions,
                         "code": {"type": "boolean", "default": false, "description": "Return only the code from the first fenced block (conflicts with schema; alias: code_only)."},
@@ -844,13 +844,17 @@ fn tool_list() -> Value {
         {
             "name": "mercury_generate",
             "description": "Generate text or code with a fast, cheap diffusion LLM worker \
-    (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning.",
-            "annotations": read_annotations,
+    (boilerplate, fixtures, test data, docstrings, first drafts). Not for hard reasoning. \
+    Pass `output` with `write=true` (or `verify`) to write atomically to disk and omit the \
+    generated body from the response; add `verify` (a shell command such as `cargo check`) to \
+    delete newly created files or restore overwritten files automatically if it fails.",
+            "annotations": write_annotations,
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "prompt": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "description": "Optional file path to write the generated output to (relative to the server's working directory)."},
                     "system": {"type": "string"},
                     "no_instructions": {"type": "boolean", "default": false, "description": "Skip project and global config instructions for this call."},
                     "context_files": {"type": "array", "items": {"type": "string"}, "description": "Read-only reference files, directories, or glob patterns to include (alias: context)."},
@@ -861,11 +865,14 @@ fn tool_list() -> Value {
                     "schema": {"type": ["object", "string"], "description": "Optional JSON Schema object or path to a JSON Schema file for structured JSON output (conflicts with code_only / code)."},
                     "max_tokens": {"type": "integer", "description": "Maximum completion tokens."},
                     "temperature": {"type": "number", "description": "Optional sampling temperature override."},
+                    "write": {"type": "boolean", "default": false, "description": "Write generated output atomically to `output` (requires `output`)."},
+                    "verify": {"type": "string", "description": "Shell command run after writing `output`; non-zero exit reverts the file. Implies write=true and requires `output`."},
+                    "verify_timeout": {"type": "integer", "default": ops::DEFAULT_VERIFY_TIMEOUT_SECS, "description": "Seconds before the verify command is killed (defaults to the server's --verify-timeout, 600s)."},
                     "profile": {"type": "string", "description": "Optional sampler profile name defined under [providers.NAME.profiles.PROFILE]."},
                     "provider": {"type": "string", "description": "Optional provider name (or `auto`) to route this call to."},
                     "model": {"type": "string", "description": "Optional model ID override for this call."},
                     "max_cost": {"type": "number", "description": "Optional USD spend cap for this call (must be positive and cannot exceed the server's --max-cost / max_cost_usd ceiling)."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model."}
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview assembled prompt and estimated worst-case USD cost without calling a model, writing files, or running verify."}
                 },
                 "required": ["prompt"]
             },
@@ -1009,6 +1016,8 @@ struct FillArgs {
 struct GenerateArgs {
     prompt: String,
     #[serde(default)]
+    output: Option<PathBuf>,
+    #[serde(default)]
     system: Option<String>,
     #[serde(default)]
     no_instructions: bool,
@@ -1022,6 +1031,8 @@ struct GenerateArgs {
     schema: Option<SchemaInput>,
     #[serde(flatten)]
     overrides: ExecOverrides,
+    #[serde(flatten)]
+    verify: VerifyOptions,
     #[serde(default)]
     dry_run: bool,
 }
@@ -1122,6 +1133,7 @@ impl ToolArgs for FillArgs {
 impl ToolArgs for GenerateArgs {
     const OWN_KEYS: &'static [&'static str] = &[
         "prompt",
+        "output",
         "system",
         "no_instructions",
         "context_files",
@@ -1134,7 +1146,7 @@ impl ToolArgs for GenerateArgs {
     ];
     const ALIAS_PAIRS: &'static [(&'static str, &'static str)] =
         &[("context_files", "context"), ("code_only", "code")];
-    const HAS_VERIFY: bool = false;
+    const HAS_VERIFY: bool = true;
 }
 
 impl ToolArgs for BatchArgs {
@@ -1783,6 +1795,20 @@ async fn call_tool(
                     "`schema` cannot be combined with `code_only`"
                 )));
             }
+            if parsed.output.is_none() && parsed.verify.effective_write() {
+                return Err(McpError::InvalidParams(anyhow::anyhow!(
+                    "`write` and `verify` require `output`"
+                )));
+            }
+            if let Some(output_path) = &parsed.output {
+                ops::validate_output_path(output_path).map_err(|e| {
+                    if e.chain().any(|c| c.is::<crate::UsageError>()) {
+                        McpError::InvalidParams(e)
+                    } else {
+                        McpError::ToolExecution(e)
+                    }
+                })?;
+            }
             let schema = match parsed.schema {
                 Some(input) => Some(
                     input
@@ -1796,7 +1822,15 @@ async fn call_tool(
             let client = scope_call_client(&resolved.client, &parsed.overrides)?;
             let base = &resolved.base;
             let dry_run = base.dry_run || parsed.dry_run;
-            let opts = base.with_overrides(&parsed.overrides, None);
+            let write = parsed.output.is_some() && parsed.verify.effective_write();
+            let (_guard, _normalized_paths) = if write && !dry_run {
+                locks
+                    .acquire(parsed.verify.verify.is_some(), parsed.output.as_slice())
+                    .await
+            } else {
+                (None, None)
+            };
+            let opts = base.with_overrides(&parsed.overrides, Some(&parsed.verify));
             let req = GenRequest {
                 prompt: parsed.prompt,
                 system: parsed.system,
@@ -1821,9 +1855,18 @@ async fn call_tool(
             if dry_run {
                 let preview =
                     ops::DryRunPreview::for_gen(&client, &req).map_err(McpError::ToolExecution)?;
-                let val = preview
+                let mut val = preview
                     .to_json_envelope()
                     .map_err(McpError::ToolExecution)?;
+                if let Some(output_path) = &parsed.output {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "output_path".into(),
+                            json!(output_path.display().to_string()),
+                        );
+                        obj.insert("written".into(), json!(false));
+                    }
+                }
                 return Ok((val, true));
             }
             let _permit = match llm_permits {
@@ -1836,6 +1879,86 @@ async fn call_tool(
             };
             drop(_permit);
             let r = res.map_err(McpError::ToolExecution)?;
+            if let Some(output_path) = parsed.output {
+                let display = output_path.display().to_string();
+                if !write {
+                    let ok = !r.truncated;
+                    let mut val =
+                        serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), json!(ok));
+                        obj.insert("output_path".into(), json!(display));
+                        obj.insert("written".into(), json!(false));
+                        if r.truncated {
+                            obj.insert("error".into(), json!(crate::OUTPUT_TRUNCATED_MSG));
+                            crate::ErrorInfo::output_truncated().insert_into(obj);
+                        }
+                    }
+                    return Ok((val, ok));
+                }
+                if r.truncated {
+                    let mut val =
+                        serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), json!(false));
+                        obj.insert("output_path".into(), json!(display));
+                        obj.insert("written".into(), json!(false));
+                        obj.insert("error".into(), json!(crate::OUTPUT_TRUNCATED_MSG));
+                        crate::ErrorInfo::output_truncated().insert_into(obj);
+                    }
+                    return Ok((val, false));
+                }
+                if r.output.trim().is_empty() {
+                    return Err(McpError::ToolExecution(anyhow::anyhow!(
+                        "{display}: model returned empty output; refusing to write"
+                    )));
+                }
+                let prior_content = if opts.verify.is_some() {
+                    ops::snapshot_prior_content(&output_path)
+                        .await
+                        .map_err(McpError::ToolExecution)?
+                } else {
+                    None
+                };
+                ops::write_atomic(&output_path, &r.output)
+                    .await
+                    .map_err(McpError::ToolExecution)?;
+                let mut written = true;
+                let mut reverted = false;
+                let mut verify_report = None;
+                let mut ok = true;
+                if opts.verify.is_some() {
+                    let entry = match prior_content.as_deref() {
+                        Some(prior) => ops::RollbackEntry::Restore(&output_path, prior),
+                        None => ops::RollbackEntry::Delete(&output_path),
+                    };
+                    if let Some(outcome) = ops::verify_and_rollback(&opts, &[entry]).await {
+                        if !outcome.report.passed {
+                            ok = false;
+                            if outcome.reverted.contains(&output_path) {
+                                written = false;
+                                reverted = true;
+                            }
+                        }
+                        verify_report = Some(outcome.report);
+                    }
+                }
+                let mut val = json!({
+                    "ok": ok,
+                    "output_path": display,
+                    "written": written,
+                    "truncated": false,
+                    "meta": r.meta,
+                });
+                if reverted {
+                    val["reverted"] = json!(true);
+                }
+                if let Some(v) = verify_report {
+                    val["verify"] =
+                        serde_json::to_value(v).map_err(|e| McpError::ToolExecution(e.into()))?;
+                }
+                return Ok((val, ok));
+            }
             let ok = !r.truncated;
             let mut val =
                 serde_json::to_value(&r).map_err(|e| McpError::ToolExecution(e.into()))?;
@@ -1871,10 +1994,7 @@ async fn call_tool(
                 .map_err(classify_mcp_error)?;
             let target_paths: Vec<PathBuf> = if write && !dry_run {
                 jobs.iter()
-                    .filter_map(|j| match j {
-                        batch::Job::File { job, .. } => Some(job.path.clone()),
-                        batch::Job::Gen { .. } => None,
-                    })
+                    .filter_map(|j| j.target_path().map(std::path::Path::to_path_buf))
                     .collect()
             } else {
                 Vec::new()
@@ -3072,6 +3192,7 @@ mod tests {
             "mercury_generate",
             &GenerateArgs {
                 prompt: "hello".into(),
+                output: Some(PathBuf::from("out.rs")),
                 system: Some("sys".into()),
                 no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
@@ -3079,6 +3200,7 @@ mod tests {
                 code_only: false,
                 schema: Some(SchemaInput::Object(serde_json::Map::new())),
                 overrides: overrides.clone(),
+                verify: verify.clone(),
                 dry_run: true,
             },
         );
@@ -3088,6 +3210,7 @@ mod tests {
             "mercury_generate",
             &GenerateArgs {
                 prompt: "hello".into(),
+                output: Some(PathBuf::from("out.rs")),
                 system: Some("sys".into()),
                 no_instructions: false,
                 context_files: vec![PathBuf::from("ctx.rs")],
@@ -3095,6 +3218,7 @@ mod tests {
                 code_only: false,
                 schema: Some(SchemaInput::String("schema.json".into())),
                 overrides: overrides.clone(),
+                verify: verify.clone(),
                 dry_run: true,
             },
         );
@@ -4118,6 +4242,188 @@ mod tests {
         assert_eq!(
             allowed["result"]["structuredContent"]["results"][0]["changed"],
             true
+        );
+    }
+
+    #[tokio::test]
+    async fn mercury_generate_rejects_write_or_verify_without_output_and_invalid_output_before_locking(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_dir = dir.path().join("dir_target");
+        std::fs::create_dir(&bad_dir).unwrap();
+        let client = test_client();
+        let base = default_options(1);
+        let locks = WorkspaceLocks::default();
+
+        // Hold an exclusive verify lock to verify invalid params fail fast without blocking.
+        let _guard = locks.acquire(true, &[]).await;
+
+        let cases = [
+            json!({ "prompt": "hi", "write": true }),
+            json!({ "prompt": "hi", "verify": "exit 0" }),
+            json!({ "prompt": "hi", "output": bad_dir, "write": true }),
+        ];
+        for (idx, arguments) in cases.into_iter().enumerate() {
+            let reply = tokio::time::timeout(
+                Duration::from_millis(200),
+                handle_with_locks(
+                    &client,
+                    &base,
+                    &locks,
+                    None,
+                    None,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": idx + 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mercury_generate",
+                            "arguments": arguments
+                        }
+                    }),
+                ),
+            )
+            .await
+            .expect("invalid params must fail fast without acquiring WorkspaceLocks")
+            .unwrap();
+            assert!(reply.get("result").is_none(), "reply: {reply}");
+            assert_eq!(reply["error"]["code"], -32602, "reply: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mercury_generate_acquires_locks_only_for_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("gen.rs");
+        let (client, _) = crate::test_support::mock_client("fn generated() {}\n");
+        let base = default_options(2);
+        let locks = Arc::new(WorkspaceLocks::default());
+
+        // Hold a per-path lock on `target`.
+        let guard = locks.acquire(false, std::slice::from_ref(&target)).await;
+
+        // 1. Without `output`, mercury_generate bypasses locks.
+        let no_output = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_generate",
+                        "arguments": { "prompt": "hi" }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("read-only mercury_generate without output must not block")
+        .unwrap();
+        assert_eq!(no_output["result"]["isError"], false);
+
+        // 2. With `output` and `write: false`, mercury_generate bypasses locks.
+        let preview_only = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_generate",
+                        "arguments": { "prompt": "hi", "output": target, "write": false }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("preview mercury_generate with write=false must not block")
+        .unwrap();
+        assert_eq!(preview_only["result"]["isError"], false);
+        assert_eq!(
+            preview_only["result"]["structuredContent"]["written"],
+            false
+        );
+        assert!(!target.exists());
+
+        // 3. With `output` and `write: true`, dry_run bypasses locks.
+        let dry_run = tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_with_locks(
+                &client,
+                &base,
+                &locks,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_generate",
+                        "arguments": { "prompt": "hi", "output": target, "write": true, "dry_run": true }
+                    }
+                }),
+            ),
+        )
+        .await
+        .expect("dry_run mercury_generate must not block")
+        .unwrap();
+        assert_eq!(dry_run["result"]["isError"], false);
+        assert_eq!(dry_run["result"]["structuredContent"]["dry_run"], true);
+
+        // 4. With `output` and `write: true`, mercury_generate blocks until the path lock is released.
+        let locks_clone = Arc::clone(&locks);
+        let client_clone = Arc::new(client);
+        let base_clone = base.clone();
+        let target_clone = target.clone();
+        let mut write_fut = Box::pin(async move {
+            handle_with_locks(
+                &client_clone,
+                &base_clone,
+                &locks_clone,
+                None,
+                None,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "mercury_generate",
+                        "arguments": { "prompt": "hi", "output": target_clone, "write": true }
+                    }
+                }),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut write_fut)
+                .await
+                .is_err(),
+            "mutating mercury_generate must wait on WorkspaceLocks for target"
+        );
+        drop(guard);
+        let reply = tokio::time::timeout(Duration::from_secs(2), write_fut)
+            .await
+            .expect("mutating mercury_generate should complete after lock release")
+            .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "reply: {reply}");
+        assert_eq!(reply["result"]["structuredContent"]["written"], true);
+        assert!(reply["result"]["structuredContent"].get("output").is_none());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "fn generated() {}"
         );
     }
 

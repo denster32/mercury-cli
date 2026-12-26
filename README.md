@@ -131,7 +131,7 @@ Global flags can be passed before or after a subcommand, and each subcommand's `
 {"id": "c", "op": "edit", "file": "src/c.rs", "instruction": "update config defaults", "regex": "struct Config\\s*\\{[^}]*\\}", "skip_safety_guards": false}
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512, "no_instructions": true}
 {"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2, "provider": "openrouter", "model": "qwen/qwen3-coder", "max_cost": 0.05}
-{"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
+{"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "output": "fixtures/users.json", "profile": "careful"}
 ```
 
 ### Exit codes
