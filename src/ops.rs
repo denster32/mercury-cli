@@ -1584,6 +1584,51 @@ struct VerifyRollbackOutcome {
     failed: HashMap<PathBuf, String>,
 }
 
+async fn rollback_written_files(
+    written: &[(&Path, &str)],
+    concurrency: usize,
+    report: &mut VerifyReport,
+) -> (HashSet<PathBuf>, HashMap<PathBuf, String>) {
+    let mut reverted = HashSet::new();
+    let mut failed = HashMap::new();
+    let results = write_atomic_many(written, concurrency).await;
+    for ((path, _), res) in written.iter().zip(results) {
+        match res {
+            Ok(()) => {
+                reverted.insert(path.to_path_buf());
+            }
+            Err(e) => {
+                let err = format!("{e:#}");
+                report.revert_errors.push(RevertError {
+                    path: path.display().to_string(),
+                    error: err.clone(),
+                });
+                failed.insert(path.to_path_buf(), err);
+            }
+        }
+    }
+    (reverted, failed)
+}
+
+fn apply_rollback_outcome<'a>(
+    entries: impl IntoIterator<Item = (&'a Path, &'a mut FileReport)>,
+    reverted: &HashSet<PathBuf>,
+    failed: &HashMap<PathBuf, String>,
+) {
+    for (path, report) in entries {
+        if report.written {
+            if reverted.contains(path) {
+                report.written = false;
+                report.reverted = true;
+            } else if let Some(err) = failed.get(path) {
+                report.ok = false;
+                report.error = Some(format!("rollback failed: {err}"));
+                report.error_info = Some(crate::ErrorInfo::io());
+            }
+        }
+    }
+}
+
 /// Run post-write verification when `opts.write` and `opts.verify` are enabled
 /// and at least one file was written. On verification failure, restore every
 /// written file atomically (bounded by `opts.concurrency`), record any failed
@@ -1598,31 +1643,84 @@ async fn verify_and_rollback(
     let cmd = opts.verify.as_deref()?;
     let mut report =
         run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
-    let mut reverted = HashSet::new();
-    let mut failed = HashMap::new();
-    if !report.passed {
-        let results = write_atomic_many(written, opts.concurrency).await;
-        for ((path, _), res) in written.iter().zip(results) {
-            match res {
-                Ok(()) => {
-                    reverted.insert(path.to_path_buf());
-                }
-                Err(e) => {
-                    let err = format!("{e:#}");
-                    report.revert_errors.push(RevertError {
-                        path: path.display().to_string(),
-                        error: err.clone(),
-                    });
-                    failed.insert(path.to_path_buf(), err);
-                }
-            }
-        }
-    }
+    let (reverted, failed) = if !report.passed {
+        rollback_written_files(written, opts.concurrency, &mut report).await
+    } else {
+        (HashSet::new(), HashMap::new())
+    };
     Some(VerifyRollbackOutcome {
         report,
         reverted,
         failed,
     })
+}
+
+async fn commit_initial_staged_writes<F>(
+    entries: &mut [(&Path, &mut FileReport)],
+    opts: &RunOptions,
+    selected: Option<&[bool]>,
+    writer: F,
+) -> Option<Vec<usize>>
+where
+    F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+{
+    let to_write: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, report))| {
+            report.ok
+                && report.changed
+                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+        let msg = format!("interrupted by {}", signal_label(sig));
+        for i in to_write {
+            let (_, report) = &mut entries[i];
+            report.ok = false;
+            report.error = Some(msg.clone());
+        }
+        return None;
+    }
+    let write_results = {
+        let items: Vec<(&Path, &str)> = to_write
+            .iter()
+            .map(|&i| {
+                let (path, report) = &entries[i];
+                (*path, report.new_content.as_deref().unwrap_or_default())
+            })
+            .collect();
+        write_atomic_many_with(&items, opts.concurrency, writer).await
+    };
+    for (i, res) in to_write.into_iter().zip(write_results) {
+        let (_, report) = &mut entries[i];
+        match res {
+            Ok(()) => report.written = true,
+            Err(e) => {
+                report.ok = false;
+                report.error = Some(format!("{e:#}"));
+                report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+            }
+        }
+    }
+
+    let mut seen_paths: HashSet<&Path> = HashSet::new();
+    let touched: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (path, report))| {
+            if !report.written || report.original().is_none() {
+                return None;
+            }
+            if seen_paths.insert(*path) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    Some(touched)
 }
 
 #[cfg(test)]
@@ -1689,8 +1787,8 @@ pub async fn save_single_file_undo_snapshot(
     save_undo_snapshot_entries(command, vec![entry]).await
 }
 
-async fn save_undo_snapshot_if_enabled(
-    entries: &[(&Path, &FileReport)],
+async fn save_undo_snapshot_if_enabled<'a>(
+    entries: impl IntoIterator<Item = (&'a Path, &'a FileReport)>,
     opts: &RunOptions,
     verify_report: Option<&VerifyReport>,
 ) -> bool {
@@ -1928,65 +2026,16 @@ where
         return PostWriteOutcome::default();
     };
 
-    let to_write: Vec<usize> = targets
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| {
-            t.report.ok
-                && t.report.changed
-                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
-        let msg = format!("interrupted by {}", signal_label(sig));
-        for i in to_write {
-            targets[i].report.ok = false;
-            targets[i].report.error = Some(msg.clone());
-        }
-        return PostWriteOutcome::default();
-    }
-    let write_results = {
-        let items: Vec<(&Path, &str)> = to_write
-            .iter()
-            .map(|&i| {
-                (
-                    targets[i].path,
-                    targets[i].report.new_content.as_deref().unwrap_or_default(),
-                )
-            })
+    let touched = {
+        let mut entries: Vec<(&Path, &mut FileReport)> = targets
+            .iter_mut()
+            .map(|t| (t.path, &mut *t.report))
             .collect();
-        write_atomic_many_with(&items, opts.concurrency, &mut writer).await
-    };
-    for (i, res) in to_write.into_iter().zip(write_results) {
-        match res {
-            Ok(()) => targets[i].report.written = true,
-            Err(e) => {
-                targets[i].report.ok = false;
-                targets[i].report.error = Some(format!("{e:#}"));
-                targets[i].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
-            }
+        match commit_initial_staged_writes(&mut entries, opts, selected, &mut writer).await {
+            Some(touched) if !touched.is_empty() => touched,
+            _ => return PostWriteOutcome::default(),
         }
-    }
-
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    let touched: Vec<usize> = targets
-        .iter()
-        .enumerate()
-        .filter_map(|(i, t)| {
-            if !t.report.written || t.report.original().is_none() {
-                return None;
-            }
-            if seen_paths.insert(t.path.to_path_buf()) {
-                Some(i)
-            } else {
-                None
-            }
-        })
-        .collect();
-    if touched.is_empty() {
-        return PostWriteOutcome::default();
-    }
+    };
 
     let mut verify_report =
         run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
@@ -2269,31 +2318,23 @@ where
                 Some((targets[idx].path, orig))
             })
             .collect();
-        let results = write_atomic_many(&rollback_items, opts.concurrency).await;
-        for (&idx, res) in touched.iter().zip(results) {
-            match res {
-                Ok(()) => {
-                    targets[idx].report.written = false;
-                    targets[idx].report.reverted = true;
-                }
-                Err(e) => {
-                    let err = format!("{e:#}");
-                    verify_report.revert_errors.push(RevertError {
-                        path: targets[idx].path.display().to_string(),
-                        error: err.clone(),
-                    });
-                    targets[idx].report.ok = false;
-                    targets[idx].report.error = Some(format!("rollback failed: {err}"));
-                    targets[idx].report.error_info = Some(crate::ErrorInfo::io());
-                }
-            }
-        }
+        let (reverted, failed) =
+            rollback_written_files(&rollback_items, opts.concurrency, &mut verify_report).await;
+        apply_rollback_outcome(
+            targets.iter_mut().map(|t| (t.path, &mut *t.report)),
+            &reverted,
+            &failed,
+        );
         false
     } else {
         let snapshot_entries: Vec<(&Path, &FileReport)> =
             targets.iter().map(|t| (t.path, &*t.report)).collect();
-        let saved =
-            save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+        let saved = save_undo_snapshot_if_enabled(
+            snapshot_entries.iter().copied(),
+            opts,
+            Some(&verify_report),
+        )
+        .await;
         match auto_commit_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await {
             Ok(c) => commit = c,
             Err(e) => commit_error = Some(format!("{e:#}")),
@@ -2323,79 +2364,30 @@ where
         return PostWriteOutcome::default();
     }
 
-    let to_write: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(i, (_, report))| {
-            report.ok
-                && report.changed
-                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
-        let msg = format!("interrupted by {}", signal_label(sig));
-        for i in to_write {
-            let (_, report) = &mut entries[i];
-            report.ok = false;
-            report.error = Some(msg.clone());
-        }
-        return PostWriteOutcome::default();
-    }
-    let write_results = {
-        let items: Vec<(&Path, &str)> = to_write
-            .iter()
-            .map(|&i| {
-                let (path, report) = &entries[i];
-                (*path, report.new_content.as_deref().unwrap_or_default())
-            })
-            .collect();
-        write_atomic_many_with(&items, opts.concurrency, writer).await
+    let touched = match commit_initial_staged_writes(entries, opts, selected, writer).await {
+        Some(touched) if !touched.is_empty() => touched,
+        _ => return PostWriteOutcome::default(),
     };
-    for (i, res) in to_write.into_iter().zip(write_results) {
-        let (_, report) = &mut entries[i];
-        match res {
-            Ok(()) => report.written = true,
-            Err(e) => {
-                report.ok = false;
-                report.error = Some(format!("{e:#}"));
-                report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
-            }
-        }
-    }
 
     let verify_outcome = {
-        let mut seen_paths: HashSet<&Path> = HashSet::new();
-        let written: Vec<(&Path, &str)> = entries
+        let written: Vec<(&Path, &str)> = touched
             .iter()
-            .filter_map(|(path, report)| {
-                if !report.written {
-                    return None;
-                }
-                let orig = report.original()?;
-                if seen_paths.insert(*path) {
-                    Some((*path, orig))
-                } else {
-                    None
-                }
+            .filter_map(|&i| {
+                let (path, report) = &entries[i];
+                Some((*path, report.original()?))
             })
             .collect();
         verify_and_rollback(opts, &written).await
     };
 
     let verify_report = if let Some(outcome) = verify_outcome {
-        for (path, report) in entries.iter_mut() {
-            if report.written {
-                if outcome.reverted.contains(*path) {
-                    report.written = false;
-                    report.reverted = true;
-                } else if let Some(err) = outcome.failed.get(*path) {
-                    report.ok = false;
-                    report.error = Some(format!("rollback failed: {err}"));
-                    report.error_info = Some(crate::ErrorInfo::io());
-                }
-            }
-        }
+        apply_rollback_outcome(
+            entries
+                .iter_mut()
+                .map(|(path, report)| (*path, &mut **report)),
+            &outcome.reverted,
+            &outcome.failed,
+        );
         Some(outcome.report)
     } else {
         None
@@ -2403,8 +2395,12 @@ where
 
     let snapshot_entries: Vec<(&Path, &FileReport)> =
         entries.iter().map(|(p, r)| (*p, &**r)).collect();
-    let undo_saved =
-        save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
+    let undo_saved = save_undo_snapshot_if_enabled(
+        snapshot_entries.iter().copied(),
+        opts,
+        verify_report.as_ref(),
+    )
+    .await;
     let (commit, commit_error) =
         match auto_commit_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await {
             Ok(c) => (c, None),
@@ -4986,7 +4982,10 @@ mod tests {
 
     type RequestHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
-    fn spawn_edit_stub(replacement: &'static str, on_request: Option<RequestHook>) -> Client {
+    pub(super) fn spawn_edit_stub(
+        replacement: &'static str,
+        on_request: Option<RequestHook>,
+    ) -> Client {
         use crate::provider::Ledger;
         use crate::test_support::{ok_completion_body, stub_provider, MockServer};
 
@@ -7485,6 +7484,386 @@ fn demo() {
             .as_deref()
             .is_some_and(|e| e.contains("SIGTERM")));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[tokio::test]
+    async fn commit_and_verify_with_retries_skips_writes_when_shutdown_signaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "original\n").unwrap();
+
+        let client = tests::spawn_edit_stub("repaired\n", None);
+        let task = FileTask::Edit {
+            instruction: "modify".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            system: None,
+            no_instructions: false,
+            skip_safety_guards: false,
+        };
+        let (tx, rx) = watch::channel(Some(143));
+        let _keep_tx = tx;
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 0".into()),
+            verify_timeout: Duration::from_secs(5),
+            verify_retries: 1,
+            concurrency: 1,
+            shutdown: Some(rx),
+            ..Default::default()
+        };
+
+        let mut report = FileReport {
+            path: target.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            meta: None,
+            error: None,
+            error_info: None,
+            dry_run: None,
+            new_content: Some("modified\n".into()),
+            original: Some("original\n".into()),
+        };
+        let sem = Arc::new(Semaphore::new(1));
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_c = Arc::clone(&called);
+        let mut targets = [RepairTarget {
+            path: target.as_path(),
+            report: &mut report,
+            task: &task,
+            client: &client,
+            opts: &opts,
+            context: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+        }];
+        let verify = commit_and_verify_with_retries(
+            &mut targets,
+            &opts,
+            &sem,
+            None,
+            None,
+            None::<ConfirmRepairFn>,
+            |_, _| {
+                let called_c = Arc::clone(&called_c);
+                Box::pin(async move {
+                    called_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .verify;
+        assert!(verify.is_none());
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!report.ok);
+        assert!(!report.written);
+        assert!(report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("SIGTERM")));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[tokio::test]
+    async fn commit_paths_record_write_errors_and_skip_verify_when_none_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("fail_write.txt");
+        std::fs::write(&target, "original\n").unwrap();
+
+        let make_report = || FileReport {
+            path: target.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            meta: None,
+            error: None,
+            error_info: None,
+            dry_run: None,
+            new_content: Some("modified\n".into()),
+            original: Some("original\n".into()),
+        };
+
+        // 1. Standard staged write path.
+        let opts_std = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(5),
+            concurrency: 1,
+            ..Default::default()
+        };
+        let mut report_std = make_report();
+        let mut entries = [(target.as_path(), &mut report_std)];
+        let verify_std = commit_staged_writes_with(&mut entries, &opts_std, None, |_, _| {
+            Box::pin(async { Err(anyhow::anyhow!("disk full")) })
+        })
+        .await
+        .verify;
+        assert!(
+            verify_std.is_none(),
+            "verify must not run when all writes fail"
+        );
+        assert!(!report_std.ok);
+        assert!(!report_std.written);
+        assert!(report_std
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("disk full")));
+        assert!(report_std.error_info.is_some());
+
+        // 2. Verify-retries path.
+        let client = tests::spawn_edit_stub("repaired\n", None);
+        let task = FileTask::Edit {
+            instruction: "modify".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            system: None,
+            no_instructions: false,
+            skip_safety_guards: false,
+        };
+        let opts_retry = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(5),
+            verify_retries: 1,
+            concurrency: 1,
+            ..Default::default()
+        };
+        let mut report_retry = make_report();
+        let sem = Arc::new(Semaphore::new(1));
+        let mut targets = [RepairTarget {
+            path: target.as_path(),
+            report: &mut report_retry,
+            task: &task,
+            client: &client,
+            opts: &opts_retry,
+            context: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+        }];
+        let verify_retry = commit_and_verify_with_retries(
+            &mut targets,
+            &opts_retry,
+            &sem,
+            None,
+            None,
+            None::<ConfirmRepairFn>,
+            |_, _| Box::pin(async { Err(anyhow::anyhow!("disk full")) }),
+        )
+        .await
+        .verify;
+        assert!(
+            verify_retry.is_none(),
+            "verify must not run when all writes fail"
+        );
+        assert!(!report_retry.ok);
+        assert!(!report_retry.written);
+        assert!(report_retry
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("disk full")));
+        assert!(report_retry.error_info.is_some());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[tokio::test]
+    async fn commit_and_verify_with_retries_propagates_rollback_revert_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.txt");
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir).unwrap();
+        let bad = subdir.join("bad.txt");
+        std::fs::write(&good, "orig-good\n").unwrap();
+        std::fs::write(&bad, "orig-bad\n").unwrap();
+
+        let client = tests::spawn_edit_stub("still-bad\n", None);
+        let task = FileTask::Edit {
+            instruction: "modify".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            system: None,
+            no_instructions: false,
+            skip_safety_guards: false,
+        };
+        let subdir_str = subdir.display().to_string();
+        let verify_cmd = if cfg!(windows) {
+            format!("rmdir /S /Q \"{subdir_str}\" && type nul > \"{subdir_str}\" && exit /B 1")
+        } else {
+            format!("rm -rf \"{subdir_str}\" && printf x > \"{subdir_str}\" && exit 1")
+        };
+        let opts = RunOptions {
+            write: true,
+            verify: Some(verify_cmd),
+            verify_timeout: Duration::from_secs(10),
+            verify_retries: 1,
+            concurrency: 1,
+            ..Default::default()
+        };
+
+        let make_report = |p: &Path, orig: &str, new: &str| FileReport {
+            path: p.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            meta: None,
+            error: None,
+            error_info: None,
+            dry_run: None,
+            new_content: Some(new.into()),
+            original: Some(orig.into()),
+        };
+        let mut bad_report = make_report(&bad, "orig-bad\n", "still-bad\n");
+        let mut good_report = make_report(&good, "orig-good\n", "still-bad\n");
+        let sem = Arc::new(Semaphore::new(1));
+        let mut targets = [
+            RepairTarget {
+                path: bad.as_path(),
+                report: &mut bad_report,
+                task: &task,
+                client: &client,
+                opts: &opts,
+                context: Vec::new(),
+                temperature: None,
+                max_tokens: None,
+            },
+            RepairTarget {
+                path: good.as_path(),
+                report: &mut good_report,
+                task: &task,
+                client: &client,
+                opts: &opts,
+                context: Vec::new(),
+                temperature: None,
+                max_tokens: None,
+            },
+        ];
+
+        let verify = commit_and_verify_with_retries(
+            &mut targets,
+            &opts,
+            &sem,
+            None,
+            None,
+            None::<ConfirmRepairFn>,
+            |path, content| Box::pin(write_atomic(path, content)),
+        )
+        .await
+        .verify
+        .expect("verify should run");
+
+        assert!(!verify.passed);
+        assert_eq!(verify.revert_errors.len(), 1);
+        assert_eq!(verify.revert_errors[0].path, bad.display().to_string());
+        assert!(!verify.revert_errors[0].error.is_empty());
+
+        assert!(good_report.ok);
+        assert!(!good_report.written);
+        assert!(good_report.reverted);
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "orig-good\n");
+
+        assert!(!bad_report.ok);
+        assert!(bad_report.written);
+        assert!(!bad_report.reverted);
+        assert_eq!(
+            bad_report.error.as_deref(),
+            Some(format!("rollback failed: {}", verify.revert_errors[0].error).as_str())
+        );
+        assert_eq!(bad_report.error_info, Some(crate::ErrorInfo::io()));
+    }
+
+    #[tokio::test]
+    async fn commit_and_verify_with_retries_updates_all_duplicate_paths_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dup.txt");
+        std::fs::write(&target, "orig-first\n").unwrap();
+
+        let client = tests::spawn_edit_stub("new-1\n", None);
+        let task = FileTask::Edit {
+            instruction: "modify".into(),
+            lines: None,
+            regex: None,
+            symbol: None,
+            system: None,
+            no_instructions: false,
+            skip_safety_guards: false,
+        };
+        let opts = RunOptions {
+            write: true,
+            verify: Some("exit 1".into()),
+            verify_timeout: Duration::from_secs(10),
+            verify_retries: 1,
+            concurrency: 1,
+            ..Default::default()
+        };
+
+        let make_report = |orig: &str, new: &str| FileReport {
+            path: target.display().to_string(),
+            ok: true,
+            changed: true,
+            written: false,
+            reverted: false,
+            diff: String::new(),
+            meta: None,
+            error: None,
+            error_info: None,
+            dry_run: None,
+            new_content: Some(new.into()),
+            original: Some(orig.into()),
+        };
+        let mut first = make_report("orig-first\n", "new-1\n");
+        let mut dup = make_report("orig-second\n", "new-2\n");
+        let sem = Arc::new(Semaphore::new(1));
+        let mut targets = [
+            RepairTarget {
+                path: target.as_path(),
+                report: &mut first,
+                task: &task,
+                client: &client,
+                opts: &opts,
+                context: Vec::new(),
+                temperature: None,
+                max_tokens: None,
+            },
+            RepairTarget {
+                path: target.as_path(),
+                report: &mut dup,
+                task: &task,
+                client: &client,
+                opts: &opts,
+                context: Vec::new(),
+                temperature: None,
+                max_tokens: None,
+            },
+        ];
+
+        let verify = commit_and_verify_with_retries(
+            &mut targets,
+            &opts,
+            &sem,
+            None,
+            None,
+            None::<ConfirmRepairFn>,
+            |path, content| Box::pin(write_atomic(path, content)),
+        )
+        .await
+        .verify
+        .expect("verify should run");
+
+        assert!(!verify.passed);
+        assert!(verify.revert_errors.is_empty());
+        assert!(!first.written && first.reverted && first.ok);
+        assert!(!dup.written && dup.reverted && dup.ok);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "orig-first\n");
     }
 
     #[test]
