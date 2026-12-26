@@ -3336,7 +3336,11 @@ mod tests {
         let text = batch_io_err["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("");
-        assert!(text.contains("jobs[0]"), "got: {text}");
+        assert!(
+            text.contains("reading context file")
+                && text.contains("/nonexistent/mercury_mcp_missing_ctx.txt"),
+            "got: {text}"
+        );
         assert!(!text.contains("batch line"), "got: {text}");
     }
 
