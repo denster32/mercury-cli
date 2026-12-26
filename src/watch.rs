@@ -37,10 +37,14 @@ pub fn content_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
+fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp> {
     (meta.is_file() && meta.len() <= MAX_WATCH_FILE_BYTES)
         .then(|| (meta.modified().ok(), meta.len()))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    file_stamp_from_meta(&meta)
 }
 
 fn read_utf8_if_text(path: &Path) -> Option<String> {
@@ -56,32 +60,35 @@ fn read_utf8_if_text(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn record_candidate(
-    path: &Path,
-    out: &mut HashMap<PathBuf, FileStamp>,
-    seen_canon: &mut HashSet<PathBuf>,
-) {
-    if path.file_name().is_some_and(is_editor_temp_name) {
-        return;
-    }
-    if let Some(stamp) = file_stamp(path) {
-        if seen_canon.insert(ops::normalize_target_path(path)) {
-            out.insert(path.to_path_buf(), stamp);
-        }
-    }
+fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathBuf, FileStamp> {
+    scan_watched_paths_with(roots, include_ignored, ops::normalize_target_path)
 }
 
-fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathBuf, FileStamp> {
+fn scan_watched_paths_with<F>(
+    roots: &[PathBuf],
+    include_ignored: bool,
+    mut canonicalize_root: F,
+) -> HashMap<PathBuf, FileStamp>
+where
+    F: FnMut(&Path) -> PathBuf,
+{
     let mut out = HashMap::new();
     let mut seen_canon = HashSet::new();
     for root in roots {
         if root.is_file() {
-            record_candidate(root, &mut out, &mut seen_canon);
+            if !root.file_name().is_some_and(is_editor_temp_name) {
+                if let Some(stamp) = file_stamp(root) {
+                    if seen_canon.insert(canonicalize_root(root)) {
+                        out.insert(root.to_path_buf(), stamp);
+                    }
+                }
+            }
             continue;
         }
         if !root.is_dir() {
             continue;
         }
+        let canon_root = canonicalize_root(root);
         let mut builder = ignore::WalkBuilder::new(root);
         builder
             .hidden(!include_ignored)
@@ -92,15 +99,31 @@ fn scan_watched_paths(roots: &[PathBuf], include_ignored: bool) -> HashMap<PathB
             .git_global(!include_ignored)
             .git_exclude(!include_ignored)
             .require_git(false)
-            .sort_by_file_name(|a, b| a.cmp(b))
             .filter_entry(|e| {
                 e.depth() == 0
                     || !e.file_type().is_some_and(|ft| ft.is_dir())
                     || !ops::is_skipped_dir(e.file_name())
             });
         for entry in builder.build().flatten() {
-            if entry.file_type().is_some_and(|ft| ft.is_file()) {
-                record_candidate(entry.path(), &mut out, &mut seen_canon);
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            if is_editor_temp_name(entry.file_name()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Some(stamp) = file_stamp_from_meta(&meta) else {
+                continue;
+            };
+            let path = entry.path();
+            let canon = match path.strip_prefix(root) {
+                Ok(rel) => canon_root.join(rel),
+                Err(_) => canonicalize_root(path),
+            };
+            if seen_canon.insert(canon) {
+                out.insert(path.to_path_buf(), stamp);
             }
         }
     }
@@ -397,5 +420,96 @@ mod tests {
         assert!(state.poll().is_empty());
         let ready_fixed = state.poll();
         assert_eq!(ready_fixed.len(), 1);
+    }
+
+    #[test]
+    fn overlapping_roots_deduplicate_and_preserve_first_root_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let target = src.join("lib.rs");
+        std::fs::write(&target, "pub fn init() {}\n").unwrap();
+
+        // Watch parent directory and overlapping `src` subdirectory plus direct file root.
+        let roots = vec![dir.path().to_path_buf(), src.clone(), target.clone()];
+        let mut state = WatchState::new(roots, false, "MERCURY:FILL".to_string()).unwrap();
+        assert_eq!(state.tracked_count(), 1);
+
+        std::fs::write(&target, "pub fn init() {\n    // MERCURY:FILL\n}\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, dir.path().join("src").join("lib.rs"));
+
+        // Reverse order: `src` first, then parent dir; first root's path format wins.
+        let dot_src = src.join(".").join("lib.rs");
+        let roots_rev = vec![src.join("."), dir.path().to_path_buf()];
+        let mut state_rev = WatchState::new(roots_rev, false, "MERCURY:FILL".to_string()).unwrap();
+        assert_eq!(state_rev.tracked_count(), 1);
+
+        std::fs::write(&target, "pub fn init() {\n    // MERCURY:FILL v2\n}\n").unwrap();
+        assert!(state_rev.poll().is_empty());
+        let ready_rev = state_rev.poll();
+        assert_eq!(ready_rev.len(), 1);
+        assert_eq!(ready_rev[0].path, dot_src);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directory_root_deduplicates_and_preserves_root_relative_path() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_src = dir.path().join("real_src");
+        let link_src = dir.path().join("link_src");
+        std::fs::create_dir_all(&real_src).unwrap();
+        let target = real_src.join("mod.rs");
+        std::fs::write(&target, "pub fn a() {}\n").unwrap();
+        symlink(&real_src, &link_src).unwrap();
+
+        // Watch symlinked directory root first, followed by the real directory root.
+        let mut state = WatchState::new(
+            vec![link_src.clone(), real_src.clone()],
+            false,
+            "MERCURY:FILL".to_string(),
+        )
+        .unwrap();
+        assert_eq!(state.tracked_count(), 1);
+
+        std::fs::write(&target, "pub fn a() {\n    // MERCURY:FILL\n}\n").unwrap();
+        assert!(state.poll().is_empty());
+        let ready = state.poll();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].path, link_src.join("mod.rs"));
+    }
+
+    #[test]
+    fn scan_watched_paths_canonicalizes_only_roots_not_each_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_a = dir.path().join("a").join("b");
+        let sub_b = dir.path().join("c").join("d");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        for i in 0..25 {
+            std::fs::write(sub_a.join(format!("f{i}.rs")), format!("// {i}\n")).unwrap();
+            std::fs::write(sub_b.join(format!("g{i}.rs")), format!("// {i}\n")).unwrap();
+        }
+        let single = dir.path().join("single.rs");
+        std::fs::write(&single, "// single\n").unwrap();
+
+        let mut canon_calls = 0usize;
+        let scanned = scan_watched_paths_with(
+            &[dir.path().to_path_buf(), sub_a.clone(), single.clone()],
+            false,
+            |p| {
+                canon_calls += 1;
+                ops::normalize_target_path(p)
+            },
+        );
+        assert_eq!(scanned.len(), 51);
+        assert_eq!(
+            canon_calls, 3,
+            "expected exactly one canonicalization per watch root (O(R)), got {canon_calls}"
+        );
     }
 }
