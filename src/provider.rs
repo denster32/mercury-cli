@@ -2582,7 +2582,7 @@ impl Client {
             provider,
             api_key.as_deref(),
         );
-        let resp = match req.send().await {
+        let resp = match self.or_shutdown(req.send()).await? {
             Ok(resp) => resp,
             Err(e) => {
                 let err = ProviderError::Connect {
@@ -2604,7 +2604,7 @@ impl Client {
         self.trace(format_args!("HTTP {status} from `{name}` ({latency_ms}ms)"));
         if !resp.status().is_success() {
             let wait = retry_after(&resp);
-            let text = resp.text().await.unwrap_or_default();
+            let text = self.or_shutdown(resp.text()).await?.unwrap_or_default();
             let redacted_raw = redact_secrets(text, &secrets);
             let error_body = summarize_http_body(&redacted_raw, &secrets);
             if self.verbose {
@@ -2624,11 +2624,17 @@ impl Client {
                 retry_after_ms: wait.map(|d| d.as_millis() as u64),
             });
         }
-        let bytes = resp.bytes().await.map_err(|e| ProviderError::Malformed {
-            provider: name.into(),
-            base_url: crate::config::redact_url(&provider.base_url),
-            detail: redact_secrets(collapse_whitespace(&e.without_url().to_string()), &secrets),
-        })?;
+        let bytes =
+            self.or_shutdown(resp.bytes())
+                .await?
+                .map_err(|e| ProviderError::Malformed {
+                    provider: name.into(),
+                    base_url: crate::config::redact_url(&provider.base_url),
+                    detail: redact_secrets(
+                        collapse_whitespace(&e.without_url().to_string()),
+                        &secrets,
+                    ),
+                })?;
         let parsed: ModelsResponse =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Malformed {
                 provider: name.into(),
@@ -5616,6 +5622,44 @@ mod tests {
         };
         assert!(matches!(err2, ProviderError::Cancelled { signal: 143 }));
         assert!(started2.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_list_models() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = seen_tx.send(());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let provider = crate::test_support::stub_provider(&format!("http://{addr}/v1"));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let client = Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(rx));
+        let started = Instant::now();
+        let fut = client.list_models("slow", &provider);
+        tokio::pin!(fut);
+        let err = tokio::select! {
+            res = &mut fut => res.unwrap_err(),
+            _ = seen_rx => {
+                let _ = tx.send(Some(130));
+                fut.await.unwrap_err()
+            }
+        };
+
+        assert!(
+            matches!(err, ProviderError::Cancelled { signal: 130 }),
+            "expected Cancelled(130), got {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

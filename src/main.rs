@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -9,10 +9,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use mercury::batch;
 use mercury::bench::{self, BenchOptions};
 use mercury::cache::{self, ResponseCache};
+use mercury::chat::{self, ChatConfig};
 use mercury::config::{self, Config};
 use mercury::conversations::{self, ConversationTurn, MAX_CONVERSATIONS};
 use mercury::init_wizard;
@@ -161,12 +163,45 @@ enum Command {
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
+        /// Refuse to write if the target output file has uncommitted or untracked git changes (requires --output).
+        #[arg(long)]
+        require_clean_git: bool,
+        /// Skip saving a pre-write undo snapshot for this run (requires --output).
+        #[arg(long)]
+        no_undo: bool,
         /// Continue the most recent `mercury gen` conversation (needs `history = true` in config).
         #[arg(long = "continue", conflicts_with = "cid")]
         continue_last: bool,
         /// Resume a saved `mercury gen` conversation by ID (needs `history = true` in config).
         #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
         cid: Option<String>,
+    },
+    /// Start an interactive multi-turn chat REPL (slash commands: /help, /reset, /multi, /exit, /quit).
+    Chat {
+        /// Context file, directory, or glob pattern to include on the first turn (repeatable).
+        #[arg(short, long = "context")]
+        context: Vec<PathBuf>,
+        /// Include .gitignore-ignored and hidden files when expanding --context directories or globs.
+        #[arg(long)]
+        include_ignored: bool,
+        /// System prompt.
+        #[arg(long)]
+        system: Option<String>,
+        /// Skip project and global config instructions for this session.
+        #[arg(long)]
+        no_instructions: bool,
+        /// Maximum completion tokens per turn.
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// Continue the most recent saved conversation (needs `history = true` in config).
+        #[arg(long = "continue", conflicts_with = "cid")]
+        continue_last: bool,
+        /// Resume a saved conversation by ID (needs `history = true` in config).
+        #[arg(long = "cid", visible_alias = "conversation", value_name = "ID")]
+        cid: Option<String>,
+        /// Disable token streaming and print each reply only after completion.
+        #[arg(long)]
+        no_stream: bool,
     },
     /// Apply one instruction to one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout. Prints diffs unless --write.
     Edit {
@@ -288,7 +323,7 @@ enum Command {
         #[arg(long = "query", value_name = "TERM")]
         query: Vec<String>,
     },
-    /// Inspect resolved config paths, merged settings, and effective sources offline.
+    /// Inspect and update resolved config paths, merged settings, and effective sources offline.
     Config {
         #[command(subcommand)]
         action: Option<ConfigCommand>,
@@ -399,12 +434,42 @@ enum CacheAction {
     Path,
 }
 
-#[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
 enum ConfigCommand {
     /// Show merged settings, effective sources, and redacted provider config (default).
     Show,
     /// Show resolved config file paths and whether they exist.
     Path,
+    /// Get the effective value and source layer for a setting key.
+    Get {
+        /// Dot-separated setting key (e.g. history, cache.enabled, logging.content, providers.zenmux.model).
+        key: String,
+    },
+    /// Validate and set a config setting in the global, project, or explicit config file.
+    Set {
+        /// Dot-separated setting key (e.g. history, cache.enabled, concurrency, providers.zenmux.timeout_secs).
+        key: String,
+        /// Value to set (for `fallback`, pass a comma-separated list or multiple provider names).
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
+        value: Vec<String>,
+        /// Write to the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Write to the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
+    /// Remove a config setting from the global, project, or explicit config file.
+    Unset {
+        /// Dot-separated setting key to remove.
+        key: String,
+        /// Edit the global config file (default when neither --project nor --config is passed).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Edit the project `.mercury.toml` (existing ancestor `.mercury.toml` or `./.mercury.toml`).
+        #[arg(long, conflicts_with = "global")]
+        project: bool,
+    },
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -436,6 +501,15 @@ struct ApplyArgs {
     /// Refuse to write if any target file has uncommitted or untracked git changes.
     #[arg(long)]
     require_clean_git: bool,
+    /// Automatically stage and commit written files after verified writes.
+    #[arg(long, conflicts_with = "no_auto_commit")]
+    auto_commit: bool,
+    /// Disable git auto-commit for this run (overrides `auto_commit = true` in config).
+    #[arg(long, conflicts_with = "auto_commit")]
+    no_auto_commit: bool,
+    /// Custom git commit message when auto-committing (implies --auto-commit unless --no-auto-commit is set).
+    #[arg(long, value_name = "MSG")]
+    commit_message: Option<String>,
     /// Skip saving a pre-write undo snapshot for this run.
     #[arg(long)]
     no_undo: bool,
@@ -444,6 +518,25 @@ struct ApplyArgs {
 }
 
 impl ApplyArgs {
+    fn effective_auto_commit(&self, cfg_default: bool) -> bool {
+        if self.no_auto_commit {
+            false
+        } else if self.auto_commit || self.commit_message.is_some() {
+            true
+        } else {
+            cfg_default
+        }
+    }
+
+    fn validate_commit_message(&self) -> Result<()> {
+        if let Some(msg) = self.commit_message.as_deref() {
+            if msg.trim().is_empty() {
+                return Err(UsageError::new("--commit-message must not be empty").into());
+            }
+        }
+        Ok(())
+    }
+
     fn into_verify_options(self) -> VerifyOptions {
         VerifyOptions {
             write: self.write,
@@ -573,6 +666,7 @@ fn build_mcp_options(
     base.temperature = g.temperature;
     base.verify_timeout = verify_timeout;
     base.require_clean_git = cfg.require_clean_git;
+    base.auto_commit = cfg.auto_commit;
     base.undo = cfg.undo;
     base.shutdown = Some(shutdown.clone());
     base
@@ -667,10 +761,12 @@ fn fmt_cost(c: Option<f64>) -> String {
         .unwrap_or_else(|| "cost n/a".into())
 }
 
-fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
+fn write_verify_status(verify: Option<&VerifyReport>, quiet: bool, stderr: &mut impl Write) {
     if let Some(v) = verify {
         if v.passed {
-            let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+            if !quiet {
+                let _ = writeln!(stderr, "mercury: verify passed: {}", v.command);
+            }
         } else if v.revert_errors.is_empty() {
             let _ = writeln!(
                 stderr,
@@ -698,8 +794,8 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
     }
 }
 
-fn print_verify_status(verify: Option<&VerifyReport>) {
-    write_verify_status(verify, &mut std::io::stderr());
+fn print_verify_status(verify: Option<&VerifyReport>, quiet: bool) {
+    write_verify_status(verify, quiet, &mut std::io::stderr());
 }
 
 async fn write_failed_out(
@@ -732,8 +828,12 @@ fn classify_exit(
     any_ok: bool,
     any_truncated: bool,
 ) -> u8 {
-    if verify.is_some_and(|v| !v.passed) {
-        exit::VERIFY_FAILED
+    if let Some(v) = verify.filter(|v| !v.passed) {
+        if v.revert_errors.is_empty() {
+            exit::VERIFY_FAILED
+        } else {
+            exit::ERROR
+        }
     } else if all_ok {
         exit::OK
     } else if any_ok || any_truncated {
@@ -780,16 +880,20 @@ struct ConfirmCandidate<'a> {
     diff: &'a str,
 }
 
-fn confirm_candidates(
+async fn confirm_candidates(
     entries: &[ConfirmCandidate<'_>],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let mut selected = vec![false; entries.len()];
     let mut approve_all = false;
     let mut line = String::new();
     for (idx, item) in entries.iter().enumerate() {
+        if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+            return vec![false; entries.len()];
+        }
         if !item.ok || !item.changed {
             continue;
         }
@@ -807,6 +911,9 @@ fn confirm_candidates(
         }
         let (added, removed) = tasks::diff_stats(item.diff);
         loop {
+            if shutdown.as_ref().and_then(|rx| *rx.borrow()).is_some() {
+                return vec![false; entries.len()];
+            }
             let _ = write!(
                 err,
                 "Apply changes to {} (+{added}/-{removed})? [y/N/a/q] ",
@@ -814,7 +921,12 @@ fn confirm_candidates(
             );
             let _ = err.flush();
             line.clear();
-            match input.read_line(&mut line) {
+            let read = tokio::select! {
+                biased;
+                _ = ops::wait_for_shutdown(shutdown) => return vec![false; entries.len()],
+                res = input.read_line(&mut line) => res,
+            };
+            match read {
                 Ok(0) | Err(_) => return selected,
                 Ok(_) => match parse_confirm_reply(&line) {
                     Some(ConfirmAction::Yes) => {
@@ -838,11 +950,12 @@ fn confirm_candidates(
     selected
 }
 
-fn confirm_file_changes(
+async fn confirm_file_changes(
     entries: &[(&Path, &FileReport)],
     color: bool,
-    input: &mut impl BufRead,
+    input: &mut (impl AsyncBufRead + Unpin),
     err: &mut impl Write,
+    shutdown: &mut Option<ops::ShutdownRx>,
 ) -> Vec<bool> {
     let candidates: Vec<ConfirmCandidate<'_>> = entries
         .iter()
@@ -853,7 +966,7 @@ fn confirm_file_changes(
             diff: &report.diff,
         })
         .collect();
-    confirm_candidates(&candidates, color, input, err)
+    confirm_candidates(&candidates, color, input, err, shutdown).await
 }
 
 const MAX_PROGRESS_LABEL_CHARS: usize = 40;
@@ -1036,20 +1149,27 @@ fn print_report_with_json_mode(
                         print!("{}", f.diff);
                     }
                 } else {
-                    eprintln!("mercury: no change to {}", f.path);
+                    ctx.stats(&format!("no change to {}", f.path));
                 }
             } else if f.reverted {
-                eprintln!("mercury: reverted {}", f.path);
+                ctx.stats(&format!("reverted {}", f.path));
             } else if f.written {
                 let (added, removed) = tasks::diff_stats(&f.diff);
-                eprintln!("mercury: wrote {} +{added}/-{removed}", f.path);
+                ctx.stats(&format!("wrote {} +{added}/-{removed}", f.path));
             } else if !f.changed {
-                eprintln!("mercury: no change to {}", f.path);
+                ctx.stats(&format!("no change to {}", f.path));
             } else {
-                eprintln!("mercury: skipped {}", f.path);
+                ctx.stats(&format!("skipped {}", f.path));
             }
         }
-        print_verify_status(report.verify.as_ref());
+        print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+        if let Some(c) = &report.commit {
+            let short: String = c.hash.chars().take(7).collect();
+            ctx.stats(&format!("committed {short} {}", c.message));
+        }
+        if let Some(err) = &report.error {
+            eprintln!("mercury: error: {err}");
+        }
     }
     if report.dry_run {
         if let Some(p) = report.files.iter().find_map(|f| f.dry_run.as_ref()) {
@@ -1105,96 +1225,219 @@ fn print_report_with_json_mode(
             f.error.as_deref(),
         )
     });
+    if report.verify.as_ref().is_none_or(|v| v.passed) && report.error.is_some() {
+        return exit::ERROR;
+    }
     classify_exit(report.verify.as_ref(), report.ok, any_ok, any_truncated)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandCapabilities {
     name: &'static str,
-    dry_run: bool,
+    provider: bool,
+    model: bool,
+    config: bool,
     json: bool,
+    quiet: bool,
+    verbose: bool,
+    max_cost: bool,
+    concurrency: bool,
+    temperature: bool,
+    extra: bool,
+    profile: bool,
+    color: bool,
+    dry_run: bool,
+    no_log: bool,
+    no_progress: bool,
+    cache: bool,
+    no_cache: bool,
 }
+
+impl CommandCapabilities {
+    const NONE: Self = Self {
+        name: "",
+        provider: false,
+        model: false,
+        config: true,
+        json: false,
+        quiet: false,
+        verbose: false,
+        max_cost: false,
+        concurrency: false,
+        temperature: false,
+        extra: false,
+        profile: false,
+        color: false,
+        dry_run: false,
+        no_log: false,
+        no_progress: false,
+        cache: false,
+        no_cache: false,
+    };
+
+    const ALL: Self = Self {
+        name: "",
+        provider: true,
+        model: true,
+        config: true,
+        json: true,
+        quiet: true,
+        verbose: true,
+        max_cost: true,
+        concurrency: true,
+        temperature: true,
+        extra: true,
+        profile: true,
+        color: true,
+        dry_run: true,
+        no_log: true,
+        no_progress: true,
+        cache: true,
+        no_cache: true,
+    };
+}
+
+type FlagCapFn = fn(&CommandCapabilities) -> bool;
+
+const GLOBAL_FLAGS: &[(&str, &str, FlagCapFn)] = &[
+    ("provider", "--provider", |c| c.provider),
+    ("model", "--model", |c| c.model),
+    ("config", "--config", |c| c.config),
+    ("json", "--json", |c| c.json),
+    ("quiet", "--quiet", |c| c.quiet),
+    ("verbose", "--verbose", |c| c.verbose),
+    ("max_cost", "--max-cost", |c| c.max_cost),
+    ("concurrency", "--concurrency", |c| c.concurrency),
+    ("temperature", "--temperature", |c| c.temperature),
+    ("extra", "--extra", |c| c.extra),
+    ("profile", "--profile", |c| c.profile),
+    ("color", "--color", |c| c.color),
+    ("dry_run", "--dry-run", |c| c.dry_run),
+    ("no_log", "--no-log", |c| c.no_log),
+    ("no_progress", "--no-progress", |c| c.no_progress),
+    ("cache", "--cache", |c| c.cache),
+    ("no_cache", "--no-cache", |c| c.no_cache),
+];
 
 const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
     CommandCapabilities {
         name: "gen",
-        dry_run: true,
-        json: true,
+        concurrency: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
+    },
+    CommandCapabilities {
+        name: "chat",
+        dry_run: false,
+        json: false,
+        concurrency: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "edit",
-        dry_run: true,
-        json: true,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "fill",
-        dry_run: true,
-        json: true,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "batch",
-        dry_run: true,
-        json: true,
+        color: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "mcp",
-        dry_run: true,
         json: false,
+        color: false,
+        no_progress: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "doctor",
+        max_cost: false,
+        temperature: false,
+        color: false,
         dry_run: false,
-        json: true,
+        no_log: false,
+        no_progress: false,
+        cache: false,
+        no_cache: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "bench",
+        color: false,
         dry_run: false,
-        json: true,
+        no_log: false,
+        no_progress: false,
+        cache: false,
+        no_cache: false,
+        ..CommandCapabilities::ALL
     },
     CommandCapabilities {
         name: "providers",
-        dry_run: false,
+        provider: true,
         json: true,
+        verbose: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "models",
-        dry_run: false,
+        provider: true,
+        model: true,
         json: true,
+        verbose: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "config",
-        dry_run: false,
         json: true,
+        verbose: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "init",
-        dry_run: true,
         json: true,
+        quiet: true,
+        color: true,
+        dry_run: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "logs",
-        dry_run: false,
+        provider: true,
+        model: true,
         json: true,
+        quiet: true,
+        no_log: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "keys",
-        dry_run: false,
         json: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "cache",
-        dry_run: false,
         json: true,
+        cache: true,
+        no_cache: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "undo",
-        dry_run: true,
         json: true,
+        concurrency: true,
+        dry_run: true,
+        ..CommandCapabilities::NONE
     },
     CommandCapabilities {
         name: "completions",
-        dry_run: false,
-        json: false,
+        ..CommandCapabilities::NONE
     },
 ];
 
@@ -1206,6 +1449,7 @@ impl Command {
     fn subcommand_name(&self) -> &'static str {
         match self {
             Command::Gen { .. } => "gen",
+            Command::Chat { .. } => "chat",
             Command::Edit { .. } => "edit",
             Command::Fill { .. } => "fill",
             Command::Batch { .. } => "batch",
@@ -1251,72 +1495,71 @@ fn add_arg_recursive(mut cmd: clap::Command, arg: &clap::Arg) -> clap::Command {
     cmd
 }
 
-/// Give `models` the `-q` short flag for `--query` while keeping `--quiet` available
-/// on `models` (and `-q`/`--quiet` available before the subcommand and on all other commands).
+/// Give `models` the `-q` short flag for `--query` while keeping `--quiet` parseable
+/// long-only on `models` (and `-q`/`--quiet` available before the subcommand and on all other commands).
 fn configure_models_short_query(cmd: clap::Command) -> clap::Command {
-    let quiet_long_only = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "quiet")
-        .expect("global --quiet arg must exist")
-        .clone()
-        .short(None);
     cmd.mut_subcommand("models", |sub| {
-        sub.arg(quiet_long_only).mut_arg("query", |a| a.short('q'))
+        sub.mut_arg("quiet", |a| a.short(None))
+            .mut_arg("query", |a| a.short('q'))
     })
 }
 
 fn cli_command() -> clap::Command {
-    let mut cmd = configure_models_short_query(Cli::command());
-    let hidden_dry_run = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "dry_run")
-        .expect("global --dry-run arg must exist")
-        .clone()
-        .hide(true);
-    let hidden_json = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "json")
-        .expect("global --json arg must exist")
-        .clone()
-        .hide(true);
+    let mut cmd = Cli::command();
+    let hidden_args: Vec<(FlagCapFn, clap::Arg)> = GLOBAL_FLAGS
+        .iter()
+        .map(|&(id, _, supported)| {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("global arg `{id}` must exist"))
+                .clone()
+                .hide(true);
+            (supported, arg)
+        })
+        .collect();
     for cap in COMMAND_CAPABILITIES {
-        if !cap.dry_run {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_dry_run));
-        }
-        if !cap.json {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &hidden_json));
+        for (supported, arg) in &hidden_args {
+            if !supported(cap) {
+                cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, arg));
+            }
         }
     }
-    cmd
+    configure_models_short_query(cmd)
 }
 
-/// Build a command tree for `clap_complete` where `--dry-run` and `--json` are only attached to
-/// subcommands whose `COMMAND_CAPABILITIES` entry allows them (`clap_complete` ignores `hide(true)`).
+/// Build a command tree for `clap_complete` where each global flag is only attached to
+/// subcommands whose `COMMAND_CAPABILITIES` entry allows it (`clap_complete` ignores `hide(true)`).
 fn completions_command() -> clap::Command {
-    let mut cmd = configure_models_short_query(
-        Cli::command()
-            .mut_arg("dry_run", |a| a.global(false))
-            .mut_arg("json", |a| a.global(false)),
-    );
-    let sub_dry_run = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "dry_run")
-        .expect("global --dry-run arg must exist")
-        .clone();
-    let sub_json = cmd
-        .get_arguments()
-        .find(|a| a.get_id() == "json")
-        .expect("global --json arg must exist")
-        .clone();
-    for cap in COMMAND_CAPABILITIES {
-        if cap.dry_run {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_dry_run));
+    let mut cmd = Cli::command();
+    let mut sub_args = Vec::with_capacity(GLOBAL_FLAGS.len());
+    for &(id, _, supported) in GLOBAL_FLAGS {
+        cmd = cmd.mut_arg(id, |a| a.global(false));
+        let mut arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == id)
+            .unwrap_or_else(|| panic!("global arg `{id}` must exist"))
+            .clone();
+        if id == "verbose" {
+            let mut clean = clap::Arg::new("verbose")
+                .short('v')
+                .long("verbose")
+                .action(clap::ArgAction::SetTrue);
+            if let Some(help) = arg.get_help() {
+                clean = clean.help(help.clone());
+            }
+            arg = clean;
         }
-        if cap.json {
-            cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, &sub_json));
+        sub_args.push((supported, arg));
+    }
+    for cap in COMMAND_CAPABILITIES {
+        for (supported, arg) in &sub_args {
+            if supported(cap) {
+                cmd = cmd.mut_subcommand(cap.name, |sub| add_arg_recursive(sub, arg));
+            }
         }
     }
-    cmd
+    cmd.mut_subcommand("models", |sub| sub.mut_arg("query", |a| a.short('q')))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1329,8 +1572,10 @@ async fn run_init(
     dry_run: bool,
     json: bool,
     quiet: bool,
+    color: ColorChoice,
     shutdown: ops::ShutdownRx,
 ) -> Result<u8> {
+    let use_color = should_color(color, std::io::stdout().is_terminal(), no_color_env());
     if let Some(host) = mcp {
         let cfg = Config::load(config_path.as_deref())?;
         let (report, preview_diff) =
@@ -1352,7 +1597,11 @@ async fn run_init(
                 println!("command: {} {}", report.command, report.args.join(" "));
                 println!("env keys: {env_summary}");
                 if !preview_diff.is_empty() {
-                    print!("{preview_diff}");
+                    if use_color {
+                        print!("{}", tasks::colorize_diff(&preview_diff));
+                    } else {
+                        print!("{preview_diff}");
+                    }
                 }
             } else {
                 println!(
@@ -1382,13 +1631,12 @@ async fn run_init(
     } else {
         PathBuf::from(config::PROJECT_CONFIG_NAME)
     };
+    let path_str = path.display().to_string();
     if path.exists() && !force {
-        bail!(
-            "{} already exists (use --force to overwrite)",
-            path.display()
-        );
+        bail!("{path_str} already exists (use --force to overwrite)");
     }
     let interactive = !non_interactive
+        && !dry_run
         && !json
         && !quiet
         && std::io::stdin().is_terminal()
@@ -1401,25 +1649,109 @@ async fn run_init(
         print!("{}", init_wizard::format_next_steps(&path, &wizard));
         return Ok(exit::OK);
     }
-    ops::write_atomic(&path, config::STARTER_CONFIG).await?;
+    let existing = match tokio::fs::read_to_string(&path).await {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {path_str}")),
+    };
+    let changed = existing.as_deref() != Some(config::STARTER_CONFIG);
+    let written = if !dry_run {
+        ops::write_atomic(&path, config::STARTER_CONFIG).await?;
+        true
+    } else {
+        false
+    };
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
-                "path": path.display().to_string(),
+                "path": path_str,
+                "dry_run": dry_run,
+                "changed": changed,
+                "written": written,
             }))?
         );
+    } else if dry_run {
+        if changed {
+            println!("dry-run: would write {path_str}");
+            let diff = tasks::unified_diff(
+                &path_str,
+                existing.as_deref().unwrap_or(""),
+                config::STARTER_CONFIG,
+            );
+            if !diff.is_empty() {
+                if use_color {
+                    print!("{}", tasks::colorize_diff(&diff));
+                } else {
+                    print!("{diff}");
+                }
+            }
+        } else {
+            println!("dry-run: {path_str} already up to date");
+        }
     } else {
-        println!("wrote {}", path.display());
+        println!("wrote {path_str}");
         if !quiet {
             println!(
                 "\nNext steps:\n  1. Save a provider key once (or export env vars / uncomment a provider in {}):\n     mercury keys set zenmux        # hosted LLaDA 2.1 diffusion LLM\n     mercury keys set openrouter    # fast autoregressive fallback\n     export ZENMUX_API_KEY=...      # or set via environment variable\n     export OPENROUTER_API_KEY=...  # or set via environment variable\n     export MERCURY_LOCAL_URL=http://127.0.0.1:30000/v1  # your own server\n  2. Run `mercury doctor` to verify your setup.",
-                path.display()
+                path_str
             );
         }
     }
     Ok(exit::OK)
+}
+
+struct ResolvedConversationState {
+    save_history: bool,
+    conversations_path: Option<PathBuf>,
+    resume_cid: Option<String>,
+    history: Vec<Message>,
+    prior_system: Option<String>,
+}
+
+async fn resolve_conversation_state(
+    ctx: &Ctx,
+    continue_last: bool,
+    cid: Option<&str>,
+) -> Result<ResolvedConversationState> {
+    // Conversation history is opt-in (`history = true` in config) and
+    // never written when request logging is turned off with --no-log.
+    let history_on = ctx.cfg.history;
+    let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
+    if (continue_last || cid.is_some()) && !history_on {
+        return Err(UsageError::new(
+            "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
+        )
+        .into());
+    }
+    let conversations_path = if history_on {
+        config::resolve_conversations_path()?
+    } else {
+        None
+    };
+    let resolved_conv = if continue_last || cid.is_some() {
+        let Some(conv_path) = conversations_path.as_deref() else {
+            return Err(UsageError::new(
+                "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
+            )
+            .into());
+        };
+        conversations::resolve_history(conv_path, continue_last, cid).await?
+    } else {
+        None
+    };
+    let (resume_cid, history, prior_system) = match resolved_conv {
+        Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
+        None => (None, Vec::new(), None),
+    };
+    Ok(ResolvedConversationState {
+        save_history,
+        conversations_path,
+        resume_cid,
+        history,
+        prior_system,
+    })
 }
 
 async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
@@ -1439,6 +1771,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 cli.global.dry_run,
                 cli.global.json,
                 cli.global.quiet,
+                cli.global.color,
                 shutdown,
             )
             .await;
@@ -1446,6 +1779,42 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Config {
             action: Some(ConfigCommand::Path),
         } => return run_config_path(cli.global.config.as_deref(), cli.global.json),
+        Command::Config {
+            action:
+                Some(ConfigCommand::Set {
+                    key,
+                    value,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_set(
+                &key,
+                &value,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
+        Command::Config {
+            action:
+                Some(ConfigCommand::Unset {
+                    key,
+                    global,
+                    project,
+                }),
+        } => {
+            return run_config_unset(
+                &key,
+                global,
+                project,
+                cli.global.config.as_deref(),
+                cli.global.json,
+            )
+            .await;
+        }
         Command::Keys {
             action: KeysAction::Path,
         } => return run_keys_path(cli.global.json),
@@ -1489,9 +1858,19 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             max_tokens,
             stream,
             output,
+            require_clean_git,
+            no_undo,
             continue_last,
             cid,
         } => {
+            if output.is_none() {
+                if require_clean_git {
+                    return Err(UsageError::new("--require-clean-git requires --output").into());
+                }
+                if no_undo {
+                    return Err(UsageError::new("--no-undo requires --output").into());
+                }
+            }
             let prompt = match prompt.as_deref() {
                 None | Some("-") => read_stdin(&ctx.shutdown).await?,
                 Some(p) => {
@@ -1533,37 +1912,16 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             };
             if let Some(output_path) = &output {
                 ops::validate_output_path(output_path)?;
+                let effective_clean_git = require_clean_git || ctx.cfg.require_clean_git;
+                if !ctx.g.dry_run && effective_clean_git {
+                    undo::check_clean_git(std::slice::from_ref(output_path)).await?;
+                }
             }
-            // Conversation history is opt-in (`history = true` in config) and
-            // never written when request logging is turned off with --no-log.
-            let history_on = ctx.cfg.history;
-            let save_history = history_on && !ctx.g.no_log && !config::no_log_env();
-            if (continue_last || cid.is_some()) && !history_on {
-                return Err(UsageError::new(
-                    "conversation history is off; set `history = true` in your Mercury config (for example ~/.config/mercury/config.toml) to use --continue or --cid",
-                )
-                .into());
-            }
-            let conversations_path = if history_on {
-                config::resolve_conversations_path()?
-            } else {
-                None
-            };
-            let resolved_conv = if continue_last || cid.is_some() {
-                let Some(conv_path) = conversations_path.as_deref() else {
-                    return Err(UsageError::new(
-                        "cannot locate conversation store (set HOME, XDG_STATE_HOME, or MERCURY_CONVERSATIONS_FILE)",
-                    )
-                    .into());
-                };
-                conversations::resolve_history(conv_path, continue_last, cid.as_deref())?
-            } else {
-                None
-            };
-            let (resume_cid, history, prior_system) = match resolved_conv {
-                Some(conv) => (Some(conv.conversation_id), conv.history, conv.last_system),
-                None => (None, Vec::new(), None),
-            };
+            let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
+            let (resume_cid, history, prior_system) =
+                (conv.resume_cid, conv.history, conv.prior_system);
+            let save_history = conv.save_history;
+            let conversations_path = conv.conversations_path;
             let instructions = (!no_instructions)
                 .then(|| ctx.cfg.instructions.clone())
                 .flatten();
@@ -1627,6 +1985,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 tasks::generate(&client, &req).await?
             };
             let mut output_meta: Option<(String, bool)> = None;
+            let record_undo = !no_undo && ctx.cfg.undo;
             if let Some(output_path) = output {
                 let display = output_path.display().to_string();
                 let mut written = false;
@@ -1634,8 +1993,30 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     if r.output.trim().is_empty() {
                         bail!("{display}: model returned empty output; refusing to write");
                     }
+                    let original = if record_undo {
+                        match tokio::fs::read_to_string(&output_path).await {
+                            Ok(text) => Some(text),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!("reading {display} before writing undo snapshot")
+                                });
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     ops::write_atomic(&output_path, &r.output).await?;
                     written = true;
+                    if record_undo {
+                        ops::save_single_file_undo_snapshot(
+                            "gen",
+                            &output_path,
+                            original,
+                            &r.output,
+                        )
+                        .await;
+                    }
                 }
                 output_meta = Some((display, written));
             }
@@ -1721,6 +2102,67 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 return Ok(exit::PARTIAL);
             }
             Ok(exit::OK)
+        }
+        Command::Chat {
+            context,
+            include_ignored,
+            system,
+            no_instructions,
+            max_tokens,
+            continue_last,
+            cid,
+            no_stream,
+        } => {
+            let conv = resolve_conversation_state(&ctx, continue_last, cid.as_deref()).await?;
+            let instructions = (!no_instructions)
+                .then(|| ctx.cfg.instructions.clone())
+                .flatten();
+            let initial_system = system.clone().or_else(|| {
+                if !no_instructions && instructions.is_none() {
+                    conv.prior_system
+                } else {
+                    None
+                }
+            });
+            let initial_context =
+                ops::read_context_with_options(&context, ops::ContextOptions { include_ignored })
+                    .await?;
+            let secrets: Vec<String> = ctx
+                .cfg
+                .providers
+                .values()
+                .filter_map(|p| p.api_key())
+                .collect();
+            let client = ctx.client()?;
+            let cfg = ChatConfig {
+                base_system: system,
+                initial_system,
+                instructions,
+                initial_context,
+                max_tokens,
+                temperature: ctx.g.temperature,
+                stream: !no_stream,
+                quiet: ctx.g.quiet,
+                history: conv.history,
+                conversation_id: conv.resume_cid,
+                conversations_path: conv
+                    .save_history
+                    .then_some(conv.conversations_path)
+                    .flatten(),
+                secrets,
+            };
+            let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            chat::run_repl(
+                &client,
+                cfg,
+                &mut reader,
+                &mut stdout,
+                &mut stderr,
+                Some(ctx.shutdown.clone()),
+            )
+            .await
         }
         Command::Edit {
             files,
@@ -1880,8 +2322,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             } else {
                 Vec::new()
             };
+            apply.validate_commit_message()?;
             let confirm = apply.confirm;
             let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+            let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+            let commit_message = apply.commit_message.clone();
             let record_undo = !apply.no_undo && ctx.cfg.undo;
             let verify = apply.into_verify_options();
             if (verify.effective_write() || confirm) && !ctx.g.dry_run && require_clean_git {
@@ -1904,6 +2349,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 temperature: ctx.g.temperature,
                 skip_safety_guards: no_edit_guards,
                 fail_fast,
+                auto_commit,
+                commit_message,
+                commit_command: Some("batch".to_string()),
                 undo_command: record_undo.then(|| "batch".to_string()),
                 shutdown: Some(ctx.shutdown.clone()),
                 ..Default::default()
@@ -1920,9 +2368,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &opts,
                     |entries| {
                         progress.borrow_mut().finish();
-                        let stdin = std::io::stdin();
-                        let stderr = std::io::stderr();
-                        confirm_file_changes(entries, color, &mut stdin.lock(), &mut stderr.lock())
+                        let shutdown = ctx.shutdown.clone();
+                        Box::pin(async move {
+                            let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                            let mut stderr = std::io::stderr();
+                            let mut shutdown = Some(shutdown);
+                            confirm_file_changes(
+                                entries,
+                                color,
+                                &mut stdin,
+                                &mut stderr,
+                                &mut shutdown,
+                            )
+                            .await
+                        })
                     },
                     Some(|event: ProgressEvent| {
                         progress.borrow_mut().update(&event);
@@ -1965,7 +2424,14 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 for r in &report.results {
                     println!("{r}");
                 }
-                print_verify_status(report.verify.as_ref());
+                print_verify_status(report.verify.as_ref(), ctx.g.quiet);
+                if let Some(c) = &report.commit {
+                    let short: String = c.hash.chars().take(7).collect();
+                    ctx.stats(&format!("committed {short} {}", c.message));
+                }
+                if let Some(err) = &report.error {
+                    eprintln!("mercury: error: {err}");
+                }
                 write_failed_out(
                     failed_out.as_deref(),
                     ctx.g.dry_run,
@@ -1995,6 +2461,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 if !ctx.g.json {
                     eprintln!("mercury: error: {err:#}");
                 }
+                return Ok(exit::ERROR);
+            }
+            if report.verify.as_ref().is_none_or(|v| v.passed) && report.error.is_some() {
                 return Ok(exit::ERROR);
             }
             let any_ok = report
@@ -2038,7 +2507,10 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         Command::Models { query } => run_models(&ctx, &query).await,
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
-            ConfigCommand::Path => unreachable!("handled before config load"),
+            ConfigCommand::Get { key } => run_config_get(&ctx, &key),
+            ConfigCommand::Path | ConfigCommand::Set { .. } | ConfigCommand::Unset { .. } => {
+                unreachable!("handled before config load")
+            }
         },
         Command::Doctor => doctor(&ctx).await,
         Command::Bench { runs } => run_bench(&ctx, runs).await,
@@ -2113,7 +2585,8 @@ async fn probe_provider_models(
     targets: Vec<(String, config::Provider)>,
     explicit_target: bool,
 ) -> Vec<(String, config::Provider, ProviderModelsStatus)> {
-    let mut client = Client::new(Vec::new(), Ledger::new(None));
+    let mut client =
+        Client::new(Vec::new(), Ledger::new(None)).with_shutdown(Some(ctx.shutdown.clone()));
     client.verbose = ctx.g.verbose;
     let probes = targets.into_iter().map(|(name, provider)| {
         let client = &client;
@@ -2181,14 +2654,10 @@ fn format_live_models_summary(models: &[String], configured_model: &str) -> Stri
 
 async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
     let verbose = ctx.g.verbose;
+    let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
+    let selected = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
     let live_results: std::collections::BTreeMap<String, ProviderModelsStatus> = if with_models {
-        let targets: Vec<(String, config::Provider)> = ctx
-            .cfg
-            .providers
-            .iter()
-            .map(|(name, p)| (name.clone(), p.clone()))
-            .collect();
-        probe_provider_models(ctx, targets, false)
+        probe_provider_models(ctx, selected.clone(), explicit_target)
             .await
             .into_iter()
             .map(|(name, _, status)| (name, status))
@@ -2211,9 +2680,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
         true
     };
 
-    let rows: Vec<Value> = ctx
-        .cfg
-        .providers
+    let rows: Vec<Value> = selected
         .iter()
         .map(|(name, p)| {
             let profile_params: std::collections::BTreeMap<_, _> = p
@@ -2284,9 +2751,7 @@ async fn run_providers(ctx: &Ctx, with_models: bool) -> Result<u8> {
             ctx.cfg.default,
             ctx.cfg.fallback.join(" → ")
         );
-        let entries: Vec<(&String, &config::Provider, String)> = ctx
-            .cfg
-            .providers
+        let entries: Vec<(&String, &config::Provider, String)> = selected
             .iter()
             .map(|(name, p)| {
                 let status = if ctx.cfg.is_provider_ready(name) {
@@ -2530,25 +2995,39 @@ async fn run_undo(force: bool, dry_run: bool, json_out: bool, concurrency: usize
         undo::restore_latest(&undo_dir, &workspace_root, force, dry_run, concurrency).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if report.dry_run {
-        println!(
-            "dry-run: would restore {} file(s) from {} snapshot {}:",
-            report.restored.len(),
-            report.command,
-            report.snapshot_id
-        );
-        for path in &report.restored {
-            println!("  {path}");
-        }
     } else {
-        println!(
-            "restored {} file(s) from {} snapshot {}:",
-            report.restored.len(),
-            report.command,
-            report.snapshot_id
-        );
-        for path in &report.restored {
-            println!("  {path}");
+        let prefix = if report.dry_run {
+            "dry-run: would "
+        } else {
+            ""
+        };
+        if !report.restored.is_empty() || report.removed.is_empty() {
+            let verb = if report.dry_run {
+                "restore"
+            } else {
+                "restored"
+            };
+            println!(
+                "{prefix}{verb} {} file(s) from {} snapshot {}:",
+                report.restored.len(),
+                report.command,
+                report.snapshot_id
+            );
+            for path in &report.restored {
+                println!("  {path}");
+            }
+        }
+        if !report.removed.is_empty() {
+            let verb = if report.dry_run { "remove" } else { "removed" };
+            println!(
+                "{prefix}{verb} {} file(s) from {} snapshot {}:",
+                report.removed.len(),
+                report.command,
+                report.snapshot_id
+            );
+            for path in &report.removed {
+                println!("  {path}");
+            }
         }
     }
     Ok(exit::OK)
@@ -2585,8 +3064,15 @@ async fn run_file_jobs(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    apply.validate_commit_message()?;
     let confirm = apply.confirm;
     let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
+    let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+    let commit_message = apply.commit_message.clone();
+    let commit_detail = jobs.first().and_then(|j| match &j.task {
+        FileTask::Edit { instruction, .. } => Some(instruction.clone()),
+        FileTask::Fill { hint, .. } => hint.clone(),
+    });
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
@@ -2603,6 +3089,10 @@ async fn run_file_jobs(
         temperature: ctx.g.temperature,
         max_tokens,
         skip_safety_guards: false,
+        auto_commit,
+        commit_message,
+        commit_command: Some(command_kind.to_string()),
+        commit_detail,
         undo_command: record_undo.then(|| command_kind.to_string()),
         shutdown: Some(ctx.shutdown.clone()),
         ..Default::default()
@@ -2628,9 +3118,10 @@ async fn run_file_jobs(
                     .map(|j| j.path.as_path())
                     .zip(report.files.iter())
                     .collect();
-                let stdin = std::io::stdin();
-                let stderr = std::io::stderr();
-                confirm_file_changes(&readonly, color, &mut stdin.lock(), &mut stderr.lock())
+                let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+                let mut stderr = std::io::stderr();
+                let mut shutdown = Some(ctx.shutdown.clone());
+                confirm_file_changes(&readonly, color, &mut stdin, &mut stderr, &mut shutdown).await
             };
             let commit_opts = base_opts.with_overrides(&ExecOverrides::default(), Some(&verify));
             let mut entries: Vec<(&Path, &mut FileReport)> = jobs
@@ -2638,10 +3129,13 @@ async fn run_file_jobs(
                 .map(|j| j.path.as_path())
                 .zip(report.files.iter_mut())
                 .collect();
-            report.verify =
-                ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            let post = ops::commit_selected_writes(&mut entries, &selected, &commit_opts).await;
+            report.verify = post.verify;
+            report.commit = post.commit;
+            report.error = post.commit_error;
             report.ok = report.files.iter().all(|f| f.ok)
-                && report.verify.as_ref().is_none_or(|v| v.passed);
+                && report.verify.as_ref().is_none_or(|v| v.passed)
+                && report.error.is_none();
         }
         report
     } else {
@@ -2674,6 +3168,13 @@ async fn run_fill_watch(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    apply.validate_commit_message()?;
+    let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
+    let commit_message = apply.commit_message.clone();
+    let commit_detail = match &task {
+        FileTask::Edit { instruction, .. } => Some(instruction.clone()),
+        FileTask::Fill { hint, .. } => hint.clone(),
+    };
     let record_undo = !apply.no_undo && ctx.cfg.undo;
     let verify = apply.into_verify_options();
     let write = verify.effective_write();
@@ -2683,7 +3184,11 @@ async fn run_fill_watch(
         OutputMode::Diff
     };
     let client = ctx.client()?;
-    let opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let mut opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    opts.auto_commit = auto_commit;
+    opts.commit_message = commit_message;
+    opts.commit_command = Some("fill".to_string());
+    opts.commit_detail = commit_detail;
     let mut stop_rx = ctx.shutdown.clone();
     ctx.stats(&format!(
         "watching {} file(s) every {}ms (Ctrl+C to stop)",
@@ -2693,10 +3198,32 @@ async fn run_fill_watch(
     let (mut cycles, mut budget_stopped, mut any_ok) = (0usize, false, false);
     while stop_rx.borrow().is_none() {
         tokio::select! {
+            biased;
+            _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(interval) => {}
-            _ = stop_rx.changed() => continue,
         }
-        let triggered = state.poll();
+        if stop_rx.borrow().is_some() {
+            break;
+        }
+        let mut poll_task = tokio::task::spawn_blocking(move || {
+            let triggered = state.poll();
+            (state, triggered)
+        });
+        let triggered = tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                poll_task.abort();
+                break;
+            }
+            res = &mut poll_task => match res {
+                Ok((next_state, triggered)) => {
+                    state = next_state;
+                    triggered
+                }
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                Err(_) => break,
+            },
+        };
         if triggered.is_empty() {
             continue;
         }
@@ -2788,6 +3315,30 @@ struct ConfigShowJson<'a> {
     ok: bool,
     #[serde(flatten)]
     report: &'a config::ConfigReport,
+}
+
+#[derive(Serialize)]
+struct ConfigGetJson<'a> {
+    ok: bool,
+    #[serde(flatten)]
+    result: &'a config::ConfigGetResult,
+}
+
+#[derive(Serialize)]
+struct ConfigSetJson {
+    ok: bool,
+    key: String,
+    value: Value,
+    path: String,
+    changed: bool,
+}
+
+#[derive(Serialize)]
+struct ConfigUnsetJson {
+    ok: bool,
+    key: String,
+    path: String,
+    changed: bool,
 }
 
 fn format_path_status(entry: &config::ConfigPathEntry) -> &'static str {
@@ -2886,7 +3437,13 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             report.require_clean_git,
             src("require_clean_git")
         );
+        println!(
+            "auto_commit:   {}  [{}]",
+            report.auto_commit,
+            src("auto_commit")
+        );
         println!("undo:          {}  [{}]", report.undo, src("undo"));
+        println!("history:       {}  [{}]", report.history, src("history"));
         let log_src = |k: &str| {
             report
                 .logging
@@ -2915,6 +3472,30 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
             "  max_chars:   {}  [{}]",
             report.logging.max_chars,
             log_src("max_chars")
+        );
+        let cache_src = |k: &str| {
+            report
+                .cache
+                .field_sources
+                .get(k)
+                .copied()
+                .unwrap_or(config::ConfigSource::Preset)
+        };
+        println!("\ncache:");
+        println!(
+            "  enabled:     {}  [{}]",
+            report.cache.enabled,
+            cache_src("enabled")
+        );
+        println!(
+            "  dir:         {}  [{}]",
+            report.cache.dir.as_deref().unwrap_or("(unavailable)"),
+            cache_src("dir")
+        );
+        println!(
+            "  ttl_secs:    {}  [{}]",
+            report.cache.ttl_secs,
+            cache_src("ttl_secs")
         );
         if report.instructions.configured {
             let source_tag = report
@@ -3011,6 +3592,121 @@ fn run_config_show(ctx: &Ctx) -> Result<u8> {
     Ok(exit::OK)
 }
 
+fn run_config_get(ctx: &Ctx, raw_key: &str) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let result = ctx
+        .cfg
+        .get_setting(&key, ctx.g.config.as_deref(), cwd.as_deref())?;
+    if ctx.g.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigGetJson {
+                ok: true,
+                result: &result,
+            })?
+        );
+    } else if let Some(source) = result.source {
+        println!("{}  [{source}]", result.display_value());
+    } else {
+        println!("{}", result.display_value());
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_set(
+    raw_key: &str,
+    raw_values: &[String],
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let value = config::ConfigValue::parse_for_key(&key, raw_values)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let existing = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let rendered = config::apply_config_set(&existing, &key, &value)?;
+    let changed = rendered != existing || !target.exists();
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigSetJson {
+                ok: true,
+                key: key.canonical(),
+                value: value.to_redacted_json(&key),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else {
+        println!(
+            "Set {} = {} in {}",
+            key.canonical(),
+            value.display_redacted(&key),
+            path_str
+        );
+    }
+    Ok(exit::OK)
+}
+
+async fn run_config_unset(
+    raw_key: &str,
+    global: bool,
+    project: bool,
+    explicit: Option<&Path>,
+    json_out: bool,
+) -> Result<u8> {
+    let key = config::ConfigKey::parse(raw_key)?;
+    let cwd = std::env::current_dir().ok();
+    let target = config::resolve_edit_target(explicit, global, project, cwd.as_deref())?;
+    let (existing, existed) = match tokio::fs::read_to_string(&target).await {
+        Ok(content) => (content, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading config file {}", target.display()));
+        }
+    };
+    let (rendered, changed) = if existed {
+        config::apply_config_unset(&existing, &key)?
+    } else {
+        // Still validate that the key is writable (e.g. reject nested provider tables).
+        let _ = config::apply_config_unset("", &key)?;
+        (String::new(), false)
+    };
+    if changed {
+        ops::write_atomic(&target, &rendered).await?;
+    }
+    let path_str = target.display().to_string();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ConfigUnsetJson {
+                ok: true,
+                key: key.canonical(),
+                path: path_str,
+                changed,
+            })?
+        );
+    } else if changed {
+        println!("Unset {} in {}", key.canonical(), path_str);
+    } else {
+        println!("{} is not set in {}", key.canonical(), path_str);
+    }
+    Ok(exit::OK)
+}
+
 async fn doctor(ctx: &Ctx) -> Result<u8> {
     let explicit_target = matches!(ctx.g.provider.as_deref(), Some(name) if name != "auto");
     let targets = ctx.cfg.select_providers(ctx.g.provider.as_deref())?;
@@ -3029,7 +3725,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
         .collect();
     let mut rows = Vec::new();
     println_if(
-        !ctx.g.json,
+        !ctx.g.json && !ctx.g.quiet,
         &format!(
             "config files: {}",
             if config_files.is_empty() {
@@ -3039,71 +3735,78 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
             }
         ),
     );
-    if !ctx.g.json {
+    if !ctx.g.json && !ctx.g.quiet {
         if let Some(keys_path) = keys::default_keys_path().filter(|p| p.is_file()) {
             println!("keys file:    {}", keys_path.display());
         }
     }
     let auto = ctx.cfg.candidates(Some("auto")).ok();
-    // Probe every target concurrently: wall time is the slowest probe, not the sum.
-    let probes = targets.into_iter().map(|(name, mut provider)| {
-        let auto = &auto;
-        let extra = &extra;
-        async move {
-            provider.apply_model_override(ctx.g.model.as_deref());
-            let mut row = json!({
-                "name": name,
-                "model": provider.model,
-                "base_url": config::redact_url(&provider.base_url),
-                "diffusion": provider.diffusion
-            });
-            if let Some(src) = provider.api_key_source() {
-                row["api_key_source"] = json!(src);
-            }
-            let mut ok = false;
-            if let Some((status, detail)) = ctx
-                .cfg
-                .provider_readiness_for(&name, explicit_target)
-                .unready_status(&provider)
-            {
-                row["status"] = json!(status);
-                row["detail"] = json!(detail);
-            } else {
-                provider.timeout_secs = provider.timeout_secs.or(Some(20));
-                // Validated above; providers that lack the profile probe without it.
-                let mut client =
-                    Client::for_probe(name.clone(), provider, Ledger::new(None), extra, profile)
-                        .with_shutdown(Some(ctx.shutdown.clone()));
-                client.verbose = ctx.g.verbose;
-                let opts = ChatOptions {
-                    max_tokens: Some(8),
-                    temperature: Some(0.0),
-                    ..Default::default()
-                };
-                match client
-                    .chat(&[Message::user("Reply with the single word: ok")], &opts)
-                    .await
+    // Probe targets concurrently up to --concurrency while preserving provider order.
+    let results =
+        ops::run_unordered_in_order(targets, ctx.concurrency(), |(name, mut provider)| {
+            let auto = &auto;
+            let extra = &extra;
+            async move {
+                provider.apply_model_override(ctx.g.model.as_deref());
+                let mut row = json!({
+                    "name": name,
+                    "model": provider.model,
+                    "base_url": config::redact_url(&provider.base_url),
+                    "diffusion": provider.diffusion
+                });
+                if let Some(src) = provider.api_key_source() {
+                    row["api_key_source"] = json!(src);
+                }
+                let mut ok = false;
+                if let Some((status, detail)) = ctx
+                    .cfg
+                    .provider_readiness_for(&name, explicit_target)
+                    .unready_status(&provider)
                 {
-                    Ok(c) => {
-                        ok = true;
-                        row["status"] = json!("ok");
-                        row["latency_ms"] = json!(c.latency_ms);
-                        row["reply"] = json!(c.text.trim());
-                    }
-                    Err(e) => {
-                        row["status"] = json!("error");
-                        row["detail"] = json!(e.to_string());
+                    row["status"] = json!(status);
+                    row["detail"] = json!(detail);
+                } else {
+                    provider.timeout_secs = provider.timeout_secs.or(Some(20));
+                    // Validated above; providers that lack the profile probe without it.
+                    let mut client = Client::for_probe(
+                        name.clone(),
+                        provider,
+                        Ledger::new(None),
+                        extra,
+                        profile,
+                    )
+                    .with_shutdown(Some(ctx.shutdown.clone()));
+                    client.verbose = ctx.g.verbose;
+                    let opts = ChatOptions {
+                        max_tokens: Some(8),
+                        temperature: Some(0.0),
+                        ..Default::default()
+                    };
+                    match client
+                        .chat(&[Message::user("Reply with the single word: ok")], &opts)
+                        .await
+                    {
+                        Ok(c) => {
+                            ok = true;
+                            row["status"] = json!("ok");
+                            row["latency_ms"] = json!(c.latency_ms);
+                            row["reply"] = json!(c.text.trim());
+                        }
+                        Err(e) => {
+                            row["status"] = json!("error");
+                            row["detail"] = json!(e.to_string());
+                        }
                     }
                 }
+                row["in_auto"] = json!(auto
+                    .as_ref()
+                    .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
+                (name, row, ok)
             }
-            row["in_auto"] = json!(auto
-                .as_ref()
-                .is_some_and(|a| a.iter().any(|(n, _)| n == &name)));
-            (name, row, ok)
-        }
-    });
+        })
+        .await;
     let mut any_ok = false;
-    for (name, row, ok) in futures::future::join_all(probes).await {
+    for (name, row, ok) in results {
         any_ok |= ok;
         if !ctx.g.json {
             println!(
@@ -3127,7 +3830,7 @@ async fn doctor(ctx: &Ctx) -> Result<u8> {
                 "providers": rows
             }))?
         );
-    } else if !any_ok {
+    } else if !any_ok && !ctx.g.quiet {
         print_no_provider_hints();
     }
     Ok(if any_ok { exit::OK } else { exit::ERROR })
@@ -3148,6 +3851,7 @@ async fn run_bench(ctx: &Ctx, runs: u32) -> Result<u8> {
         runs,
         verbose: ctx.g.verbose,
         concurrency: ctx.concurrency(),
+        shutdown: Some(ctx.shutdown.clone()),
     };
     let report = bench::run_bench(&ctx.cfg, &opts).await?;
     let (probed, passed, completed) = bench::summarize(&report.providers);
@@ -3737,7 +4441,9 @@ fn non_empty_marker(s: &str) -> Result<String, String> {
 
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
-        let _ = writeln!(stdout, "{}", ErrorInfo::usage().to_error_envelope(msg));
+        let payload = ErrorInfo::usage().to_error_envelope(msg);
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = writeln!(stdout, "{body}");
     } else {
         let _ = writeln!(stderr, "mercury: {msg}");
     }
@@ -3754,15 +4460,31 @@ fn check_dry_run(
     if !dry_run {
         return None;
     }
-    let msg =
-        if !command.capabilities().dry_run || matches!(command, Command::Init { mcp: None, .. }) {
-            "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init --mcp"
-        } else if matches!(command, Command::Gen { stream: true, .. }) {
-            "--dry-run cannot be combined with --stream"
-        } else {
-            return None;
-        };
+    let msg = if !command.capabilities().dry_run {
+        "--dry-run is only supported for gen, edit, fill, batch, mcp, undo, and init"
+    } else if matches!(command, Command::Gen { stream: true, .. }) {
+        "--dry-run cannot be combined with --stream"
+    } else {
+        return None;
+    };
     Some(emit_usage_error(msg, json, stdout, stderr))
+}
+
+fn is_cli_flag(matches: &clap::ArgMatches, id: &str) -> bool {
+    if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+        return true;
+    }
+    matches
+        .subcommand()
+        .is_some_and(|(_, sub)| is_cli_flag(sub, id))
+}
+
+fn explicit_cli_flags(matches: &clap::ArgMatches) -> Vec<&'static str> {
+    GLOBAL_FLAGS
+        .iter()
+        .filter(|&&(id, _, _)| is_cli_flag(matches, id))
+        .map(|&(id, _, _)| id)
+        .collect()
 }
 
 fn has_stdin_target(files: &[PathBuf]) -> bool {
@@ -3774,10 +4496,12 @@ fn check_usage(
     stdin_is_terminal: bool,
     json: bool,
     has_config: bool,
+    explicit_flags: &[&str],
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<u8> {
-    if json && !command.capabilities().json {
+    let cap = command.capabilities();
+    if json && !cap.json {
         let (msg, emit_json) = match command {
             Command::Mcp { .. } => (
                 "mcp serves JSON-RPC 2.0 on stdout; it cannot be combined with --json",
@@ -3787,9 +4511,22 @@ fn check_usage(
                 "completions prints a shell script; it cannot be combined with --json",
                 true,
             ),
+            Command::Chat { .. } => (
+                "chat is interactive; it cannot be combined with --json",
+                true,
+            ),
             _ => ("--json is not supported for this command", true),
         };
         return Some(emit_usage_error(msg, emit_json, stdout, stderr));
+    }
+    for &(id, flag, supported) in GLOBAL_FLAGS {
+        if id != "json" && id != "dry_run" && explicit_flags.contains(&id) && !supported(cap) {
+            let msg = format!(
+                "{flag} is not supported for `{}`",
+                command.subcommand_name()
+            );
+            return Some(emit_usage_error(&msg, json && cap.json, stdout, stderr));
+        }
     }
     if command.confirm_requested() {
         let msg = if json {
@@ -3981,7 +4718,9 @@ fn handle_run_error(
     }
     let info = ErrorInfo::from_anyhow(e);
     if json {
-        let _ = writeln!(stdout, "{}", info.to_error_envelope(&msg));
+        let payload = info.to_error_envelope(&msg);
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        let _ = writeln!(stdout, "{body}");
     } else {
         let _ = writeln!(stderr, "mercury: error: {msg}");
     }
@@ -4051,10 +4790,25 @@ fn spawn_shutdown_listener() -> ops::ShutdownRx {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match cli_command()
-        .try_get_matches()
-        .and_then(|matches| Cli::from_arg_matches(&matches))
-    {
+    let matches = match cli_command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            if should_emit_json_parse_error(std::env::args_os()) {
+                return ExitCode::from(emit_usage_error(
+                    err.to_string().trim(),
+                    true,
+                    &mut std::io::stdout(),
+                    &mut std::io::stderr(),
+                ));
+            }
+            err.exit();
+        }
+    };
+    let explicit_flags = explicit_cli_flags(&matches);
+    let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
@@ -4085,6 +4839,7 @@ async fn main() -> ExitCode {
         std::io::stdin().is_terminal(),
         cli.global.json,
         cli.global.config.is_some(),
+        &explicit_flags,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ) {
@@ -4110,7 +4865,10 @@ async fn main() -> ExitCode {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         if is_fill_watch {
-            return ExitCode::from(code);
+            // `run_fill_watch` may have detached an in-flight `spawn_blocking`
+            // scan when `stop_rx` fired; exit directly after flushing stdio so
+            // Tokio runtime teardown does not wait for that scan to finish.
+            std::process::exit(i32::from(code));
         }
         // `tokio::io::stdin()` reads on a blocking thread that cannot be
         // cancelled while stdin remains open; all cleanup and rollback have
@@ -4142,11 +4900,33 @@ mod tests {
             verify: None,
             verify_retries: 0,
             require_clean_git: false,
+            auto_commit: false,
+            no_auto_commit: false,
+            commit_message: None,
             no_undo: false,
             timeout: VerifyTimeoutArgs {
                 verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
             },
         }
+    }
+
+    fn check_usage_default(
+        command: &Command,
+        stdin_is_terminal: bool,
+        json: bool,
+        has_config: bool,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) -> Option<u8> {
+        check_usage(
+            command,
+            stdin_is_terminal,
+            json,
+            has_config,
+            &[],
+            stdout,
+            stderr,
+        )
     }
 
     #[test]
@@ -4163,12 +4943,14 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                require_clean_git: false,
+                no_undo: false,
                 continue_last: false,
                 cid: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, true, false, &mut stdout, &mut stderr);
+            let code = check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stderr.is_empty());
             let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -4191,12 +4973,14 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                require_clean_git: false,
+                no_undo: false,
                 continue_last: false,
                 cid: None,
             };
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let code = check_usage(&cmd, true, false, false, &mut stdout, &mut stderr);
+            let code = check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr);
             assert_eq!(code, Some(exit::USAGE));
             assert!(stdout.is_empty());
             assert_eq!(
@@ -4219,6 +5003,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
@@ -4233,6 +5019,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
@@ -4247,25 +5035,27 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&no_prompt, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&no_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&dash_prompt, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&dash_prompt, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&with_prompt, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&with_prompt, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Providers { models: false },
                 true,
                 true,
@@ -4292,13 +5082,15 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             continue_last: false,
             cid: None,
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4308,7 +5100,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -4320,7 +5112,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4347,7 +5139,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4357,7 +5149,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -4369,7 +5161,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4386,7 +5178,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, true, false, &[], &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4402,7 +5194,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, false, true, false, &[], &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4412,7 +5204,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage(&cmd, true, false, false, &[], &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4430,7 +5222,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&other, true, true, false, &mut stdout, &mut stderr),
+                check_usage(&other, true, true, false, &[], &mut stdout, &mut stderr),
                 None
             );
             assert!(stdout.is_empty());
@@ -4458,7 +5250,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&multi, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&multi, false, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -4468,7 +5260,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&multi, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&multi, false, false, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -4495,7 +5287,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&single, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&single, false, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4516,7 +5308,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stderr.is_empty());
@@ -4526,7 +5318,7 @@ mod tests {
 
             stdout.clear();
             assert_eq!(
-                check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stdout.is_empty());
@@ -4538,7 +5330,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
                 None
             );
             assert!(stdout.is_empty());
@@ -4556,7 +5348,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&with_file, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&with_file, true, true, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -4577,17 +5369,21 @@ mod tests {
     #[test]
     fn write_verify_status_formats_pass_fail_and_none() {
         let mut buf = Vec::new();
-        write_verify_status(None, &mut buf);
+        write_verify_status(None, false, &mut buf);
         assert!(buf.is_empty());
 
-        write_verify_status(Some(&sample_verify(true)), &mut buf);
+        write_verify_status(Some(&sample_verify(true)), false, &mut buf);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify passed: cargo test\n"
         );
 
         let mut buf = Vec::new();
-        write_verify_status(Some(&sample_verify(false)), &mut buf);
+        write_verify_status(Some(&sample_verify(true)), true, &mut buf);
+        assert!(buf.is_empty(), "quiet mode should suppress verify passed");
+
+        let mut buf = Vec::new();
+        write_verify_status(Some(&sample_verify(false)), true, &mut buf);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), all changes rolled back:\ntest failed\n"
@@ -4599,7 +5395,7 @@ mod tests {
             error: "permission denied".into(),
         });
         let mut buf = Vec::new();
-        write_verify_status(Some(&partial), &mut buf);
+        write_verify_status(Some(&partial), true, &mut buf);
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "mercury: verify FAILED (cargo test), rollback FAILED for 1 file(s):\n\
@@ -4612,6 +5408,11 @@ mod tests {
     fn classify_exit_covers_all_four_outcomes_and_precedence() {
         let passed = sample_verify(true);
         let failed = sample_verify(false);
+        let mut dirty_rollback = sample_verify(false);
+        dirty_rollback.revert_errors.push(ops::RevertError {
+            path: "src/lib.rs".into(),
+            error: "permission denied".into(),
+        });
 
         assert_eq!(classify_exit(None, true, true, false), exit::OK);
         assert_eq!(classify_exit(Some(&passed), true, true, false), exit::OK);
@@ -4633,6 +5434,14 @@ mod tests {
         assert_eq!(
             classify_exit(Some(&failed), false, false, false),
             exit::VERIFY_FAILED
+        );
+        assert_eq!(
+            classify_exit(Some(&dirty_rollback), true, true, false),
+            exit::ERROR
+        );
+        assert_eq!(
+            classify_exit(Some(&dirty_rollback), false, true, true),
+            exit::ERROR
         );
     }
 
@@ -4694,7 +5503,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Bench { runs: 0 },
                 false,
                 true,
@@ -4711,7 +5520,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Bench { runs: 0 },
                 false,
                 false,
@@ -4727,7 +5536,7 @@ mod tests {
             "mercury: --runs must be at least 1\n"
         );
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &Command::Bench { runs: 1 },
                 false,
                 true,
@@ -4742,12 +5551,6 @@ mod tests {
     #[test]
     fn check_dry_run_rejects_non_model_commands_and_stream() {
         let disallowed = [
-            Command::Init {
-                global: false,
-                force: false,
-                mcp: None,
-                non_interactive: false,
-            },
             Command::Providers { models: false },
             Command::Models { query: Vec::new() },
             Command::Config { action: None },
@@ -4824,6 +5627,8 @@ mod tests {
             max_tokens: None,
             stream: true,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             schema: None,
             continue_last: false,
             cid: None,
@@ -4848,6 +5653,8 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            require_clean_git: false,
+            no_undo: false,
             schema: None,
             continue_last: false,
             cid: None,
@@ -4864,6 +5671,17 @@ mod tests {
         };
         assert_eq!(
             check_dry_run(&mcp_cmd, true, true, &mut stdout, &mut stderr),
+            None
+        );
+
+        let init_plain = Command::Init {
+            global: false,
+            force: false,
+            mcp: None,
+            non_interactive: false,
+        };
+        assert_eq!(
+            check_dry_run(&init_plain, true, true, &mut stdout, &mut stderr),
             None
         );
 
@@ -4895,32 +5713,57 @@ mod tests {
             "COMMAND_CAPABILITIES must match every top-level clap subcommand 1-to-1"
         );
 
+        let mut root_global_ids: Vec<&str> = cmd
+            .get_arguments()
+            .filter(|a| a.is_global_set())
+            .map(|a| a.get_id().as_str())
+            .collect();
+        let mut spec_ids: Vec<&str> = GLOBAL_FLAGS.iter().map(|&(id, _, _)| id).collect();
+        root_global_ids.sort_unstable();
+        spec_ids.sort_unstable();
+        assert_eq!(
+            root_global_ids, spec_ids,
+            "GLOBAL_FLAGS must cover every global argument on Cli 1-to-1"
+        );
+
         fn assert_flag_visibility_recursive(
             sub: &clap::Command,
             cap: &CommandCapabilities,
             path: &str,
         ) {
-            let dry_run_hidden = sub
-                .get_arguments()
-                .find(|a| a.get_id() == "dry_run")
-                .is_some_and(|a| a.is_hide_set());
-            assert_eq!(
-                dry_run_hidden, !cap.dry_run,
-                "{path}: --dry-run hidden={dry_run_hidden}, expected {}",
-                !cap.dry_run
-            );
-            let json_hidden = sub
-                .get_arguments()
-                .find(|a| a.get_id() == "json")
-                .is_some_and(|a| a.is_hide_set());
-            assert_eq!(
-                json_hidden, !cap.json,
-                "{path}: --json hidden={json_hidden}, expected {}",
-                !cap.json
-            );
+            for &(id, flag, supported) in GLOBAL_FLAGS {
+                let hidden = sub
+                    .get_arguments()
+                    .find(|a| a.get_id() == id)
+                    .is_some_and(|a| a.is_hide_set());
+                let expected_hidden = !supported(cap);
+                assert_eq!(
+                    hidden, expected_hidden,
+                    "{path}: {flag} hidden={hidden}, expected {expected_hidden}"
+                );
+            }
             for nested in sub.get_subcommands() {
                 let nested_path = format!("{path} {}", nested.get_name());
                 assert_flag_visibility_recursive(nested, cap, &nested_path);
+            }
+        }
+
+        fn assert_completions_presence_recursive(
+            sub: &clap::Command,
+            cap: &CommandCapabilities,
+            path: &str,
+        ) {
+            for &(id, flag, supported) in GLOBAL_FLAGS {
+                let present = sub.get_arguments().any(|a| a.get_id() == id);
+                let expected = supported(cap);
+                assert_eq!(
+                    present, expected,
+                    "completions {path}: {flag} present={present}, expected {expected}"
+                );
+            }
+            for nested in sub.get_subcommands() {
+                let nested_path = format!("{path} {}", nested.get_name());
+                assert_completions_presence_recursive(nested, cap, &nested_path);
             }
         }
 
@@ -4929,7 +5772,43 @@ mod tests {
                 .find_subcommand(cap.name)
                 .unwrap_or_else(|| panic!("missing subcommand {}", cap.name));
             assert_flag_visibility_recursive(sub, cap, cap.name);
+
+            let comp_sub = comp_cmd
+                .find_subcommand(cap.name)
+                .unwrap_or_else(|| panic!("missing completions subcommand {}", cap.name));
+            assert_completions_presence_recursive(comp_sub, cap, cap.name);
         }
+    }
+
+    #[test]
+    fn explicit_cli_flags_rejects_unsupported_and_ignores_default_values() {
+        let matches = cli_command()
+            .try_get_matches_from(["mercury", "completions", "bash", "--temperature", "0.2"])
+            .unwrap();
+        let explicit = explicit_cli_flags(&matches);
+        assert!(explicit.contains(&"temperature"));
+        assert!(!explicit.contains(&"color"));
+
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(
+                &cli.command,
+                false,
+                false,
+                false,
+                &explicit,
+                &mut stdout,
+                &mut stderr
+            ),
+            Some(exit::USAGE)
+        );
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "mercury: --temperature is not supported for `completions`\n"
+        );
     }
 
     #[test]
@@ -4942,7 +5821,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(
@@ -4959,7 +5838,7 @@ mod tests {
         stdout.clear();
         stderr.clear();
         assert_eq!(
-            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -5007,7 +5886,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
+                check_usage_default(&ok_cmd, false, false, false, &mut stdout, &mut stderr),
                 None
             );
 
@@ -5050,7 +5929,7 @@ mod tests {
                 stdout.clear();
                 stderr.clear();
                 assert_eq!(
-                    check_usage(bad, false, false, false, &mut stdout, &mut stderr),
+                    check_usage_default(bad, false, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stdout.is_empty());
@@ -5061,7 +5940,7 @@ mod tests {
                 stdout.clear();
                 stderr.clear();
                 assert_eq!(
-                    check_usage(bad, false, true, false, &mut stdout, &mut stderr),
+                    check_usage_default(bad, false, true, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stderr.is_empty());
@@ -5129,7 +6008,7 @@ mod tests {
                 stdout.clear();
                 stderr.clear();
                 assert_eq!(
-                    check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                    check_usage_default(cmd, false, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(std::str::from_utf8(&stderr).unwrap().contains(
@@ -5170,7 +6049,7 @@ mod tests {
             stdout.clear();
             stderr.clear();
             assert_eq!(
-                check_usage(&cmd, false, json, false, &mut stdout, &mut stderr),
+                check_usage_default(&cmd, false, json, false, &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             if json {
@@ -5191,7 +6070,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, true, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, true, false, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -5205,11 +6084,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, true, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, true, false, false, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -5343,6 +6222,11 @@ mod tests {
                 exit::USAGE
             );
             assert!(stderr.is_empty());
+            let raw = std::str::from_utf8(&stdout).unwrap();
+            assert!(
+                raw.contains("\n  \"ok\": false"),
+                "JSON usage error should be pretty-printed, got: {raw}"
+            );
             let v: Value = serde_json::from_slice(&stdout).unwrap();
             assert_eq!(v["ok"], false);
             assert!(v["error"].as_str().unwrap().contains("bad "));
@@ -5363,6 +6247,11 @@ mod tests {
             exit::ERROR
         );
         assert!(stderr.is_empty());
+        let raw = std::str::from_utf8(&stdout).unwrap();
+        assert!(
+            raw.contains("\n  \"ok\": false"),
+            "JSON runtime error should be pretty-printed, got: {raw}"
+        );
         let v: Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["error"], "connection refused");
@@ -5401,7 +6290,7 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                    check_usage_default(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stderr.is_empty());
@@ -5411,7 +6300,7 @@ mod tests {
 
                 stdout.clear();
                 assert_eq!(
-                    check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                    check_usage_default(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(stdout.is_empty());
@@ -5485,7 +6374,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&cmd, false, true, true, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, true, true, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stderr.is_empty());
@@ -5495,7 +6384,7 @@ mod tests {
 
         stdout.clear();
         assert_eq!(
-            check_usage(&cmd, false, false, true, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, true, &mut stdout, &mut stderr),
             Some(exit::USAGE)
         );
         assert!(stdout.is_empty());
@@ -5513,11 +6402,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&local_init, false, false, true, &mut stdout, &mut stderr),
+            check_usage_default(&local_init, false, false, true, &mut stdout, &mut stderr),
             None
         );
         assert_eq!(
-            check_usage(&cmd, false, false, false, &mut stdout, &mut stderr),
+            check_usage_default(&cmd, false, false, false, &mut stdout, &mut stderr),
             None
         );
 
@@ -5530,7 +6419,7 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         assert_eq!(
-            check_usage(&mcp_init, false, false, true, &mut stdout, &mut stderr),
+            check_usage_default(&mcp_init, false, false, true, &mut stdout, &mut stderr),
             None
         );
         assert!(stdout.is_empty());
@@ -5543,7 +6432,7 @@ mod tests {
             non_interactive: false,
         };
         assert_eq!(
-            check_usage(
+            check_usage_default(
                 &mcp_global_init,
                 false,
                 false,
@@ -5572,8 +6461,8 @@ mod tests {
         assert_eq!(parse_confirm_reply("maybe"), None);
     }
 
-    #[test]
-    fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
+    #[tokio::test]
+    async fn confirm_file_changes_handles_yes_no_enter_all_quit_eof_retry_and_skips() {
         let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
         let entries = [
             ConfirmCandidate {
@@ -5615,9 +6504,9 @@ mod tests {
         ];
 
         // Invalid input retries, Enter skips b.rs, `a` approves c.rs and d.rs without prompting d.rs.
-        let mut input = std::io::Cursor::new("x\ny\n\na\n");
+        let mut input = std::io::Cursor::new(b"x\ny\n\na\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, true, true]);
         let prompt_out = String::from_utf8(err).unwrap();
         assert!(prompt_out.contains("Apply changes to a.rs (+1/-1)? [y/N/a/q] "));
@@ -5629,19 +6518,69 @@ mod tests {
         assert!(!prompt_out.contains("failed.rs"));
 
         // `q` stops prompting remaining files.
-        let mut input = std::io::Cursor::new("y\nq\n");
+        let mut input = std::io::Cursor::new(b"y\nq\n".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, true, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, true, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![true, false, false, false, false, false]);
         let colored_out = String::from_utf8(err).unwrap();
         assert!(colored_out.contains("\x1b["));
         assert!(!colored_out.contains("Apply changes to c.rs"));
 
         // EOF immediately leaves remaining files unselected.
-        let mut input = std::io::Cursor::new("");
+        let mut input = std::io::Cursor::new(b"".as_slice());
         let mut err = Vec::new();
-        let selected = confirm_candidates(&entries, false, &mut input, &mut err);
+        let selected = confirm_candidates(&entries, false, &mut input, &mut err, &mut None).await;
         assert_eq!(selected, vec![false; 6]);
+    }
+
+    #[tokio::test]
+    async fn confirm_candidates_returns_all_false_on_shutdown() {
+        use tokio::io::AsyncWriteExt;
+
+        let diff = "--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let entries = [
+            ConfirmCandidate {
+                path: "a.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+            ConfirmCandidate {
+                path: "b.rs",
+                ok: true,
+                changed: true,
+                diff,
+            },
+        ];
+
+        // Approve file 1, then fire SIGINT while blocked on file 2: all selections must be false.
+        let (mut writer_end, reader_end) = tokio::io::duplex(64);
+        writer_end.write_all(b"y\n").await.unwrap();
+        let mut input = tokio::io::BufReader::new(reader_end);
+        let mut err = Vec::new();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(Some(exit::SIGINT));
+        });
+        let started = std::time::Instant::now();
+        let selected =
+            confirm_candidates(&entries, false, &mut input, &mut err, &mut Some(rx)).await;
+        assert_eq!(selected, vec![false, false]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let prompt_out = String::from_utf8(err).unwrap();
+        assert!(prompt_out.contains("Apply changes to a.rs"));
+        assert!(prompt_out.contains("Apply changes to b.rs"));
+
+        // Pre-signaled shutdown returns all false immediately without prompting.
+        let (_writer2, reader2) = tokio::io::duplex(64);
+        let mut input2 = tokio::io::BufReader::new(reader2);
+        let mut err2 = Vec::new();
+        let (_tx2, rx2) = tokio::sync::watch::channel(Some(exit::SIGTERM));
+        let selected2 =
+            confirm_candidates(&entries, false, &mut input2, &mut err2, &mut Some(rx2)).await;
+        assert_eq!(selected2, vec![false, false]);
+        assert!(err2.is_empty());
     }
 
     #[test]
@@ -5692,7 +6631,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(cmd, true, true, false, &mut stdout, &mut stderr),
+                check_usage(cmd, true, true, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             let v: Value = serde_json::from_slice(&stdout).unwrap();
@@ -5704,7 +6643,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(cmd, false, false, false, &mut stdout, &mut stderr),
+                check_usage(cmd, false, false, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(String::from_utf8(stderr)
@@ -5717,7 +6656,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(cmd, true, false, false, &mut stdout, &mut stderr),
+                check_usage(cmd, true, false, false, &[], &mut stdout, &mut stderr),
                 None
             );
         }
@@ -5747,6 +6686,7 @@ mod tests {
                     tty,
                     false,
                     false,
+                    &[],
                     &mut stdout,
                     &mut stderr
                 ),
@@ -5790,7 +6730,7 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(cmd, tty, false, false, &mut stdout, &mut stderr),
+                    check_usage(cmd, tty, false, false, &[], &mut stdout, &mut stderr),
                     Some(exit::USAGE)
                 );
                 assert!(String::from_utf8(stderr).unwrap().contains("stdin (-)"));
@@ -5811,7 +6751,15 @@ mod tests {
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 assert_eq!(
-                    check_usage(&batch_stdin, tty, false, false, &mut stdout, &mut stderr),
+                    check_usage(
+                        &batch_stdin,
+                        tty,
+                        false,
+                        false,
+                        &[],
+                        &mut stdout,
+                        &mut stderr
+                    ),
                     Some(exit::USAGE)
                 );
                 assert!(String::from_utf8(stderr).unwrap().contains("stdin"));
@@ -5842,6 +6790,7 @@ mod tests {
                     tty,
                     false,
                     false,
+                    &[],
                     &mut stdout,
                     &mut stderr
                 ),
@@ -5994,6 +6943,9 @@ mod tests {
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
                 require_clean_git: false,
+                auto_commit: false,
+                no_auto_commit: false,
+                commit_message: None,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
                     verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -6021,6 +6973,9 @@ mod tests {
                 verify: verify.map(str::to_string),
                 verify_retries: 0,
                 require_clean_git: false,
+                auto_commit: false,
+                no_auto_commit: false,
+                commit_message: None,
                 no_undo: false,
                 timeout: VerifyTimeoutArgs {
                     verify_timeout: ops::DEFAULT_VERIFY_TIMEOUT_SECS,
@@ -6095,7 +7050,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&cmd, is_tty, true, false, &mut stdout, &mut stderr),
+                check_usage(&cmd, is_tty, true, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stderr.is_empty());
@@ -6105,7 +7060,7 @@ mod tests {
 
             stdout.clear();
             assert_eq!(
-                check_usage(&cmd, is_tty, false, false, &mut stdout, &mut stderr),
+                check_usage(&cmd, is_tty, false, false, &[], &mut stdout, &mut stderr),
                 Some(exit::USAGE)
             );
             assert!(stdout.is_empty());
@@ -6125,7 +7080,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             assert_eq!(
-                check_usage(&valid, false, false, false, &mut stdout, &mut stderr),
+                check_usage(&valid, false, false, false, &[], &mut stdout, &mut stderr),
                 None
             );
         }
