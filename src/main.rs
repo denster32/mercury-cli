@@ -134,9 +134,12 @@ struct Global {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT is provided).
+    /// Generate text or code from a prompt (reads stdin when PROMPT is omitted or `-`; appends piped or redirected stdin when PROMPT or `--prompt-file` is provided).
     Gen {
         prompt: Option<String>,
+        /// Read the prompt from a UTF-8 file.
+        #[arg(long, value_name = "PATH", conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
         /// Context file, directory, glob pattern, or HTTP(S) URL to include (repeatable).
         #[arg(short, long = "context")]
         context: Vec<PathBuf>,
@@ -146,6 +149,9 @@ enum Command {
         /// System prompt.
         #[arg(long)]
         system: Option<String>,
+        /// Read the system prompt from a UTF-8 file.
+        #[arg(long, value_name = "PATH", conflicts_with = "system")]
+        system_file: Option<PathBuf>,
         /// Skip project and global config instructions for this call.
         #[arg(long)]
         no_instructions: bool,
@@ -212,8 +218,21 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         filename: Option<PathBuf>,
         /// The change to make (`-` reads it from stdin).
-        #[arg(short, long)]
-        instruction: String,
+        #[arg(
+            short,
+            long,
+            required_unless_present = "instruction_file",
+            conflicts_with = "instruction_file"
+        )]
+        instruction: Option<String>,
+        /// Read the change instruction from a UTF-8 file.
+        #[arg(
+            long,
+            value_name = "PATH",
+            required_unless_present = "instruction",
+            conflicts_with = "instruction"
+        )]
+        instruction_file: Option<PathBuf>,
         /// Only rewrite this 1-based inclusive line range, START:END.
         #[arg(short, long, conflicts_with_all = ["regex", "symbol"])]
         lines: Option<String>,
@@ -232,6 +251,9 @@ enum Command {
         /// Additional instructions appended to the edit system prompt.
         #[arg(long)]
         system: Option<String>,
+        /// Read additional instructions appended to the edit system prompt from a UTF-8 file.
+        #[arg(long, value_name = "PATH", conflicts_with = "system")]
+        system_file: Option<PathBuf>,
         /// Skip project and global config instructions for this call.
         #[arg(long)]
         no_instructions: bool,
@@ -255,6 +277,9 @@ enum Command {
         /// What belongs in each hole (else: text after the marker on its line).
         #[arg(long)]
         hint: Option<String>,
+        /// Read what belongs in each hole from a UTF-8 file (conflicts with --hint).
+        #[arg(long, value_name = "PATH", conflicts_with = "hint")]
+        instruction_file: Option<PathBuf>,
         #[arg(long, default_value = tasks::DEFAULT_FILL_MARKER, value_parser = non_empty_marker)]
         marker: String,
         /// Read-only reference file, directory, glob pattern, or HTTP(S) URL to include (repeatable).
@@ -266,6 +291,9 @@ enum Command {
         /// Additional instructions appended to the fill system prompt.
         #[arg(long)]
         system: Option<String>,
+        /// Read additional instructions appended to the fill system prompt from a UTF-8 file.
+        #[arg(long, value_name = "PATH", conflicts_with = "system")]
+        system_file: Option<PathBuf>,
         /// Skip project and global config instructions for this call.
         #[arg(long)]
         no_instructions: bool,
@@ -1906,9 +1934,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
     match cli.command {
         Command::Gen {
             prompt,
+            prompt_file,
             context,
             include_ignored,
             system,
+            system_file,
             no_instructions,
             code,
             schema,
@@ -1928,20 +1958,52 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     return Err(UsageError::new("--no-undo requires --output").into());
                 }
             }
-            let prompt = match prompt.as_deref() {
-                None | Some("-") => read_stdin(&ctx.shutdown).await?,
-                Some(p) => {
-                    if !std::io::stdin().is_terminal() {
-                        let stdin = read_stdin(&ctx.shutdown).await?;
-                        if stdin.trim().is_empty() {
-                            p.to_string()
-                        } else if p.trim().is_empty() {
-                            stdin
-                        } else {
-                            format!("{p}\n\n{stdin}")
-                        }
+            let prompt = if let Some(path) = prompt_file {
+                let file_prompt = match read_prompt_file("--prompt-file", &path) {
+                    Ok(content) => content,
+                    Err(msg) => {
+                        return Ok(emit_usage_error(
+                            &msg,
+                            ctx.g.json,
+                            &mut std::io::stdout(),
+                            &mut std::io::stderr(),
+                        ));
+                    }
+                };
+                if file_prompt.trim().is_empty() {
+                    return Ok(emit_usage_error(
+                        "empty prompt",
+                        ctx.g.json,
+                        &mut std::io::stdout(),
+                        &mut std::io::stderr(),
+                    ));
+                }
+                if !std::io::stdin().is_terminal() {
+                    let stdin = read_stdin(&ctx.shutdown).await?;
+                    if stdin.trim().is_empty() {
+                        file_prompt
                     } else {
-                        p.to_string()
+                        format!("{file_prompt}\n\n{stdin}")
+                    }
+                } else {
+                    file_prompt
+                }
+            } else {
+                match prompt.as_deref() {
+                    None | Some("-") => read_stdin(&ctx.shutdown).await?,
+                    Some(p) => {
+                        if !std::io::stdin().is_terminal() {
+                            let stdin = read_stdin(&ctx.shutdown).await?;
+                            if stdin.trim().is_empty() {
+                                p.to_string()
+                            } else if p.trim().is_empty() {
+                                stdin
+                            } else {
+                                format!("{p}\n\n{stdin}")
+                            }
+                        } else {
+                            p.to_string()
+                        }
                     }
                 }
             };
@@ -1953,6 +2015,17 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            let system = match resolve_system_arg(system, system_file) {
+                Ok(s) => s,
+                Err(msg) => {
+                    return Ok(emit_usage_error(
+                        &msg,
+                        ctx.g.json,
+                        &mut std::io::stdout(),
+                        &mut std::io::stderr(),
+                    ));
+                }
+            };
             let schema = match schema {
                 Some(raw) => match tasks::load_compiled_schema(&raw) {
                     Ok(s) => Some(s),
@@ -2230,22 +2303,39 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             files,
             filename,
             instruction,
+            instruction_file,
             lines,
             regex,
             symbol,
             context,
             include_ignored,
             system,
+            system_file,
             no_instructions,
             max_tokens,
             no_edit_guards,
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
-            let instruction = if instruction == "-" {
-                read_stdin(&ctx.shutdown).await?
+            let instruction = if let Some(path) = instruction_file {
+                match read_prompt_file("--instruction-file", &path) {
+                    Ok(content) => content,
+                    Err(msg) => {
+                        return Ok(emit_usage_error(
+                            &msg,
+                            ctx.g.json,
+                            &mut std::io::stdout(),
+                            &mut std::io::stderr(),
+                        ));
+                    }
+                }
             } else {
-                instruction
+                let raw = instruction.expect("clap requires --instruction or --instruction-file");
+                if raw == "-" {
+                    read_stdin(&ctx.shutdown).await?
+                } else {
+                    raw
+                }
             };
             if instruction.trim().is_empty() {
                 return Ok(emit_usage_error(
@@ -2255,6 +2345,17 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
+            let system = match resolve_system_arg(system, system_file) {
+                Ok(s) => s,
+                Err(msg) => {
+                    return Ok(emit_usage_error(
+                        &msg,
+                        ctx.g.json,
+                        &mut std::io::stdout(),
+                        &mut std::io::stderr(),
+                    ));
+                }
+            };
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let task = FileTask::Edit {
                 instruction,
@@ -2300,10 +2401,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             files,
             filename,
             hint,
+            instruction_file,
             marker,
             context,
             include_ignored,
             system,
+            system_file,
             no_instructions,
             max_tokens,
             watch,
@@ -2311,6 +2414,43 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
+            let hint = match (hint, instruction_file) {
+                (Some(h), None) => Some(h),
+                (None, Some(path)) => match read_prompt_file("--instruction-file", &path) {
+                    Ok(content) => {
+                        if content.trim().is_empty() {
+                            return Ok(emit_usage_error(
+                                "empty instruction",
+                                ctx.g.json,
+                                &mut std::io::stdout(),
+                                &mut std::io::stderr(),
+                            ));
+                        }
+                        Some(content)
+                    }
+                    Err(msg) => {
+                        return Ok(emit_usage_error(
+                            &msg,
+                            ctx.g.json,
+                            &mut std::io::stdout(),
+                            &mut std::io::stderr(),
+                        ));
+                    }
+                },
+                (None, None) => None,
+                (Some(_), Some(_)) => unreachable!("clap conflicts_with prevents both"),
+            };
+            let system = match resolve_system_arg(system, system_file) {
+                Ok(s) => s,
+                Err(msg) => {
+                    return Ok(emit_usage_error(
+                        &msg,
+                        ctx.g.json,
+                        &mut std::io::stdout(),
+                        &mut std::io::stderr(),
+                    ));
+                }
+            };
             let task = FileTask::Fill {
                 marker: Some(marker.clone()),
                 hint,
@@ -4512,6 +4652,23 @@ fn non_empty_marker(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+fn read_prompt_file(flag: &str, path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {flag} `{}`: {e}", path.display()))
+}
+
+fn resolve_system_arg(
+    system: Option<String>,
+    system_file: Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    match (system, system_file) {
+        (Some(s), None) => Ok(Some(s)),
+        (None, Some(path)) => read_prompt_file("--system-file", &path).map(Some),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => unreachable!("clap conflicts_with prevents both"),
+    }
+}
+
 fn emit_usage_error(msg: &str, json: bool, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     if json {
         let payload = ErrorInfo::usage().to_error_envelope(msg);
@@ -4609,7 +4766,7 @@ fn check_usage(
         } else if matches!(command, Command::Edit { files, .. } | Command::Fill { files, .. } if has_stdin_target(files))
         {
             Some("--confirm cannot be combined with reading target source from stdin (-)")
-        } else if matches!(command, Command::Edit { instruction, .. } if instruction == "-") {
+        } else if matches!(command, Command::Edit { instruction: Some(i), .. } if i == "-") {
             Some("--confirm cannot be combined with reading instruction from stdin (-i -)")
         } else if matches!(command, Command::Batch { file, .. } if file.as_ref().is_none_or(|p| p.as_os_str() == "-"))
         {
@@ -4639,9 +4796,11 @@ fn check_usage(
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
-        Command::Gen { prompt, .. }
-            if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal =>
-        {
+        Command::Gen {
+            prompt,
+            prompt_file: None,
+            ..
+        } if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal => {
             "gen needs a PROMPT argument or text on stdin"
         }
         Command::Gen {
@@ -4651,8 +4810,10 @@ fn check_usage(
             "edit cannot combine stdin (`-`) with other file paths"
         }
         Command::Edit {
-            files, instruction, ..
-        } if has_stdin_target(files) && instruction == "-" => {
+            files,
+            instruction: Some(i),
+            ..
+        } if has_stdin_target(files) && i == "-" => {
             "edit cannot read both the target file (`-`) and --instruction (`-`) from stdin"
         }
         Command::Edit { files, apply, .. }
@@ -4671,14 +4832,14 @@ fn check_usage(
         Command::Edit {
             filename: Some(p), ..
         } if p.as_os_str().is_empty() => "--filename must not be empty",
-        Command::Edit { instruction, .. } if instruction == "-" && stdin_is_terminal => {
-            "edit -i - needs instruction text on stdin"
-        }
-        Command::Edit { instruction, .. }
-            if instruction != "-" && instruction.trim().is_empty() =>
-        {
-            "empty instruction"
-        }
+        Command::Edit {
+            instruction: Some(i),
+            ..
+        } if i == "-" && stdin_is_terminal => "edit -i - needs instruction text on stdin",
+        Command::Edit {
+            instruction: Some(i),
+            ..
+        } if i != "-" && i.trim().is_empty() => "empty instruction",
         Command::Edit { files, lines, .. }
             if tasks::validate_lines_target_count(lines.as_deref(), files.len()).is_err() =>
         {
@@ -5007,9 +5168,11 @@ mod tests {
         for prompt in [None, Some("-".into())] {
             let cmd = Command::Gen {
                 prompt,
+                prompt_file: None,
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                system_file: None,
                 no_instructions: false,
                 code: false,
                 schema: None,
@@ -5037,9 +5200,11 @@ mod tests {
         for prompt in [None, Some("-".into())] {
             let cmd = Command::Gen {
                 prompt,
+                prompt_file: None,
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                system_file: None,
                 no_instructions: false,
                 code: false,
                 schema: None,
@@ -5067,9 +5232,11 @@ mod tests {
     fn missing_gen_prompt_allows_non_tty_or_explicit_prompt() {
         let no_prompt = Command::Gen {
             prompt: None,
+            prompt_file: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             code: false,
             schema: None,
@@ -5083,9 +5250,11 @@ mod tests {
         };
         let dash_prompt = Command::Gen {
             prompt: Some("-".into()),
+            prompt_file: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             code: false,
             schema: None,
@@ -5099,9 +5268,11 @@ mod tests {
         };
         let with_prompt = Command::Gen {
             prompt: Some("hi".into()),
+            prompt_file: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             code: false,
             schema: None,
@@ -5146,9 +5317,11 @@ mod tests {
     fn empty_gen_prompt_returns_usage_in_json_and_plain_modes() {
         let cmd = Command::Gen {
             prompt: Some("   ".into()),
+            prompt_file: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             code: false,
             schema: None,
@@ -5197,13 +5370,15 @@ mod tests {
         let cmd = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
             filename: None,
-            instruction: "-".into(),
+            instruction: Some("-".into()),
+            instruction_file: None,
             lines: None,
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -5308,13 +5483,15 @@ mod tests {
         let multi = Command::Edit {
             files: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
             filename: None,
-            instruction: "rename".into(),
+            instruction: Some("rename".into()),
+            instruction_file: None,
             lines: Some("1:5".into()),
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -5345,13 +5522,15 @@ mod tests {
         let single = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
             filename: None,
-            instruction: "rename".into(),
+            instruction: Some("rename".into()),
+            instruction_file: None,
             lines: Some("1:5".into()),
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -5744,9 +5923,11 @@ mod tests {
 
         let stream_gen = Command::Gen {
             prompt: Some("hi".into()),
+            prompt_file: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             code: false,
             max_tokens: None,
@@ -5770,9 +5951,11 @@ mod tests {
 
         let normal_gen = Command::Gen {
             prompt: Some("hi".into()),
+            prompt_file: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             code: false,
             max_tokens: None,
@@ -6399,13 +6582,15 @@ mod tests {
             let cmd = Command::Edit {
                 files: vec![PathBuf::from("a.rs")],
                 filename: None,
-                instruction: instruction.into(),
+                instruction: Some(instruction.into()),
+                instruction_file: None,
                 lines: None,
                 regex: None,
                 symbol: None,
                 context: Vec::new(),
                 include_ignored: false,
                 system: None,
+                system_file: None,
                 no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
@@ -6716,13 +6901,15 @@ mod tests {
         let edit_cmd = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
             filename: None,
-            instruction: "update".into(),
+            instruction: Some("update".into()),
+            instruction_file: None,
             lines: None,
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -6732,10 +6919,12 @@ mod tests {
             files: vec![PathBuf::from("a.rs")],
             filename: None,
             hint: None,
+            instruction_file: None,
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             watch: false,
@@ -6790,13 +6979,15 @@ mod tests {
         let edit_stdin_instr = Command::Edit {
             files: vec![PathBuf::from("a.rs")],
             filename: None,
-            instruction: "-".into(),
+            instruction: Some("-".into()),
+            instruction_file: None,
             lines: None,
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -6824,13 +7015,15 @@ mod tests {
         let edit_stdin_target = Command::Edit {
             files: vec![PathBuf::from("-")],
             filename: None,
-            instruction: "update".into(),
+            instruction: Some("update".into()),
+            instruction_file: None,
             lines: None,
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -6840,10 +7033,12 @@ mod tests {
             files: vec![PathBuf::from("-")],
             filename: None,
             hint: None,
+            instruction_file: None,
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             watch: false,
@@ -6896,10 +7091,12 @@ mod tests {
             files: vec![PathBuf::from(".")],
             filename: None,
             hint: None,
+            instruction_file: None,
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             watch: true,
@@ -7052,13 +7249,15 @@ mod tests {
                          verify: Option<&str>| Command::Edit {
             files: files.into_iter().map(PathBuf::from).collect(),
             filename: filename.map(PathBuf::from),
-            instruction: instruction.into(),
+            instruction: Some(instruction.into()),
+            instruction_file: None,
             lines: None,
             regex: None,
             symbol: None,
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
@@ -7084,10 +7283,12 @@ mod tests {
             files: files.into_iter().map(PathBuf::from).collect(),
             filename: filename.map(PathBuf::from),
             hint: None,
+            instruction_file: None,
             marker: tasks::DEFAULT_FILL_MARKER.into(),
             context: Vec::new(),
             include_ignored: false,
             system: None,
+            system_file: None,
             no_instructions: false,
             max_tokens: None,
             watch: false,
@@ -7311,5 +7512,251 @@ mod tests {
             format_live_models_summary(&long, "absent-model"),
             "m1, m2, m3, m4, m5 (+2 more; 7 total)  [configured `absent-model` not listed]"
         );
+    }
+
+    #[test]
+    fn file_flags_clap_parsing_and_conflicts() {
+        // Valid combinations
+        let parsed = Cli::try_parse_from([
+            "mercury",
+            "gen",
+            "--prompt-file",
+            "prompt.txt",
+            "--system-file",
+            "system.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Gen {
+                prompt: None,
+                prompt_file: Some(ref p),
+                system: None,
+                system_file: Some(ref s),
+                ..
+            } if p == Path::new("prompt.txt") && s == Path::new("system.txt")
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "mercury",
+            "edit",
+            "a.rs",
+            "--instruction-file",
+            "inst.txt",
+            "--system-file",
+            "sys.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Edit {
+                instruction: None,
+                instruction_file: Some(ref i),
+                system: None,
+                system_file: Some(ref s),
+                ..
+            } if i == Path::new("inst.txt") && s == Path::new("sys.txt")
+        ));
+
+        let parsed = Cli::try_parse_from([
+            "mercury",
+            "fill",
+            "a.rs",
+            "--instruction-file",
+            "hint.txt",
+            "--system-file",
+            "sys.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Fill {
+                hint: None,
+                instruction_file: Some(ref i),
+                system: None,
+                system_file: Some(ref s),
+                ..
+            } if i == Path::new("hint.txt") && s == Path::new("sys.txt")
+        ));
+
+        // Conflict and missing-required rejections
+        for bad_args in [
+            vec!["mercury", "gen", "inline", "--prompt-file", "p.txt"],
+            vec![
+                "mercury",
+                "gen",
+                "inline",
+                "--system",
+                "s",
+                "--system-file",
+                "s.txt",
+            ],
+            vec!["mercury", "edit", "a.rs"],
+            vec![
+                "mercury",
+                "edit",
+                "a.rs",
+                "-i",
+                "inline",
+                "--instruction-file",
+                "i.txt",
+            ],
+            vec![
+                "mercury",
+                "edit",
+                "a.rs",
+                "-i",
+                "inline",
+                "--system",
+                "s",
+                "--system-file",
+                "s.txt",
+            ],
+            vec![
+                "mercury",
+                "fill",
+                "a.rs",
+                "--hint",
+                "inline",
+                "--instruction-file",
+                "h.txt",
+            ],
+            vec![
+                "mercury",
+                "fill",
+                "a.rs",
+                "--system",
+                "s",
+                "--system-file",
+                "s.txt",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad_args).is_err(),
+                "expected clap to reject {bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_usage_allows_prompt_file_and_instruction_file_with_confirm_and_stdin_target() {
+        let gen_prompt_file = Command::Gen {
+            prompt: None,
+            prompt_file: Some(PathBuf::from("prompt.txt")),
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            system_file: None,
+            no_instructions: false,
+            code: false,
+            schema: None,
+            max_tokens: None,
+            stream: false,
+            output: None,
+            continue_last: false,
+            cid: None,
+            require_clean_git: false,
+            no_undo: false,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            check_usage(
+                &gen_prompt_file,
+                true,
+                false,
+                false,
+                &[],
+                &mut stdout,
+                &mut stderr
+            ),
+            None
+        );
+
+        let mut confirm_apply = dummy_apply();
+        confirm_apply.confirm = true;
+        let edit_inst_file_confirm = Command::Edit {
+            files: vec![PathBuf::from("a.rs")],
+            filename: None,
+            instruction: None,
+            instruction_file: Some(PathBuf::from("inst.txt")),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            system_file: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: confirm_apply,
+        };
+        assert_eq!(
+            check_usage(
+                &edit_inst_file_confirm,
+                true,
+                false,
+                false,
+                &[],
+                &mut stdout,
+                &mut stderr
+            ),
+            None
+        );
+
+        let edit_stdin_target_inst_file = Command::Edit {
+            files: vec![PathBuf::from("-")],
+            filename: Some(PathBuf::from("src/lib.rs")),
+            instruction: None,
+            instruction_file: Some(PathBuf::from("inst.txt")),
+            lines: None,
+            regex: None,
+            symbol: None,
+            context: Vec::new(),
+            include_ignored: false,
+            system: None,
+            system_file: None,
+            no_instructions: false,
+            max_tokens: None,
+            no_edit_guards: false,
+            apply: dummy_apply(),
+        };
+        assert_eq!(
+            check_usage(
+                &edit_stdin_target_inst_file,
+                false,
+                false,
+                false,
+                &[],
+                &mut stdout,
+                &mut stderr
+            ),
+            None
+        );
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn read_prompt_file_validates_missing_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("ok.txt");
+        std::fs::write(&valid, "line 1\nline 2\n").unwrap();
+        assert_eq!(
+            read_prompt_file("--prompt-file", &valid).unwrap(),
+            "line 1\nline 2\n"
+        );
+
+        let missing = dir.path().join("does-not-exist.txt");
+        let err = read_prompt_file("--prompt-file", &missing).unwrap_err();
+        assert!(err.contains("--prompt-file"));
+        assert!(err.contains("does-not-exist.txt"));
+
+        let bad_utf8 = dir.path().join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        let err = read_prompt_file("--system-file", &bad_utf8).unwrap_err();
+        assert!(err.contains("--system-file"));
+        assert!(err.contains("bad.bin"));
     }
 }

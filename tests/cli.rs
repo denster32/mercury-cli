@@ -27037,3 +27037,359 @@ fn auto_commit_batch_and_mcp_parity() {
     );
     assert_eq!(resp_bad["error"]["code"], -32602);
 }
+
+#[test]
+fn gen_prompt_file_and_system_file_with_piped_stdin_and_error_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("generated output")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let prompt_path = dir.path().join("prompt.txt");
+    std::fs::write(&prompt_path, "Line one\nLine two").unwrap();
+    let system_path = dir.path().join("system.txt");
+    std::fs::write(&system_path, "Follow strict style.\nBe brief.").unwrap();
+
+    // 1. --prompt-file + --system-file without stdin
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--prompt-file",
+            prompt_path.to_str().unwrap(),
+            "--system-file",
+            system_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("generated output"));
+
+    let req = stub.last();
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[0]["content"], "Follow strict style.\nBe brief.");
+    assert_eq!(user_prompt(&req), "Line one\nLine two");
+
+    // 2. --prompt-file still appends piped stdin
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--prompt-file", prompt_path.to_str().unwrap()])
+        .write_stdin("piped context\n")
+        .assert()
+        .success();
+
+    let req = stub.last();
+    assert_eq!(user_prompt(&req), "Line one\nLine two\n\npiped context\n");
+
+    // 3. Empty --system-file behaves consistently with empty --system (no system message)
+    let empty_sys = dir.path().join("empty_sys.txt");
+    std::fs::write(&empty_sys, "   \n\t ").unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--prompt-file",
+            prompt_path.to_str().unwrap(),
+            "--system-file",
+            empty_sys.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let req = stub.last();
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["role"], "user");
+
+    // 4. Empty/whitespace-only --prompt-file exits 2 even when stdin is piped
+    let empty_prompt = dir.path().join("empty_prompt.txt");
+    std::fs::write(&empty_prompt, " \n\t ").unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "gen",
+            "--prompt-file",
+            empty_prompt.to_str().unwrap(),
+        ])
+        .write_stdin("ignored stdin")
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error"], "empty prompt");
+
+    // 5. Missing and invalid UTF-8 files exit 2 (plain and --json)
+    let missing = dir.path().join("missing.txt");
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--prompt-file", missing.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--prompt-file"));
+
+    let bad_utf8 = dir.path().join("bad.bin");
+    std::fs::write(&bad_utf8, [0xff, 0xfe, 0x80]).unwrap();
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "--json",
+            "gen",
+            "hi",
+            "--system-file",
+            bad_utf8.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert!(err_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("--system-file"));
+
+    // 6. Clap conflicts exit 2
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "inline",
+            "--prompt-file",
+            prompt_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "inline",
+            "--system",
+            "inline",
+            "--system-file",
+            system_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn edit_instruction_file_and_system_file_work_with_files_stdin_target_and_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn old() {}\n").unwrap();
+    let inst_path = dir.path().join("inst.txt");
+    std::fs::write(&inst_path, "Rename old to new_fn.\nKeep formatting.").unwrap();
+    let sys_path = dir.path().join("sys.txt");
+    std::fs::write(&sys_path, "Prefer idiomatic Rust.").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\nfn new_fn() {}\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. File target with --instruction-file and --system-file
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "--instruction-file",
+            inst_path.to_str().unwrap(),
+            "--system-file",
+            sys_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("+fn new_fn() {}"));
+
+    let req = stub.last();
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert!(msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Prefer idiomatic Rust."));
+    assert!(user_prompt(&req).contains("Rename old to new_fn.\nKeep formatting."));
+
+    // 2. Stdin target (`-`) combined with --instruction-file
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "-",
+            "--filename",
+            "a.rs",
+            "--instruction-file",
+            inst_path.to_str().unwrap(),
+        ])
+        .write_stdin("fn old() {}\n")
+        .assert()
+        .success()
+        .stdout("fn new_fn() {}\n");
+
+    let req = stub.last();
+    assert!(user_prompt(&req).contains("Rename old to new_fn.\nKeep formatting."));
+    assert!(user_prompt(&req).contains("fn old() {}"));
+
+    // 3. --confirm with --instruction-file does NOT hit the `-i -` stdin collision
+    //    (in non-TTY test harness it reaches the TTY check instead).
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "--instruction-file",
+            inst_path.to_str().unwrap(),
+            "--confirm",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("interactive terminal"));
+
+    // 4. Empty, missing, invalid UTF-8, and conflicting flags exit 2
+    let empty_inst = dir.path().join("empty_inst.txt");
+    std::fs::write(&empty_inst, "  \n ").unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "--instruction-file",
+            empty_inst.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("empty instruction"));
+
+    let missing = dir.path().join("nope.txt");
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "--instruction-file",
+            missing.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--instruction-file"));
+
+    let bad_utf8 = dir.path().join("bad.bin");
+    std::fs::write(&bad_utf8, [0xc3, 0x28]).unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "--instruction-file",
+            bad_utf8.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--instruction-file"));
+
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            "a.rs",
+            "-i",
+            "inline",
+            "--instruction-file",
+            inst_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args(["edit", "a.rs"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn fill_instruction_file_and_system_file_and_error_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.rs"),
+        "fn answer() -> i32 {\n    // MERCURY:FILL\n}\n",
+    )
+    .unwrap();
+    let inst_path = dir.path().join("fill_inst.txt");
+    std::fs::write(&inst_path, "return 42\nno panic").unwrap();
+    let sys_path = dir.path().join("fill_sys.txt");
+    std::fs::write(&sys_path, "Keep expressions minimal.").unwrap();
+
+    let stub = Stub::start(|_, _| (200, reply("```rust\n42\n```")));
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    // 1. --instruction-file maps to fill hint and --system-file appends to system prompt
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "lib.rs",
+            "--instruction-file",
+            inst_path.to_str().unwrap(),
+            "--system-file",
+            sys_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("+    42"));
+
+    let req = stub.last();
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert!(msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Keep expressions minimal."));
+    assert!(user_prompt(&req).contains("return 42\nno panic"));
+
+    // 2. Empty, missing, invalid UTF-8, and --hint conflict exit 2
+    let empty_inst = dir.path().join("empty_fill.txt");
+    std::fs::write(&empty_inst, "\n  \t").unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "lib.rs",
+            "--instruction-file",
+            empty_inst.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("empty instruction"));
+
+    let missing = dir.path().join("missing_fill.txt");
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "lib.rs",
+            "--instruction-file",
+            missing.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--instruction-file"));
+
+    let bad_utf8 = dir.path().join("bad_fill.bin");
+    std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "lib.rs",
+            "--system-file",
+            bad_utf8.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--system-file"));
+
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "lib.rs",
+            "--hint",
+            "inline",
+            "--instruction-file",
+            inst_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            "lib.rs",
+            "--system",
+            "inline",
+            "--system-file",
+            sys_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+}
