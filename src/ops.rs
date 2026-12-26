@@ -404,6 +404,13 @@ pub struct RevertError {
     pub error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyReport {
     pub command: String,
@@ -414,6 +421,12 @@ pub struct VerifyReport {
     pub output_tail: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revert_errors: Vec<RevertError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries_used: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repair_errors: Vec<RepairError>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -431,6 +444,10 @@ pub struct RunReport {
     pub usage: Usage,
     pub wall_ms: u64,
 }
+
+/// Placeholder confirm callback type for calls that pass no repair confirm.
+pub(crate) type ConfirmRepairFn =
+    for<'r> fn(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>;
 
 /// Outcome of post-generation atomic writes, verification, undo snapshot, and optional auto-commit.
 #[derive(Debug, Clone, Default)]
@@ -1223,6 +1240,9 @@ pub async fn run_verify_with_shutdown(
             duration_ms: 0,
             output_tail: format!("interrupted by {}", signal_label(sig)),
             revert_errors: Vec::new(),
+            retries_used: None,
+            stop_reason: None,
+            repair_errors: Vec::new(),
         };
     }
     #[cfg(windows)]
@@ -1259,6 +1279,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: 0,
                 output_tail: format!("failed to start: {e}"),
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         Ok(child) => child,
@@ -1322,6 +1345,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail,
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         WaitOutcome::Shutdown(sig) => {
@@ -1335,6 +1361,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: format!("interrupted by {}", signal_label(sig)),
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         WaitOutcome::Finished(Err(e)) => {
@@ -1347,6 +1376,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: e.to_string(),
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         WaitOutcome::Finished(Ok(status)) => {
@@ -1361,6 +1393,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms,
                 output_tail: tail,
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
     }
@@ -1777,18 +1812,77 @@ fn merge_meta(existing: &mut Option<Meta>, next: Meta) {
     }
 }
 
+/// Write only the selected staged file changes atomically, run post-write
+/// verification (with bounded repair retries when `opts.verify_retries > 0`,
+/// prompting via `confirm_repair` before applying each repair diff), roll back
+/// every written file on verification failure, and update each `FileReport`.
+pub async fn commit_selected_jobs_with_retries<C>(
+    client: &Client,
+    jobs: &[FileJob],
+    files: &mut [FileReport],
+    selected: &[bool],
+    opts: &RunOptions,
+    total_usage: &mut Usage,
+    confirm_repair: C,
+) -> PostWriteOutcome
+where
+    C: for<'r> FnMut(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>,
+{
+    let mut commit_opts = opts.clone();
+    commit_opts.write = true;
+    let sem = Arc::new(Semaphore::new(commit_opts.concurrency.max(1)));
+    let needs_repair_context =
+        !commit_opts.dry_run && commit_opts.verify.is_some() && commit_opts.verify_retries > 0;
+    let opts_context: Vec<(&str, &str)> = if needs_repair_context {
+        commit_opts
+            .context
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut targets: Vec<RepairTarget<'_>> = jobs
+        .iter()
+        .zip(files.iter_mut())
+        .map(|(job, report)| RepairTarget {
+            path: job.path.as_path(),
+            report,
+            task: &job.task,
+            client,
+            opts: &commit_opts,
+            context: opts_context.clone(),
+            temperature: commit_opts.temperature,
+            max_tokens: commit_opts.max_tokens,
+        })
+        .collect();
+    commit_and_verify_with_retries(
+        &mut targets,
+        &commit_opts,
+        &sem,
+        Some(total_usage),
+        Some(selected),
+        Some(confirm_repair),
+        |path, content| Box::pin(write_atomic(path, content)),
+    )
+    .await
+}
+
 /// Write staged file changes atomically, run post-write verification, and when
 /// `opts.verify_retries > 0`, perform bounded model repair attempts before
 /// final rollback or undo snapshot saving.
-pub(crate) async fn commit_and_verify_with_retries<F>(
+pub(crate) async fn commit_and_verify_with_retries<F, C>(
     targets: &mut [RepairTarget<'_>],
     opts: &RunOptions,
     permits: &Arc<Semaphore>,
     mut total_usage: Option<&mut Usage>,
+    selected: Option<&[bool]>,
+    mut confirm_repair: Option<C>,
     mut writer: F,
 ) -> PostWriteOutcome
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+    C: for<'r> FnMut(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>,
 {
     if !opts.write || opts.dry_run {
         return PostWriteOutcome::default();
@@ -1799,7 +1893,7 @@ where
             .iter_mut()
             .map(|t| (t.path, &mut *t.report))
             .collect();
-        return commit_staged_writes_with(&mut entries, opts, None, writer).await;
+        return commit_staged_writes_with(&mut entries, opts, selected, writer).await;
     }
 
     let Some(cmd) = opts.verify.as_deref() else {
@@ -1809,7 +1903,11 @@ where
     let to_write: Vec<usize> = targets
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.report.ok && t.report.changed)
+        .filter(|(i, t)| {
+            t.report.ok
+                && t.report.changed
+                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
+        })
         .map(|(i, _)| i)
         .collect();
     if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
@@ -1864,36 +1962,65 @@ where
 
     let mut verify_report =
         run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+    let mut retries_used: u32 = 0;
+    let mut stop_reason: Option<String> = None;
+    let mut repair_errors: Vec<RepairError> = Vec::new();
 
     for _attempt in 1..=opts.verify_retries {
         if verify_report.passed {
             break;
         }
-        if shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+            repair_errors.push(RepairError {
+                path: None,
+                error: format!("interrupted by {}", signal_label(sig)),
+            });
+            stop_reason = Some("interrupted".to_string());
             break;
         }
-        if targets[touched[0]].client.ledger.check().is_err() {
+        let mut budget_err = None;
+        for &idx in &touched {
+            if let Err(e) = targets[idx].client.ledger.check() {
+                budget_err = Some(format!("{e:#}"));
+                break;
+            }
+        }
+        if let Some(err) = budget_err {
+            repair_errors.push(RepairError {
+                path: None,
+                error: err,
+            });
+            stop_reason = Some("budget_exceeded".to_string());
             break;
         }
 
+        retries_used += 1;
         let repair_results: Vec<Result<tasks::EditOutcome>> =
             run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
                 let idx = touched[pos];
                 let target = &targets[idx];
                 let instruction = build_repair_instruction(target.task, &verify_report);
                 let candidate = target.report.new_content.as_deref().unwrap_or_default();
-                let (system, no_instructions, task_skip_guards) = match target.task {
+                let (scope, system, no_instructions, task_skip_guards) = match target.task {
                     FileTask::Edit {
+                        lines,
+                        regex,
+                        symbol,
                         system,
                         no_instructions,
                         skip_safety_guards,
                         ..
-                    } => (system.as_deref(), *no_instructions, *skip_safety_guards),
+                    } => (
+                        Some((lines.as_deref(), regex.as_deref(), symbol.as_deref())),
+                        system.as_deref(),
+                        *no_instructions,
+                        *skip_safety_guards,
+                    ),
                     FileTask::Fill {
                         system,
                         no_instructions,
                         ..
-                    } => (system.as_deref(), *no_instructions, false),
+                    } => (None, system.as_deref(), *no_instructions, false),
                 };
                 let instructions = (!no_instructions)
                     .then_some(target.opts.instructions.as_deref())
@@ -1904,11 +2031,21 @@ where
                     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
                         anyhow::bail!("interrupted by {}", signal_label(sig));
                     }
+                    let range = match scope {
+                        Some((lines, regex, symbol)) => tasks::resolve_edit_range_for_path(
+                            Some(target.path),
+                            candidate,
+                            lines,
+                            regex,
+                            symbol,
+                        )?,
+                        None => None,
+                    };
                     let req = EditRequest {
                         path: target.path,
                         original: candidate,
                         instruction: &instruction,
-                        range: None,
+                        range,
                         context: &[],
                         instructions,
                         system,
@@ -1927,6 +2064,7 @@ where
 
         let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
         let mut any_repair_failed = false;
+        let mut any_budget_error = false;
         for (&idx, res) in touched.iter().zip(repair_results) {
             match res {
                 Ok(outcome) => {
@@ -1943,12 +2081,41 @@ where
                         }
                         merge_meta(&mut targets[idx].report.meta, meta.clone());
                     }
+                    let info = crate::ErrorInfo::from_anyhow(&e);
+                    if matches!(
+                        info.error_code.as_str(),
+                        "budget_exceeded" | "budget_unpriced"
+                    ) {
+                        any_budget_error = true;
+                    }
+                    repair_errors.push(RepairError {
+                        path: Some(targets[idx].path.display().to_string()),
+                        error: format!("{e:#}"),
+                    });
                     any_repair_failed = true;
                 }
             }
         }
 
-        if any_repair_failed || shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        if any_repair_failed {
+            stop_reason = Some(
+                if shutdown_signal(opts.shutdown.as_ref()).is_some() {
+                    "interrupted"
+                } else if any_budget_error {
+                    "budget_exceeded"
+                } else {
+                    "repair_error"
+                }
+                .to_string(),
+            );
+            break;
+        }
+        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+            repair_errors.push(RepairError {
+                path: None,
+                error: format!("interrupted by {}", signal_label(sig)),
+            });
+            stop_reason = Some("interrupted".to_string());
             break;
         }
 
@@ -1960,6 +2127,43 @@ where
             .collect();
 
         if !to_rewrite.is_empty() {
+            if let Some(confirm_cb) = confirm_repair.as_mut() {
+                let previews: Vec<FileReport> = to_rewrite
+                    .iter()
+                    .map(|(idx, new_content)| {
+                        let report = &targets[*idx].report;
+                        let candidate = report.new_content.as_deref().unwrap_or_default();
+                        let diff = tasks::unified_diff(&report.path, candidate, new_content);
+                        FileReport {
+                            path: report.path.clone(),
+                            ok: true,
+                            changed: true,
+                            written: false,
+                            reverted: false,
+                            diff,
+                            error: None,
+                            error_info: None,
+                            meta: None,
+                            dry_run: None,
+                            new_content: None,
+                            original: None,
+                        }
+                    })
+                    .collect();
+                let readonly: Vec<(&Path, &FileReport)> = to_rewrite
+                    .iter()
+                    .zip(previews.iter())
+                    .map(|((idx, _), preview)| (targets[*idx].path, preview))
+                    .collect();
+                let approved = confirm_cb(&readonly).await;
+                let all_approved = approved.len() >= to_rewrite.len()
+                    && approved.iter().take(to_rewrite.len()).all(|&ok| ok);
+                if !all_approved {
+                    stop_reason = Some("user_declined".to_string());
+                    break;
+                }
+            }
+
             let rewrite_results = {
                 let items: Vec<(&Path, &str)> = to_rewrite
                     .iter()
@@ -1988,14 +2192,20 @@ where
                         report.new_content = Some(new_content);
                     }
                     Err(e) => {
+                        let err = format!("{e:#}");
                         targets[idx].report.ok = false;
-                        targets[idx].report.error = Some(format!("{e:#}"));
+                        targets[idx].report.error = Some(err.clone());
                         targets[idx].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+                        repair_errors.push(RepairError {
+                            path: Some(targets[idx].path.display().to_string()),
+                            error: err,
+                        });
                         write_failed = true;
                     }
                 }
             }
             if write_failed {
+                stop_reason = Some("write_error".to_string());
                 break;
             }
         }
@@ -2006,6 +2216,23 @@ where
 
     let mut commit = None;
     let mut commit_error = None;
+    if verify_report.passed {
+        stop_reason = Some("passed".to_string());
+    } else if stop_reason.is_none() {
+        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+            repair_errors.push(RepairError {
+                path: None,
+                error: format!("interrupted by {}", signal_label(sig)),
+            });
+            stop_reason = Some("interrupted".to_string());
+        } else {
+            stop_reason = Some("retries_exhausted".to_string());
+        }
+    }
+    verify_report.retries_used = Some(retries_used);
+    verify_report.stop_reason = stop_reason;
+    verify_report.repair_errors = repair_errors;
+
     if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
@@ -2367,7 +2594,16 @@ where
                 max_tokens: opts.max_tokens,
             })
             .collect();
-        commit_and_verify_with_retries(&mut targets, opts, &sem, Some(&mut usage), writer).await
+        commit_and_verify_with_retries(
+            &mut targets,
+            opts,
+            &sem,
+            Some(&mut usage),
+            None,
+            None::<ConfirmRepairFn>,
+            writer,
+        )
+        .await
     };
 
     let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
@@ -7287,5 +7523,349 @@ fn demo() {
             .unwrap_err();
         assert!(err.chain().any(|c| c.is::<UsageError>()));
         assert!(format!("{err:#}").contains("disabled by policy"));
+    }
+
+    #[test]
+    fn verify_report_json_omits_retry_telemetry_when_unset_and_includes_when_set() {
+        let base = VerifyReport {
+            command: "cargo check".into(),
+            passed: true,
+            exit_code: Some(0),
+            duration_ms: 10,
+            output_tail: String::new(),
+            revert_errors: Vec::new(),
+            retries_used: None,
+            stop_reason: None,
+            repair_errors: Vec::new(),
+        };
+        let base_val = serde_json::to_value(&base).unwrap();
+        assert!(base_val.get("retries_used").is_none());
+        assert!(base_val.get("stop_reason").is_none());
+        assert!(base_val.get("repair_errors").is_none());
+
+        let with_telemetry = VerifyReport {
+            retries_used: Some(1),
+            stop_reason: Some("repair_error".into()),
+            repair_errors: vec![
+                RepairError {
+                    path: Some("a.rs".into()),
+                    error: "symbol not found".into(),
+                },
+                RepairError {
+                    path: None,
+                    error: "spend limit exceeded".into(),
+                },
+            ],
+            ..base
+        };
+        let tel_val = serde_json::to_value(&with_telemetry).unwrap();
+        assert_eq!(tel_val["retries_used"], 1);
+        assert_eq!(tel_val["stop_reason"], "repair_error");
+        assert_eq!(tel_val["repair_errors"][0]["path"], "a.rs");
+        assert_eq!(tel_val["repair_errors"][0]["error"], "symbol not found");
+        assert!(tel_val["repair_errors"][1].get("path").is_none());
+        assert_eq!(tel_val["repair_errors"][1]["error"], "spend limit exceeded");
+    }
+
+    #[tokio::test]
+    async fn commit_selected_jobs_with_retries_repairs_only_approved_and_handles_decline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "fn a() -> i32 { 0 }\n").unwrap();
+        std::fs::write(&b, "fn b() -> i32 { 0 }\n").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cap = Arc::clone(&calls);
+        let server = crate::test_support::MockServer::start_with_handler(move |_n, _body| {
+            calls_cap.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                crate::test_support::ok_completion_body("```rust\nfn a() -> i32 { 42 }\n```"),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+
+        let jobs = vec![
+            FileJob {
+                path: a.clone(),
+                task: FileTask::Edit {
+                    instruction: "return 42".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: b.clone(),
+                task: FileTask::Edit {
+                    instruction: "return 99".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+        ];
+
+        let make_files = || {
+            vec![
+                FileReport {
+                    path: a.display().to_string(),
+                    ok: true,
+                    changed: true,
+                    written: false,
+                    reverted: false,
+                    diff: String::new(),
+                    error: None,
+                    error_info: None,
+                    meta: None,
+                    dry_run: None,
+                    new_content: Some("fn a() -> i32 { 1 }\n".into()),
+                    original: Some("fn a() -> i32 { 0 }\n".into()),
+                },
+                FileReport {
+                    path: b.display().to_string(),
+                    ok: true,
+                    changed: true,
+                    written: false,
+                    reverted: false,
+                    diff: String::new(),
+                    error: None,
+                    error_info: None,
+                    meta: None,
+                    dry_run: None,
+                    new_content: Some("fn b() -> i32 { 99 }\n".into()),
+                    original: Some("fn b() -> i32 { 0 }\n".into()),
+                },
+            ]
+        };
+
+        #[cfg(windows)]
+        let verify_cmd = format!("findstr /C:\"42\" \"{}\" >nul", a.display());
+        #[cfg(not(windows))]
+        let verify_cmd = format!("grep -q '42' '{}'", a.display());
+        let opts = RunOptions {
+            concurrency: 2,
+            verify: Some(verify_cmd),
+            verify_timeout: Duration::from_secs(10),
+            verify_retries: 1,
+            ..Default::default()
+        };
+
+        // 1. Approving repair diff repairs only a.rs and passes verify.
+        let mut files = make_files();
+        let mut usage = Usage::default();
+        let mut repair_prompted_paths = Vec::new();
+        let verify = commit_selected_jobs_with_retries(
+            &client,
+            &jobs,
+            &mut files,
+            &[true, false],
+            &opts,
+            &mut usage,
+            |entries| {
+                repair_prompted_paths.extend(entries.iter().map(|(p, _)| p.to_path_buf()));
+                let approved = vec![true; entries.len()];
+                Box::pin(async move { approved })
+            },
+        )
+        .await
+        .verify
+        .expect("verify report");
+        assert!(verify.passed);
+        assert_eq!(verify.retries_used, Some(1));
+        assert_eq!(verify.stop_reason.as_deref(), Some("passed"));
+        assert!(verify.repair_errors.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(repair_prompted_paths, vec![a.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b() -> i32 { 0 }\n"
+        );
+
+        // 2. Declining repair diff rolls back a.rs with stop_reason=user_declined.
+        std::fs::write(&a, "fn a() -> i32 { 0 }\n").unwrap();
+        let mut files2 = make_files();
+        let mut usage2 = Usage::default();
+        let verify2 = commit_selected_jobs_with_retries(
+            &client,
+            &jobs,
+            &mut files2,
+            &[true, false],
+            &opts,
+            &mut usage2,
+            |entries| {
+                let declined = vec![false; entries.len()];
+                Box::pin(async move { declined })
+            },
+        )
+        .await
+        .verify
+        .expect("verify report");
+        assert!(!verify2.passed);
+        assert_eq!(verify2.retries_used, Some(1));
+        assert_eq!(verify2.stop_reason.as_deref(), Some("user_declined"));
+        assert!(!files2[0].written && files2[0].reverted);
+        assert!(!files2[1].written && !files2[1].reverted);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 0 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b() -> i32 { 0 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_retries_preserves_scoped_edit_range_and_aborts_on_unresolvable_range() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. --lines 2:2 keeps lines 1 and 3 untouched across repair.
+        let scoped = dir.path().join("scoped.rs");
+        let scoped_orig = "const HEADER: i32 = 1;\nconst MID: i32 = 2;\nconst FOOTER: i32 = 3;\n";
+        std::fs::write(&scoped, scoped_orig).unwrap();
+
+        let server1 = crate::test_support::MockServer::start_with_handler(|n, _body| {
+            if n == 1 {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nconst MID: i32 = 999;\n```"),
+                )
+            } else {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nconst MID: i32 = 42;\n```"),
+                )
+            }
+        });
+        let client1 = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server1.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        #[cfg(windows)]
+        let verify_cmd1 = format!("findstr /C:\"MID: i32 = 42\" \"{}\" >nul", scoped.display());
+        #[cfg(not(windows))]
+        let verify_cmd1 = format!("grep -q 'MID: i32 = 42' '{}'", scoped.display());
+        let report1 = run_jobs(
+            &client1,
+            &[FileJob {
+                path: scoped.clone(),
+                task: FileTask::Edit {
+                    instruction: "set MID to 42".into(),
+                    lines: Some("2:2".into()),
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            }],
+            &RunOptions {
+                write: true,
+                verify: Some(verify_cmd1),
+                verify_timeout: Duration::from_secs(10),
+                verify_retries: 2,
+                concurrency: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(report1.ok);
+        let v1 = report1.verify.as_ref().unwrap();
+        assert!(v1.passed);
+        assert_eq!(v1.retries_used, Some(1));
+        assert_eq!(v1.stop_reason.as_deref(), Some("passed"));
+        assert_eq!(
+            std::fs::read_to_string(&scoped).unwrap(),
+            "const HEADER: i32 = 1;\nconst MID: i32 = 42;\nconst FOOTER: i32 = 3;\n"
+        );
+
+        // 2. Unresolvable --symbol during repair aborts immediately without calling provider again.
+        let sym_file = dir.path().join("sym.rs");
+        let sym_orig = "fn keep() {}\nfn target_fn() -> i32 { 1 }\n";
+        std::fs::write(&sym_file, sym_orig).unwrap();
+        let sym_calls = Arc::new(AtomicUsize::new(0));
+        let sym_calls_cap = Arc::clone(&sym_calls);
+        let server2 = crate::test_support::MockServer::start_with_handler(move |_n, _body| {
+            sym_calls_cap.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                crate::test_support::ok_completion_body(
+                    "```rust\nfn renamed_fn() -> i32 { 2 }\n```",
+                ),
+            )
+        });
+        let client2 = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server2.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let report2 = run_jobs(
+            &client2,
+            &[FileJob {
+                path: sym_file.clone(),
+                task: FileTask::Edit {
+                    instruction: "update target_fn".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: Some("target_fn".into()),
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            }],
+            &RunOptions {
+                write: true,
+                verify: Some("exit 1".into()),
+                verify_timeout: Duration::from_secs(10),
+                verify_retries: 2,
+                concurrency: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!report2.ok);
+        assert_eq!(sym_calls.load(Ordering::SeqCst), 1);
+        let v2 = report2.verify.as_ref().unwrap();
+        assert!(!v2.passed);
+        assert_eq!(v2.retries_used, Some(1));
+        assert_eq!(v2.stop_reason.as_deref(), Some("repair_error"));
+        assert_eq!(v2.repair_errors.len(), 1);
+        assert_eq!(
+            v2.repair_errors[0].path.as_deref(),
+            Some(sym_file.to_string_lossy().as_ref())
+        );
+        assert!(
+            v2.repair_errors[0].error.contains("target_fn"),
+            "unexpected repair error: {:?}",
+            v2.repair_errors
+        );
+        assert_eq!(std::fs::read_to_string(&sym_file).unwrap(), sym_orig);
     }
 }

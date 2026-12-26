@@ -23359,6 +23359,518 @@ fn verify_retries_truncated_repair_never_applied_and_rolls_back() {
 }
 
 #[test]
+fn verify_retries_telemetry_in_json_and_stderr_for_budget_provider_and_scope_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Default --verify (verify_retries == 0) omits retry telemetry keys from --json.
+    let dir0 = tempfile::tempdir().unwrap();
+    let stub0 = Stub::start(|_req, _n| (200, reply("```rust\nfn v() -> i32 { 2 }\n```")));
+    let cfg0 = stub_config(dir0.path(), &stub0.url);
+    std::fs::write(dir0.path().join("a.rs"), "fn v() -> i32 { 1 }\n").unwrap();
+    let verify_ok = verify_contains_cmd("2", "a.rs");
+    let out0 = mercury(dir0.path(), &cfg0)
+        .args([
+            "--json", "edit", "a.rs", "-i", "set 2", "--verify", &verify_ok,
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body0: Value = serde_json::from_slice(&out0.stdout).unwrap();
+    assert_eq!(body0["verify"]["passed"], true);
+    assert!(body0["verify"].get("retries_used").is_none());
+    assert!(body0["verify"].get("stop_reason").is_none());
+    assert!(body0["verify"].get("repair_errors").is_none());
+
+    // 2. Budget limit before attempt 1 surfaces retries_used=0, stop_reason=budget_exceeded, and concrete error in JSON + stderr.
+    let dir1 = tempfile::tempdir().unwrap();
+    let stub1 = Stub::start(|_req, _n| {
+        (
+            200,
+            json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\nfn v() -> i32 { 99 }\n```" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 1000 }
+            }),
+        )
+    });
+    let cfg1 = write_config(
+        dir1.path(),
+        &format!(
+            r#"
+default = "stub"
+fallback = ["stub"]
+
+[providers.stub]
+base_url = "{}"
+model = "stub-model"
+price_in_per_mtok = 1000.0
+price_out_per_mtok = 1000.0
+"#,
+            stub1.url
+        ),
+    );
+    let f1 = dir1.path().join("a.rs");
+    std::fs::write(&f1, "fn v() -> i32 { 1 }\n").unwrap();
+    let out1 = mercury(dir1.path(), &cfg1)
+        .args([
+            "--json",
+            "--max-cost",
+            "1.50",
+            "edit",
+            "a.rs",
+            "-i",
+            "change to 99",
+            "--max-tokens",
+            "64",
+            "--verify",
+            "echo budget_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let body1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(body1["verify"]["passed"], false);
+    assert_eq!(body1["verify"]["retries_used"], 0);
+    assert_eq!(body1["verify"]["stop_reason"], "budget_exceeded");
+    assert!(body1["verify"]["repair_errors"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("spend limit"));
+    assert_eq!(
+        std::fs::read_to_string(&f1).unwrap(),
+        "fn v() -> i32 { 1 }\n"
+    );
+
+    // Same budget failure in human mode prints telemetry on stderr.
+    mercury(dir1.path(), &cfg1)
+        .args([
+            "--max-cost",
+            "1.50",
+            "edit",
+            "a.rs",
+            "-i",
+            "change to 99",
+            "--max-tokens",
+            "64",
+            "--verify",
+            "echo budget_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .stderr(predicates::str::contains(
+            "retries_used=0, stop_reason=budget_exceeded",
+        ))
+        .stderr(predicates::str::contains("spend limit"));
+
+    // 3. Provider error during repair surfaces retries_used=1, stop_reason=repair_error, and concrete error.
+    let dir2 = tempfile::tempdir().unwrap();
+    let stub2 = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nfn v() -> i32 { 2 }\n```"))
+        } else {
+            (400, json!({"error": {"message": "bad repair request"}}))
+        }
+    });
+    let cfg2 = stub_config(dir2.path(), &stub2.url);
+    let f2 = dir2.path().join("a.rs");
+    std::fs::write(&f2, "fn v() -> i32 { 1 }\n").unwrap();
+    let out2 = mercury(dir2.path(), &cfg2)
+        .args([
+            "--json",
+            "edit",
+            "a.rs",
+            "-i",
+            "return 2",
+            "--verify",
+            "echo prov_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    let body2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(body2["verify"]["retries_used"], 1);
+    assert_eq!(body2["verify"]["stop_reason"], "repair_error");
+    assert_eq!(body2["verify"]["repair_errors"][0]["path"], "a.rs");
+    assert!(body2["verify"]["repair_errors"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("bad repair request"));
+    assert_eq!(
+        std::fs::read_to_string(&f2).unwrap(),
+        "fn v() -> i32 { 1 }\n"
+    );
+
+    // 4. Scoped --lines edit preserves untouched lines across repair; unresolvable --symbol aborts without calling provider again.
+    let dir3 = tempfile::tempdir().unwrap();
+    let stub3 = Stub::start(|_req, n| {
+        if n == 1 {
+            (200, reply("```rust\nconst MID: i32 = 999;\n```"))
+        } else {
+            (200, reply("```rust\nconst MID: i32 = 42;\n```"))
+        }
+    });
+    let cfg3 = stub_config(dir3.path(), &stub3.url);
+    let f3 = dir3.path().join("scoped.rs");
+    std::fs::write(
+        &f3,
+        "const TOP: i32 = 1;\nconst MID: i32 = 2;\nconst BOT: i32 = 3;\n",
+    )
+    .unwrap();
+    let verify_mid = verify_contains_cmd("MID: i32 = 42", "scoped.rs");
+    let out3 = mercury(dir3.path(), &cfg3)
+        .args([
+            "--json",
+            "edit",
+            "scoped.rs",
+            "--lines",
+            "2:2",
+            "-i",
+            "set MID to 42",
+            "--verify",
+            &verify_mid,
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let body3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(body3["verify"]["passed"], true);
+    assert_eq!(body3["verify"]["retries_used"], 1);
+    assert_eq!(body3["verify"]["stop_reason"], "passed");
+    assert_eq!(
+        std::fs::read_to_string(&f3).unwrap(),
+        "const TOP: i32 = 1;\nconst MID: i32 = 42;\nconst BOT: i32 = 3;\n"
+    );
+
+    let dir4 = tempfile::tempdir().unwrap();
+    let calls4 = Arc::new(AtomicUsize::new(0));
+    let calls4_cap = Arc::clone(&calls4);
+    let stub4 = Stub::start(move |_req, _n| {
+        calls4_cap.fetch_add(1, Ordering::SeqCst);
+        (200, reply("```rust\nfn renamed_fn() -> i32 { 2 }\n```"))
+    });
+    let cfg4 = stub_config(dir4.path(), &stub4.url);
+    let f4 = dir4.path().join("sym.rs");
+    let orig4 = "fn keep() {}\nfn target_fn() -> i32 { 1 }\n";
+    std::fs::write(&f4, orig4).unwrap();
+    let out4 = mercury(dir4.path(), &cfg4)
+        .args([
+            "--json",
+            "edit",
+            "sym.rs",
+            "--symbol",
+            "target_fn",
+            "-i",
+            "update target_fn",
+            "--verify",
+            "echo sym_fail && exit 1",
+            "--verify-retries",
+            "2",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    assert_eq!(calls4.load(Ordering::SeqCst), 1);
+    let body4: Value = serde_json::from_slice(&out4.stdout).unwrap();
+    assert_eq!(body4["verify"]["retries_used"], 1);
+    assert_eq!(body4["verify"]["stop_reason"], "repair_error");
+    assert!(body4["verify"]["repair_errors"][0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("target_fn"));
+    assert_eq!(std::fs::read_to_string(&f4).unwrap(), orig4);
+}
+
+#[cfg(unix)]
+#[test]
+fn confirm_with_verify_retries_prompts_for_repairs_and_rolls_back_on_decline() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_mercury");
+
+    let run_pty =
+        |cfg: &std::path::Path, args: &[&str], replies: &[&str]| -> (i32, String, String) {
+            let script = r#"
+import json, os, pty, select, subprocess, sys
+cwd = sys.argv[1]
+replies = json.loads(sys.argv[2])
+cmd = sys.argv[3:]
+master, slave = pty.openpty()
+proc = subprocess.Popen(
+    cmd,
+    cwd=cwd,
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+)
+os.close(slave)
+stdout_chunks = []
+stderr_chunks = []
+out_fd = proc.stdout.fileno()
+err_fd = proc.stderr.fileno()
+reply_idx = 0
+err_buf = b""
+open_fds = [out_fd, err_fd]
+while open_fds:
+    r, _, _ = select.select(open_fds, [], [], 5.0)
+    if not r:
+        break
+    for fd in r:
+        data = os.read(fd, 4096)
+        if not data:
+            open_fds.remove(fd)
+            continue
+        if fd == out_fd:
+            stdout_chunks.append(data)
+        else:
+            stderr_chunks.append(data)
+            err_buf += data
+            while reply_idx < len(replies) and b"[y/N/a/q] " in err_buf:
+                _, err_buf = err_buf.split(b"[y/N/a/q] ", 1)
+                os.write(master, (replies[reply_idx] + "\n").encode())
+                reply_idx += 1
+rc = proc.wait(timeout=15)
+os.close(master)
+print(json.dumps({
+    "code": rc,
+    "stdout": b"".join(stdout_chunks).decode("utf-8", "replace"),
+    "stderr": b"".join(stderr_chunks).decode("utf-8", "replace"),
+}))
+"#;
+            let mut cmd = std::process::Command::new("python3");
+            cmd.arg("-c")
+                .arg(script)
+                .arg(dir.path())
+                .arg(serde_json::to_string(replies).unwrap())
+                .arg(bin)
+                .arg("--config")
+                .arg(cfg)
+                .args(args)
+                .env_remove("MERCURY_CONFIG")
+                .env_remove("MERCURY_PROVIDER")
+                .env_remove("MERCURY_MODEL")
+                .env_remove("MERCURY_PROFILE")
+                .env("MERCURY_NO_LOG", "1");
+            let output = cmd.output().expect("python3 PTY harness failed to run");
+            assert!(
+                output.status.success(),
+                "PTY harness exited with {:?}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+            (
+                parsed["code"].as_i64().unwrap() as i32,
+                parsed["stdout"].as_str().unwrap().to_string(),
+                parsed["stderr"].as_str().unwrap().to_string(),
+            )
+        };
+
+    // 1. edit --confirm --verify --verify-retries 1: approve a.rs (y), decline b.rs (n), approve repair (y) -> pass.
+    let stub1 = Stub::start(|req, _n| {
+        let prompt = user_prompt(req);
+        if prompt.contains("fn b()") {
+            (200, reply("```rust\nfn b() -> i32 { 99 }\n```"))
+        } else if prompt.contains("BROKEN_A") {
+            (
+                200,
+                reply("```rust\nfn a() -> &'static str { \"GOOD_A\" }\n```"),
+            )
+        } else {
+            (
+                200,
+                reply("```rust\nfn a() -> &'static str { \"BROKEN_A\" }\n```"),
+            )
+        }
+    });
+    let cfg1 = stub_config(dir.path(), &stub1.url);
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    std::fs::write(&a, "fn a() -> &'static str { \"ORIG_A\" }\n").unwrap();
+    std::fs::write(&b, "fn b() -> i32 { 0 }\n").unwrap();
+    let verify_a = verify_contains_cmd("GOOD_A", "a.rs");
+
+    let (code, _stdout, stderr) = run_pty(
+        &cfg1,
+        &[
+            "edit",
+            "a.rs",
+            "b.rs",
+            "-i",
+            "return GOOD_A",
+            "--confirm",
+            "--verify",
+            &verify_a,
+            "--verify-retries",
+            "1",
+        ],
+        &["y", "n", "y"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("retries_used=1, stop_reason=passed"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a() -> &'static str { \"GOOD_A\" }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn b() -> i32 { 0 }\n"
+    );
+
+    // 2. edit --confirm --verify --verify-retries 1: decline repair diff -> rollback + stop_reason=user_declined.
+    std::fs::write(&a, "fn a() -> &'static str { \"ORIG_A\" }\n").unwrap();
+    let (code, _stdout, stderr) = run_pty(
+        &cfg1,
+        &[
+            "edit",
+            "a.rs",
+            "-i",
+            "return GOOD_A",
+            "--confirm",
+            "--verify",
+            &verify_a,
+            "--verify-retries",
+            "1",
+        ],
+        &["y", "n"],
+    );
+    assert_eq!(code, 3, "stderr: {stderr}");
+    assert!(stderr.contains("user_declined"), "stderr: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a() -> &'static str { \"ORIG_A\" }\n"
+    );
+
+    // 3. fill --confirm --verify --verify-retries 1: approve initial + approve repair -> pass.
+    let stub2 = Stub::start(|req, _n| {
+        let prompt = user_prompt(req);
+        if prompt.contains("BROKEN_FILL") {
+            (
+                200,
+                reply("```rust\nfn f() -> &'static str {\n    \"GOOD_FILL\"\n}\n```"),
+            )
+        } else {
+            (200, reply("```rust\n    \"BROKEN_FILL\"\n```"))
+        }
+    });
+    let cfg2 = stub_config(dir.path(), &stub2.url);
+    let fill_file = dir.path().join("f.rs");
+    std::fs::write(
+        &fill_file,
+        "fn f() -> &'static str {\n    // MERCURY:FILL return GOOD_FILL\n}\n",
+    )
+    .unwrap();
+    let verify_f = verify_contains_cmd("GOOD_FILL", "f.rs");
+    let (code, _stdout, stderr) = run_pty(
+        &cfg2,
+        &[
+            "fill",
+            "f.rs",
+            "--confirm",
+            "--verify",
+            &verify_f,
+            "--verify-retries",
+            "1",
+        ],
+        &["y", "y"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("retries_used=1, stop_reason=passed"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fill_file).unwrap(),
+        "fn f() -> &'static str {\n    \"GOOD_FILL\"\n}\n"
+    );
+
+    // 4. batch --confirm --verify --verify-retries 1: approve repair -> pass; decline repair -> rollback + user_declined.
+    let cfg3 = stub_config(dir.path(), &stub1.url);
+    std::fs::write(&a, "fn a() -> &'static str { \"ORIG_A\" }\n").unwrap();
+    let jobs_path = dir.path().join("confirm_retry.jsonl");
+    std::fs::write(
+        &jobs_path,
+        format!(
+            "{}\n{}\n",
+            json!({ "id": "j1", "op": "edit", "file": "a.rs", "instruction": "return GOOD_A" }),
+            json!({ "id": "j2", "op": "edit", "file": "b.rs", "instruction": "update b" }),
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_pty(
+        &cfg3,
+        &[
+            "batch",
+            "confirm_retry.jsonl",
+            "--confirm",
+            "--verify",
+            &verify_a,
+            "--verify-retries",
+            "1",
+        ],
+        &["y", "n", "y"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stderr.contains("retries_used=1, stop_reason=passed"),
+        "stderr: {stderr}"
+    );
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSONL"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["written"], true);
+    assert_eq!(lines[1]["written"], false);
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a() -> &'static str { \"GOOD_A\" }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn b() -> i32 { 0 }\n"
+    );
+
+    std::fs::write(&a, "fn a() -> &'static str { \"ORIG_A\" }\n").unwrap();
+    let (code, _stdout, stderr) = run_pty(
+        &cfg3,
+        &[
+            "batch",
+            "confirm_retry.jsonl",
+            "--confirm",
+            "--verify",
+            &verify_a,
+            "--verify-retries",
+            "1",
+        ],
+        &["y", "n", "n"],
+    );
+    assert_eq!(code, 3, "stderr: {stderr}");
+    assert!(stderr.contains("user_declined"), "stderr: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "fn a() -> &'static str { \"ORIG_A\" }\n"
+    );
+}
+
+#[test]
 fn mcp_require_clean_git_config_and_per_call_guards_all_write_tools() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = tempfile::tempdir().unwrap();
