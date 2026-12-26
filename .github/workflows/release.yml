@@ -52,6 +52,15 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
+  audit:
+    name: Security audit
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc # main
+      - run: cargo audit
+
   build:
     name: Build (${{ matrix.target }})
     needs: version
@@ -103,7 +112,7 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [version, build]
+    needs: [version, audit, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -135,7 +144,7 @@ jobs:
             done
           done
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: v${{ needs.version.outputs.version }}
           prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
