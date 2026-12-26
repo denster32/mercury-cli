@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::Notify;
 
-use crate::config::Provider;
+use crate::config::{Config, Provider};
+use crate::ops::ExecOverrides;
+use crate::UsageError;
 
 /// Plain-language category for network/connection failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,11 +464,15 @@ pub struct Reservation<'a> {
     ledger: &'a Ledger,
     reserved_micro_usd: u64,
     committed: bool,
+    parent: Option<Box<Reservation<'a>>>,
 }
 
 impl Reservation<'_> {
     pub fn commit(mut self, actual_usd: f64) {
         self.committed = true;
+        if let Some(parent) = self.parent.take() {
+            parent.commit(actual_usd);
+        }
         let actual = usd_to_micro(actual_usd);
         if self.reserved_micro_usd == 0 && actual == 0 {
             return;
@@ -491,6 +497,7 @@ impl Drop for Reservation<'_> {
 pub struct Ledger {
     state: Mutex<LedgerState>,
     pub limit_usd: Option<f64>,
+    parent: Option<Arc<Ledger>>,
 }
 
 impl Ledger {
@@ -498,8 +505,32 @@ impl Ledger {
         Arc::new(Self {
             state: Mutex::new(LedgerState::default()),
             limit_usd,
+            parent: None,
         })
     }
+
+    pub fn with_parent(limit_usd: Option<f64>, parent: Arc<Ledger>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LedgerState::default()),
+            limit_usd,
+            parent: Some(parent),
+        })
+    }
+
+    /// Effective finite spend ceiling across this ledger and any parent ledgers.
+    pub fn ceiling_usd(&self) -> Option<f64> {
+        let own = self
+            .limit_usd
+            .filter(|limit| !(limit.is_infinite() && limit.is_sign_positive()));
+        let parent = self.parent.as_deref().and_then(Self::ceiling_usd);
+        match (own, parent) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     pub fn spent(&self) -> f64 {
         self.state
             .lock()
@@ -520,64 +551,73 @@ impl Ledger {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.spent_micro_usd = s.spent_micro_usd.saturating_add(add);
         }
+        if let Some(parent) = &self.parent {
+            parent.record(usd);
+        }
     }
     pub fn check(&self) -> Result<(), ProviderError> {
-        let Some(limit) = self.limit_usd else {
-            return Ok(());
-        };
-        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if !crate::config::is_valid_positive_usd(limit) {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: None,
-            });
+        if let Some(limit) = self.limit_usd {
+            let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+            if !crate::config::is_valid_positive_usd(limit) {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: None,
+                });
+            }
+            let limit_micro = usd_to_micro(limit);
+            if used >= limit_micro {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: None,
+                });
+            }
         }
-        let limit_micro = usd_to_micro(limit);
-        if used >= limit_micro {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: None,
-            });
+        if let Some(parent) = &self.parent {
+            parent.check()?;
         }
         Ok(())
     }
     pub fn reserve(&self, estimated_usd: f64) -> Result<Reservation<'_>, ProviderError> {
-        let Some(limit) = self.limit_usd else {
-            return Ok(Reservation {
-                ledger: self,
-                reserved_micro_usd: 0,
-                committed: false,
-            });
+        let reserved_micro_usd = if let Some(limit) = self.limit_usd {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
+            if !crate::config::is_valid_positive_usd(limit) {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: Some(estimated_usd),
+                });
+            }
+            let limit_micro = usd_to_micro(limit);
+            let est_micro = estimated_to_micro(estimated_usd);
+            if used >= limit_micro
+                || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
+            {
+                return Err(ProviderError::Budget {
+                    spent: used as f64 / 1e6,
+                    limit,
+                    estimated: Some(estimated_usd),
+                });
+            }
+            s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
+            est_micro
+        } else {
+            0
         };
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let used = s.spent_micro_usd.saturating_add(s.reserved_micro_usd);
-        if !crate::config::is_valid_positive_usd(limit) {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: Some(estimated_usd),
-            });
-        }
-        let limit_micro = usd_to_micro(limit);
-        let est_micro = estimated_to_micro(estimated_usd);
-        if used >= limit_micro
-            || (used as u128).saturating_add(est_micro as u128) > limit_micro as u128
-        {
-            return Err(ProviderError::Budget {
-                spent: used as f64 / 1e6,
-                limit,
-                estimated: Some(estimated_usd),
-            });
-        }
-        s.reserved_micro_usd = s.reserved_micro_usd.saturating_add(est_micro);
-        Ok(Reservation {
+        let mut res = Reservation {
             ledger: self,
-            reserved_micro_usd: est_micro,
+            reserved_micro_usd,
             committed: false,
-        })
+            parent: None,
+        };
+        if let Some(parent) = &self.parent {
+            let parent_res = parent.reserve(estimated_usd)?;
+            res.parent = Some(Box::new(parent_res));
+        }
+        Ok(res)
     }
 }
 
@@ -699,6 +739,7 @@ struct CachedCapabilities {
 pub struct Client {
     http: reqwest::Client,
     candidates: Vec<(String, Provider)>,
+    config: Option<Arc<Config>>,
     candidate_keys: Arc<[Option<String>]>,
     candidate_secrets: Arc<[String]>,
     pub ledger: Arc<Ledger>,
@@ -1108,6 +1149,7 @@ impl Client {
         Self {
             http,
             candidates,
+            config: None,
             candidate_keys,
             candidate_secrets,
             ledger,
@@ -1125,6 +1167,17 @@ impl Client {
             capabilities,
             shutdown: None,
         }
+    }
+
+    /// Attach shared configuration to this client for per-call provider resolution and status reporting.
+    pub fn with_config(mut self, config: Arc<Config>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Shared configuration attached to this client, if any.
+    pub fn config(&self) -> Option<&Config> {
+        self.config.as_deref()
     }
 
     /// Attach an append-only JSONL request logger to this client.
@@ -1340,6 +1393,7 @@ impl Client {
         Self {
             http: self.http.clone(),
             candidates: self.candidates.clone(),
+            config: self.config.clone(),
             candidate_keys: self.candidate_keys.clone(),
             candidate_secrets: self.candidate_secrets.clone(),
             ledger: Ledger::new(self.ledger.limit_usd),
@@ -1357,6 +1411,142 @@ impl Client {
             capabilities: self.capabilities.clone(),
             shutdown: self.shutdown.clone(),
         }
+    }
+
+    /// Validate a per-call or per-job `max_cost` override against positivity,
+    /// finiteness, and any explicit operator/server spend ceiling.
+    pub fn validate_max_cost(requested: f64, ceiling: Option<f64>) -> anyhow::Result<()> {
+        if !requested.is_finite() || requested <= 0.0 {
+            return Err(
+                UsageError::new("`max_cost` must be a finite number greater than 0").into(),
+            );
+        }
+        if let Some(ceiling) = ceiling {
+            if ceiling.is_finite() && requested > ceiling {
+                return Err(UsageError::new(format!(
+                    "`max_cost` (${requested:.4}) exceeds the configured spend ceiling (${ceiling:.4})"
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a scoped client applying optional per-call `provider`, `model`, and
+    /// `max_cost` overrides while reusing the HTTP pool, capability cache,
+    /// response cache, and request logger. When `share_parent_ledger` is true,
+    /// a per-job `max_cost` attaches a child ledger that also rolls spend up
+    /// into `self.ledger`.
+    pub fn with_routing_and_budget(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        max_cost: Option<f64>,
+        share_parent_ledger: bool,
+    ) -> anyhow::Result<Self> {
+        if let Some(limit) = max_cost {
+            Self::validate_max_cost(limit, self.ledger.ceiling_usd())?;
+        }
+        if let Some(m) = model {
+            if m.trim().is_empty() {
+                return Err(UsageError::new("`model` must not be empty").into());
+            }
+        }
+        if provider.is_none() && model.is_none() && max_cost.is_none() {
+            return Ok(self.clone());
+        }
+
+        let (mut candidates, candidate_keys, candidate_secrets, structured_cooldowns) =
+            if let Some(name) = provider {
+                let resolved = if let Some(cfg) = &self.config {
+                    cfg.candidates(Some(name))?
+                } else if name == "auto" {
+                    self.candidates.clone()
+                } else if let Some(found) = self.candidates.iter().find(|(n, _)| n == name) {
+                    vec![found.clone()]
+                } else {
+                    return Err(UsageError::new(format!(
+                        "unknown provider `{name}` (see `mercury providers`)"
+                    ))
+                    .into());
+                };
+                let (keys, secrets) = Self::resolve_candidate_keys(&resolved);
+                let len = resolved.len();
+                (
+                    resolved,
+                    keys,
+                    secrets,
+                    Arc::new(Mutex::new(vec![None; len])),
+                )
+            } else {
+                (
+                    self.candidates.clone(),
+                    self.candidate_keys.clone(),
+                    self.candidate_secrets.clone(),
+                    self.structured_cooldowns.clone(),
+                )
+            };
+
+        if let Some(m) = model {
+            for (_, p) in candidates.iter_mut() {
+                p.apply_model_override(Some(m));
+            }
+        }
+
+        let ledger = match max_cost {
+            Some(limit) if share_parent_ledger => {
+                Ledger::with_parent(Some(limit), Arc::clone(&self.ledger))
+            }
+            Some(limit) => Ledger::new(Some(limit)),
+            None => Arc::clone(&self.ledger),
+        };
+
+        Ok(Self {
+            http: self.http.clone(),
+            candidates,
+            config: self.config.clone(),
+            candidate_keys,
+            candidate_secrets,
+            ledger,
+            max_retries: self.max_retries,
+            base_backoff_ms: self.base_backoff_ms,
+            extra: self.extra.clone(),
+            profile: self.profile.clone(),
+            cooldown: self.cooldown,
+            capability_ttl: self.capability_ttl,
+            circuits: self.circuits.clone(),
+            logger: self.logger.clone(),
+            cache: self.cache.clone(),
+            verbose: self.verbose,
+            structured_cooldowns,
+            capabilities: self.capabilities.clone(),
+            shutdown: self.shutdown.clone(),
+        })
+    }
+
+    /// Build a scoped client for a single call applying `provider`, `model`,
+    /// `max_cost`, and `profile` overrides.
+    pub fn with_overrides(&self, overrides: &ExecOverrides) -> anyhow::Result<Self> {
+        self.with_routing_and_budget(
+            overrides.provider.as_deref(),
+            overrides.model.as_deref(),
+            overrides.max_cost,
+            false,
+        )?
+        .with_optional_profile(overrides.profile.as_deref())
+    }
+
+    /// Build a scoped client for a batch job applying `provider`, `model`,
+    /// `max_cost`, and `profile` overrides, rolling any per-job budget spend up
+    /// into the parent batch ledger.
+    pub fn with_job_overrides(&self, overrides: &ExecOverrides) -> anyhow::Result<Self> {
+        self.with_routing_and_budget(
+            overrides.provider.as_deref(),
+            overrides.model.as_deref(),
+            overrides.max_cost,
+            true,
+        )?
+        .with_optional_profile(overrides.profile.as_deref())
     }
 
     fn candidate_secrets(&self) -> &[String] {
@@ -4984,6 +5174,114 @@ mod tests {
         assert!(matches!(e2, ProviderError::AllFailed { attempts } if attempts.len() == 2));
         assert!(p1.count() > p1_after_first);
         assert!(p2.count() > p2_after_first);
+    }
+
+    #[test]
+    fn client_with_overrides_routes_provider_model_and_enforces_max_cost_ceiling() {
+        let cfg_toml = r#"
+default = "fast"
+fallback = ["fast", "cheap"]
+
+[providers.fast]
+base_url = "http://127.0.0.1:9/v1"
+model = "fast-model"
+diffusion = true
+price_in_per_mtok = 1.0
+price_out_per_mtok = 1.0
+
+[providers.cheap]
+base_url = "http://127.0.0.1:10/v1"
+model = "cheap-model"
+diffusion = false
+price_in_per_mtok = 0.10
+price_out_per_mtok = 0.10
+"#;
+        let file: crate::config::ConfigFile = toml::from_str(cfg_toml).unwrap();
+        let cfg = Config::from_file(file, Vec::new()).unwrap();
+        let candidates = cfg.candidates(Some("fast")).unwrap();
+        let base = Client::new(candidates, Ledger::new(Some(0.50))).with_config(Arc::new(cfg));
+
+        let scoped = base
+            .with_overrides(&ExecOverrides {
+                provider: Some("cheap".into()),
+                model: Some("cheap-v2".into()),
+                max_cost: Some(0.05),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(scoped.candidates().len(), 1);
+        assert_eq!(scoped.candidates()[0].0, "cheap");
+        assert_eq!(scoped.candidates()[0].1.model, "cheap-v2");
+        assert_eq!(scoped.ledger.limit_usd, Some(0.05));
+        // Capability cache is shared across scoped clients.
+        assert!(Arc::ptr_eq(&base.capabilities, &scoped.capabilities));
+        // Shared circuit breaker table is preserved; index-keyed structured cooldowns are decoupled.
+        assert!(Arc::ptr_eq(&base.circuits, &scoped.circuits));
+        assert!(!Arc::ptr_eq(
+            &base.structured_cooldowns,
+            &scoped.structured_cooldowns
+        ));
+        // Base client is unchanged.
+        assert_eq!(base.candidates()[0].0, "fast");
+        assert_eq!(base.ledger.limit_usd, Some(0.50));
+
+        // Reject invalid max_cost values (zero, negative, NaN, inf, above ceiling).
+        for bad in [0.0, -0.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.51] {
+            let err = base
+                .with_overrides(&ExecOverrides {
+                    max_cost: Some(bad),
+                    ..Default::default()
+                })
+                .err()
+                .expect("expected invalid max_cost error");
+            assert!(
+                err.chain().any(|c| c.is::<UsageError>()),
+                "expected UsageError for {bad}, got: {err:#}"
+            );
+        }
+
+        // Reject unknown provider and empty model.
+        assert!(base
+            .with_overrides(&ExecOverrides {
+                provider: Some("unknown".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(base
+            .with_overrides(&ExecOverrides {
+                model: Some("   ".into()),
+                ..Default::default()
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn ledger_with_parent_enforces_child_and_parent_budgets_and_rolls_up_spend() {
+        let parent = Ledger::new(Some(0.10));
+        let child = Ledger::with_parent(Some(0.06), Arc::clone(&parent));
+        assert_eq!(child.ceiling_usd(), Some(0.06));
+
+        // Exceeds child cap (0.07 > 0.06) even though parent has 0.10.
+        assert!(matches!(
+            child.reserve(0.07),
+            Err(ProviderError::Budget { .. })
+        ));
+        assert_eq!(parent.reserved(), 0.0);
+
+        // Commit 0.05 on child -> rolls up into parent.
+        let r1 = child.reserve(0.05).unwrap();
+        assert!(parent.reserved() > 0.0);
+        r1.commit(0.05);
+        assert!((child.spent() - 0.05).abs() < 1e-6);
+        assert!((parent.spent() - 0.05).abs() < 1e-6);
+
+        // Second child has 0.06 cap, but parent only has 0.05 left -> 0.055 fails parent reserve and rolls back child reservation.
+        let child2 = Ledger::with_parent(Some(0.06), Arc::clone(&parent));
+        assert!(matches!(
+            child2.reserve(0.055),
+            Err(ProviderError::Budget { .. })
+        ));
+        assert_eq!(child2.reserved(), 0.0);
     }
 
     #[test]

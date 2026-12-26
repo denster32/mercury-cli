@@ -19,7 +19,7 @@ mercury edit src/**/*.rs -i "replace log::info! with tracing::info!" --verify "c
 ```
 
 - **Diffusion first, never locked in.** Any OpenAI-compatible `/chat/completions` endpoint works. Built-in presets: a local diffusion LLM (LLaDA 2.1 via SGLang), hosted LLaDA 2.1 on ZenMux, and a cheap autoregressive fallback on OpenRouter. `auto` tries them in order.
-- **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools.
+- **Built for agents.** Non-interactive, `--json` everywhere, stdin input, documented exit codes, and an **MCP server** (`mercury mcp`) so agents get native `mercury_status` / `mercury_edit` / `mercury_fill` / `mercury_generate` / `mercury_batch` / `mercury_undo` tools with per-call `provider`, `model`, and `max_cost` overrides.
 - **Safe by default.** Shows diffs unless you pass `--write` (or `--confirm` to review and approve each file interactively). `--verify CMD` rolls back *every* file if the check fails. `--write` and `gen --output` runs save pre-write undo snapshots (`mercury undo` restores overwritten files and removes newly created ones; opt out with `--no-undo`), `--require-clean-git` protects uncommitted git work, and opt-in `--auto-commit` stages and commits only the files written by Mercury after verified writes. Truncated or empty model output is never applied. Writes are atomic.
 - **Cost-aware.** Each call reports tokens, latency, tokens/sec and USD cost; `--max-cost` caps spend for an invocation.
 
@@ -127,7 +127,7 @@ Global flags can be passed before or after a subcommand, and each subcommand's `
 {"id": "b", "op": "edit", "file": "src/b.rs", "instruction": "add doc comments", "symbol": "parse_config", "max_tokens": 1024, "system": "Keep doc comments concise"}
 {"id": "c", "op": "edit", "file": "src/c.rs", "instruction": "update config defaults", "regex": "struct Config\\s*\\{[^}]*\\}", "skip_safety_guards": false}
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512, "no_instructions": true}
-{"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2}
+{"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2, "provider": "openrouter", "model": "qwen/qwen3-coder", "max_cost": 0.05}
 {"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
 ```
 
