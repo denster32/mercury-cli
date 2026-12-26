@@ -8,7 +8,7 @@
 //! ```
 //! Each output line is the result for one job, in input order.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,12 +18,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
+use crate::config::{Config, TemplateConfig};
 use crate::ops::{
     self, DryRunPreview, ExecOverrides, FileJob, FileReport, FileTask, ProgressEvent, RunOptions,
     VerifyReport,
 };
 use crate::provider::Client;
 use crate::tasks::{self, CompiledSchema, GenRequest, SchemaInput};
+use crate::templates;
 use crate::UsageError;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -33,7 +35,8 @@ enum RawJob {
         #[serde(default)]
         id: Option<Value>,
         file: PathBuf,
-        instruction: String,
+        #[serde(default)]
+        instruction: Option<String>,
         #[serde(default)]
         lines: Option<String>,
         #[serde(default)]
@@ -46,7 +49,11 @@ enum RawJob {
         include_ignored: bool,
         system: Option<String>,
         #[serde(default)]
-        no_instructions: bool,
+        no_instructions: Option<bool>,
+        #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
+        vars: BTreeMap<String, String>,
         #[serde(flatten)]
         overrides: ExecOverrides,
         #[serde(default)]
@@ -66,26 +73,35 @@ enum RawJob {
         include_ignored: bool,
         system: Option<String>,
         #[serde(default)]
-        no_instructions: bool,
+        no_instructions: Option<bool>,
+        #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
+        vars: BTreeMap<String, String>,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
     Gen {
         #[serde(default)]
         id: Option<Value>,
-        prompt: String,
+        #[serde(default)]
+        prompt: Option<String>,
         #[serde(default)]
         system: Option<String>,
         #[serde(default)]
-        no_instructions: bool,
+        no_instructions: Option<bool>,
         #[serde(default, alias = "code_only")]
-        code: bool,
+        code: Option<bool>,
         #[serde(default)]
         schema: Option<SchemaInput>,
         #[serde(default, alias = "context_files")]
         context: Vec<PathBuf>,
         #[serde(default)]
         include_ignored: bool,
+        #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
+        vars: BTreeMap<String, String>,
         #[serde(flatten)]
         overrides: ExecOverrides,
     },
@@ -134,7 +150,9 @@ pub(crate) const GEN_JOB_KEYS: &[&str] = &[
     "include_ignored",
 ];
 
-fn validate_raw_job_keys(label: &str, value: &Value) -> Result<()> {
+pub(crate) const TEMPLATE_JOB_KEYS: &[&str] = &["template", "vars"];
+
+fn validate_raw_job_keys(label: &str, value: &Value, allow_templates: bool) -> Result<()> {
     let Some(obj) = value.as_object() else {
         return Ok(());
     };
@@ -145,7 +163,10 @@ fn validate_raw_job_keys(label: &str, value: &Value) -> Result<()> {
         _ => return Ok(()),
     };
     for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) && !ExecOverrides::KEYS.contains(&key.as_str()) {
+        if !allowed.contains(&key.as_str())
+            && !ExecOverrides::KEYS.contains(&key.as_str())
+            && !(allow_templates && TEMPLATE_JOB_KEYS.contains(&key.as_str()))
+        {
             return Err(UsageError::new(format!("{label}: unknown field `{key}`")).into());
         }
     }
@@ -176,6 +197,8 @@ pub enum Job {
         profile: Option<String>,
         provider: Option<String>,
         model: Option<String>,
+        template_provider: Option<String>,
+        template_model: Option<String>,
         max_cost: Option<f64>,
         raw_line: String,
     },
@@ -189,6 +212,8 @@ pub enum Job {
         profile: Option<String>,
         provider: Option<String>,
         model: Option<String>,
+        template_provider: Option<String>,
+        template_model: Option<String>,
         max_cost: Option<f64>,
         raw_line: String,
     },
@@ -280,15 +305,38 @@ async fn resolve_cached_schema(
     Ok(compiled)
 }
 
+fn lookup_batch_template<'a>(
+    label: &str,
+    template: Option<&str>,
+    vars: &BTreeMap<String, String>,
+    templates_map: &'a BTreeMap<String, TemplateConfig>,
+) -> Result<Option<(&'a str, &'a TemplateConfig)>> {
+    let Some(name) = template else {
+        if !vars.is_empty() {
+            return Err(UsageError::new(format!("{label}: `vars` requires `template`")).into());
+        }
+        return Ok(None);
+    };
+    let (key, tpl) = templates_map.get_key_value(name).ok_or_else(|| {
+        UsageError::new(format!(
+            "{label}: unknown template `{name}` (see `mercury templates`)"
+        ))
+    })?;
+    Ok(Some((key.as_str(), tpl)))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn parse_job_value(
     label: &str,
     value: Value,
     default_index: usize,
     raw_line: String,
     schema_cache: &mut HashMap<SchemaCacheKey, CompiledSchema>,
+    templates_map: &BTreeMap<String, TemplateConfig>,
+    allow_templates: bool,
     allow_urls: bool,
 ) -> Result<Job> {
-    validate_raw_job_keys(label, &value)?;
+    validate_raw_job_keys(label, &value, allow_templates)?;
     let raw: RawJob =
         serde_json::from_value(value).map_err(|e| UsageError::new(format!("{label}: {e}")))?;
     let validate_job_overrides = |overrides: &ExecOverrides| -> Result<()> {
@@ -316,13 +364,35 @@ async fn parse_job_value(
             include_ignored,
             system,
             no_instructions,
+            template,
+            vars,
             overrides,
             skip_safety_guards,
         } => {
             validate_job_overrides(&overrides)?;
+            let tpl = lookup_batch_template(label, template.as_deref(), &vars, templates_map)?;
+            let tpl_system = match tpl {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.system.as_deref(), &vars, &t.defaults)
+                        .map_err(|e| UsageError::new(format!("{label}: {e}")))?
+                }
+                None => None,
+            };
+            let tpl_instruction = match tpl {
+                Some((name, t)) if instruction.is_none() => {
+                    templates::render_opt(name, t.instruction.as_deref(), &vars, &t.defaults)
+                        .map_err(|e| UsageError::new(format!("{label}: {e}")))?
+                }
+                _ => None,
+            };
+            let instruction = instruction.or(tpl_instruction).unwrap_or_default();
             if instruction.trim().is_empty() {
                 return Err(UsageError::new(format!("{label}: empty instruction")).into());
             }
+            let system = templates::merge_system(tpl_system.as_deref(), system.as_deref());
+            let no_instructions = no_instructions
+                .or_else(|| tpl.and_then(|(_, t)| t.no_instructions))
+                .unwrap_or(false);
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())
                 .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
             ops::validate_context_globs(
@@ -350,11 +420,19 @@ async fn parse_job_value(
                 context,
                 include_ignored,
                 allow_urls,
-                max_tokens: overrides.max_tokens,
-                temperature: overrides.temperature,
-                profile: overrides.profile,
+                max_tokens: overrides
+                    .max_tokens
+                    .or_else(|| tpl.and_then(|(_, t)| t.max_tokens)),
+                temperature: overrides
+                    .temperature
+                    .or_else(|| tpl.and_then(|(_, t)| t.temperature)),
+                profile: overrides
+                    .profile
+                    .or_else(|| tpl.and_then(|(_, t)| t.profile.clone())),
                 provider: overrides.provider,
                 model: overrides.model,
+                template_provider: tpl.and_then(|(_, t)| t.provider.clone()),
+                template_model: tpl.and_then(|(_, t)| t.model.clone()),
                 max_cost: overrides.max_cost,
                 raw_line,
             }
@@ -368,9 +446,31 @@ async fn parse_job_value(
             include_ignored,
             system,
             no_instructions,
+            template,
+            vars,
             overrides,
         } => {
             validate_job_overrides(&overrides)?;
+            let tpl = lookup_batch_template(label, template.as_deref(), &vars, templates_map)?;
+            let tpl_system = match tpl {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.system.as_deref(), &vars, &t.defaults)
+                        .map_err(|e| UsageError::new(format!("{label}: {e}")))?
+                }
+                None => None,
+            };
+            let tpl_hint = match tpl {
+                Some((name, t)) if hint.is_none() => {
+                    templates::render_opt(name, t.hint.as_deref(), &vars, &t.defaults)
+                        .map_err(|e| UsageError::new(format!("{label}: {e}")))?
+                }
+                _ => None,
+            };
+            let hint = hint.or(tpl_hint);
+            let system = templates::merge_system(tpl_system.as_deref(), system.as_deref());
+            let no_instructions = no_instructions
+                .or_else(|| tpl.and_then(|(_, t)| t.no_instructions))
+                .unwrap_or(false);
             if let Some(m) = marker.as_deref() {
                 tasks::validate_fill_marker(m)
                     .map_err(|e| UsageError::new(format!("{label}: {e}")))?;
@@ -397,11 +497,19 @@ async fn parse_job_value(
                 context,
                 include_ignored,
                 allow_urls,
-                max_tokens: overrides.max_tokens,
-                temperature: overrides.temperature,
-                profile: overrides.profile,
+                max_tokens: overrides
+                    .max_tokens
+                    .or_else(|| tpl.and_then(|(_, t)| t.max_tokens)),
+                temperature: overrides
+                    .temperature
+                    .or_else(|| tpl.and_then(|(_, t)| t.temperature)),
+                profile: overrides
+                    .profile
+                    .or_else(|| tpl.and_then(|(_, t)| t.profile.clone())),
                 provider: overrides.provider,
                 model: overrides.model,
+                template_provider: tpl.and_then(|(_, t)| t.provider.clone()),
+                template_model: tpl.and_then(|(_, t)| t.model.clone()),
                 max_cost: overrides.max_cost,
                 raw_line,
             }
@@ -415,19 +523,56 @@ async fn parse_job_value(
             schema,
             context,
             include_ignored,
+            template,
+            vars,
             overrides,
         } => {
             validate_job_overrides(&overrides)?;
-            if prompt.trim().is_empty() {
-                return Err(UsageError::new(format!("{label}: empty prompt")).into());
-            }
-            if code && schema.is_some() {
+            let tpl = lookup_batch_template(label, template.as_deref(), &vars, templates_map)?;
+            let tpl_system = match tpl {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.system.as_deref(), &vars, &t.defaults)
+                        .map_err(|e| UsageError::new(format!("{label}: {e}")))?
+                }
+                None => None,
+            };
+            let tpl_prompt = match tpl {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.prompt.as_deref(), &vars, &t.defaults)
+                        .map_err(|e| UsageError::new(format!("{label}: {e}")))?
+                }
+                None => None,
+            };
+            let prompt = templates::merge_prompt(tpl_prompt.as_deref(), prompt.as_deref())
+                .ok_or_else(|| UsageError::new(format!("{label}: empty prompt")))?;
+            let system = templates::merge_system(tpl_system.as_deref(), system.as_deref());
+            let no_instructions = no_instructions
+                .or_else(|| tpl.and_then(|(_, t)| t.no_instructions))
+                .unwrap_or(false);
+            let explicit_code = code;
+            let explicit_schema = schema;
+            let effective_code = if explicit_schema.is_some() {
+                explicit_code.unwrap_or(false)
+            } else {
+                explicit_code
+                    .or_else(|| tpl.and_then(|(_, t)| t.code))
+                    .unwrap_or(false)
+            };
+            let effective_schema = if explicit_code == Some(true) {
+                explicit_schema
+            } else {
+                explicit_schema.or_else(|| {
+                    tpl.and_then(|(_, t)| t.schema.clone())
+                        .map(SchemaInput::String)
+                })
+            };
+            if effective_code && effective_schema.is_some() {
                 return Err(UsageError::new(format!(
                     "{label}: `schema` cannot be combined with `code`"
                 ))
                 .into());
             }
-            let schema = match schema {
+            let schema = match effective_schema {
                 Some(s) => Some(
                     resolve_cached_schema(s, schema_cache)
                         .await
@@ -451,18 +596,26 @@ async fn parse_job_value(
                     instructions: None,
                     context: Vec::new(),
                     history: Vec::new(),
-                    code_only: code,
+                    code_only: effective_code,
                     schema,
-                    max_tokens: overrides.max_tokens,
-                    temperature: overrides.temperature,
+                    max_tokens: overrides
+                        .max_tokens
+                        .or_else(|| tpl.and_then(|(_, t)| t.max_tokens)),
+                    temperature: overrides
+                        .temperature
+                        .or_else(|| tpl.and_then(|(_, t)| t.temperature)),
                 },
                 context,
                 include_ignored,
                 allow_urls,
                 no_instructions,
-                profile: overrides.profile,
+                profile: overrides
+                    .profile
+                    .or_else(|| tpl.and_then(|(_, t)| t.profile.clone())),
                 provider: overrides.provider,
                 model: overrides.model,
+                template_provider: tpl.and_then(|(_, t)| t.provider.clone()),
+                template_model: tpl.and_then(|(_, t)| t.model.clone()),
                 max_cost: overrides.max_cost,
                 raw_line,
             }
@@ -472,6 +625,13 @@ async fn parse_job_value(
 }
 
 pub async fn parse(input: &str) -> Result<Vec<Job>> {
+    parse_with_templates(input, &BTreeMap::new()).await
+}
+
+pub async fn parse_with_templates(
+    input: &str,
+    templates_map: &BTreeMap<String, TemplateConfig>,
+) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
     for (n, line) in input.lines().enumerate() {
@@ -488,6 +648,8 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
             jobs.len(),
             line.to_string(),
             &mut schema_cache,
+            templates_map,
+            true,
             true,
         )
         .await?;
@@ -499,13 +661,58 @@ pub async fn parse(input: &str) -> Result<Vec<Job>> {
 pub(crate) async fn parse_values(values: Vec<Value>) -> Result<Vec<Job>> {
     let mut jobs = Vec::with_capacity(values.len());
     let mut schema_cache: HashMap<SchemaCacheKey, CompiledSchema> = HashMap::new();
+    let empty_templates = BTreeMap::new();
     for (idx, value) in values.into_iter().enumerate() {
         let label = format!("jobs[{idx}]");
-        let job =
-            parse_job_value(&label, value, idx, String::new(), &mut schema_cache, false).await?;
+        let job = parse_job_value(
+            &label,
+            value,
+            idx,
+            String::new(),
+            &mut schema_cache,
+            &empty_templates,
+            false,
+            false,
+        )
+        .await?;
         jobs.push(job);
     }
     Ok(jobs)
+}
+
+/// Optional config context for per-job template `provider`/`model` defaults in `batch`.
+pub struct BatchClientContext<'a> {
+    pub cfg: &'a Config,
+    pub explicit_provider: bool,
+    pub explicit_model: Option<&'a str>,
+}
+
+fn resolve_effective_routing(
+    client_ctx: Option<&BatchClientContext<'_>>,
+    provider: Option<String>,
+    model: Option<String>,
+    template_provider: Option<String>,
+    template_model: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let eff_provider = provider.or_else(|| {
+        if client_ctx.is_none_or(|c| !c.explicit_provider) {
+            template_provider
+        } else {
+            None
+        }
+    });
+    let eff_model = model.or_else(|| {
+        if let Some(m) = client_ctx.and_then(|c| c.explicit_model) {
+            if eff_provider.is_some() {
+                Some(m.to_string())
+            } else {
+                None
+            }
+        } else {
+            template_model
+        }
+    });
+    (eff_provider, eff_model)
 }
 
 type ContextCache = HashMap<
@@ -608,8 +815,28 @@ fn collect_cached_context_arcs(
 
 /// Run all jobs and optionally verify + roll back all written files if `opts.verify` is set.
 pub async fn run_with_report(client: &Client, jobs: Vec<Job>, opts: &RunOptions) -> BatchReport {
-    run_with_report_and_normalized(client, jobs, opts, None, "skipped due to --fail-fast", None)
-        .await
+    run_with_report_and_context(client, jobs, opts, None).await
+}
+
+/// Like [`run_with_report`], with optional config context to resolve per-job
+/// template `provider` and `model` defaults.
+pub async fn run_with_report_and_context(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    client_ctx: Option<&BatchClientContext<'_>>,
+) -> BatchReport {
+    run_with_report_and_normalized_with_progress(
+        client,
+        jobs,
+        opts,
+        None,
+        "skipped due to --fail-fast",
+        None,
+        client_ctx,
+        None::<fn(ProgressEvent)>,
+    )
+    .await
 }
 
 /// Run all jobs with writes deferred, invoke `confirm` on the resulting file
@@ -643,6 +870,23 @@ pub async fn run_with_confirm_with_progress<F, P>(
     client: &Client,
     jobs: Vec<Job>,
     opts: &RunOptions,
+    confirm: F,
+    on_progress: Option<P>,
+) -> BatchReport
+where
+    F: for<'a> FnMut(&'a [(&'a Path, &'a FileReport)]) -> futures::future::BoxFuture<'a, Vec<bool>>,
+    P: FnMut(ProgressEvent),
+{
+    run_with_confirm_and_context_with_progress(client, jobs, opts, None, confirm, on_progress).await
+}
+
+/// Like [`run_with_confirm_with_progress`], with optional config context to
+/// resolve per-job template `provider` and `model` defaults.
+pub async fn run_with_confirm_and_context_with_progress<F, P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    client_ctx: Option<&BatchClientContext<'_>>,
     mut confirm: F,
     on_progress: Option<P>,
 ) -> BatchReport
@@ -665,6 +909,7 @@ where
         None,
         "skipped due to --fail-fast",
         Some(Arc::clone(&sem)),
+        client_ctx,
         on_progress,
     )
     .await;
@@ -748,6 +993,21 @@ pub async fn run_with_report_with_progress<P>(
 where
     P: FnMut(ProgressEvent),
 {
+    run_with_report_and_context_with_progress(client, jobs, opts, None, on_progress).await
+}
+
+/// Like [`run_with_report_and_context`], invoking `on_progress` as each job resolves
+/// (including jobs skipped due to `--fail-fast`).
+pub async fn run_with_report_and_context_with_progress<P>(
+    client: &Client,
+    jobs: Vec<Job>,
+    opts: &RunOptions,
+    client_ctx: Option<&BatchClientContext<'_>>,
+    on_progress: P,
+) -> BatchReport
+where
+    P: FnMut(ProgressEvent),
+{
     run_with_report_and_normalized_with_progress(
         client,
         jobs,
@@ -755,6 +1015,7 @@ where
         None,
         "skipped due to --fail-fast",
         None,
+        client_ctx,
         Some(on_progress),
     )
     .await
@@ -827,11 +1088,13 @@ pub(crate) async fn run_with_report_and_normalized(
         normalized_file_paths,
         fail_fast_reason,
         permits,
+        None,
         None::<fn(ProgressEvent)>,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with_report_and_normalized_with_progress<P>(
     client: &Client,
     jobs: Vec<Job>,
@@ -839,6 +1102,7 @@ async fn run_with_report_and_normalized_with_progress<P>(
     normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
+    client_ctx: Option<&BatchClientContext<'_>>,
     on_progress: Option<P>,
 ) -> BatchReport
 where
@@ -853,6 +1117,7 @@ where
         normalized_file_paths,
         fail_fast_reason,
         Some(Arc::clone(&sem)),
+        client_ctx,
         on_progress,
     )
     .await;
@@ -906,6 +1171,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_outcomes<P>(
     client: &Client,
     jobs: Vec<Job>,
@@ -913,6 +1179,7 @@ async fn execute_outcomes<P>(
     normalized_file_paths: Option<&[PathBuf]>,
     fail_fast_reason: &str,
     permits: Option<Arc<Semaphore>>,
+    client_ctx: Option<&BatchClientContext<'_>>,
     mut on_progress: Option<P>,
 ) -> Vec<JobOutcome>
 where
@@ -985,15 +1252,24 @@ where
                         profile,
                         provider,
                         model,
+                        template_provider,
+                        template_model,
                         max_cost,
                         ..
                     } => {
+                        let (eff_provider, eff_model) = resolve_effective_routing(
+                            client_ctx,
+                            provider,
+                            model,
+                            template_provider,
+                            template_model,
+                        );
                         let job_overrides = ExecOverrides {
                             max_tokens,
                             temperature,
                             profile,
-                            provider,
-                            model,
+                            provider: eff_provider,
+                            model: eff_model,
                             max_cost,
                         };
                         match client.with_job_overrides(&job_overrides) {
@@ -1071,15 +1347,24 @@ where
                         profile,
                         provider,
                         model,
+                        template_provider,
+                        template_model,
                         max_cost,
                         ..
                     } => {
+                        let (eff_provider, eff_model) = resolve_effective_routing(
+                            client_ctx,
+                            provider,
+                            model,
+                            template_provider,
+                            template_model,
+                        );
                         let job_overrides = ExecOverrides {
                             max_tokens: req.max_tokens,
                             temperature: req.temperature,
                             profile,
-                            provider,
-                            model,
+                            provider: eff_provider,
+                            model: eff_model,
                             max_cost,
                         };
                         match client.with_job_overrides(&job_overrides) {
@@ -1685,6 +1970,8 @@ mod tests {
                 profile: None,
                 provider: None,
                 model: None,
+                template_provider: None,
+                template_model: None,
                 max_cost: None,
                 raw_line: String::new(),
             });
@@ -1968,14 +2255,16 @@ mod tests {
                 RawJob::Edit {
                     id: Some(json!("e1")),
                     file: PathBuf::from("a.rs"),
-                    instruction: "noop".into(),
+                    instruction: Some("noop".into()),
                     lines: Some("1:2".into()),
                     regex: Some("fn".into()),
                     symbol: Some("main".into()),
                     context: vec![PathBuf::from("ctx.rs")],
                     include_ignored: false,
                     system: Some("sys".into()),
-                    no_instructions: false,
+                    no_instructions: Some(false),
+                    template: Some("tpl".into()),
+                    vars: BTreeMap::from([("k".into(), "v".into())]),
                     overrides: overrides.clone(),
                     skip_safety_guards: true,
                 },
@@ -1991,7 +2280,9 @@ mod tests {
                     context: vec![PathBuf::from("ctx.rs")],
                     include_ignored: false,
                     system: Some("sys".into()),
-                    no_instructions: false,
+                    no_instructions: Some(false),
+                    template: Some("tpl".into()),
+                    vars: BTreeMap::from([("k".into(), "v".into())]),
                     overrides: overrides.clone(),
                 },
                 FILL_JOB_KEYS,
@@ -2000,13 +2291,15 @@ mod tests {
                 "gen",
                 RawJob::Gen {
                     id: Some(json!("g1")),
-                    prompt: "hi".into(),
+                    prompt: Some("hi".into()),
                     system: Some("sys".into()),
-                    no_instructions: false,
-                    code: false,
+                    no_instructions: Some(false),
+                    code: Some(false),
                     schema: Some(SchemaInput::Object(serde_json::Map::new())),
                     context: vec![PathBuf::from("ctx.rs")],
                     include_ignored: false,
+                    template: Some("tpl".into()),
+                    vars: BTreeMap::from([("k".into(), "v".into())]),
                     overrides,
                 },
                 GEN_JOB_KEYS,
@@ -2021,7 +2314,9 @@ mod tests {
                 .clone();
             for key in obj.keys() {
                 assert!(
-                    allowed.contains(&key.as_str()) || ExecOverrides::KEYS.contains(&key.as_str()),
+                    allowed.contains(&key.as_str())
+                        || ExecOverrides::KEYS.contains(&key.as_str())
+                        || TEMPLATE_JOB_KEYS.contains(&key.as_str()),
                     "op `{op}` field `{key}` missing from allowed keys"
                 );
             }
@@ -2764,6 +3059,131 @@ mod tests {
             "expected concurrent execution, got peak={observed_peak}"
         );
         assert_eq!(server.count(), 12);
+    }
+
+    #[tokio::test]
+    async fn parse_with_templates_renders_and_applies_line_overrides() {
+        let mut tpls = BTreeMap::new();
+        tpls.insert(
+            "review".into(),
+            TemplateConfig {
+                system: Some("You review {{lang}} code.".into()),
+                prompt: Some("Audit {{target}}.".into()),
+                instruction: Some("Refactor {{target}} in {{lang}}.".into()),
+                hint: Some("Implement {{target}}.".into()),
+                code: Some(true),
+                profile: Some("fast".into()),
+                temperature: Some(0.2),
+                max_tokens: Some(1024),
+                no_instructions: Some(true),
+                defaults: BTreeMap::from([("lang".into(), "Rust".into())]),
+                ..Default::default()
+            },
+        );
+        let input = [
+            json!({
+                "id": "g1",
+                "op": "gen",
+                "template": "review",
+                "vars": {"target": "errors"},
+                "prompt": "Extra note",
+                "system": "Be brief",
+                "temperature": 0.5
+            }),
+            json!({
+                "id": "e1",
+                "op": "edit",
+                "file": "a.rs",
+                "template": "review",
+                "vars": {"target": "parser", "lang": "Go"}
+            }),
+            json!({
+                "id": "f1",
+                "op": "fill",
+                "file": "b.rs",
+                "template": "review",
+                "vars": {"target": "header"}
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let jobs = parse_with_templates(&input, &tpls).await.unwrap();
+        assert_eq!(jobs.len(), 3);
+        match &jobs[0] {
+            Job::Gen {
+                req,
+                no_instructions,
+                profile,
+                ..
+            } => {
+                assert_eq!(req.prompt, "Audit errors.\n\nExtra note");
+                assert_eq!(
+                    req.system.as_deref(),
+                    Some("You review Rust code.\n\nBe brief")
+                );
+                assert!(req.code_only);
+                assert_eq!(req.temperature, Some(0.5));
+                assert_eq!(req.max_tokens, Some(1024));
+                assert!(*no_instructions);
+                assert_eq!(profile.as_deref(), Some("fast"));
+            }
+            _ => panic!("expected Job::Gen"),
+        }
+        match &jobs[1] {
+            Job::File { job, .. } => match &job.task {
+                FileTask::Edit {
+                    instruction,
+                    system,
+                    no_instructions,
+                    ..
+                } => {
+                    assert_eq!(instruction, "Refactor parser in Go.");
+                    assert_eq!(system.as_deref(), Some("You review Go code."));
+                    assert!(*no_instructions);
+                }
+                _ => panic!("expected Edit"),
+            },
+            _ => panic!("expected Job::File"),
+        }
+        match &jobs[2] {
+            Job::File { job, .. } => match &job.task {
+                FileTask::Fill { hint, .. } => {
+                    assert_eq!(hint.as_deref(), Some("Implement header."));
+                }
+                _ => panic!("expected Fill"),
+            },
+            _ => panic!("expected Job::File"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_with_templates_errors_with_line_number_on_unknown_or_missing_var() {
+        let mut tpls = BTreeMap::new();
+        tpls.insert(
+            "needvar".into(),
+            TemplateConfig {
+                prompt: Some("Hello {{who}}".into()),
+                ..Default::default()
+            },
+        );
+        let err = parse_with_templates("\n{\"op\":\"gen\",\"template\":\"missing\"}", &tpls)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is::<UsageError>());
+        assert!(err.to_string().contains("batch line 2"));
+        assert!(err.to_string().contains("unknown template `missing`"));
+
+        let err = parse_with_templates("\n{\"op\":\"gen\",\"template\":\"needvar\"}", &tpls)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is::<UsageError>());
+        assert!(err.to_string().contains("batch line 2"));
+        assert!(err.to_string().contains("missing required variable `who`"));
     }
 
     #[tokio::test]

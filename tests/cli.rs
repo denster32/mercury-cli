@@ -15306,6 +15306,12 @@ fn cli_completions_and_runtime_parity_with_help() {
         ("__fish_mercury_using_subcommand init\"", true, true),
         ("__fish_mercury_using_subcommand providers\"", false, true),
         ("__fish_mercury_using_subcommand models\"", false, true),
+        ("__fish_mercury_using_subcommand templates;", false, true),
+        (
+            "__fish_mercury_using_subcommand templates; and __fish_seen_subcommand_from show\"",
+            false,
+            true,
+        ),
         ("__fish_mercury_using_subcommand doctor\"", false, true),
         ("__fish_mercury_using_subcommand bench\"", false, true),
         ("__fish_mercury_using_subcommand config;", false, true),
@@ -21228,6 +21234,537 @@ fn require_clean_git_blocks_dirty_targets_and_allows_clean_targets() {
             .replace("\r\n", "\n"),
         "fn tracked() -> i32 { 2 }\n"
     );
+}
+
+#[test]
+fn templates_subcommand_lists_and_shows_merged_global_and_project_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let global_dir = xdg.join("mercury");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::write(
+        global_dir.join("config.toml"),
+        r#"
+[templates.shared]
+description = "Global shared"
+prompt = "Global {{x}}"
+
+[templates.global_only]
+description = "Global helper"
+system = "Be concise in {{lang}}."
+[templates.global_only.defaults]
+lang = "Rust"
+"#,
+    )
+    .unwrap();
+
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(
+        project_dir.join(".mercury.toml"),
+        r#"
+[templates.shared]
+description = "Project override"
+prompt = "Project {{target}} in {{lang}}"
+schema = "schemas/out.json"
+temperature = 0.1
+[templates.shared.defaults]
+lang = "Rust"
+"#,
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("mercury");
+        cmd.current_dir(&project_dir)
+            .env_remove("MERCURY_CONFIG")
+            .env_remove("MERCURY_PROVIDER")
+            .env_remove("MERCURY_MODEL")
+            .env_remove("MERCURY_PROFILE")
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("MERCURY_NO_LOG", "1")
+            .args(args);
+        cmd
+    };
+
+    // Human-readable list works offline and shows source layers and variables.
+    let list_plain = run(&["templates"]).assert().success().get_output().clone();
+    let list_text = String::from_utf8(list_plain.stdout).unwrap();
+    assert!(list_text.contains("global_only"), "got: {list_text}");
+    assert!(list_text.contains("[global]"), "got: {list_text}");
+    assert!(list_text.contains("shared"), "got: {list_text}");
+    assert!(list_text.contains("[project]"), "got: {list_text}");
+    assert!(list_text.contains("Project override"), "got: {list_text}");
+    assert!(list_text.contains("vars: lang, target"), "got: {list_text}");
+
+    // JSON list exposes source layer and variables.
+    let list_json_out = run(&["templates", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let list_json: Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    assert_eq!(list_json["ok"], true);
+    let items = list_json["templates"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["name"], "global_only");
+    assert_eq!(items[0]["source"], "global");
+    assert_eq!(items[0]["variables"], json!(["lang"]));
+    assert_eq!(items[1]["name"], "shared");
+    assert_eq!(items[1]["source"], "project");
+    assert_eq!(items[1]["description"], "Project override");
+    assert_eq!(items[1]["variables"], json!(["lang", "target"]));
+
+    // Show single template in plain and JSON modes.
+    let show_plain = run(&["templates", "show", "shared"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_text = String::from_utf8(show_plain.stdout).unwrap();
+    assert!(
+        show_text.contains("name:            shared"),
+        "got: {show_text}"
+    );
+    assert!(
+        show_text.contains("source:          project"),
+        "got: {show_text}"
+    );
+    assert!(
+        show_text.contains("variables:       lang, target"),
+        "got: {show_text}"
+    );
+    assert!(
+        show_text.contains("Project {{target}} in {{lang}}"),
+        "got: {show_text}"
+    );
+
+    let show_json_out = run(&["templates", "show", "shared", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let show_json: Value = serde_json::from_slice(&show_json_out.stdout).unwrap();
+    assert_eq!(show_json["ok"], true);
+    assert_eq!(show_json["template"]["name"], "shared");
+    assert_eq!(show_json["template"]["source"], "project");
+    assert!((show_json["template"]["temperature"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+
+    // Unknown template exits with code 2.
+    let err_out = run(&["templates", "show", "nope", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_json: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert!(err_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("unknown template `nope`"));
+}
+
+#[test]
+fn gen_template_renders_vars_relative_schema_overrides_and_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let schemas_dir = dir.path().join("schemas");
+    std::fs::create_dir_all(&schemas_dir).unwrap();
+    std::fs::write(
+        schemas_dir.join("extract.json"),
+        r#"{"type":"object","properties":{"lang":{"type":"string"}},"required":["lang"],"additionalProperties":false}"#,
+    )
+    .unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let model = req["model"].as_str().unwrap_or("stub-dllm");
+        let mut resp = reply(r#"{"lang":"Rust"}"#);
+        resp["model"] = json!(model);
+        (200, resp)
+    });
+    let cfg = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+instructions = "Global project rule."
+
+[providers.stub]
+base_url = "{}"
+model = "base-model"
+diffusion = true
+price_in_per_mtok = 0.5
+price_out_per_mtok = 1.0
+
+[providers.stub.profiles.careful]
+steps = 64
+
+[templates.extract]
+description = "Structured extraction"
+system = "Extract from {{{{lang}}}}."
+prompt = "Parse this {{{{lang}}}} input:"
+schema = "schemas/extract.json"
+profile = "careful"
+model = "tpl-model"
+temperature = 0.15
+max_tokens = 300
+[templates.extract.defaults]
+lang = "Python"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    // 1. Dry-run previews rendered messages, model, and cost without hitting the provider.
+    let dry_out = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--template",
+            "extract",
+            "--var",
+            "lang=Rust",
+            "--dry-run",
+            "--json",
+        ])
+        .write_stdin("fn main() {}")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), 0, "dry-run must not contact provider");
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["model"], "tpl-model");
+    let msgs = dry_json["messages"].as_array().unwrap();
+    assert!(msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Global project rule."));
+    assert!(msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Extract from Rust."));
+    assert!(msgs[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Parse this Rust input:\n\nfn main() {}"));
+
+    // 2. Live gen invocation with --system append, stdin append, relative schema, and profile.
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--template",
+            "extract",
+            "--var",
+            "lang=Rust",
+            "--system",
+            "CLI extra rule.",
+            "--json",
+        ])
+        .write_stdin("let x = 1;")
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["output"], r#"{"lang":"Rust"}"#);
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["model"], "tpl-model");
+    assert_eq!(reqs[0]["steps"], 64);
+    assert_eq!(reqs[0]["max_tokens"], 300);
+    assert!((reqs[0]["temperature"].as_f64().unwrap() - 0.15).abs() < 1e-5);
+    assert!(reqs[0]["response_format"].is_object());
+    let sys = reqs[0]["messages"][0]["content"].as_str().unwrap();
+    let tpl_pos = sys.find("Extract from Rust.").unwrap();
+    let cli_pos = sys.find("CLI extra rule.").unwrap();
+    assert!(
+        tpl_pos < cli_pos,
+        "CLI --system must append after template system: {sys}"
+    );
+
+    // 3. Explicit CLI flags override template defaults (--model, --temperature, --max-tokens, --no-instructions, --code).
+    mercury(dir.path(), &cfg)
+        .args([
+            "gen",
+            "--template",
+            "extract",
+            "--model",
+            "cli-model",
+            "-t",
+            "0.75",
+            "--max-tokens",
+            "128",
+            "--no-instructions",
+            "--code",
+            "extra prompt",
+        ])
+        .assert()
+        .success();
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1]["model"], "cli-model");
+    assert_eq!(reqs[1]["max_tokens"], 128);
+    assert!((reqs[1]["temperature"].as_f64().unwrap() - 0.75).abs() < 1e-5);
+    assert!(reqs[1].get("response_format").is_none());
+    let sys2 = reqs[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(!sys2.contains("Global project rule."), "got: {sys2}");
+    assert!(
+        sys2.contains("Extract from Python."),
+        "default var expected: {sys2}"
+    );
+    let usr2 = reqs[1]["messages"][1]["content"].as_str().unwrap();
+    assert!(usr2.contains("Parse this Python input:\n\nextra prompt"));
+}
+
+#[test]
+fn edit_and_fill_templates_apply_defaults_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let edit_file = dir.path().join("edit.rs");
+    std::fs::write(&edit_file, "fn foo() -> i32 { 1 }\n").unwrap();
+    let fill_file = dir.path().join("fill.rs");
+    std::fs::write(&fill_file, "fn bar() -> i32 {\n    // MERCURY:FILL\n}\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let user = req["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        if user.contains("edit.rs") {
+            (200, reply("```rust\nfn foo() -> i32 { 2 }\n```"))
+        } else {
+            (200, reply("```rust\n42\n```"))
+        }
+    });
+    let cfg = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+
+[templates.refactor]
+system = "Follow {{{{style}}}} style."
+instruction = "Update {{{{target}}}} to return 2."
+temperature = 0.05
+max_tokens = 256
+[templates.refactor.defaults]
+style = "idiomatic"
+
+[templates.hole]
+system = "Fill holes cleanly."
+hint = "return {{{{val}}}}"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    // Edit using template instruction (no -i needed).
+    mercury(dir.path(), &cfg)
+        .args([
+            "edit",
+            edit_file.to_str().unwrap(),
+            "--template",
+            "refactor",
+            "--var",
+            "target=foo",
+        ])
+        .assert()
+        .success();
+
+    // Fill using template hint.
+    mercury(dir.path(), &cfg)
+        .args([
+            "fill",
+            fill_file.to_str().unwrap(),
+            "--template",
+            "hole",
+            "--var",
+            "val=42",
+        ])
+        .assert()
+        .success();
+
+    let reqs = stub.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Follow idiomatic style."));
+    assert!(reqs[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Update foo to return 2."));
+    assert_eq!(reqs[0]["max_tokens"], 256);
+    assert!((reqs[0]["temperature"].as_f64().unwrap() - 0.05).abs() < 1e-5);
+
+    assert!(reqs[1]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Fill holes cleanly."));
+    assert!(reqs[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("return 42"));
+}
+
+#[test]
+fn batch_templates_render_vars_and_report_line_number_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_file = dir.path().join("lib.rs");
+    std::fs::write(&target_file, "fn old() -> i32 { 1 }\n").unwrap();
+
+    let stub = Stub::start(|req, _| {
+        let user = req["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        if user.contains("lib.rs") {
+            (200, reply("```rust\nfn new_fn() -> i32 { 1 }\n```"))
+        } else {
+            (200, reply("ok-gen"))
+        }
+    });
+    let cfg = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"default = "stub"
+fallback = ["stub"]
+
+[providers.stub]
+base_url = "{}"
+model = "stub-dllm"
+
+[templates.review]
+system = "Review {{{{lang}}}}."
+prompt = "Check {{{{topic}}}}."
+instruction = "Rename {{{{from}}}} to {{{{to}}}}."
+[templates.review.defaults]
+lang = "Rust"
+"#,
+            stub.url
+        ),
+    )
+    .unwrap();
+
+    let jsonl = format!(
+        "{}\n{}\n",
+        json!({"id": "g1", "op": "gen", "template": "review", "vars": {"topic": "errors"}}),
+        json!({"id": "e1", "op": "edit", "file": target_file, "template": "review", "vars": {"from": "old", "to": "new_fn"}}),
+    );
+    let out = mercury(dir.path(), &cfg)
+        .args(["batch", "--json"])
+        .write_stdin(jsonl)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["results"].as_array().unwrap().len(), 2);
+
+    // Unknown template in batch line 2 exits with code 2 and cites line 2.
+    let bad_tpl = format!(
+        "{}\n{}\n",
+        json!({"op": "gen", "prompt": "ok"}),
+        json!({"op": "gen", "template": "missing"}),
+    );
+    let err_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--json"])
+        .write_stdin(bad_tpl)
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_v: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_v["ok"], false);
+    let err_msg = err_v["error"].as_str().unwrap();
+    assert!(err_msg.contains("batch line 2"), "got: {err_msg}");
+    assert!(
+        err_msg.contains("unknown template `missing`"),
+        "got: {err_msg}"
+    );
+
+    // Missing variable in batch line 2 exits with code 2 and cites line 2.
+    let bad_var = format!(
+        "{}\n{}\n",
+        json!({"op": "gen", "prompt": "ok"}),
+        json!({"op": "gen", "template": "review"}),
+    );
+    let err_out = mercury(dir.path(), &cfg)
+        .args(["batch", "--json"])
+        .write_stdin(bad_var)
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let err_v: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_v["ok"], false);
+    let err_msg = err_v["error"].as_str().unwrap();
+    assert!(err_msg.contains("batch line 2"), "got: {err_msg}");
+    assert!(
+        err_msg.contains("missing required variable `topic`"),
+        "got: {err_msg}"
+    );
+}
+
+#[test]
+fn template_usage_errors_return_exit_code_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join(".mercury.toml");
+    std::fs::write(
+        &cfg,
+        r#"default = "stub"
+fallback = ["stub"]
+
+[providers.stub]
+base_url = "http://127.0.0.1:9/v1"
+model = "stub-dllm"
+
+[templates.greet]
+prompt = "Hello {{name}}"
+"#,
+    )
+    .unwrap();
+
+    // Unknown template -> exit 2.
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--template", "does-not-exist"])
+        .assert()
+        .code(2);
+
+    // Malformed --var (missing `=`) -> exit 2.
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--template", "greet", "--var", "name"])
+        .assert()
+        .code(2);
+
+    // --var without --template -> exit 2.
+    mercury(dir.path(), &cfg)
+        .args(["gen", "--var", "name=Alice", "hi"])
+        .assert()
+        .code(2);
+
+    // Missing required {{name}} placeholder -> exit 2.
+    let out = mercury(dir.path(), &cfg)
+        .args(["gen", "--template", "greet", "--json"])
+        .assert()
+        .code(2)
+        .get_output()
+        .clone();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(v["error"]
+        .as_str()
+        .unwrap()
+        .contains("missing required variable `name`"));
 }
 
 #[test]

@@ -105,6 +105,8 @@ mercury providers --verbose
 mercury providers --models                                         # append live model summaries for ready providers (warns if configured model is absent; exits 0 ok / 4 partial / 1 all failed or unready; default `providers` stays offline)
 mercury models                                                     # list live models from GET {base_url}/models across ready providers (-p/--provider, repeatable -q/--query substring filter, --json with structured ErrorInfo fields on error rows)
 mercury models -p local -q llama                                   # filter models on one provider by case-insensitive substring
+mercury templates                                                  # list configured prompt templates offline (with source layer and variables)
+mercury templates show extract --json                              # inspect one template offline
 mercury config                                                     # show merged settings (including history), [logging], [cache], instructions (-v for full text), sources, and redacted provider config (alias: mercury config show)
 mercury config path                                                # show resolved global/project/explicit config file paths offline
 mercury config get cache.enabled                                   # read an effective setting value and source layer (supports --json)
@@ -132,6 +134,7 @@ Global flags can be passed before or after a subcommand, and each subcommand's `
 {"id": "d", "op": "fill", "file": "src/d.rs", "hint": "implement Display", "max_tokens": 512, "no_instructions": true}
 {"id": "e", "op": "gen",  "prompt": "a regex for semver", "code": true, "temperature": 0.2, "provider": "openrouter", "model": "qwen/qwen3-coder", "max_cost": 0.05}
 {"id": "f", "op": "gen",  "prompt": "3 test users", "schema": "user_fixtures.schema.json", "profile": "careful"}
+{"id": "g", "op": "gen",  "template": "extract", "vars": {"lang": "Rust"}}
 ```
 
 ### Exit codes
@@ -260,6 +263,16 @@ model = "gpt-4o"
 api_key_env = "AZURE_OPENAI_API_KEY"
 auth_header = "api-key"                   # default: "Authorization"
 # auth_prefix = ""                        # default: "Bearer " for Authorization, "" for custom auth_header
+
+[templates.extract]                       # invoke via --template extract --var lang=Rust on gen/edit/fill (or in batch JSONL)
+description = "Extract structured data"
+system = "Return accurate JSON for {{lang}} input."
+prompt = "Extract fields from the following {{lang}} snippet:"
+schema = "schemas/extract.json"           # relative paths resolve against the declaring config file
+profile = "careful"
+temperature = 0.0
+[templates.extract.defaults]
+lang = "Rust"
 ```
 
 Environment overrides: `MERCURY_PROVIDER`, `MERCURY_MODEL`, `MERCURY_PROFILE`, `MERCURY_VERBOSE`, `MERCURY_LOCAL_URL`, `MERCURY_LOCAL_MODEL`, `MERCURY_LOG_FILE`, `MERCURY_NO_LOG`, `MERCURY_KEYS_FILE`, `MERCURY_CONVERSATIONS_FILE`, `MERCURY_CACHE`, `MERCURY_CACHE_DIR`. Process environment variables always take precedence over keys stored via `mercury keys set`.

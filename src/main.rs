@@ -28,6 +28,7 @@ use mercury::ops::{
 };
 use mercury::provider::{ChatOptions, Client, Ledger, Message};
 use mercury::tasks::{self, GenRequest};
+use mercury::templates;
 use mercury::undo;
 use mercury::watch::{self, WatchState};
 use mercury::{ErrorInfo, UsageError};
@@ -169,6 +170,8 @@ enum Command {
         /// Write generated output atomically to this file (refuses truncated or empty output).
         #[arg(short, long, value_name = "PATH", conflicts_with = "stream")]
         output: Option<PathBuf>,
+        #[command(flatten)]
+        tpl: TemplateArgs,
         /// Refuse to write if the target output file has uncommitted or untracked git changes (requires --output).
         #[arg(long)]
         require_clean_git: bool,
@@ -217,19 +220,19 @@ enum Command {
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
         #[arg(long, value_name = "PATH")]
         filename: Option<PathBuf>,
-        /// The change to make (`-` reads it from stdin).
+        /// The change to make (`-` reads it from stdin; optional when --instruction-file or --template is set).
         #[arg(
             short,
             long,
-            required_unless_present = "instruction_file",
+            required_unless_present_any = ["instruction_file", "template"],
             conflicts_with = "instruction_file"
         )]
         instruction: Option<String>,
-        /// Read the change instruction from a UTF-8 file.
+        /// Read the change instruction from a UTF-8 file (conflicts with --instruction).
         #[arg(
             long,
             value_name = "PATH",
-            required_unless_present = "instruction",
+            required_unless_present_any = ["instruction", "template"],
             conflicts_with = "instruction"
         )]
         instruction_file: Option<PathBuf>,
@@ -263,6 +266,8 @@ enum Command {
         /// Bypass post-merge edit safety guards (placeholder markers, truncation, dropped imports).
         #[arg(long)]
         no_edit_guards: bool,
+        #[command(flatten)]
+        tpl: TemplateArgs,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -305,6 +310,8 @@ enum Command {
         /// Polling interval in milliseconds for --watch (default: 400, minimum: 100).
         #[arg(long, default_value_t = watch::DEFAULT_INTERVAL_MS)]
         interval_ms: u64,
+        #[command(flatten)]
+        tpl: TemplateArgs,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -350,6 +357,11 @@ enum Command {
         /// Filter model IDs by case-insensitive substring (repeatable; all terms must match).
         #[arg(long = "query", value_name = "TERM")]
         query: Vec<String>,
+    },
+    /// List configured prompt templates or inspect one offline.
+    Templates {
+        #[command(subcommand)]
+        action: Option<TemplatesCommand>,
     },
     /// Inspect and update resolved config paths, merged settings, and effective sources offline.
     Config {
@@ -507,6 +519,25 @@ enum ConfigCommand {
         #[arg(long, conflicts_with = "global")]
         project: bool,
     },
+}
+
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
+enum TemplatesCommand {
+    /// Show full details for a single named template.
+    Show {
+        /// Template name.
+        name: String,
+    },
+}
+
+#[derive(Args, Clone, Default, Debug)]
+struct TemplateArgs {
+    /// Named prompt template from config (`[templates.<name>]`).
+    #[arg(long, value_name = "NAME")]
+    template: Option<String>,
+    /// Template variable substitution, KEY=VALUE (repeatable; requires --template).
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    vars: Vec<String>,
 }
 
 #[derive(Args, Clone, Copy, Debug)]
@@ -676,7 +707,25 @@ fn build_client_with_http(
     http: reqwest::Client,
     extra: serde_json::Map<String, Value>,
 ) -> Result<Client> {
-    let resolved = cfg.resolve_model_target(g.provider.as_deref(), g.model.as_deref());
+    build_client_with_http_and_overrides(cfg, g, shutdown, source, http, extra, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_client_with_http_and_overrides(
+    cfg: &Config,
+    g: &Global,
+    shutdown: &ops::ShutdownRx,
+    source: LogSource,
+    http: reqwest::Client,
+    extra: serde_json::Map<String, Value>,
+    template_provider: Option<&str>,
+    template_model: Option<&str>,
+    template_profile: Option<&str>,
+) -> Result<Client> {
+    let provider = g.provider.as_deref().or(template_provider);
+    let model = g.model.as_deref().or(template_model);
+    let profile = g.profile.as_deref().or(template_profile);
+    let resolved = cfg.resolve_model_target(provider, model);
     let mut candidates = cfg.candidates(resolved.provider)?;
     for (_, p) in candidates.iter_mut() {
         p.apply_model_override(resolved.model);
@@ -689,7 +738,7 @@ fn build_client_with_http(
         .with_shutdown(Some(shutdown.clone()));
     client.extra = extra;
     client.verbose = g.verbose;
-    client.with_optional_profile(g.profile.as_deref())
+    client.with_optional_profile(profile)
 }
 
 fn build_mcp_options(
@@ -725,14 +774,27 @@ impl Ctx {
     }
 
     fn client_with_source(&self, source: LogSource) -> Result<Client> {
+        self.client_with_overrides(source, None, None, None)
+    }
+
+    fn client_with_overrides(
+        &self,
+        source: LogSource,
+        template_provider: Option<&str>,
+        template_model: Option<&str>,
+        template_profile: Option<&str>,
+    ) -> Result<Client> {
         let extra = parse_extra(&self.g.extra)?;
-        build_client_with_http(
+        build_client_with_http_and_overrides(
             &self.cfg,
             &self.g,
             &self.shutdown,
             source,
             Client::default_http_client(),
             extra,
+            template_provider,
+            template_model,
+            template_profile,
         )
     }
 
@@ -1493,6 +1555,11 @@ const COMMAND_CAPABILITIES: &[CommandCapabilities] = &[
         ..CommandCapabilities::NONE
     },
     CommandCapabilities {
+        name: "templates",
+        json: true,
+        ..CommandCapabilities::NONE
+    },
+    CommandCapabilities {
         name: "config",
         json: true,
         verbose: true,
@@ -1558,6 +1625,7 @@ impl Command {
             Command::Bench { .. } => "bench",
             Command::Providers { .. } => "providers",
             Command::Models { .. } => "models",
+            Command::Templates { .. } => "templates",
             Command::Config { .. } => "config",
             Command::Init { .. } => "init",
             Command::Logs { .. } => "logs",
@@ -1969,6 +2037,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             max_tokens,
             stream,
             output,
+            tpl,
             require_clean_git,
             no_undo,
             continue_last,
@@ -1982,7 +2051,24 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     return Err(UsageError::new("--no-undo requires --output").into());
                 }
             }
-            let prompt = if let Some(path) = prompt_file {
+            let tpl_vars = templates::parse_var_args(&tpl.vars)?;
+            let tpl_ref = match tpl.template.as_deref() {
+                Some(name) => Some((name, ctx.cfg.get_template(name)?)),
+                None => None,
+            };
+            let tpl_system = match tpl_ref {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.system.as_deref(), &tpl_vars, &t.defaults)?
+                }
+                None => None,
+            };
+            let tpl_prompt = match tpl_ref {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.prompt.as_deref(), &tpl_vars, &t.defaults)?
+                }
+                None => None,
+            };
+            let explicit_prompt = if let Some(path) = prompt_file {
                 let file_prompt = match read_prompt_file("--prompt-file", &path) {
                     Ok(content) => content,
                     Err(msg) => {
@@ -2005,41 +2091,50 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 if !std::io::stdin().is_terminal() {
                     let stdin = read_stdin(&ctx.shutdown).await?;
                     if stdin.trim().is_empty() {
-                        file_prompt
+                        Some(file_prompt)
                     } else {
-                        format!("{file_prompt}\n\n{stdin}")
+                        Some(format!("{file_prompt}\n\n{stdin}"))
                     }
                 } else {
-                    file_prompt
+                    Some(file_prompt)
                 }
             } else {
                 match prompt.as_deref() {
-                    None | Some("-") => read_stdin(&ctx.shutdown).await?,
+                    Some("-") => Some(read_stdin(&ctx.shutdown).await?),
+                    None => {
+                        if !std::io::stdin().is_terminal() {
+                            Some(read_stdin(&ctx.shutdown).await?)
+                        } else {
+                            None
+                        }
+                    }
                     Some(p) => {
                         if !std::io::stdin().is_terminal() {
                             let stdin = read_stdin(&ctx.shutdown).await?;
                             if stdin.trim().is_empty() {
-                                p.to_string()
+                                Some(p.to_string())
                             } else if p.trim().is_empty() {
-                                stdin
+                                Some(stdin)
                             } else {
-                                format!("{p}\n\n{stdin}")
+                                Some(format!("{p}\n\n{stdin}"))
                             }
                         } else {
-                            p.to_string()
+                            Some(p.to_string())
                         }
                     }
                 }
             };
-            if prompt.trim().is_empty() {
+            let Some(prompt) =
+                templates::merge_prompt(tpl_prompt.as_deref(), explicit_prompt.as_deref())
+            else {
                 return Ok(emit_usage_error(
                     "empty prompt",
                     ctx.g.json,
                     &mut std::io::stdout(),
                     &mut std::io::stderr(),
                 ));
-            }
-            let system = match resolve_system_arg(system, system_file) {
+            };
+            let explicit_system = match resolve_system_arg(system, system_file) {
                 Ok(s) => s,
                 Err(msg) => {
                     return Ok(emit_usage_error(
@@ -2050,7 +2145,37 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ));
                 }
             };
-            let schema = match schema {
+            let system = templates::merge_system(tpl_system.as_deref(), explicit_system.as_deref());
+            let no_instructions = no_instructions
+                || tpl_ref
+                    .and_then(|(_, t)| t.no_instructions)
+                    .unwrap_or(false);
+            let effective_code = if schema.is_some() {
+                false
+            } else {
+                code || tpl_ref.and_then(|(_, t)| t.code).unwrap_or(false)
+            };
+            let effective_schema = if code {
+                None
+            } else {
+                schema.or_else(|| tpl_ref.and_then(|(_, t)| t.schema.clone()))
+            };
+            if effective_code && effective_schema.is_some() {
+                return Err(UsageError::new("template cannot set both `code` and `schema`").into());
+            }
+            if stream && effective_code {
+                return Err(UsageError::new(
+                    "gen --stream cannot be combined with template `code = true`",
+                )
+                .into());
+            }
+            if stream && effective_schema.is_some() {
+                return Err(UsageError::new(
+                    "gen --stream cannot be combined with template `schema`",
+                )
+                .into());
+            }
+            let schema = match effective_schema {
                 Some(raw) => match tasks::load_compiled_schema(&raw) {
                     Ok(s) => Some(s),
                     Err(e) => {
@@ -2086,7 +2211,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     None
                 }
             });
-            let client = ctx.client()?;
+            let client = ctx.client_with_overrides(
+                LogSource::Cli,
+                tpl_ref.and_then(|(_, t)| t.provider.as_deref()),
+                tpl_ref.and_then(|(_, t)| t.model.as_deref()),
+                tpl_ref.and_then(|(_, t)| t.profile.as_deref()),
+            )?;
             let req = GenRequest {
                 prompt,
                 system: effective_system_arg,
@@ -2097,10 +2227,13 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 )
                 .await?,
                 history,
-                code_only: code,
+                code_only: effective_code,
                 schema,
-                max_tokens,
-                temperature: ctx.g.temperature,
+                max_tokens: max_tokens.or_else(|| tpl_ref.and_then(|(_, t)| t.max_tokens)),
+                temperature: ctx
+                    .g
+                    .temperature
+                    .or_else(|| tpl_ref.and_then(|(_, t)| t.temperature)),
             };
             if ctx.g.dry_run {
                 let preview = DryRunPreview::for_gen(&client, &req)?;
@@ -2342,12 +2475,24 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             no_instructions,
             max_tokens,
             no_edit_guards,
+            tpl,
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
-            let instruction = if let Some(path) = instruction_file {
+            let tpl_vars = templates::parse_var_args(&tpl.vars)?;
+            let tpl_ref = match tpl.template.as_deref() {
+                Some(name) => Some((name, ctx.cfg.get_template(name)?)),
+                None => None,
+            };
+            let tpl_system = match tpl_ref {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.system.as_deref(), &tpl_vars, &t.defaults)?
+                }
+                None => None,
+            };
+            let explicit_instruction = if let Some(path) = instruction_file {
                 match read_prompt_file("--instruction-file", &path) {
-                    Ok(content) => content,
+                    Ok(content) => Some(content),
                     Err(msg) => {
                         return Ok(emit_usage_error(
                             &msg,
@@ -2358,13 +2503,19 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     }
                 }
             } else {
-                let raw = instruction.expect("clap requires --instruction or --instruction-file");
-                if raw == "-" {
-                    read_stdin(&ctx.shutdown).await?
-                } else {
-                    raw
+                match instruction.as_deref() {
+                    Some("-") => Some(read_stdin(&ctx.shutdown).await?),
+                    Some(_) => instruction,
+                    None => None,
                 }
             };
+            let tpl_instruction = match tpl_ref {
+                Some((name, t)) if explicit_instruction.is_none() => {
+                    templates::render_opt(name, t.instruction.as_deref(), &tpl_vars, &t.defaults)?
+                }
+                _ => None,
+            };
+            let instruction = explicit_instruction.or(tpl_instruction).unwrap_or_default();
             if instruction.trim().is_empty() {
                 return Ok(emit_usage_error(
                     "empty instruction",
@@ -2373,7 +2524,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     &mut std::io::stderr(),
                 ));
             }
-            let system = match resolve_system_arg(system, system_file) {
+            let explicit_system = match resolve_system_arg(system, system_file) {
                 Ok(s) => s,
                 Err(msg) => {
                     return Ok(emit_usage_error(
@@ -2384,6 +2535,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ));
                 }
             };
+            let system = templates::merge_system(tpl_system.as_deref(), explicit_system.as_deref());
+            let no_instructions = no_instructions
+                || tpl_ref
+                    .and_then(|(_, t)| t.no_instructions)
+                    .unwrap_or(false);
             tasks::validate_edit_selectors(lines.as_deref(), regex.as_deref(), symbol.as_deref())?;
             let task = FileTask::Edit {
                 instruction,
@@ -2399,13 +2555,23 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 ops::ContextOptions::with_urls(include_ignored),
             )
             .await?;
+            let effective_max_tokens =
+                max_tokens.or_else(|| tpl_ref.and_then(|(_, t)| t.max_tokens));
             if stdin_target {
                 let original = read_stdin(&ctx.shutdown).await?;
                 let job = FileJob {
                     path: filename.unwrap_or_else(|| PathBuf::from("-")),
                     task,
                 };
-                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+                return run_stdin_file_job(
+                    &ctx,
+                    job,
+                    original,
+                    ctx_files,
+                    effective_max_tokens,
+                    tpl_ref.map(|(_, t)| t),
+                )
+                .await;
             }
             let files = ops::expand_targets(
                 &files,
@@ -2423,7 +2589,16 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(&ctx, "edit", jobs, apply, ctx_files, max_tokens).await
+            run_file_jobs(
+                &ctx,
+                "edit",
+                jobs,
+                apply,
+                ctx_files,
+                effective_max_tokens,
+                tpl_ref.map(|(_, t)| t),
+            )
+            .await
         }
         Command::Fill {
             files,
@@ -2437,12 +2612,24 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             system_file,
             no_instructions,
             max_tokens,
+            tpl,
             watch,
             interval_ms,
             apply,
         } => {
             let stdin_target = has_stdin_target(&files);
-            let hint = match (hint, instruction_file) {
+            let tpl_vars = templates::parse_var_args(&tpl.vars)?;
+            let tpl_ref = match tpl.template.as_deref() {
+                Some(name) => Some((name, ctx.cfg.get_template(name)?)),
+                None => None,
+            };
+            let tpl_system = match tpl_ref {
+                Some((name, t)) => {
+                    templates::render_opt(name, t.system.as_deref(), &tpl_vars, &t.defaults)?
+                }
+                None => None,
+            };
+            let explicit_hint = match (hint, instruction_file) {
                 (Some(h), None) => Some(h),
                 (None, Some(path)) => match read_prompt_file("--instruction-file", &path) {
                     Ok(content) => {
@@ -2468,7 +2655,14 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 (None, None) => None,
                 (Some(_), Some(_)) => unreachable!("clap conflicts_with prevents both"),
             };
-            let system = match resolve_system_arg(system, system_file) {
+            let tpl_hint = match tpl_ref {
+                Some((name, t)) if explicit_hint.is_none() => {
+                    templates::render_opt(name, t.hint.as_deref(), &tpl_vars, &t.defaults)?
+                }
+                _ => None,
+            };
+            let hint = explicit_hint.or(tpl_hint);
+            let explicit_system = match resolve_system_arg(system, system_file) {
                 Ok(s) => s,
                 Err(msg) => {
                     return Ok(emit_usage_error(
@@ -2479,6 +2673,11 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     ));
                 }
             };
+            let system = templates::merge_system(tpl_system.as_deref(), explicit_system.as_deref());
+            let no_instructions = no_instructions
+                || tpl_ref
+                    .and_then(|(_, t)| t.no_instructions)
+                    .unwrap_or(false);
             let task = FileTask::Fill {
                 marker: Some(marker.clone()),
                 hint,
@@ -2490,6 +2689,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 ops::ContextOptions::with_urls(include_ignored),
             )
             .await?;
+            let effective_max_tokens =
+                max_tokens.or_else(|| tpl_ref.and_then(|(_, t)| t.max_tokens));
             if watch {
                 let roots = if files.is_empty() {
                     vec![PathBuf::from(".")]
@@ -2503,7 +2704,8 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     task,
                     apply,
                     ctx_files,
-                    max_tokens,
+                    effective_max_tokens,
+                    tpl_ref.map(|(_, t)| t),
                 )
                 .await;
             }
@@ -2513,7 +2715,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     path: filename.unwrap_or_else(|| PathBuf::from("-")),
                     task,
                 };
-                return run_stdin_file_job(&ctx, job, original, ctx_files, max_tokens).await;
+                return run_stdin_file_job(
+                    &ctx,
+                    job,
+                    original,
+                    ctx_files,
+                    effective_max_tokens,
+                    tpl_ref.map(|(_, t)| t),
+                )
+                .await;
             }
             let files = ops::expand_targets(
                 &files,
@@ -2531,7 +2741,16 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     task: task.clone(),
                 })
                 .collect();
-            run_file_jobs(&ctx, "fill", jobs, apply, ctx_files, max_tokens).await
+            run_file_jobs(
+                &ctx,
+                "fill",
+                jobs,
+                apply,
+                ctx_files,
+                effective_max_tokens,
+                tpl_ref.map(|(_, t)| t),
+            )
+            .await
         }
         Command::Batch {
             file,
@@ -2549,7 +2768,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     .with_context(|| format!("reading {}", p.display()))?,
                 _ => read_stdin(&ctx.shutdown).await?,
             };
-            let jobs = batch::parse(&input).await?;
+            let jobs = batch::parse_with_templates(&input, &ctx.cfg.templates).await?;
             let n = jobs.len();
             let raw_lines: Vec<String> = if failed_out.is_some() && !ctx.g.dry_run {
                 jobs.iter().map(|j| j.raw_line().to_string()).collect()
@@ -2592,14 +2811,20 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
+            let batch_ctx = batch::BatchClientContext {
+                cfg: &ctx.cfg,
+                explicit_provider: ctx.g.provider.is_some(),
+                explicit_model: ctx.g.model.as_deref(),
+            };
             let report = if confirm {
                 let color =
                     should_color(ctx.g.color, std::io::stderr().is_terminal(), no_color_env());
                 let progress = std::cell::RefCell::new(TtyProgress::stderr(&ctx));
-                let report = batch::run_with_confirm_with_progress(
+                let report = batch::run_with_confirm_and_context_with_progress(
                     &client,
                     jobs,
                     &opts,
+                    Some(&batch_ctx),
                     |entries| {
                         progress.borrow_mut().finish();
                         let shutdown = ctx.shutdown.clone();
@@ -2626,9 +2851,15 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 report
             } else {
                 let mut progress = TtyProgress::stderr(&ctx);
-                let report = batch::run_with_report_with_progress(&client, jobs, &opts, |event| {
-                    progress.update(&event);
-                })
+                let report = batch::run_with_report_and_context_with_progress(
+                    &client,
+                    jobs,
+                    &opts,
+                    Some(&batch_ctx),
+                    |event| {
+                        progress.update(&event);
+                    },
+                )
                 .await;
                 progress.finish();
                 report
@@ -2742,6 +2973,7 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
         }
         Command::Providers { models } => run_providers(&ctx, models).await,
         Command::Models { query } => run_models(&ctx, &query).await,
+        Command::Templates { action } => run_templates(&ctx, action),
         Command::Config { action } => match action.unwrap_or(ConfigCommand::Show) {
             ConfigCommand::Show => run_config_show(&ctx),
             ConfigCommand::Get { key } => run_config_get(&ctx, &key),
@@ -3373,13 +3605,17 @@ fn file_run_options(
     verify: &VerifyOptions,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
+    tpl: Option<&config::TemplateConfig>,
 ) -> RunOptions {
     RunOptions {
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
         instructions: ctx.cfg.instructions.clone(),
-        temperature: ctx.g.temperature,
+        temperature: ctx
+            .g
+            .temperature
+            .or_else(|| tpl.and_then(|t| t.temperature)),
         max_tokens,
         skip_safety_guards: false,
         undo_command: record_undo.then(|| command_kind.to_string()),
@@ -3396,6 +3632,7 @@ async fn run_file_jobs(
     apply: ApplyArgs,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
+    tpl: Option<&config::TemplateConfig>,
 ) -> Result<u8> {
     apply.validate_commit_message()?;
     let confirm = apply.confirm;
@@ -3413,13 +3650,21 @@ async fn run_file_jobs(
         let targets: Vec<PathBuf> = jobs.iter().map(|j| j.path.clone()).collect();
         undo::check_clean_git(&targets).await?;
     }
-    let client = ctx.client()?;
+    let client = ctx.client_with_overrides(
+        LogSource::Cli,
+        tpl.and_then(|t| t.provider.as_deref()),
+        tpl.and_then(|t| t.model.as_deref()),
+        tpl.and_then(|t| t.profile.as_deref()),
+    )?;
     let base_opts = RunOptions {
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
         instructions: ctx.cfg.instructions.clone(),
-        temperature: ctx.g.temperature,
+        temperature: ctx
+            .g
+            .temperature
+            .or_else(|| tpl.and_then(|t| t.temperature)),
         max_tokens,
         skip_safety_guards: false,
         auto_commit,
@@ -3500,6 +3745,7 @@ fn is_budget_error(err: Option<&str>) -> bool {
     err.is_some_and(|e| e.contains("spend limit exceeded") || e.contains("spend limit reached"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_fill_watch(
     ctx: &Ctx,
     mut state: WatchState,
@@ -3508,6 +3754,7 @@ async fn run_fill_watch(
     apply: ApplyArgs,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
+    tpl: Option<&config::TemplateConfig>,
 ) -> Result<u8> {
     let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
     apply.validate_commit_message()?;
@@ -3525,8 +3772,13 @@ async fn run_fill_watch(
     } else {
         OutputMode::Diff
     };
-    let client = ctx.client()?;
-    let mut opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens);
+    let client = ctx.client_with_overrides(
+        LogSource::Cli,
+        tpl.and_then(|t| t.provider.as_deref()),
+        tpl.and_then(|t| t.model.as_deref()),
+        tpl.and_then(|t| t.profile.as_deref()),
+    )?;
+    let mut opts = file_run_options(ctx, "fill", record_undo, &verify, context, max_tokens, tpl);
     opts.auto_commit = auto_commit;
     opts.commit_message = commit_message;
     opts.commit_command = Some("fill".to_string());
@@ -3655,14 +3907,23 @@ async fn run_stdin_file_job(
     original: String,
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
+    tpl: Option<&config::TemplateConfig>,
 ) -> Result<u8> {
-    let client = ctx.client()?;
+    let client = ctx.client_with_overrides(
+        LogSource::Cli,
+        tpl.and_then(|t| t.provider.as_deref()),
+        tpl.and_then(|t| t.model.as_deref()),
+        tpl.and_then(|t| t.profile.as_deref()),
+    )?;
     let opts = RunOptions {
         dry_run: ctx.g.dry_run,
         concurrency: ctx.concurrency(),
         context,
         instructions: ctx.cfg.instructions.clone(),
-        temperature: ctx.g.temperature,
+        temperature: ctx
+            .g
+            .temperature
+            .or_else(|| tpl.and_then(|t| t.temperature)),
         max_tokens,
         skip_safety_guards: false,
         shutdown: Some(ctx.shutdown.clone()),
@@ -3670,6 +3931,169 @@ async fn run_stdin_file_job(
     };
     let report = ops::run_in_memory_job(&client, &job, original, &opts).await;
     Ok(print_report(ctx, &report, OutputMode::StdinFilter))
+}
+
+#[derive(Serialize)]
+struct TemplateEntryJson<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<config::ConfigSource>,
+    variables: Vec<String>,
+    #[serde(flatten)]
+    template: &'a config::TemplateConfig,
+}
+
+fn run_templates(ctx: &Ctx, action: Option<TemplatesCommand>) -> Result<u8> {
+    match action {
+        None => {
+            if ctx.g.json {
+                let rows: Vec<TemplateEntryJson<'_>> = ctx
+                    .cfg
+                    .templates
+                    .iter()
+                    .map(|(name, tpl)| TemplateEntryJson {
+                        name,
+                        source: ctx.cfg.template_source(name),
+                        variables: templates::template_variables(tpl),
+                        template: tpl,
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "templates": rows,
+                    }))?
+                );
+            } else if ctx.cfg.templates.is_empty() {
+                println!("no templates configured (define [templates.<name>] in .mercury.toml or ~/.config/mercury/config.toml)");
+            } else {
+                let name_width = ctx
+                    .cfg
+                    .templates
+                    .keys()
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(10)
+                    .max(10);
+                for (name, tpl) in &ctx.cfg.templates {
+                    let src = ctx
+                        .cfg
+                        .template_source(name)
+                        .map(|s| format!("[{s}]"))
+                        .unwrap_or_default();
+                    let vars = templates::template_variables(tpl);
+                    let mut parts = Vec::new();
+                    if let Some(desc) = tpl.description.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        parts.push(desc.to_string());
+                    }
+                    if !vars.is_empty() {
+                        parts.push(format!("vars: {}", vars.join(", ")));
+                    }
+                    if let Some(p) = &tpl.provider {
+                        parts.push(format!("provider: {p}"));
+                    }
+                    if let Some(m) = &tpl.model {
+                        parts.push(format!("model: {m}"));
+                    }
+                    if let Some(pr) = &tpl.profile {
+                        parts.push(format!("profile: {pr}"));
+                    }
+                    if tpl.schema.is_some() {
+                        parts.push("schema".to_string());
+                    } else if tpl.code == Some(true) {
+                        parts.push("code".to_string());
+                    }
+                    let summary = parts.join(" · ");
+                    if summary.is_empty() {
+                        println!("{name:<name_width$}  {src}");
+                    } else {
+                        println!("{name:<name_width$}  {src:<10}  {summary}");
+                    }
+                }
+            }
+            Ok(exit::OK)
+        }
+        Some(TemplatesCommand::Show { name }) => {
+            let tpl = ctx.cfg.get_template(&name)?;
+            let source = ctx.cfg.template_source(&name);
+            let vars = templates::template_variables(tpl);
+            if ctx.g.json {
+                let entry = TemplateEntryJson {
+                    name: &name,
+                    source,
+                    variables: vars,
+                    template: tpl,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "template": entry,
+                    }))?
+                );
+            } else {
+                println!("name:            {name}");
+                if let Some(src) = source {
+                    println!("source:          {src}");
+                }
+                if let Some(desc) = &tpl.description {
+                    println!("description:     {desc}");
+                }
+                if !vars.is_empty() {
+                    println!("variables:       {}", vars.join(", "));
+                }
+                if !tpl.defaults.is_empty() {
+                    let defs = tpl
+                        .defaults
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("defaults:        {defs}");
+                }
+                if let Some(v) = &tpl.provider {
+                    println!("provider:        {v}");
+                }
+                if let Some(v) = &tpl.model {
+                    println!("model:           {v}");
+                }
+                if let Some(v) = &tpl.profile {
+                    println!("profile:         {v}");
+                }
+                if let Some(v) = tpl.temperature {
+                    println!("temperature:     {v}");
+                }
+                if let Some(v) = tpl.max_tokens {
+                    println!("max_tokens:      {v}");
+                }
+                if let Some(v) = tpl.code {
+                    println!("code:            {v}");
+                }
+                if let Some(v) = &tpl.schema {
+                    println!("schema:          {v}");
+                }
+                if let Some(v) = tpl.no_instructions {
+                    println!("no_instructions: {v}");
+                }
+                for (label, text) in [
+                    ("system", &tpl.system),
+                    ("prompt", &tpl.prompt),
+                    ("instruction", &tpl.instruction),
+                    ("hint", &tpl.hint),
+                ] {
+                    if let Some(body) = text {
+                        println!("\n{label}:");
+                        for line in body.lines() {
+                            println!("  {line}");
+                        }
+                    }
+                }
+            }
+            Ok(exit::OK)
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -4961,19 +5385,35 @@ fn check_usage(
         } => {
             "init --mcp vscode does not support --global (VS Code user MCP paths vary by OS; use project-scoped .vscode/mcp.json)"
         }
+        Command::Gen { tpl, .. } | Command::Edit { tpl, .. } | Command::Fill { tpl, .. }
+            if tpl.template.is_none() && !tpl.vars.is_empty() =>
+        {
+            "--var requires --template"
+        }
         Command::Gen { stream: true, .. } if json => {
             "gen --stream prints plain text; it cannot be combined with --json"
         }
         Command::Gen {
             prompt,
             prompt_file: None,
+            tpl,
             ..
-        } if matches!(prompt.as_deref(), None | Some("-")) && stdin_is_terminal => {
+        } if tpl.template.is_none()
+            && matches!(prompt.as_deref(), None | Some("-"))
+            && stdin_is_terminal =>
+        {
             "gen needs a PROMPT argument or text on stdin"
         }
         Command::Gen {
             prompt: Some(p), ..
-        } if p != "-" && p.trim().is_empty() && stdin_is_terminal => "empty prompt",
+        } if p == "-" && stdin_is_terminal => "gen needs a PROMPT argument or text on stdin",
+        Command::Gen {
+            prompt: Some(p),
+            tpl,
+            ..
+        } if tpl.template.is_none() && p != "-" && p.trim().is_empty() && stdin_is_terminal => {
+            "empty prompt"
+        }
         Command::Edit { files, .. } if has_stdin_target(files) && files.len() > 1 => {
             "edit cannot combine stdin (`-`) with other file paths"
         }
@@ -5000,6 +5440,12 @@ fn check_usage(
         Command::Edit {
             filename: Some(p), ..
         } if p.as_os_str().is_empty() => "--filename must not be empty",
+        Command::Edit {
+            instruction: None,
+            instruction_file: None,
+            tpl,
+            ..
+        } if tpl.template.is_none() => "edit needs --instruction, --instruction-file, or --template",
         Command::Edit {
             instruction: Some(i),
             ..
@@ -5364,6 +5810,7 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                tpl: TemplateArgs::default(),
                 require_clean_git: false,
                 no_undo: false,
                 continue_last: false,
@@ -5396,6 +5843,7 @@ mod tests {
                 max_tokens: None,
                 stream: false,
                 output: None,
+                tpl: TemplateArgs::default(),
                 require_clean_git: false,
                 no_undo: false,
                 continue_last: false,
@@ -5428,6 +5876,7 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            tpl: TemplateArgs::default(),
             require_clean_git: false,
             no_undo: false,
             continue_last: false,
@@ -5446,6 +5895,7 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            tpl: TemplateArgs::default(),
             require_clean_git: false,
             no_undo: false,
             continue_last: false,
@@ -5464,6 +5914,7 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            tpl: TemplateArgs::default(),
             require_clean_git: false,
             no_undo: false,
             continue_last: false,
@@ -5513,6 +5964,7 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            tpl: TemplateArgs::default(),
             require_clean_git: false,
             no_undo: false,
             continue_last: false,
@@ -5567,6 +6019,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5680,6 +6133,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5719,6 +6173,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -6121,6 +6576,7 @@ mod tests {
             require_clean_git: false,
             no_undo: false,
             schema: None,
+            tpl: TemplateArgs::default(),
             continue_last: false,
             cid: None,
         };
@@ -6149,6 +6605,7 @@ mod tests {
             require_clean_git: false,
             no_undo: false,
             schema: None,
+            tpl: TemplateArgs::default(),
             continue_last: false,
             cid: None,
         };
@@ -6779,6 +7236,7 @@ mod tests {
                 no_instructions: false,
                 max_tokens: None,
                 no_edit_guards: false,
+                tpl: TemplateArgs::default(),
                 apply: dummy_apply(),
             };
             for is_tty in [true, false] {
@@ -7098,6 +7556,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: confirm_apply.clone(),
         };
         let fill_cmd = Command::Fill {
@@ -7112,6 +7571,7 @@ mod tests {
             system_file: None,
             no_instructions: false,
             max_tokens: None,
+            tpl: TemplateArgs::default(),
             watch: false,
             interval_ms: watch::DEFAULT_INTERVAL_MS,
             apply: confirm_apply.clone(),
@@ -7176,6 +7636,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: confirm_apply.clone(),
         };
         for tty in [false, true] {
@@ -7212,6 +7673,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: confirm_apply.clone(),
         };
         let fill_stdin_target = Command::Fill {
@@ -7226,6 +7688,7 @@ mod tests {
             system_file: None,
             no_instructions: false,
             max_tokens: None,
+            tpl: TemplateArgs::default(),
             watch: false,
             interval_ms: watch::DEFAULT_INTERVAL_MS,
             apply: confirm_apply.clone(),
@@ -7286,6 +7749,7 @@ mod tests {
             max_tokens: None,
             watch: true,
             interval_ms: watch::DEFAULT_INTERVAL_MS,
+            tpl: TemplateArgs::default(),
             apply: confirm_apply.clone(),
         };
         for tty in [false, true] {
@@ -7446,6 +7910,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: ApplyArgs {
                 write,
                 confirm: false,
@@ -7476,6 +7941,7 @@ mod tests {
             system_file: None,
             no_instructions: false,
             max_tokens: None,
+            tpl: TemplateArgs::default(),
             watch: false,
             interval_ms: watch::DEFAULT_INTERVAL_MS,
             apply: ApplyArgs {
@@ -7838,6 +8304,7 @@ mod tests {
             max_tokens: None,
             stream: false,
             output: None,
+            tpl: TemplateArgs::default(),
             continue_last: false,
             cid: None,
             require_clean_git: false,
@@ -7875,6 +8342,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: confirm_apply,
         };
         assert_eq!(
@@ -7905,6 +8373,7 @@ mod tests {
             no_instructions: false,
             max_tokens: None,
             no_edit_guards: false,
+            tpl: TemplateArgs::default(),
             apply: dummy_apply(),
         };
         assert_eq!(
