@@ -351,23 +351,23 @@ impl DryRunPreview {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileReport {
     pub path: String,
     pub ok: bool,
     pub changed: bool,
     pub written: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reverted: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub diff: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(flatten)]
     pub error_info: Option<crate::ErrorInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<DryRunPreview>,
     #[serde(skip)]
     pub new_content: Option<String>,
@@ -378,6 +378,10 @@ pub struct FileReport {
 impl FileReport {
     pub(crate) fn original(&self) -> Option<&str> {
         self.original.as_deref()
+    }
+
+    pub(crate) fn set_original(&mut self, original: Option<String>) {
+        self.original = original;
     }
 }
 

@@ -8772,6 +8772,8 @@ fn docs_cli_subcommands_and_flags_match_help() {
         "--no-edit-guards",
         "--failed-out",
         "--fail-fast",
+        "--checkpoint",
+        "--resume",
         "--write",
         "--confirm",
         "--verify",
@@ -19783,6 +19785,527 @@ fn require_clean_git_blocks_dirty_targets_and_allows_clean_targets() {
             .replace("\r\n", "\n"),
         "fn tracked() -> i32 { 2 }\n"
     );
+}
+
+#[test]
+fn batch_checkpoint_and_resume_validation_errors_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = Stub::start(|_, _| (200, reply("should-not-be-called")));
+    let cfg = stub_config(dir.path(), &stub.url);
+    let input_path = dir.path().join("jobs.jsonl");
+    let ckpt_path = dir.path().join("run.ckpt.jsonl");
+    std::fs::write(
+        &input_path,
+        "{\"id\":\"j1\",\"op\":\"gen\",\"prompt\":\"hello\"}\n",
+    )
+    .unwrap();
+
+    // --resume without --checkpoint -> exit 2
+    mercury(dir.path(), &cfg)
+        .args(["batch", input_path.to_str().unwrap(), "--resume"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--resume requires --checkpoint"));
+
+    // --checkpoint with --dry-run -> exit 2
+    mercury(dir.path(), &cfg)
+        .args([
+            "--dry-run",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--dry-run"));
+
+    // --checkpoint pointing at an existing directory -> exit 2
+    let existing_dir = dir.path().join("ckpt_dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            existing_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
+
+    // Mismatched input file on --resume -> exit 2
+    mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(stub.count(), 1);
+
+    let modified_path = dir.path().join("modified.jsonl");
+    std::fs::write(
+        &modified_path,
+        "{\"id\":\"j1\",\"op\":\"gen\",\"prompt\":\"different\"}\n",
+    )
+    .unwrap();
+    mercury(dir.path(), &cfg)
+        .args([
+            "batch",
+            modified_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+            "--resume",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("input mismatch"));
+    assert_eq!(stub.count(), 1);
+}
+
+#[test]
+fn batch_checkpoint_resume_skips_completed_and_retries_failed_jobs() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fail_second = Arc::new(AtomicBool::new(true));
+    let fail_second_bg = Arc::clone(&fail_second);
+    let stub = Stub::start(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("job-2") && fail_second_bg.load(Ordering::SeqCst) {
+            (400, json!({"error": {"message": "transient error"}}))
+        } else {
+            (200, reply(&format!("done-{prompt}")))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let lines = [
+        r#"{"id":"j1","op":"gen","prompt":"job-1"}"#,
+        r#"{"id":"j2","op":"gen","prompt":"job-2"}"#,
+        r#"{"id":"j3","op":"gen","prompt":"job-3"}"#,
+    ];
+    let input_path = dir.path().join("jobs.jsonl");
+    let ckpt_path = dir.path().join("run.ckpt.jsonl");
+    std::fs::write(&input_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    // Run 1 with --fail-fast: job-1 succeeds, job-2 fails, job-3 is skipped.
+    mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--fail-fast",
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(4);
+    assert_eq!(stub.count(), 2);
+
+    // Run 2 with --resume: job-1 is skipped (0 requests), job-2 and job-3 execute.
+    fail_second.store(false, Ordering::SeqCst);
+    let out = mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+            "--resume",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), 4, "expected only 2 new requests on resume");
+
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["id"], "j1");
+    assert_eq!(results[0]["output"], "done-job-1");
+    assert_eq!(results[1]["id"], "j2");
+    assert_eq!(results[1]["output"], "done-job-2");
+    assert_eq!(results[2]["id"], "j3");
+    assert_eq!(results[2]["output"], "done-job-3");
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_sigint_drains_in_flight_and_resumes_without_duplicate_calls() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx_started, rx_started) = mpsc::channel::<()>();
+    let (tx_release, rx_release) = mpsc::channel::<()>();
+    let tx_started = std::sync::Mutex::new(Some(tx_started));
+    let rx_release = std::sync::Mutex::new(Some(rx_release));
+
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("job-1") {
+            if let Some(tx) = tx_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = rx_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+        (200, reply(&format!("ok-{prompt}")))
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let lines = [
+        r#"{"id":"j1","op":"gen","prompt":"job-1"}"#,
+        r#"{"id":"j2","op":"gen","prompt":"job-2"}"#,
+        r#"{"id":"j3","op":"gen","prompt":"job-3"}"#,
+    ];
+    let input_path = dir.path().join("jobs.jsonl");
+    let ckpt_path = dir.path().join("sigint.ckpt.jsonl");
+    let failed_path = dir.path().join("failed.jsonl");
+    std::fs::write(&input_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let child = StdCommand::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "-j",
+            "1",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+            "--failed-out",
+            failed_path.to_str().unwrap(),
+        ])
+        .env(
+            "MERCURY_LOG_FILE",
+            dir.path().join(".mercury-test-logs.jsonl"),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    rx_started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("job-1 should start");
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = tx_release.send(());
+
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "expected exit code 130 on SIGINT drain, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stub.count(), 1, "only in-flight job-1 should hit stub");
+
+    let results: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["id"], "j1");
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["output"], "ok-job-1");
+    assert_eq!(results[1]["id"], "j2");
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[1]["error"], "interrupted by SIGINT");
+    assert_eq!(results[2]["id"], "j3");
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["error"], "interrupted by SIGINT");
+
+    // --failed-out contains the interrupted jobs.
+    assert_eq!(
+        std::fs::read_to_string(&failed_path).unwrap(),
+        format!("{}\n{}\n", lines[1], lines[2])
+    );
+
+    // Follow-up --resume skips job-1 and runs only job-2 and job-3.
+    let resume_out = mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+            "--resume",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert_eq!(
+        stub.count(),
+        3,
+        "resume should issue HTTP requests only for job-2 and job-3"
+    );
+    let resumed: Vec<Value> = String::from_utf8(resume_out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resumed.len(), 3);
+    assert_eq!(resumed[0]["output"], "ok-job-1");
+    assert_eq!(resumed[1]["output"], "ok-job-2");
+    assert_eq!(resumed[2]["output"], "ok-job-3");
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_sigint_with_write_verify_defers_mutation_and_resumes_with_rollback() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file_a = dir.path().join("a.rs");
+    let file_b = dir.path().join("b.rs");
+    std::fs::write(&file_a, "fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(&file_b, "fn b() -> i32 { 1 }\n").unwrap();
+
+    let (tx_started, rx_started) = mpsc::channel::<()>();
+    let (tx_release, rx_release) = mpsc::channel::<()>();
+    let tx_started = std::sync::Mutex::new(Some(tx_started));
+    let rx_release = std::sync::Mutex::new(Some(rx_release));
+
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("fn a()") {
+            if let Some(tx) = tx_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = rx_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            (200, reply("```rust\nfn a() -> i32 { 2 }\n```"))
+        } else {
+            (200, reply("```rust\nfn b() -> i32 { 2 }\n```"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input = format!(
+        "{}\n{}\n",
+        json!({"id": "e1", "op": "edit", "file": file_a, "instruction": "return 2"}),
+        json!({"id": "e2", "op": "edit", "file": file_b, "instruction": "return 2"}),
+    );
+    let input_path = dir.path().join("edits.jsonl");
+    let ckpt_path = dir.path().join("edits.ckpt.jsonl");
+    std::fs::write(&input_path, input).unwrap();
+
+    // Run 1: interrupted during e1 with --write --verify.
+    let child = StdCommand::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "-j",
+            "1",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--verify",
+            "true",
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+        ])
+        .env(
+            "MERCURY_LOG_FILE",
+            dir.path().join(".mercury-test-logs.jsonl"),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    rx_started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("e1 should start");
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = tx_release.send(());
+
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert_eq!(stub.count(), 1);
+    // Target files MUST NOT be mutated on an interrupted --verify batch.
+    assert_eq!(
+        std::fs::read_to_string(&file_a).unwrap(),
+        "fn a() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file_b).unwrap(),
+        "fn b() -> i32 { 1 }\n"
+    );
+
+    // Run 2: resume with a FAILING --verify -> applies both edits, then rolls back BOTH files.
+    let fail_out = mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--verify",
+            "false",
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+            "--resume",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+    assert_eq!(stub.count(), 2, "only e2 should hit stub on resume");
+    let body: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["verify"]["passed"], false);
+    assert_eq!(body["results"][0]["reverted"], true);
+    assert_eq!(body["results"][1]["reverted"], true);
+    // Both files restored to original content.
+    assert_eq!(
+        std::fs::read_to_string(&file_a).unwrap(),
+        "fn a() -> i32 { 1 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file_b).unwrap(),
+        "fn b() -> i32 { 1 }\n"
+    );
+
+    // Run 3: resume with a PASSING --verify -> 0 new model calls, both files written atomically!
+    mercury(dir.path(), &cfg)
+        .args([
+            "-j",
+            "1",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--write",
+            "--verify",
+            "true",
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+            "--resume",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        stub.count(),
+        2,
+        "zero new model calls when all jobs are checkpointed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file_a).unwrap(),
+        "fn a() -> i32 { 2 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file_b).unwrap(),
+        "fn b() -> i32 { 2 }\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_sigint_when_no_job_succeeds_exits_1() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (tx_started, rx_started) = mpsc::channel::<()>();
+    let (tx_release, rx_release) = mpsc::channel::<()>();
+    let tx_started = std::sync::Mutex::new(Some(tx_started));
+    let rx_release = std::sync::Mutex::new(Some(rx_release));
+
+    let stub = Stub::start_concurrent(move |req, _| {
+        let prompt = user_prompt(req);
+        if prompt.contains("job-1") {
+            if let Some(tx) = tx_started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = rx_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            (400, json!({"error": {"message": "first job failed"}}))
+        } else {
+            (200, reply("should-not-run"))
+        }
+    });
+    let cfg = stub_config(dir.path(), &stub.url);
+
+    let input_path = dir.path().join("jobs.jsonl");
+    let ckpt_path = dir.path().join("fail.ckpt.jsonl");
+    std::fs::write(
+        &input_path,
+        "{\"id\":\"j1\",\"op\":\"gen\",\"prompt\":\"job-1\"}\n\
+         {\"id\":\"j2\",\"op\":\"gen\",\"prompt\":\"job-2\"}\n",
+    )
+    .unwrap();
+
+    let child = StdCommand::new(assert_cmd::cargo::cargo_bin!("mercury"))
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "-j",
+            "1",
+            "--json",
+            "batch",
+            input_path.to_str().unwrap(),
+            "--checkpoint",
+            ckpt_path.to_str().unwrap(),
+        ])
+        .env(
+            "MERCURY_LOG_FILE",
+            dir.path().join(".mercury-test-logs.jsonl"),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    rx_started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("job-1 should start");
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = tx_release.send(());
+
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "expected exit code 130 on SIGINT drain even when 0 jobs succeed, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["results"][0]["ok"], false);
+    assert_eq!(body["results"][1]["ok"], false);
+    assert_eq!(body["results"][1]["error"], "interrupted by SIGINT");
 }
 
 #[test]

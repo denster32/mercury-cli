@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -260,6 +261,12 @@ enum Command {
         /// Stop launching new queued jobs after the first failure or truncation (in-flight jobs finish).
         #[arg(long)]
         fail_fast: bool,
+        /// Append completed job outcomes incrementally to this JSONL checkpoint file for SIGINT/crash recovery (incompatible with --dry-run).
+        #[arg(long, value_name = "PATH")]
+        checkpoint: Option<PathBuf>,
+        /// Resume from an existing --checkpoint file, skipping jobs that already completed with ok: true (requires --checkpoint; incompatible with --dry-run).
+        #[arg(long)]
+        resume: bool,
         #[command(flatten)]
         apply: ApplyArgs,
     },
@@ -657,6 +664,37 @@ fn write_verify_status(verify: Option<&VerifyReport>, stderr: &mut impl Write) {
 
 fn print_verify_status(verify: Option<&VerifyReport>) {
     write_verify_status(verify, &mut std::io::stderr());
+}
+
+fn spawn_batch_shutdown_watcher(
+    mut rx: ops::ShutdownRx,
+    stop: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+) -> (ops::ShutdownRx, tokio::task::JoinHandle<()>) {
+    let (hard_tx, hard_rx) = tokio::sync::watch::channel(None);
+    if let Some(sig) = *rx.borrow() {
+        interrupted.store(true, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        if sig != exit::SIGINT {
+            let _ = hard_tx.send(Some(sig));
+        }
+    }
+    let handle = tokio::spawn(async move {
+        let sig = loop {
+            if let Some(sig) = *rx.borrow() {
+                break sig;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        };
+        interrupted.store(true, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        if sig != exit::SIGINT {
+            let _ = hard_tx.send(Some(sig));
+        }
+    });
+    (hard_rx, handle)
 }
 
 async fn write_failed_out(
@@ -1806,9 +1844,23 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             no_edit_guards,
             failed_out,
             fail_fast,
+            checkpoint,
+            resume,
             apply,
         } => {
+            if resume && checkpoint.is_none() {
+                return Err(UsageError::new("--resume requires --checkpoint <PATH>").into());
+            }
+            if ctx.g.dry_run && (checkpoint.is_some() || resume) {
+                return Err(UsageError::new(
+                    "--checkpoint and --resume cannot be combined with --dry-run",
+                )
+                .into());
+            }
             if let Some(path) = failed_out.as_deref() {
+                ops::validate_output_path(path)?;
+            }
+            if let Some(path) = checkpoint.as_deref() {
                 ops::validate_output_path(path)?;
             }
             let input = match file {
@@ -1818,6 +1870,14 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             };
             let jobs = batch::parse(&input).await?;
             let n = jobs.len();
+            let replayed = if resume {
+                let path = checkpoint
+                    .as_deref()
+                    .expect("--resume requires --checkpoint");
+                batch::load_checkpoint(path, &jobs)?
+            } else {
+                std::collections::HashMap::new()
+            };
             let raw_lines: Vec<String> = if failed_out.is_some() && !ctx.g.dry_run {
                 jobs.iter().map(|j| j.raw_line().to_string()).collect()
             } else {
@@ -1837,7 +1897,26 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                     .collect();
                 undo::check_clean_git(&targets).await?;
             }
-            let client = ctx.client()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let (hard_shutdown, shutdown_handle) = if !ctx.g.dry_run {
+                let (hard_rx, handle) = spawn_batch_shutdown_watcher(
+                    ctx.shutdown.clone(),
+                    Arc::clone(&stop),
+                    Arc::clone(&interrupted),
+                );
+                (Some(hard_rx), Some(handle))
+            } else {
+                (None, None)
+            };
+            // Batch uses graceful SIGINT drain (in-flight LLM calls finish and
+            // checkpoint while queued jobs are cancelled via `BatchControl`),
+            // while SIGTERM immediately cancels in-flight calls via `hard_shutdown`.
+            let client = ctx.client()?.with_shutdown(hard_shutdown.clone());
+            let checkpoint_writer = checkpoint
+                .as_deref()
+                .map(|p| batch::CheckpointWriter::open(p, resume, ctx.g.quiet).map(Arc::new))
+                .transpose()?;
             let opts = RunOptions {
                 dry_run: ctx.g.dry_run,
                 concurrency: ctx.concurrency(),
@@ -1853,14 +1932,22 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
             }
             .with_overrides(&ExecOverrides::default(), Some(&verify));
             let started = std::time::Instant::now();
+            let control = batch::BatchControl {
+                stop: Some(stop),
+                interrupted: Some(Arc::clone(&interrupted)),
+                hard_shutdown,
+                checkpoint: checkpoint_writer,
+                replayed,
+            };
             let report = if confirm {
                 let color =
                     should_color(ctx.g.color, std::io::stderr().is_terminal(), no_color_env());
                 let progress = std::cell::RefCell::new(TtyProgress::stderr(&ctx));
-                let report = batch::run_with_confirm_with_progress(
+                let report = batch::run_with_confirm_and_control_with_progress(
                     &client,
                     jobs,
                     &opts,
+                    control,
                     |entries| {
                         progress.borrow_mut().finish();
                         let stdin = std::io::stdin();
@@ -1876,13 +1963,23 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 report
             } else {
                 let mut progress = TtyProgress::stderr(&ctx);
-                let report = batch::run_with_report_with_progress(&client, jobs, &opts, |event| {
-                    progress.update(&event);
-                })
+                let report = batch::run_with_report_and_control_with_progress(
+                    &client,
+                    jobs,
+                    &opts,
+                    control,
+                    |event| {
+                        progress.update(&event);
+                    },
+                )
                 .await;
                 progress.finish();
                 report
             };
+            if let Some(handle) = shutdown_handle {
+                handle.abort();
+            }
+            let was_interrupted = interrupted.load(Ordering::Acquire);
             let failed = report
                 .results
                 .iter()
@@ -1898,6 +1995,9 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 .await;
                 // One object, like `edit --json`: verify and any --failed-out error land in the payload, not on stderr.
                 let (mut body, _) = report.to_json_envelope(ctx.g.dry_run)?;
+                if was_interrupted {
+                    body["ok"] = json!(false);
+                }
                 if let Some(e) = &err {
                     body["ok"] = json!(false);
                     body["error"] = json!(format!("{e:#}"));
@@ -1945,7 +2045,12 @@ async fn run(cli: Cli, shutdown: ops::ShutdownRx) -> Result<u8> {
                 .iter()
                 .any(|r| r["ok"].as_bool().unwrap_or(false));
             let any_truncated = report.results.iter().any(is_batch_result_truncated);
-            let code = classify_exit(report.verify.as_ref(), failed == 0, any_ok, any_truncated);
+            let code = classify_exit(
+                report.verify.as_ref(),
+                failed == 0 && !was_interrupted,
+                any_ok,
+                any_truncated,
+            );
             Ok(code)
         }
         Command::Mcp { timeout } => {
@@ -4356,6 +4461,8 @@ mod tests {
                 no_edit_guards: false,
                 failed_out: None,
                 fail_fast: false,
+                checkpoint: None,
+                resume: false,
                 apply: dummy_apply(),
             };
             let mut stdout = Vec::new();
@@ -4396,6 +4503,8 @@ mod tests {
             no_edit_guards: false,
             failed_out: None,
             fail_fast: false,
+            checkpoint: None,
+            resume: false,
             apply: dummy_apply(),
         };
         let mut stdout = Vec::new();
@@ -5528,6 +5637,8 @@ mod tests {
             no_edit_guards: false,
             failed_out: None,
             fail_fast: false,
+            checkpoint: None,
+            resume: false,
             apply: confirm_apply.clone(),
         };
 
@@ -5649,6 +5760,8 @@ mod tests {
                 no_edit_guards: false,
                 failed_out: None,
                 fail_fast: false,
+                checkpoint: None,
+                resume: false,
                 apply: confirm_apply.clone(),
             };
             for tty in [false, true] {
