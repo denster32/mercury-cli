@@ -268,7 +268,7 @@ enum Command {
     },
     /// Fill lines containing the marker (default MERCURY:FILL) in one or more files, directories, or globs (in parallel), or `-` to filter stdin to stdout.
     Fill {
-        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files/directories to watch when --watch is set, defaulting to `.`).
+        /// Target file, directory, or glob patterns to fill (`-` reads a single file from stdin and writes the filled code to stdout; or files, directories, or globs to watch when --watch is set, defaulting to `.`).
         #[arg(required_unless_present = "watch")]
         files: Vec<PathBuf>,
         /// Virtual file path when reading target source from stdin (`-`), used for language detection and diff headers.
@@ -299,7 +299,7 @@ enum Command {
         no_instructions: bool,
         #[arg(long)]
         max_tokens: Option<u32>,
-        /// Poll files/directories for saves containing the fill marker and run fills automatically.
+        /// Poll files, directories, or globs for saves containing the fill marker and run fills automatically (incompatible with --confirm).
         #[arg(long)]
         watch: bool,
         /// Polling interval in milliseconds for --watch (default: 400, minimum: 100).
@@ -512,7 +512,7 @@ struct ApplyArgs {
     /// Write changes to disk (default: print a unified diff).
     #[arg(short, long)]
     write: bool,
-    /// Interactively confirm each changed file's diff before writing (requires a TTY; conflicts with --write and --json).
+    /// Interactively confirm each changed file's diff before writing (requires a TTY; conflicts with --write, --json, and --watch).
     #[arg(long, conflicts_with = "write")]
     confirm: bool,
     /// After writing, run this shell command; if it fails, every change is rolled back. Implies --write unless --confirm is set.
@@ -3381,6 +3381,7 @@ async fn run_fill_watch(
     context: Vec<(String, String)>,
     max_tokens: Option<u32>,
 ) -> Result<u8> {
+    let require_clean_git = apply.require_clean_git || ctx.cfg.require_clean_git;
     apply.validate_commit_message()?;
     let auto_commit = apply.effective_auto_commit(ctx.cfg.auto_commit);
     let commit_message = apply.commit_message.clone();
@@ -3450,6 +3451,32 @@ async fn run_fill_watch(
             }
             budget_stopped = true;
             break;
+        }
+        if write && !ctx.g.dry_run && require_clean_git {
+            let targets: Vec<PathBuf> = triggered.iter().map(|t| t.path.clone()).collect();
+            if let Err(err) = undo::check_clean_git(&targets).await {
+                let err_msg = err.to_string();
+                let err_info = mercury::ErrorInfo::from_anyhow(&err);
+                let report = RunReport {
+                    ok: false,
+                    dry_run: false,
+                    files: triggered
+                        .iter()
+                        .map(|t| FileReport::failed(&t.path, &err_msg, Some(err_info.clone())))
+                        .collect(),
+                    verify: None,
+                    commit: None,
+                    error: None,
+                    usage: mercury::provider::Usage::default(),
+                    wall_ms: 0,
+                };
+                state.record_report(&triggered, &report);
+                cycles += 1;
+                print_report_with_json_mode(ctx, &report, mode, true);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                continue;
+            }
         }
         let jobs: Vec<FileJob> = triggered
             .iter()
