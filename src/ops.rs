@@ -51,7 +51,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub(crate) fn normalize_target_path(path: &Path) -> PathBuf {
+pub fn normalize_target_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -200,7 +200,7 @@ pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 600;
 /// Hard upper bound for CLI `--verify-retries`.
 pub const MAX_VERIFY_RETRIES: u32 = 5;
 
-/// Per-call sampling, token, and profile overrides shared across batch and MCP.
+/// Per-call sampling, routing, budget, token, and profile overrides shared across batch and MCP.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ExecOverrides {
     #[serde(default)]
@@ -209,10 +209,23 @@ pub struct ExecOverrides {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_cost: Option<f64>,
 }
 
 impl ExecOverrides {
-    pub const KEYS: &'static [&'static str] = &["max_tokens", "temperature", "profile"];
+    pub const KEYS: &'static [&'static str] = &[
+        "max_tokens",
+        "temperature",
+        "profile",
+        "provider",
+        "model",
+        "max_cost",
+    ];
 }
 
 /// Per-call write and verification settings shared across CLI and MCP.
@@ -390,6 +403,14 @@ pub struct FileReport {
 }
 
 impl FileReport {
+    pub fn failed(
+        path: &Path,
+        err: impl std::fmt::Display,
+        info: Option<crate::ErrorInfo>,
+    ) -> Self {
+        failed(path, err, info)
+    }
+
     pub(crate) fn original(&self) -> Option<&str> {
         self.original.as_deref()
     }
@@ -398,6 +419,13 @@ impl FileReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RevertError {
     pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub error: String,
 }
 
@@ -411,6 +439,12 @@ pub struct VerifyReport {
     pub output_tail: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revert_errors: Vec<RevertError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retries_used: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repair_errors: Vec<RepairError>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -427,7 +461,13 @@ pub struct RunReport {
     pub error: Option<String>,
     pub usage: Usage,
     pub wall_ms: u64,
+    #[serde(skip)]
+    pub undo_saved: bool,
 }
+
+/// Placeholder confirm callback type for calls that pass no repair confirm.
+pub(crate) type ConfirmRepairFn =
+    for<'r> fn(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>;
 
 /// Outcome of post-generation atomic writes, verification, undo snapshot, and optional auto-commit.
 #[derive(Debug, Clone, Default)]
@@ -435,6 +475,7 @@ pub struct PostWriteOutcome {
     pub verify: Option<VerifyReport>,
     pub commit: Option<crate::undo::CommitReport>,
     pub commit_error: Option<String>,
+    pub undo_saved: bool,
 }
 
 impl RunReport {
@@ -1220,6 +1261,9 @@ pub async fn run_verify_with_shutdown(
             duration_ms: 0,
             output_tail: format!("interrupted by {}", signal_label(sig)),
             revert_errors: Vec::new(),
+            retries_used: None,
+            stop_reason: None,
+            repair_errors: Vec::new(),
         };
     }
     #[cfg(windows)]
@@ -1256,6 +1300,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: 0,
                 output_tail: format!("failed to start: {e}"),
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         Ok(child) => child,
@@ -1319,6 +1366,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail,
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         WaitOutcome::Shutdown(sig) => {
@@ -1332,6 +1382,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: format!("interrupted by {}", signal_label(sig)),
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         WaitOutcome::Finished(Err(e)) => {
@@ -1344,6 +1397,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms: started.elapsed().as_millis() as u64,
                 output_tail: e.to_string(),
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
         WaitOutcome::Finished(Ok(status)) => {
@@ -1358,6 +1414,9 @@ pub async fn run_verify_with_shutdown(
                 duration_ms,
                 output_tail: tail,
                 revert_errors: Vec::new(),
+                retries_used: None,
+                stop_reason: None,
+                repair_errors: Vec::new(),
             }
         }
     }
@@ -1593,19 +1652,23 @@ pub async fn commit_selected_writes(
 async fn save_undo_snapshot_entries(
     command: &str,
     snapshot_entries: Vec<crate::undo::UndoFileEntry>,
-) {
+) -> bool {
     if snapshot_entries.is_empty() {
-        return;
+        return false;
     }
     if let (Some(undo_dir), Ok(cwd)) = (crate::config::default_undo_dir(), std::env::current_dir())
     {
         let workspace_root = crate::undo::resolve_workspace_root(&cwd);
-        if let Err(err) =
-            crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries).await
+        match crate::undo::save_snapshot(&undo_dir, &workspace_root, command, snapshot_entries)
+            .await
         {
-            eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            Ok(_) => return true,
+            Err(err) => {
+                eprintln!("mercury: warning: failed to save undo snapshot: {err:#}");
+            }
         }
     }
+    false
 }
 
 /// Record a single-file undo snapshot (e.g. for `mercury gen --output`).
@@ -1614,26 +1677,26 @@ pub async fn save_single_file_undo_snapshot(
     path: &Path,
     original: Option<String>,
     new_content: &str,
-) {
+) -> bool {
     let entry = crate::undo::UndoFileEntry {
         path: normalize_target_path(path),
         original,
         post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
     };
-    save_undo_snapshot_entries(command, vec![entry]).await;
+    save_undo_snapshot_entries(command, vec![entry]).await
 }
 
 async fn save_undo_snapshot_if_enabled(
     entries: &[(&Path, &FileReport)],
     opts: &RunOptions,
     verify_report: Option<&VerifyReport>,
-) {
+) -> bool {
     let Some(command) = opts.undo_command.as_deref() else {
-        return;
+        return false;
     };
     let verify_passed = verify_report.is_none_or(|v| v.passed);
     if !verify_passed {
-        return;
+        return false;
     }
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut snapshot_entries: Vec<crate::undo::UndoFileEntry> = Vec::new();
@@ -1655,7 +1718,7 @@ async fn save_undo_snapshot_if_enabled(
             post_write_hash: crate::undo::content_hash(new_content.as_bytes()),
         });
     }
-    save_undo_snapshot_entries(command, snapshot_entries).await;
+    save_undo_snapshot_entries(command, snapshot_entries).await
 }
 
 async fn auto_commit_if_enabled(
@@ -1774,19 +1837,80 @@ fn merge_meta(existing: &mut Option<Meta>, next: Meta) {
     }
 }
 
+/// Write only the selected staged file changes atomically, run post-write
+/// verification (with bounded repair retries when `opts.verify_retries > 0`,
+/// prompting via `confirm_repair` before applying each repair diff), roll back
+/// every written file on verification failure, and update each `FileReport`.
+pub async fn commit_selected_jobs_with_retries<C>(
+    client: &Client,
+    jobs: &[FileJob],
+    files: &mut [FileReport],
+    selected: &[bool],
+    opts: &RunOptions,
+    total_usage: &mut Usage,
+    confirm_repair: C,
+) -> PostWriteOutcome
+where
+    C: for<'r> FnMut(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>,
+{
+    let mut commit_opts = opts.clone();
+    commit_opts.write = true;
+    let sem = Arc::new(Semaphore::new(commit_opts.concurrency.max(1)));
+    let needs_repair_context =
+        !commit_opts.dry_run && commit_opts.verify.is_some() && commit_opts.verify_retries > 0;
+    let opts_context: Vec<(&str, &str)> = if needs_repair_context {
+        commit_opts
+            .context
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut targets: Vec<RepairTarget<'_>> = jobs
+        .iter()
+        .zip(files.iter_mut())
+        .map(|(job, report)| RepairTarget {
+            path: job.path.as_path(),
+            report,
+            task: &job.task,
+            client,
+            opts: &commit_opts,
+            context: opts_context.clone(),
+            temperature: commit_opts.temperature,
+            max_tokens: commit_opts.max_tokens,
+        })
+        .collect();
+    commit_and_verify_with_retries(
+        &mut targets,
+        &[],
+        &commit_opts,
+        &sem,
+        Some(total_usage),
+        Some(selected),
+        Some(confirm_repair),
+        |path, content| Box::pin(write_atomic(path, content)),
+    )
+    .await
+}
+
 /// Write staged file changes atomically, run post-write verification, and when
 /// `opts.verify_retries > 0`, perform bounded model repair attempts before
 /// final rollback or undo snapshot saving.
-pub(crate) async fn commit_and_verify_with_retries<F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_and_verify_with_retries<F, C>(
     targets: &mut [RepairTarget<'_>],
     shared_context: &[(String, String)],
     opts: &RunOptions,
     permits: &Arc<Semaphore>,
     mut total_usage: Option<&mut Usage>,
+    selected: Option<&[bool]>,
+    mut confirm_repair: Option<C>,
     mut writer: F,
 ) -> PostWriteOutcome
 where
     F: for<'a> FnMut(&'a Path, &'a str) -> BoxFuture<'a, Result<()>>,
+    C: for<'r> FnMut(&'r [(&'r Path, &'r FileReport)]) -> BoxFuture<'r, Vec<bool>>,
 {
     if !opts.write || opts.dry_run {
         return PostWriteOutcome::default();
@@ -1797,7 +1921,7 @@ where
             .iter_mut()
             .map(|t| (t.path, &mut *t.report))
             .collect();
-        return commit_staged_writes_with(&mut entries, opts, None, writer).await;
+        return commit_staged_writes_with(&mut entries, opts, selected, writer).await;
     }
 
     let Some(cmd) = opts.verify.as_deref() else {
@@ -1807,7 +1931,11 @@ where
     let to_write: Vec<usize> = targets
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.report.ok && t.report.changed)
+        .filter(|(i, t)| {
+            t.report.ok
+                && t.report.changed
+                && selected.is_none_or(|mask| mask.get(*i).copied().unwrap_or(false))
+        })
         .map(|(i, _)| i)
         .collect();
     if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
@@ -1862,38 +1990,67 @@ where
 
     let mut verify_report =
         run_verify_with_shutdown(cmd, opts.verify_timeout, opts.shutdown.clone()).await;
+    let mut retries_used: u32 = 0;
+    let mut stop_reason: Option<String> = None;
+    let mut repair_errors: Vec<RepairError> = Vec::new();
 
     for _attempt in 1..=opts.verify_retries {
         if verify_report.passed {
             break;
         }
-        if shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+            repair_errors.push(RepairError {
+                path: None,
+                error: format!("interrupted by {}", signal_label(sig)),
+            });
+            stop_reason = Some("interrupted".to_string());
             break;
         }
-        if targets[touched[0]].client.ledger.check().is_err() {
+        let mut budget_err = None;
+        for &idx in &touched {
+            if let Err(e) = targets[idx].client.ledger.check() {
+                budget_err = Some(format!("{e:#}"));
+                break;
+            }
+        }
+        if let Some(err) = budget_err {
+            repair_errors.push(RepairError {
+                path: None,
+                error: err,
+            });
+            stop_reason = Some("budget_exceeded".to_string());
             break;
         }
 
         let shared_refs = tasks::context_refs(shared_context);
         let shared_refs = shared_refs.as_slice();
+        retries_used += 1;
         let repair_results: Vec<Result<tasks::EditOutcome>> =
             run_unordered_in_order(0..touched.len(), opts.concurrency, |pos| {
                 let idx = touched[pos];
                 let target = &targets[idx];
                 let instruction = build_repair_instruction(target.task, &verify_report);
                 let candidate = target.report.new_content.as_deref().unwrap_or_default();
-                let (system, no_instructions, task_skip_guards) = match target.task {
+                let (scope, system, no_instructions, task_skip_guards) = match target.task {
                     FileTask::Edit {
+                        lines,
+                        regex,
+                        symbol,
                         system,
                         no_instructions,
                         skip_safety_guards,
                         ..
-                    } => (system.as_deref(), *no_instructions, *skip_safety_guards),
+                    } => (
+                        Some((lines.as_deref(), regex.as_deref(), symbol.as_deref())),
+                        system.as_deref(),
+                        *no_instructions,
+                        *skip_safety_guards,
+                    ),
                     FileTask::Fill {
                         system,
                         no_instructions,
                         ..
-                    } => (system.as_deref(), *no_instructions, false),
+                    } => (None, system.as_deref(), *no_instructions, false),
                 };
                 let instructions = (!no_instructions)
                     .then_some(target.opts.instructions.as_deref())
@@ -1904,11 +2061,21 @@ where
                     if let Some(sig) = shutdown_signal(shutdown.as_ref()) {
                         anyhow::bail!("interrupted by {}", signal_label(sig));
                     }
+                    let range = match scope {
+                        Some((lines, regex, symbol)) => tasks::resolve_edit_range_for_path(
+                            Some(target.path),
+                            candidate,
+                            lines,
+                            regex,
+                            symbol,
+                        )?,
+                        None => None,
+                    };
                     let req = EditRequest {
                         path: target.path,
                         original: candidate,
                         instruction: &instruction,
-                        range: None,
+                        range,
                         context: &[],
                         instructions,
                         system,
@@ -1928,6 +2095,7 @@ where
 
         let mut repaired: Vec<(usize, String)> = Vec::with_capacity(touched.len());
         let mut any_repair_failed = false;
+        let mut any_budget_error = false;
         for (&idx, res) in touched.iter().zip(repair_results) {
             match res {
                 Ok(outcome) => {
@@ -1944,12 +2112,41 @@ where
                         }
                         merge_meta(&mut targets[idx].report.meta, meta.clone());
                     }
+                    let info = crate::ErrorInfo::from_anyhow(&e);
+                    if matches!(
+                        info.error_code.as_str(),
+                        "budget_exceeded" | "budget_unpriced"
+                    ) {
+                        any_budget_error = true;
+                    }
+                    repair_errors.push(RepairError {
+                        path: Some(targets[idx].path.display().to_string()),
+                        error: format!("{e:#}"),
+                    });
                     any_repair_failed = true;
                 }
             }
         }
 
-        if any_repair_failed || shutdown_signal(opts.shutdown.as_ref()).is_some() {
+        if any_repair_failed {
+            stop_reason = Some(
+                if shutdown_signal(opts.shutdown.as_ref()).is_some() {
+                    "interrupted"
+                } else if any_budget_error {
+                    "budget_exceeded"
+                } else {
+                    "repair_error"
+                }
+                .to_string(),
+            );
+            break;
+        }
+        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+            repair_errors.push(RepairError {
+                path: None,
+                error: format!("interrupted by {}", signal_label(sig)),
+            });
+            stop_reason = Some("interrupted".to_string());
             break;
         }
 
@@ -1961,6 +2158,43 @@ where
             .collect();
 
         if !to_rewrite.is_empty() {
+            if let Some(confirm_cb) = confirm_repair.as_mut() {
+                let previews: Vec<FileReport> = to_rewrite
+                    .iter()
+                    .map(|(idx, new_content)| {
+                        let report = &targets[*idx].report;
+                        let candidate = report.new_content.as_deref().unwrap_or_default();
+                        let diff = tasks::unified_diff(&report.path, candidate, new_content);
+                        FileReport {
+                            path: report.path.clone(),
+                            ok: true,
+                            changed: true,
+                            written: false,
+                            reverted: false,
+                            diff,
+                            error: None,
+                            error_info: None,
+                            meta: None,
+                            dry_run: None,
+                            new_content: None,
+                            original: None,
+                        }
+                    })
+                    .collect();
+                let readonly: Vec<(&Path, &FileReport)> = to_rewrite
+                    .iter()
+                    .zip(previews.iter())
+                    .map(|((idx, _), preview)| (targets[*idx].path, preview))
+                    .collect();
+                let approved = confirm_cb(&readonly).await;
+                let all_approved = approved.len() >= to_rewrite.len()
+                    && approved.iter().take(to_rewrite.len()).all(|&ok| ok);
+                if !all_approved {
+                    stop_reason = Some("user_declined".to_string());
+                    break;
+                }
+            }
+
             let rewrite_results = {
                 let items: Vec<(&Path, &str)> = to_rewrite
                     .iter()
@@ -1989,14 +2223,20 @@ where
                         report.new_content = Some(new_content);
                     }
                     Err(e) => {
+                        let err = format!("{e:#}");
                         targets[idx].report.ok = false;
-                        targets[idx].report.error = Some(format!("{e:#}"));
+                        targets[idx].report.error = Some(err.clone());
                         targets[idx].report.error_info = Some(crate::ErrorInfo::from_anyhow(&e));
+                        repair_errors.push(RepairError {
+                            path: Some(targets[idx].path.display().to_string()),
+                            error: err,
+                        });
                         write_failed = true;
                     }
                 }
             }
             if write_failed {
+                stop_reason = Some("write_error".to_string());
                 break;
             }
         }
@@ -2007,7 +2247,24 @@ where
 
     let mut commit = None;
     let mut commit_error = None;
-    if !verify_report.passed {
+    if verify_report.passed {
+        stop_reason = Some("passed".to_string());
+    } else if stop_reason.is_none() {
+        if let Some(sig) = shutdown_signal(opts.shutdown.as_ref()) {
+            repair_errors.push(RepairError {
+                path: None,
+                error: format!("interrupted by {}", signal_label(sig)),
+            });
+            stop_reason = Some("interrupted".to_string());
+        } else {
+            stop_reason = Some("retries_exhausted".to_string());
+        }
+    }
+    verify_report.retries_used = Some(retries_used);
+    verify_report.stop_reason = stop_reason;
+    verify_report.repair_errors = repair_errors;
+
+    let undo_saved = if !verify_report.passed {
         let rollback_items: Vec<(&Path, &str)> = touched
             .iter()
             .filter_map(|&idx| {
@@ -2034,23 +2291,28 @@ where
                 }
             }
         }
+        false
     } else {
         let snapshot_entries: Vec<(&Path, &FileReport)> =
             targets.iter().map(|t| (t.path, &*t.report)).collect();
-        save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
+        let saved =
+            save_undo_snapshot_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await;
         match auto_commit_if_enabled(&snapshot_entries, opts, Some(&verify_report)).await {
             Ok(c) => commit = c,
             Err(e) => commit_error = Some(format!("{e:#}")),
         }
-    }
+        saved
+    };
 
     PostWriteOutcome {
         verify: Some(verify_report),
         commit,
         commit_error,
+        undo_saved,
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn commit_staged_writes_with<F>(
     entries: &mut [(&Path, &mut FileReport)],
     opts: &RunOptions,
@@ -2144,7 +2406,8 @@ where
 
     let snapshot_entries: Vec<(&Path, &FileReport)> =
         entries.iter().map(|(p, r)| (*p, &**r)).collect();
-    save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
+    let undo_saved =
+        save_undo_snapshot_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await;
     let (commit, commit_error) =
         match auto_commit_if_enabled(&snapshot_entries, opts, verify_report.as_ref()).await {
             Ok(c) => (c, None),
@@ -2155,6 +2418,7 @@ where
         verify: verify_report,
         commit,
         commit_error,
+        undo_saved,
     }
 }
 
@@ -2197,6 +2461,7 @@ pub async fn run_in_memory_job(
         error: None,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved: false,
     }
 }
 
@@ -2371,8 +2636,17 @@ where
                 max_tokens: opts.max_tokens,
             })
             .collect();
-        commit_and_verify_with_retries(&mut targets, &[], opts, &sem, Some(&mut usage), writer)
-            .await
+        commit_and_verify_with_retries(
+            &mut targets,
+            &[],
+            opts,
+            &sem,
+            Some(&mut usage),
+            None,
+            None::<ConfirmRepairFn>,
+            writer,
+        )
+        .await
     };
 
     let ok = shutdown_signal(opts.shutdown.as_ref()).is_none()
@@ -2388,6 +2662,7 @@ where
         error: post.commit_error,
         usage,
         wall_ms: started.elapsed().as_millis() as u64,
+        undo_saved: post.undo_saved,
     }
 }
 
@@ -2400,7 +2675,7 @@ const MAX_CONTEXT_BYTES: usize = 512 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const MARKER_SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
-fn has_glob_meta(s: &str) -> bool {
+pub(crate) fn has_glob_meta(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
@@ -2417,7 +2692,7 @@ fn is_valid_utf8_prefix(buf: &[u8], may_be_truncated: bool) -> bool {
 }
 
 /// Split a glob path into `(walk_root, synthesized_dot, relative_glob)`.
-fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
+pub(crate) fn split_glob_path(pattern: &Path) -> (PathBuf, bool, String) {
     let mut root = PathBuf::new();
     let mut parts = Vec::new();
     for comp in pattern.components() {
@@ -2544,13 +2819,25 @@ fn compile_non_dot_segment(chars: &[char], re: &mut String) {
 
 const MAX_DIAGNOSTIC_PROBE_ENTRIES: usize = 256;
 
-/// Options controlling how [`read_context_with_options`] expands directories and globs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Options controlling how [`read_context_with_options`] expands directories, globs, and URLs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ContextOptions {
     /// When true, include `.gitignore`-ignored and hidden files when expanding
     /// directories and globs (VCS/build noise directories in `is_skipped_dir`
     /// and the file/byte caps still apply).
     pub include_ignored: bool,
+    /// When true, fetch `http://` and `https://` entries asynchronously.
+    /// Disabled by default (e.g. for MCP tools).
+    pub allow_urls: bool,
+}
+
+impl ContextOptions {
+    pub fn with_urls(include_ignored: bool) -> Self {
+        Self {
+            include_ignored,
+            allow_urls: true,
+        }
+    }
 }
 
 /// Options controlling how [`expand_targets`] expands target directories and globs.
@@ -2659,7 +2946,7 @@ fn compile_segment_regex(
     })
 }
 
-struct GlobPlan {
+pub(crate) struct GlobPlan {
     regex: regex_lite::Regex,
     allow_hidden: bool,
     allow_dot_wildcards: bool,
@@ -2675,7 +2962,11 @@ impl GlobPlan {
         Self::compile_with_dot_wildcards(rel_glob, raw_pattern, false, "context")
     }
 
-    fn compile_with_dot_wildcards(
+    pub(crate) fn allow_hidden(&self) -> bool {
+        self.allow_hidden
+    }
+
+    pub(crate) fn compile_with_dot_wildcards(
         rel_glob: &str,
         raw_pattern: &Path,
         allow_dot_wildcards: bool,
@@ -2755,7 +3046,7 @@ enum ZeroMatchReason {
     Hidden,
 }
 
-fn build_context_walker(
+pub(crate) fn build_context_walker(
     root: &Path,
     plan: Option<&GlobPlan>,
     allow_hidden: bool,
@@ -2841,7 +3132,7 @@ pub(crate) fn open_and_sniff_text_prefix(path: &Path) -> TextPrefixOutcome {
     TextPrefixOutcome::Text { file, buf }
 }
 
-fn match_walk_entry(
+pub(crate) fn match_walk_entry(
     entry: &ignore::DirEntry,
     root: &Path,
     plan: Option<&GlobPlan>,
@@ -3053,7 +3344,10 @@ fn check_zero_match<C: PathExpansionCollector>(
             );
         }
     }
-    let ctx_opts = ContextOptions { include_ignored };
+    let ctx_opts = ContextOptions {
+        include_ignored,
+        ..Default::default()
+    };
     let reason = diagnose_zero_match(root, plan, dot_plan, ctx_opts, stats);
     bail!(
         "{}",
@@ -3255,14 +3549,292 @@ fn read_context_sync(paths: &[PathBuf], opts: ContextOptions) -> Result<Vec<(Str
     Ok(collector.entries)
 }
 
-/// Validate glob syntax for any context paths containing glob metacharacters
-/// without reading file contents from disk.
-pub(crate) fn validate_context_globs(paths: &[PathBuf], include_ignored: bool) -> Result<()> {
+const CONTEXT_URL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONTEXT_URL_REDIRECTS: usize = 5;
+
+fn is_context_url(path: &Path) -> Option<&str> {
+    let s = path.to_str()?;
+    let b = s.as_bytes();
+    let http = b
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"));
+    let https = b
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+    (http || https).then_some(s)
+}
+
+fn is_allowed_ip(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
+    let ok_v4 = |v4: std::net::Ipv4Addr| {
+        if v4.is_loopback() {
+            return allow_loopback;
+        }
+        let [a, b, c, _] = v4.octets();
+        let bad = v4.is_private() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast();
+        let reserved = v4.is_documentation() || a == 0 || a >= 240;
+        let special = (a == 100 && (b & 0xc0) == 64)
+            || (a == 192 && b == 0 && c == 0)
+            || (a == 198 && (b & 0xfe) == 18);
+        !(bad || reserved || special)
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => ok_v4(v4),
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || {
+                let s = v6.segments();
+                (v6.is_loopback() && allow_loopback)
+                    || ((s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8))
+            },
+            ok_v4,
+        ),
+    }
+}
+
+async fn resolve_and_validate_url(
+    url: &reqwest::Url,
+    allow_loopback: bool,
+) -> Result<(String, Option<Vec<std::net::SocketAddr>>)> {
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("unsupported context URL scheme in {url}");
+    }
+    let host = url.host_str().context("context URL missing host")?;
+    let port = url
+        .port_or_known_default()
+        .context("context URL missing port")?;
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if !is_allowed_ip(ip, allow_loopback) {
+            bail!("context URL {url} blocked by SSRF guard: non-global IP {ip}");
+        }
+        return Ok((host.to_string(), None));
+    }
+    let addrs: Vec<_> = tokio::net::lookup_host((clean, port)).await?.collect();
+    if addrs.is_empty() {
+        bail!("resolving {host}: no addresses returned");
+    }
+    if let Some(bad) = addrs
+        .iter()
+        .find(|a| !is_allowed_ip(a.ip(), allow_loopback))
+    {
+        bail!(
+            "context URL {url} blocked by SSRF guard: {host} resolved to {}",
+            bad.ip()
+        );
+    }
+    Ok((host.to_string(), Some(addrs)))
+}
+
+fn is_text_media_type(mime: &str) -> bool {
+    const SUBS: &str = "json xml xhtml+xml javascript ecmascript yaml x-yaml toml sql graphql x-sh x-www-form-urlencoded";
+    mime.starts_with("text/")
+        || mime.strip_prefix("application/").is_some_and(|sub| {
+            sub.ends_with("+json") || sub.ends_with("+xml") || SUBS.split(' ').any(|s| s == sub)
+        })
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    const BLOCKS: &str = "p div br li tr h1 h2 h3 h4 h5 h6 section article header footer nav main pre blockquote hr dt dd table ul ol title";
+    let (mut raw, b, mut i) = (
+        String::with_capacity(html.len().min(4096)),
+        html.as_bytes(),
+        0,
+    );
+    while i < b.len() {
+        if b[i..].starts_with(b"<!--") {
+            i = html[i + 4..].find("-->").map_or(b.len(), |p| i + p + 7);
+        } else if b[i] == b'<' {
+            let (mut j, mut q) = (i + 1, None);
+            while j < b.len() && (q.is_some() || b[j] != b'>') {
+                q = match (q, b[j]) {
+                    (Some(c), x) if c == x => None,
+                    (None, x @ (b'"' | b'\'')) => Some(x),
+                    (cur, _) => cur,
+                };
+                j += 1;
+            }
+            let tag = html[i + 1..j].trim_start();
+            let name = tag
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            i = (j + 1).min(b.len());
+            if !tag.starts_with('/') && matches!(name.as_str(), "script" | "style" | "noscript") {
+                let end = format!("</{name}");
+                i = html[i..]
+                    .to_ascii_lowercase()
+                    .find(&end)
+                    .map_or(b.len(), |p| {
+                        let a = i + p + end.len();
+                        html[a..].find('>').map_or(b.len(), |k| a + k + 1)
+                    });
+                raw.push('\n');
+            } else {
+                raw.push(if BLOCKS.split(' ').any(|t| t == name) {
+                    '\n'
+                } else {
+                    ' '
+                });
+            }
+        } else {
+            let ch = html[i..].chars().next().unwrap();
+            raw.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let decoded = [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ]
+    .into_iter()
+    .fold(raw, |s, (from, to)| s.replace(from, to));
+    decoded
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn fetch_context_url(raw_url: &str) -> Result<String> {
+    // Test-only escape hatch for the SSRF guard: ignored in release builds so
+    // an inherited environment variable can't open loopback to context fetches.
+    let allow_loopback = cfg!(debug_assertions)
+        && std::env::var("MERCURY_TEST_ALLOW_LOOPBACK_CONTEXT")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let timeout = std::env::var("MERCURY_TEST_CONTEXT_URL_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok().filter(|&ms| ms > 0))
+        .map_or(CONTEXT_URL_TIMEOUT, Duration::from_millis);
+    let fetch = async {
+        let mut cur = reqwest::Url::parse(raw_url)
+            .with_context(|| format!("invalid context URL {raw_url}"))?;
+        let mut resp = None;
+        for hop in 0..=MAX_CONTEXT_URL_REDIRECTS {
+            let (host, pinned) = resolve_and_validate_url(&cur, allow_loopback).await?;
+            let mut b = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(timeout);
+            if let Some(addrs) = pinned {
+                b = b.resolve_to_addrs(&host, &addrs);
+            }
+            let r = b
+                .build()?
+                .get(cur.clone())
+                .send()
+                .await
+                .with_context(|| format!("fetching {cur}"))?;
+            if r.status().is_redirection() {
+                if hop == MAX_CONTEXT_URL_REDIRECTS {
+                    bail!(
+                        "context URL {raw_url} exceeded max {MAX_CONTEXT_URL_REDIRECTS} redirects"
+                    );
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .context("redirect missing Location")?;
+                cur = cur
+                    .join(loc)
+                    .with_context(|| format!("invalid redirect {loc:?}"))?;
+                continue;
+            }
+            resp = Some(r);
+            break;
+        }
+        let mut resp = resp.context("context URL produced no response")?;
+        if !resp.status().is_success() {
+            bail!(
+                "fetching context URL {cur} failed with HTTP {}",
+                resp.status()
+            );
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+        if mime.as_deref().is_some_and(|m| !is_text_media_type(m)) {
+            bail!(
+                "context URL {cur} returned unsupported content-type '{}'",
+                mime.as_deref().unwrap_or("")
+            );
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_CONTEXT_BYTES as u64)
+        {
+            bail!(
+                "context URL {cur} exceeds {} KiB ({MAX_CONTEXT_BYTES} bytes)",
+                MAX_CONTEXT_BYTES / 1024
+            );
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .with_context(|| format!("reading {cur}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_CONTEXT_BYTES {
+                bail!(
+                    "context URL {cur} exceeds {} KiB ({MAX_CONTEXT_BYTES} bytes)",
+                    MAX_CONTEXT_BYTES / 1024
+                );
+            }
+            if chunk.contains(&0) {
+                bail!("context URL {cur} returned binary payload");
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|_| anyhow::anyhow!("context URL {cur} returned non-UTF-8 payload"))?;
+        Ok(
+            if matches!(mime.as_deref(), Some("text/html" | "application/xhtml+xml")) {
+                strip_html_to_text(&text)
+            } else {
+                text
+            },
+        )
+    };
+    tokio::time::timeout(timeout, fetch).await.map_err(|_| {
+        anyhow::anyhow!(
+            "fetching context URL {raw_url} timed out after {:.1}s",
+            timeout.as_secs_f64()
+        )
+    })?
+}
+
+/// Validate glob syntax and URL policy for context paths without reading
+/// file contents from disk or fetching remote URLs.
+pub(crate) fn validate_context_globs(paths: &[PathBuf], opts: ContextOptions) -> Result<()> {
     for p in paths {
+        if let Some(url) = is_context_url(p) {
+            if !opts.allow_urls {
+                return Err(UsageError::new(format!(
+                    "remote context URLs are disabled by policy: {url}"
+                ))
+                .into());
+            }
+            continue;
+        }
         if has_glob_meta(&p.to_string_lossy()) {
             let (_root, _synthesized_dot, rel_glob) = split_glob_path(p);
             if let Err(err) =
-                GlobPlan::compile_with_dot_wildcards(&rel_glob, p, include_ignored, "context")
+                GlobPlan::compile_with_dot_wildcards(&rel_glob, p, opts.include_ignored, "context")
             {
                 // Only treat as an invalid glob if it is not an existing literal file/dir.
                 if std::fs::metadata(p).is_err() {
@@ -3274,12 +3846,12 @@ pub(crate) fn validate_context_globs(paths: &[PathBuf], include_ignored: bool) -
     Ok(())
 }
 
-/// Read `--context` files, directories, or glob patterns as `(path, body)` pairs.
+/// Read `--context` files, directories, glob patterns, or HTTP(S) URLs as `(source, body)` pairs.
 pub async fn read_context(paths: &[PathBuf]) -> Result<Vec<(String, String)>> {
     read_context_with_options(paths, ContextOptions::default()).await
 }
 
-/// Read `--context` files, directories, or glob patterns with explicit filter options.
+/// Read `--context` files, directories, glob patterns, or HTTP(S) URLs with explicit options.
 pub async fn read_context_with_options(
     paths: &[PathBuf],
     opts: ContextOptions,
@@ -3287,10 +3859,45 @@ pub async fn read_context_with_options(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let paths = paths.to_vec();
-    tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
-        .await
-        .context("context reader task panicked")?
+    if !paths.iter().any(|p| is_context_url(p).is_some()) {
+        let paths = paths.to_vec();
+        return tokio::task::spawn_blocking(move || read_context_sync(&paths, opts))
+            .await
+            .context("context reader task panicked")?;
+    }
+    if !opts.allow_urls {
+        let url = paths
+            .iter()
+            .find_map(|p| is_context_url(p))
+            .unwrap_or_default();
+        return Err(
+            UsageError::new(format!("remote context URLs are disabled by policy: {url}")).into(),
+        );
+    }
+    let (mut collector, mut seen_urls, mut local) =
+        (ContextCollector::default(), HashSet::new(), Vec::new());
+    for path in paths.iter().map(Some).chain(std::iter::once(None)) {
+        let url = path.and_then(|p| is_context_url(p));
+        if (url.is_some() || path.is_none()) && !local.is_empty() {
+            let batch = std::mem::take(&mut local);
+            let inc = opts.include_ignored;
+            collector = tokio::task::spawn_blocking(move || {
+                expand_paths_sync(&mut collector, &batch, inc)?;
+                Ok::<_, anyhow::Error>(collector)
+            })
+            .await
+            .context("context reader task panicked")??;
+        }
+        if let Some(u) = url {
+            if seen_urls.insert(u.to_string()) {
+                let body = fetch_context_url(u).await?;
+                collector.entries.push((u.to_string(), body));
+            }
+        } else if let Some(p) = path {
+            local.push(p.clone());
+        }
+    }
+    Ok(collector.entries)
 }
 
 /// Incremental UTF-8 validator across chunk boundaries using a 3-byte trailing carry.
@@ -5120,6 +5727,7 @@ mod tests {
             &[filtered],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5177,6 +5785,7 @@ mod tests {
             std::slice::from_ref(&gen_dir),
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5188,6 +5797,7 @@ mod tests {
             &[gen_dir.join("*.rs")],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5218,6 +5828,7 @@ mod tests {
             std::slice::from_ref(&hidden_dir),
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5229,6 +5840,7 @@ mod tests {
             &[hidden_dir.join("*")],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5256,6 +5868,7 @@ mod tests {
             &[root.to_path_buf()],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5277,6 +5890,7 @@ mod tests {
             &[many],
             ContextOptions {
                 include_ignored: true,
+                ..Default::default()
             },
         )
         .await
@@ -5914,6 +6528,7 @@ mod order_tests {
             max_tokens: Some(128),
             temperature: Some(0.8),
             profile: Some("fast".into()),
+            ..Default::default()
         };
         let verify_default_timeout = VerifyOptions {
             write: false,
@@ -6909,5 +7524,429 @@ fn demo() {
             .as_deref()
             .is_some_and(|e| e.contains("SIGTERM")));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn context_url_ssrf_ip_classification() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Public global IPs allowed regardless of loopback override
+        assert!(is_allowed_ip(ip("93.184.216.34"), false));
+        assert!(is_allowed_ip(ip("1.1.1.1"), false));
+        assert!(is_allowed_ip(
+            ip("2606:2800:220:1:248:1893:25c8:1946"),
+            false
+        ));
+        // Loopback blocked by default, allowed only with explicit override
+        assert!(!is_allowed_ip(ip("127.0.0.1"), false));
+        assert!(is_allowed_ip(ip("127.0.0.1"), true));
+        assert!(!is_allowed_ip(ip("::1"), false));
+        assert!(is_allowed_ip(ip("::1"), true));
+        assert!(!is_allowed_ip(ip("::ffff:127.0.0.1"), false));
+        assert!(is_allowed_ip(ip("::ffff:127.0.0.1"), true));
+        // Private, link-local, unspecified, CGNAT, documentation, multicast always blocked
+        for blocked in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            assert!(
+                !is_allowed_ip(ip(blocked), false),
+                "{blocked} must be blocked"
+            );
+            assert!(
+                !is_allowed_ip(ip(blocked), true),
+                "{blocked} must stay blocked even with loopback override"
+            );
+        }
+    }
+
+    #[test]
+    fn context_url_html_stripping_and_media_types() {
+        let html = "<!doctype html><html><head><title>Spec</title><style>body { color: red; }</style><script>const x = 1 < 2;</script></head><body><!-- secret --><h1>Hello &amp; Welcome</h1><p>Use <code>mercury</code> &nbsp; &lt;now&gt;.</p></body></html>";
+        let stripped = strip_html_to_text(html);
+        assert!(stripped.contains("Spec"), "{stripped}");
+        assert!(stripped.contains("Hello & Welcome"), "{stripped}");
+        assert!(stripped.contains("Use mercury <now>."), "{stripped}");
+        assert!(!stripped.contains("color: red"), "{stripped}");
+        assert!(!stripped.contains("const x"), "{stripped}");
+        assert!(!stripped.contains("secret"), "{stripped}");
+        assert!(!stripped.contains("<h1>"), "{stripped}");
+
+        assert!(is_text_media_type("text/plain"));
+        assert!(is_text_media_type("text/html"));
+        assert!(is_text_media_type("application/json"));
+        assert!(is_text_media_type("application/vnd.api+json"));
+        assert!(is_text_media_type("application/atom+xml"));
+        assert!(!is_text_media_type("application/octet-stream"));
+        assert!(!is_text_media_type("image/png"));
+        assert!(!is_text_media_type("application/pdf"));
+    }
+
+    #[tokio::test]
+    async fn read_context_rejects_urls_when_policy_disallows() {
+        let err = read_context(&[PathBuf::from("https://example.com/spec.md")])
+            .await
+            .unwrap_err();
+        assert!(err.chain().any(|c| c.is::<UsageError>()));
+        assert!(format!("{err:#}").contains("disabled by policy"));
+    }
+
+    #[test]
+    fn verify_report_json_omits_retry_telemetry_when_unset_and_includes_when_set() {
+        let base = VerifyReport {
+            command: "cargo check".into(),
+            passed: true,
+            exit_code: Some(0),
+            duration_ms: 10,
+            output_tail: String::new(),
+            revert_errors: Vec::new(),
+            retries_used: None,
+            stop_reason: None,
+            repair_errors: Vec::new(),
+        };
+        let base_val = serde_json::to_value(&base).unwrap();
+        assert!(base_val.get("retries_used").is_none());
+        assert!(base_val.get("stop_reason").is_none());
+        assert!(base_val.get("repair_errors").is_none());
+
+        let with_telemetry = VerifyReport {
+            retries_used: Some(1),
+            stop_reason: Some("repair_error".into()),
+            repair_errors: vec![
+                RepairError {
+                    path: Some("a.rs".into()),
+                    error: "symbol not found".into(),
+                },
+                RepairError {
+                    path: None,
+                    error: "spend limit exceeded".into(),
+                },
+            ],
+            ..base
+        };
+        let tel_val = serde_json::to_value(&with_telemetry).unwrap();
+        assert_eq!(tel_val["retries_used"], 1);
+        assert_eq!(tel_val["stop_reason"], "repair_error");
+        assert_eq!(tel_val["repair_errors"][0]["path"], "a.rs");
+        assert_eq!(tel_val["repair_errors"][0]["error"], "symbol not found");
+        assert!(tel_val["repair_errors"][1].get("path").is_none());
+        assert_eq!(tel_val["repair_errors"][1]["error"], "spend limit exceeded");
+    }
+
+    #[tokio::test]
+    async fn commit_selected_jobs_with_retries_repairs_only_approved_and_handles_decline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        std::fs::write(&a, "fn a() -> i32 { 0 }\n").unwrap();
+        std::fs::write(&b, "fn b() -> i32 { 0 }\n").unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cap = Arc::clone(&calls);
+        let server = crate::test_support::MockServer::start_with_handler(move |_n, _body| {
+            calls_cap.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                crate::test_support::ok_completion_body("```rust\nfn a() -> i32 { 42 }\n```"),
+            )
+        });
+        let client = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+
+        let jobs = vec![
+            FileJob {
+                path: a.clone(),
+                task: FileTask::Edit {
+                    instruction: "return 42".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+            FileJob {
+                path: b.clone(),
+                task: FileTask::Edit {
+                    instruction: "return 99".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            },
+        ];
+
+        let make_files = || {
+            vec![
+                FileReport {
+                    path: a.display().to_string(),
+                    ok: true,
+                    changed: true,
+                    written: false,
+                    reverted: false,
+                    diff: String::new(),
+                    error: None,
+                    error_info: None,
+                    meta: None,
+                    dry_run: None,
+                    new_content: Some("fn a() -> i32 { 1 }\n".into()),
+                    original: Some("fn a() -> i32 { 0 }\n".into()),
+                },
+                FileReport {
+                    path: b.display().to_string(),
+                    ok: true,
+                    changed: true,
+                    written: false,
+                    reverted: false,
+                    diff: String::new(),
+                    error: None,
+                    error_info: None,
+                    meta: None,
+                    dry_run: None,
+                    new_content: Some("fn b() -> i32 { 99 }\n".into()),
+                    original: Some("fn b() -> i32 { 0 }\n".into()),
+                },
+            ]
+        };
+
+        #[cfg(windows)]
+        let verify_cmd = format!("findstr /C:\"42\" \"{}\" >nul", a.display());
+        #[cfg(not(windows))]
+        let verify_cmd = format!("grep -q '42' '{}'", a.display());
+        let opts = RunOptions {
+            concurrency: 2,
+            verify: Some(verify_cmd),
+            verify_timeout: Duration::from_secs(10),
+            verify_retries: 1,
+            ..Default::default()
+        };
+
+        // 1. Approving repair diff repairs only a.rs and passes verify.
+        let mut files = make_files();
+        let mut usage = Usage::default();
+        let mut repair_prompted_paths = Vec::new();
+        let verify = commit_selected_jobs_with_retries(
+            &client,
+            &jobs,
+            &mut files,
+            &[true, false],
+            &opts,
+            &mut usage,
+            |entries| {
+                repair_prompted_paths.extend(entries.iter().map(|(p, _)| p.to_path_buf()));
+                let approved = vec![true; entries.len()];
+                Box::pin(async move { approved })
+            },
+        )
+        .await
+        .verify
+        .expect("verify report");
+        assert!(verify.passed);
+        assert_eq!(verify.retries_used, Some(1));
+        assert_eq!(verify.stop_reason.as_deref(), Some("passed"));
+        assert!(verify.repair_errors.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(repair_prompted_paths, vec![a.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b() -> i32 { 0 }\n"
+        );
+
+        // 2. Declining repair diff rolls back a.rs with stop_reason=user_declined.
+        std::fs::write(&a, "fn a() -> i32 { 0 }\n").unwrap();
+        let mut files2 = make_files();
+        let mut usage2 = Usage::default();
+        let verify2 = commit_selected_jobs_with_retries(
+            &client,
+            &jobs,
+            &mut files2,
+            &[true, false],
+            &opts,
+            &mut usage2,
+            |entries| {
+                let declined = vec![false; entries.len()];
+                Box::pin(async move { declined })
+            },
+        )
+        .await
+        .verify
+        .expect("verify report");
+        assert!(!verify2.passed);
+        assert_eq!(verify2.retries_used, Some(1));
+        assert_eq!(verify2.stop_reason.as_deref(), Some("user_declined"));
+        assert!(!files2[0].written && files2[0].reverted);
+        assert!(!files2[1].written && !files2[1].reverted);
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap(),
+            "fn a() -> i32 { 0 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "fn b() -> i32 { 0 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_retries_preserves_scoped_edit_range_and_aborts_on_unresolvable_range() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. --lines 2:2 keeps lines 1 and 3 untouched across repair.
+        let scoped = dir.path().join("scoped.rs");
+        let scoped_orig = "const HEADER: i32 = 1;\nconst MID: i32 = 2;\nconst FOOTER: i32 = 3;\n";
+        std::fs::write(&scoped, scoped_orig).unwrap();
+
+        let server1 = crate::test_support::MockServer::start_with_handler(|n, _body| {
+            if n == 1 {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nconst MID: i32 = 999;\n```"),
+                )
+            } else {
+                (
+                    200,
+                    crate::test_support::ok_completion_body("```rust\nconst MID: i32 = 42;\n```"),
+                )
+            }
+        });
+        let client1 = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server1.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        #[cfg(windows)]
+        let verify_cmd1 = format!("findstr /C:\"MID: i32 = 42\" \"{}\" >nul", scoped.display());
+        #[cfg(not(windows))]
+        let verify_cmd1 = format!("grep -q 'MID: i32 = 42' '{}'", scoped.display());
+        let report1 = run_jobs(
+            &client1,
+            &[FileJob {
+                path: scoped.clone(),
+                task: FileTask::Edit {
+                    instruction: "set MID to 42".into(),
+                    lines: Some("2:2".into()),
+                    regex: None,
+                    symbol: None,
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            }],
+            &RunOptions {
+                write: true,
+                verify: Some(verify_cmd1),
+                verify_timeout: Duration::from_secs(10),
+                verify_retries: 2,
+                concurrency: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(report1.ok);
+        let v1 = report1.verify.as_ref().unwrap();
+        assert!(v1.passed);
+        assert_eq!(v1.retries_used, Some(1));
+        assert_eq!(v1.stop_reason.as_deref(), Some("passed"));
+        assert_eq!(
+            std::fs::read_to_string(&scoped).unwrap(),
+            "const HEADER: i32 = 1;\nconst MID: i32 = 42;\nconst FOOTER: i32 = 3;\n"
+        );
+
+        // 2. Unresolvable --symbol during repair aborts immediately without calling provider again.
+        let sym_file = dir.path().join("sym.rs");
+        let sym_orig = "fn keep() {}\nfn target_fn() -> i32 { 1 }\n";
+        std::fs::write(&sym_file, sym_orig).unwrap();
+        let sym_calls = Arc::new(AtomicUsize::new(0));
+        let sym_calls_cap = Arc::clone(&sym_calls);
+        let server2 = crate::test_support::MockServer::start_with_handler(move |_n, _body| {
+            sym_calls_cap.fetch_add(1, Ordering::SeqCst);
+            (
+                200,
+                crate::test_support::ok_completion_body(
+                    "```rust\nfn renamed_fn() -> i32 { 2 }\n```",
+                ),
+            )
+        });
+        let client2 = Client::new(
+            vec![(
+                "stub".into(),
+                crate::test_support::stub_provider(&server2.url),
+            )],
+            crate::provider::Ledger::new(None),
+        );
+        let report2 = run_jobs(
+            &client2,
+            &[FileJob {
+                path: sym_file.clone(),
+                task: FileTask::Edit {
+                    instruction: "update target_fn".into(),
+                    lines: None,
+                    regex: None,
+                    symbol: Some("target_fn".into()),
+                    system: None,
+                    no_instructions: false,
+                    skip_safety_guards: false,
+                },
+            }],
+            &RunOptions {
+                write: true,
+                verify: Some("exit 1".into()),
+                verify_timeout: Duration::from_secs(10),
+                verify_retries: 2,
+                concurrency: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!report2.ok);
+        assert_eq!(sym_calls.load(Ordering::SeqCst), 1);
+        let v2 = report2.verify.as_ref().unwrap();
+        assert!(!v2.passed);
+        assert_eq!(v2.retries_used, Some(1));
+        assert_eq!(v2.stop_reason.as_deref(), Some("repair_error"));
+        assert_eq!(v2.repair_errors.len(), 1);
+        assert_eq!(
+            v2.repair_errors[0].path.as_deref(),
+            Some(sym_file.to_string_lossy().as_ref())
+        );
+        assert!(
+            v2.repair_errors[0].error.contains("target_fn"),
+            "unexpected repair error: {:?}",
+            v2.repair_errors
+        );
+        assert_eq!(std::fs::read_to_string(&sym_file).unwrap(), sym_orig);
     }
 }

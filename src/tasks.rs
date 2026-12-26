@@ -975,6 +975,8 @@ pub struct Meta {
     pub usage: Usage,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fell_back_from: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 impl From<&Completion> for Meta {
@@ -987,6 +989,7 @@ impl From<&Completion> for Meta {
             tokens_per_sec: c.tokens_per_sec().map(|t| (t * 10.0).round() / 10.0),
             usage: c.usage.clone(),
             fell_back_from: c.fell_back_from.clone(),
+            cached: c.cached,
         }
     }
 }
@@ -1999,6 +2002,7 @@ fn aggregate_meta(completions: &[Completion]) -> Meta {
         tokens_per_sec,
         usage,
         fell_back_from,
+        cached: !completions.is_empty() && completions.iter().all(|c| c.cached),
     }
 }
 
